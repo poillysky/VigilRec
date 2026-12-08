@@ -1,0 +1,34 @@
+# 构建产物
+/target/
+**/*.rs.bk
+
+# 运行态（不入库，部署时独立挂载；见 docs/02-数据模型与配置契约.md §4）
+/data/
+/media/
+/logs/
+!/data/.gitkeep
+!/media/.gitkeep
+*.part
+
+# 第三方参考项目（只读，各自带 .git，不入本仓库；见 AGENTS.md）
+/refs/
+
+# 凭据
+config.yml
+/data/secrets/
+*.token
+
+# 前端依赖与产物
+# `web/dist` 由 `npm run build` 生成，再被 `crates/httpd` 的 rust-embed 内嵌。
+# 不入库：release 构建前必须先跑前端构建（见 docs/05-构建测试与运维.md §2.2）。
+/web/node_modules/
+/web/dist/
+web/*.tsbuildinfo
+
+# 系统与编辑器垃圾
+.DS_Store
+**/.DS_Store
+*.swp
+*~
+.idea/
+.vscode/

@@ -1,0 +1,27 @@
+# VigilRec 抓取配置样例（对应 docs/4-运维/21-可观测性与Grafana.md §3）
+#
+# 前提：config.yml 里 `observe.prometheus: true`（默认 false）。
+# 关闭时 /metrics 返 404，Prometheus 会把目标标成 up=0 并触发 ProcessDown 告警。
+#
+# 启动：
+#   prometheus --config.file=contrib/prometheus/prometheus.yml \
+#              --storage.tsdb.path=./data/prometheus
+
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: vigilrec
+    metrics_path: /metrics
+    static_configs:
+      # 端口与 config.yml 的 rpc.bind 一致。
+      - targets: ["127.0.0.1:8080"]
+        labels:
+          instance: local
+    # 多实例：targets 列多个 host:port，instance 标签自动区分；
+    # 也可用 file_sd_configs 让实例列表动态刷新。

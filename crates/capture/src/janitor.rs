@@ -1,0 +1,1003 @@
+//! 运行期清扫（janitor，`docs/3-专题/18-分片落盘与转移.md` §8）。
+//!
+//! # 与 finalize/merge 的分工
+//!
+//! finalize/merge 是**即时清**：会话一收尾就搬走、删源。janitor 是**周期兜底**，
+//! 只处理「即时清没覆盖到的漏网」——进程在收尾途中被 kill、合并中途失败、
+//! 用户手工放进来的文件、留存到期的旧成品。
+//!
+//! 两层都做同一件事不矛盾，但 janitor **绝不能删正在用的东西**，所以：
+//!
+//! # 三条不可越的线
+//!
+//! 1. **宽限期内的文件一律不动**（按 mtime）。判据错一点就会把正在落盘的
+//!    分片当成垃圾删掉——那比不清理严重得多。
+//! 2. **staging 里的文件只要被任何 session 引用就保留**，哪怕它看起来很旧
+//!    （长时间无新片的会话 mtime 就是旧的，但它还在录）。
+//! 3. **`reserve_bytes` 硬预留不得侵占**（设计红线 10）：按容量淘汰时，
+//!    淘汰目标不是「删到配额下」，而是「删到配额下且磁盘剩余高于硬预留」。
+//!    只按配额删会在配额远大于磁盘时把盘写爆。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use vigilrec_config::profile::RetentionPolicy;
+
+use crate::recover::{is_media, normalize};
+
+/// 默认宽限期：10 分钟。小于它的一律当「可能正在写」。
+pub const DEFAULT_GRACE_SEC: i64 = 600;
+
+/// 留存淘汰时每轮最多删多少个文件（防止一次清扫把 IO 打满）。
+pub const RETENTION_BATCH: usize = 512;
+
+/// janitor 配置。
+#[derive(Debug, Clone, PartialEq)]
+pub struct JanitorConfig {
+    /// 宽限期（秒）：mtime 比 `now - grace` 更新的文件不动。
+    pub grace_sec: i64,
+    /// archive 碎片阈值（字节）：小于它且非 0 字节算失败碎片。
+    pub min_archive_bytes: u64,
+    /// 留存策略（来自域 Profile）。
+    pub retention: RetentionPolicy,
+    /// 磁盘硬预留（字节）：淘汰时不得让剩余空间低于它。0 = 不检查。
+    pub reserve_bytes: u64,
+    /// 每轮淘汰上限。
+    pub batch: usize,
+}
+
+impl Default for JanitorConfig {
+    fn default() -> Self {
+        Self {
+            grace_sec: DEFAULT_GRACE_SEC,
+            min_archive_bytes: 1024 * 1024,
+            retention: RetentionPolicy::default(),
+            reserve_bytes: 0,
+            batch: RETENTION_BATCH,
+        }
+    }
+}
+
+impl JanitorConfig {
+    /// 由配置片段构造（`min_file_size_mb` 是 MB 口径，这里换算成字节）。
+    pub fn new(
+        grace_sec: i64,
+        min_file_size_mb: i64,
+        retention: RetentionPolicy,
+        reserve_bytes: i64,
+    ) -> Self {
+        Self {
+            grace_sec: if grace_sec > 0 {
+                grace_sec
+            } else {
+                DEFAULT_GRACE_SEC
+            },
+            min_archive_bytes: (min_file_size_mb.max(0) as u64) * 1024 * 1024,
+            retention,
+            reserve_bytes: reserve_bytes.max(0) as u64,
+            batch: RETENTION_BATCH,
+        }
+    }
+}
+
+/// 清扫报告。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct JanitorReport {
+    /// staging 删掉的目录数。
+    pub staging_dirs: usize,
+    /// staging 删掉的字节数。
+    pub staging_bytes: u64,
+    /// archive 删掉的失败碎片数。
+    pub fragments: usize,
+    /// archive 删掉的失败碎片字节数。
+    pub fragment_bytes: u64,
+    /// 留存淘汰的文件数。
+    pub retained_out: usize,
+    /// 留存淘汰的字节数。
+    pub retained_bytes: u64,
+    /// 删掉的空目录数。
+    pub empty_dirs: usize,
+    /// 出错记录（不中断清扫）。
+    pub errors: Vec<String>,
+}
+
+impl JanitorReport {
+    /// 这一轮是否动了东西。
+    pub fn touched_anything(&self) -> bool {
+        self.staging_dirs > 0 || self.fragments > 0 || self.retained_out > 0 || self.empty_dirs > 0
+    }
+
+    /// 是否出现需要人看的问题。
+    pub fn has_problems(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
+    fn merge(&mut self, other: JanitorReport) {
+        self.staging_dirs += other.staging_dirs;
+        self.staging_bytes += other.staging_bytes;
+        self.fragments += other.fragments;
+        self.fragment_bytes += other.fragment_bytes;
+        self.retained_out += other.retained_out;
+        self.retained_bytes += other.retained_bytes;
+        self.empty_dirs += other.empty_dirs;
+        self.errors.extend(other.errors);
+    }
+}
+
+/// 当前毫秒时间戳。
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 文件的 mtime（毫秒）。拿不到时返回 `None`（**不当 0 处理**：0 会让它看起来
+/// 无限旧，宽限期形同不存在）。
+pub fn mtime_ms(path: &Path) -> Option<i64> {
+    let meta = std::fs::metadata(path).ok()?;
+    let t = meta.modified().ok()?;
+    let d = t.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(d.as_millis()).ok()
+}
+
+/// 是否在宽限期内（=不许动）。
+pub fn within_grace(path: &Path, now: i64, grace_sec: i64) -> bool {
+    match mtime_ms(path) {
+        Some(m) => now - m < grace_sec.max(0) * 1000,
+        // 拿不到 mtime：保守当「刚写的」，不动
+        None => true,
+    }
+}
+
+/// 清扫 staging 里的**无主日期目录**（§8.1）。
+///
+/// `referenced` 是状态库里全部会话的媒体绝对路径（调用方用
+/// [`normalize`] 归一过）。判据是「日期目录下没有任何文件被引用」，而不是
+/// 「目录名不在某个集合里」——后者在会话跨天、路径写法不一致时会把活跃目录删掉。
+pub fn sweep_staging(
+    staging: &Path,
+    referenced: &HashSet<PathBuf>,
+    cfg: &JanitorConfig,
+    now: i64,
+) -> JanitorReport {
+    let mut report = JanitorReport::default();
+    let dates = match date_dirs(staging) {
+        Ok(v) => v,
+        Err(e) => {
+            report.errors.push(format!("扫描 staging 失败：{e}"));
+            return report;
+        }
+    };
+    for date_dir in dates {
+        let files = match list_files(&date_dir) {
+            Ok(v) => v,
+            Err(e) => {
+                report.errors.push(format!("{}: {e}", date_dir.display()));
+                continue;
+            }
+        };
+        if files.is_empty() {
+            // 空目录由 sweep_empty_dirs 收；这里只管有内容但无主的
+            continue;
+        }
+        let owned = files.iter().any(|f| referenced.contains(&normalize(f)));
+        if owned {
+            continue;
+        }
+        // 无主：目录内最新 mtime 还在宽限期内 → 不动（可能刚被写进来还没登记）
+        if files.iter().any(|f| within_grace(f, now, cfg.grace_sec)) {
+            continue;
+        }
+        let mut bytes = 0u64;
+        for f in &files {
+            bytes += std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+        }
+        match std::fs::remove_dir_all(&date_dir) {
+            Ok(()) => {
+                report.staging_dirs += 1;
+                report.staging_bytes += bytes;
+            }
+            Err(e) => report.errors.push(format!("{}: {e}", date_dir.display())),
+        }
+    }
+    report
+}
+
+/// 清扫 archive 里的失败碎片（§8.2）：小于阈值且**非 0 字节**。
+///
+/// 0 字节单独放过：那是「刚 create 还没写」的现场，删了会让正在收尾的会话
+/// 找不到目标文件。真正的 0 字节残骸由收尾流程判 `Empty` 送 `damaged/`。
+pub fn sweep_archive_fragments(archive: &Path, cfg: &JanitorConfig, now: i64) -> JanitorReport {
+    let mut report = JanitorReport::default();
+    let mut files = Vec::new();
+    if let Err(e) = collect_media_files(archive, &mut files) {
+        report.errors.push(format!("扫描 archive 失败：{e}"));
+        return report;
+    }
+    for f in files {
+        let len = match std::fs::metadata(&f) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                report.errors.push(format!("{}: {e}", f.display()));
+                continue;
+            }
+        };
+        if len == 0 || len >= cfg.min_archive_bytes {
+            continue;
+        }
+        if within_grace(&f, now, cfg.grace_sec) {
+            continue;
+        }
+        match std::fs::remove_file(&f) {
+            Ok(()) => {
+                report.fragments += 1;
+                report.fragment_bytes += len;
+            }
+            Err(e) => report.errors.push(format!("{}: {e}", f.display())),
+        }
+    }
+    report
+}
+
+/// 一个待淘汰候选。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionCandidate {
+    /// 路径。
+    pub path: PathBuf,
+    /// 字节数。
+    pub bytes: u64,
+    /// mtime（毫秒）。
+    pub mtime_ms: i64,
+    /// 是否已被质量校验标记为可疑成品（§9.2 `delete_suspect_first`）。
+    pub suspect: bool,
+}
+
+impl RetentionCandidate {
+    /// 普通候选。
+    pub fn new(path: PathBuf, bytes: u64, mtime_ms: i64) -> Self {
+        Self {
+            path,
+            bytes,
+            mtime_ms,
+            suspect: false,
+        }
+    }
+
+    /// 标为可疑成品。
+    pub fn with_suspect(mut self, suspect: bool) -> Self {
+        self.suspect = suspect;
+        self
+    }
+}
+
+/// 按策略从候选里算出该淘汰谁（**纯函数**，方便单测；不碰文件系统）。
+///
+/// 顺序：按天 → 按容量 → 按条数。三条同时满足才停手。`available_bytes` 是
+/// 归档根所在磁盘的剩余空间（用于 `reserve_bytes` 硬预留检查），`None` 表示
+/// 不检查。
+///
+/// 返回要删的下标（升序无关，调用方按自己顺序处理）。**同一轮里删过的文件
+/// 不会重复计入**。
+///
+/// # 两套排序
+///
+/// - **按天**用纯时间序：到期就是到期，不该因为「这片可疑」而提前或推后。
+/// - **按容量/硬预留**用「可疑优先 + 时间序」：`delete_suspect_first` 的语义是
+///   「配额压力下先牺牲已标记可疑的旧片」，所以可疑品在同等紧迫度里排前面。
+///   若不分两套，可疑品会在按天阶段抢占名额，把没到期的正常片挤出去。
+pub fn plan_retention(
+    candidates: &[RetentionCandidate],
+    policy: &RetentionPolicy,
+    now: i64,
+    reserve_bytes: u64,
+    available_bytes: Option<u64>,
+    batch: usize,
+) -> Vec<usize> {
+    let mut doomed: Vec<usize> = Vec::new();
+    let mut chosen: HashSet<usize> = HashSet::new();
+
+    // 按 mtime 旧→新（最旧优先）
+    let mut by_age: Vec<usize> = (0..candidates.len()).collect();
+    by_age.sort_by_key(|&i| (candidates[i].mtime_ms, candidates[i].path.clone()));
+
+    // 配额压力下的优先级序：可疑品优先，其次最旧优先
+    let mut by_priority = by_age.clone();
+    if policy.delete_suspect_first {
+        by_priority.sort_by_key(|&i| {
+            (
+                !candidates[i].suspect,
+                candidates[i].mtime_ms,
+                candidates[i].path.clone(),
+            )
+        });
+    }
+
+    // 1) 按天：超龄全删
+    if policy.max_retain_days > 0 {
+        let cutoff = now - policy.max_retain_days.saturating_mul(86_400_000);
+        for &i in &by_age {
+            if candidates[i].mtime_ms < cutoff && chosen.insert(i) {
+                doomed.push(i);
+            }
+        }
+    }
+
+    // 2) 按容量：剩余总量超配额 → 从最旧（可疑优先）继续删
+    if policy.max_total_gb > 0 {
+        let quota = (policy.max_total_gb.max(0) as u64).saturating_mul(1024 * 1024 * 1024);
+        let mut total: u64 = candidates.iter().map(|c| c.bytes).sum();
+        for &i in &by_priority {
+            if total <= quota {
+                break;
+            }
+            if chosen.contains(&i) {
+                continue;
+            }
+            if chosen.insert(i) {
+                total = total.saturating_sub(candidates[i].bytes);
+                doomed.push(i);
+            }
+        }
+    }
+
+    // 3) 硬预留：删到「剩余空间 ≥ reserve_bytes」为止（红线 10）
+    if reserve_bytes > 0 {
+        if let Some(avail) = available_bytes {
+            let mut free = avail;
+            for &i in &by_priority {
+                if free >= reserve_bytes {
+                    break;
+                }
+                if chosen.contains(&i) {
+                    continue;
+                }
+                if chosen.insert(i) {
+                    free = free.saturating_add(candidates[i].bytes);
+                    doomed.push(i);
+                }
+            }
+        }
+    }
+
+    // 4) 每轮上限：只保留最旧的 batch 个
+    if batch > 0 && doomed.len() > batch {
+        doomed.sort_by_key(|&i| (candidates[i].mtime_ms, candidates[i].path.clone()));
+        doomed.truncate(batch);
+    }
+    doomed
+}
+
+/// 按条数淘汰：每个 `<platform>/<host>` 只保留最近 N 场（§8.3 的 `max_items`）。
+///
+/// 与 [`plan_retention`] 分开是因为它**必须分组**：全局取最旧 N 个会让长期
+/// 不播的房间被整组清空，而活跃房间一个不删。
+pub fn plan_max_items(
+    candidates: &[RetentionCandidate],
+    root: &Path,
+    max_items: i64,
+) -> Vec<usize> {
+    if max_items <= 0 {
+        return Vec::new();
+    }
+    let limit = max_items as usize;
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, c) in candidates.iter().enumerate() {
+        groups.entry(room_key(&c.path, root)).or_default().push(i);
+    }
+    let mut doomed = Vec::new();
+    for (_, mut idxs) in groups {
+        if idxs.len() <= limit {
+            continue;
+        }
+        // 新的留、旧的删
+        idxs.sort_by_key(|&i| {
+            std::cmp::Reverse((candidates[i].mtime_ms, candidates[i].path.clone()))
+        });
+        for &i in idxs.iter().skip(limit) {
+            doomed.push(i);
+        }
+    }
+    doomed.sort_unstable();
+    doomed
+}
+
+/// 从归档路径取 `<platform>/<host>` 分组键；取不到时退回父目录名。
+fn room_key(path: &Path, root: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    match parts.len() {
+        0 => String::new(),
+        1 => String::new(),
+        2 => parts[0].clone(),
+        _ => format!("{}/{}", parts[0], parts[1]),
+    }
+}
+
+/// 执行留存淘汰（按天/容量/条数 + 宽限期）。
+///
+/// 不传磁盘剩余空间，`reserve_bytes` 硬预留闸不生效。生产路径请用
+/// [`sweep_retention_with_space`]——只按配额删会在「配额远大于磁盘」时把盘写爆
+/// （设计红线 10）。
+pub fn sweep_retention(archive: &Path, cfg: &JanitorConfig, now: i64) -> JanitorReport {
+    sweep_retention_with_space(archive, cfg, now, None)
+}
+
+/// 执行留存淘汰，并把归档根所在盘的剩余空间喂给硬预留闸。
+pub fn sweep_retention_with_space(
+    archive: &Path,
+    cfg: &JanitorConfig,
+    now: i64,
+    available_bytes: Option<u64>,
+) -> JanitorReport {
+    let mut report = JanitorReport::default();
+    let mut files = Vec::new();
+    if let Err(e) = collect_media_files(archive, &mut files) {
+        report.errors.push(format!("扫描 archive 失败：{e}"));
+        return report;
+    }
+    let mut candidates: Vec<RetentionCandidate> = Vec::new();
+    for f in files {
+        if within_grace(&f, now, cfg.grace_sec) {
+            continue;
+        }
+        let (Some(len), Some(m)) = (std::fs::metadata(&f).map(|x| x.len()).ok(), mtime_ms(&f))
+        else {
+            continue;
+        };
+        let suspect = vigilrec_state::suspect::is_marked(&f);
+        candidates.push(RetentionCandidate {
+            path: f,
+            bytes: len,
+            mtime_ms: m,
+            suspect,
+        });
+    }
+
+    let mut doomed = plan_retention(
+        &candidates,
+        &cfg.retention,
+        now,
+        cfg.reserve_bytes,
+        available_bytes,
+        cfg.batch,
+    );
+    let by_items = plan_max_items(&candidates, archive, cfg.retention.max_items);
+    let mut set: HashSet<usize> = doomed.iter().copied().collect();
+    for i in by_items {
+        if set.insert(i) {
+            doomed.push(i);
+        }
+    }
+    doomed.sort_unstable();
+
+    for i in doomed {
+        let c = &candidates[i];
+        match std::fs::remove_file(&c.path) {
+            Ok(()) => {
+                report.retained_out += 1;
+                report.retained_bytes += c.bytes;
+            }
+            Err(e) => report.errors.push(format!("{}: {e}", c.path.display())),
+        }
+    }
+    report
+}
+
+/// 自底向上删空目录（archive 用）。
+pub fn sweep_empty_dirs(root: &Path) -> JanitorReport {
+    let mut report = JanitorReport::default();
+    let mut dirs = Vec::new();
+    if let Err(e) = collect_dirs(root, &mut dirs) {
+        report.errors.push(format!("扫描目录失败：{e}"));
+        return report;
+    }
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for d in dirs {
+        if d == root {
+            continue;
+        }
+        if std::fs::remove_dir(&d).is_ok() {
+            report.empty_dirs += 1;
+        }
+    }
+    report
+}
+
+/// 跑一轮完整清扫（staging + archive 碎片 + 留存 + 空目录）。
+///
+/// `available_bytes` 是 archive 根所在盘的剩余空间，喂给硬预留闸（红线 10）。
+/// `None` 表示探不到——此时硬预留闸不生效，但仍会按配额删。
+pub fn sweep(
+    staging: &Path,
+    archive: &Path,
+    referenced: &HashSet<PathBuf>,
+    cfg: &JanitorConfig,
+    now: i64,
+    available_bytes: Option<u64>,
+) -> JanitorReport {
+    let mut report = sweep_staging(staging, referenced, cfg, now);
+    report.merge(sweep_archive_fragments(archive, cfg, now));
+    report.merge(sweep_retention_with_space(
+        archive,
+        cfg,
+        now,
+        available_bytes,
+    ));
+    report.merge(sweep_empty_dirs(archive));
+    // staging 的空目录一并清（活跃会话的目录非空，不会被动）
+    let mut st = sweep_empty_dirs(staging);
+    report.empty_dirs += st.empty_dirs;
+    report.errors.append(&mut st.errors);
+    report
+}
+
+/// 列出 `staging/<platform>/<host>/<date>` 形态的全部日期目录。
+pub fn date_dirs(staging: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let l1 = match std::fs::read_dir(staging) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    for platform in l1.flatten() {
+        if !platform.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        for host in std::fs::read_dir(platform.path())?.flatten() {
+            if !host.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            for date in std::fs::read_dir(host.path())?.flatten() {
+                if date.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    out.push(date.path());
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn list_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir)?.flatten() {
+        if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            out.push(e.path());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn collect_media_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let rd = match std::fs::read_dir(root) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for e in rd.flatten() {
+        let ft = match e.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let p = e.path();
+        if ft.is_dir() {
+            collect_media_files(&p, out)?;
+        } else if ft.is_file() && is_media(&p) {
+            out.push(p);
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
+fn collect_dirs(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let rd = match std::fs::read_dir(root) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for e in rd.flatten() {
+        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let p = e.path();
+            out.push(p.clone());
+            collect_dirs(&p, out)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, bytes: usize) {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(path, vec![0u8; bytes]).unwrap();
+    }
+
+    fn cand(name: &str, bytes: u64, mtime_ms: i64) -> RetentionCandidate {
+        RetentionCandidate::new(PathBuf::from(name), bytes, mtime_ms)
+    }
+
+    #[test]
+    fn grace_protects_fresh_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.mp4");
+        write(&p, 10);
+        let now = now_ms();
+        assert!(within_grace(&p, now, 600));
+        // 负数宽限期等于没有宽限，但也不能 panic
+        assert!(!within_grace(&p, now + 10_000_000, -1));
+    }
+
+    #[test]
+    fn missing_file_is_treated_as_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(within_grace(&dir.path().join("nope"), now_ms(), 0));
+    }
+
+    #[test]
+    fn retention_by_days_deletes_expired() {
+        let now = 100 * 86_400_000i64;
+        let policy = RetentionPolicy {
+            max_retain_days: 10,
+            ..Default::default()
+        };
+        let cands = vec![
+            cand("old.mp4", 100, now - 20 * 86_400_000),
+            cand("fresh.mp4", 100, now - 86_400_000),
+        ];
+        let doomed = plan_retention(&cands, &policy, now, 0, None, 0);
+        assert_eq!(doomed, vec![0]);
+    }
+
+    #[test]
+    fn suspect_is_evicted_before_fresher_normal_media() {
+        // §9.2 `delete_suspect_first`：配额压力下先牺牲可疑旧片，
+        // 而不是机械按时间删（可疑品可能是最近的，但内容已经坏了）
+        let gb = 1024 * 1024 * 1024u64;
+        let policy = RetentionPolicy {
+            max_total_gb: 1,
+            delete_suspect_first: true,
+            ..Default::default()
+        };
+        let cands = vec![
+            // 最新但可疑
+            cand("new_suspect.mp4", gb / 2, 900).with_suspect(true),
+            cand("old_ok.mp4", gb / 2, 100),
+            cand("mid_ok.mp4", gb / 2, 500),
+        ];
+        let doomed = plan_retention(&cands, &policy, 0, 0, None, 0);
+        assert_eq!(doomed, vec![0], "应删可疑片而不是最旧的正常片");
+    }
+
+    #[test]
+    fn suspect_priority_can_be_disabled() {
+        let gb = 1024 * 1024 * 1024u64;
+        let policy = RetentionPolicy {
+            max_total_gb: 1,
+            delete_suspect_first: false,
+            ..Default::default()
+        };
+        let cands = vec![
+            cand("new_suspect.mp4", gb / 2, 900).with_suspect(true),
+            cand("old_ok.mp4", gb / 2, 100),
+            cand("mid_ok.mp4", gb / 2, 500),
+        ];
+        let doomed = plan_retention(&cands, &policy, 0, 0, None, 0);
+        assert_eq!(doomed, vec![1], "关掉后回到纯时间序：删最旧");
+    }
+
+    #[test]
+    fn age_based_eviction_ignores_suspect_flag() {
+        // 按天阶段必须用纯时间序：到期就是到期，可疑标记不改变谁到期
+        let day = 86_400_000i64;
+        let policy = RetentionPolicy {
+            max_retain_days: 1,
+            delete_suspect_first: true,
+            ..Default::default()
+        };
+        let cands = vec![
+            cand("expired_ok.mp4", 10, 0),
+            cand("expired_suspect.mp4", 10, 1_000),
+            cand("fresh_suspect.mp4", 10, 2 * day).with_suspect(true),
+        ];
+        let doomed = plan_retention(&cands, &policy, 3 * day, 0, None, 0);
+        assert_eq!(doomed, vec![0, 1], "只删到期的两个，与可疑标记无关");
+    }
+
+    #[test]
+    fn sweep_marks_candidates_from_sidecar() {
+        // 端到端：旁路标记文件要被 sweep_retention 认出来
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let bad = archive.join("p/h/20261204/bad.mp4");
+        let good = archive.join("p/h/20261204/good.mp4");
+        write(&bad, 2048);
+        write(&good, 2048);
+        vigilrec_state::suspect::mark(&bad, &["掉帧率 33%".into()]).unwrap();
+
+        let cfg = JanitorConfig {
+            grace_sec: 0,
+            min_archive_bytes: 0,
+            retention: RetentionPolicy {
+                max_total_gb: 1,
+                delete_suspect_first: true,
+                ..Default::default()
+            },
+            reserve_bytes: 0,
+            batch: RETENTION_BATCH,
+        };
+        // 配额 1GB 远大于 4KB，不会触发淘汰；用硬预留逼死**一个**文件：
+        // 剩余 4096 + 一片 2048 = 6144 ≥ 5000，删一个就够
+        let cfg = JanitorConfig {
+            reserve_bytes: 5000,
+            ..cfg
+        };
+        let report = sweep_retention_with_space(&archive, &cfg, now_ms(), Some(4096));
+        assert_eq!(report.retained_out, 1, "只该删一个");
+        assert!(!bad.exists(), "可疑片应先被淘汰");
+        assert!(good.exists(), "正常片该留着");
+    }
+
+    #[test]
+    fn retention_by_total_gb_evicts_oldest_first() {
+        let now = 0i64;
+        let gb = 1024 * 1024 * 1024u64;
+        let policy = RetentionPolicy {
+            max_total_gb: 1,
+            ..Default::default()
+        };
+        let cands = vec![
+            cand("a.mp4", gb / 2, 300),
+            cand("b.mp4", gb / 2, 100),
+            cand("c.mp4", gb / 2, 200),
+        ];
+        let doomed = plan_retention(&cands, &policy, now, 0, None, 0);
+        // 总量 1.5GB，配额 1GB → 删最旧的 b(100)，剩 1GB 正好
+        assert_eq!(doomed, vec![1]);
+    }
+
+    #[test]
+    fn reserve_bytes_extends_eviction() {
+        let now = 0i64;
+        let policy = RetentionPolicy::default(); // 不按天不按容量
+        let cands = vec![cand("a.mp4", 1000, 100), cand("b.mp4", 1000, 200)];
+        // 剩余 500，硬预留 2000 → 必须再删两个
+        let doomed = plan_retention(&cands, &policy, now, 2000, Some(500), 0);
+        assert_eq!(doomed.len(), 2);
+    }
+
+    #[test]
+    fn reserve_is_skipped_without_available_bytes() {
+        let policy = RetentionPolicy::default();
+        let cands = vec![cand("a.mp4", 1000, 100)];
+        assert!(plan_retention(&cands, &policy, 0, 5000, None, 0).is_empty());
+    }
+
+    #[test]
+    fn batch_caps_single_round() {
+        let policy = RetentionPolicy {
+            max_retain_days: 1,
+            ..Default::default()
+        };
+        let now = 1000 * 86_400_000i64;
+        let cands: Vec<_> = (0..10)
+            .map(|i| cand(&format!("{i}.mp4"), 10, now - 5 * 86_400_000 - i))
+            .collect();
+        let doomed = plan_retention(&cands, &policy, now, 0, None, 3);
+        assert_eq!(doomed.len(), 3);
+        // 最旧的三个：mtime 最小的是 i 最大者
+        assert!(doomed.contains(&9) && doomed.contains(&8) && doomed.contains(&7));
+    }
+
+    #[test]
+    fn max_items_is_per_room_not_global() {
+        let root = Path::new("/arch");
+        let cands = vec![
+            cand("/arch/douyin/a/20260101/1.mp4", 10, 100),
+            cand("/arch/douyin/a/20260101/2.mp4", 10, 200),
+            cand("/arch/douyin/a/20260101/3.mp4", 10, 300),
+            cand("/arch/douyin/b/20260101/1.mp4", 10, 100),
+        ];
+        let doomed = plan_max_items(&cands, root, 2);
+        // a 房间 3 个 → 删最旧的 1 个；b 房间 1 个 → 不删
+        assert_eq!(doomed, vec![0]);
+    }
+
+    #[test]
+    fn max_items_zero_disables() {
+        let cands = vec![cand("/a/b/c/1.mp4", 1, 0)];
+        assert!(plan_max_items(&cands, Path::new("/a"), 0).is_empty());
+    }
+
+    #[test]
+    fn room_key_extracts_two_levels() {
+        let root = Path::new("/arch");
+        assert_eq!(
+            room_key(Path::new("/arch/douyin/room/20260101/x.mp4"), root),
+            "douyin/room"
+        );
+        assert_eq!(room_key(Path::new("/arch/x.mp4"), root), "");
+        assert_eq!(room_key(Path::new("/arch/douyin/x.mp4"), root), "douyin");
+    }
+
+    #[test]
+    fn staging_sweep_keeps_referenced_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let kept = staging.join("douyin/room/20261204/keep.flv");
+        let orphan = staging.join("douyin/room/20261203/ghost.flv");
+        write(&kept, 16);
+        write(&orphan, 16);
+
+        let cfg = JanitorConfig {
+            grace_sec: 0,
+            ..Default::default()
+        };
+        let mut referenced = HashSet::new();
+        referenced.insert(normalize(&kept));
+        let report = sweep_staging(&staging, &referenced, &cfg, now_ms());
+        assert_eq!(report.staging_dirs, 1);
+        assert!(kept.exists());
+        assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn staging_sweep_skips_empty_date_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(staging.join("p/h/20261204")).unwrap();
+        let cfg = JanitorConfig {
+            grace_sec: 0,
+            ..Default::default()
+        };
+        let report = sweep_staging(&staging, &HashSet::new(), &cfg, now_ms());
+        assert_eq!(report.staging_dirs, 0, "空目录交给 sweep_empty_dirs");
+    }
+
+    #[test]
+    fn fragment_sweep_ignores_zero_byte_and_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        write(&archive.join("a/x.mp4"), 0);
+        write(&archive.join("a/big.mp4"), 4096);
+        let cfg = JanitorConfig {
+            grace_sec: 0,
+            min_archive_bytes: 2048,
+            ..Default::default()
+        };
+        let report = sweep_archive_fragments(&archive, &cfg, now_ms());
+        assert_eq!(report.fragments, 0, "0 字节与超阈值都不算碎片");
+        assert!(archive.join("a/x.mp4").exists());
+        assert!(archive.join("a/big.mp4").exists());
+    }
+
+    #[test]
+    fn fragment_sweep_removes_small_nonzero() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let small = archive.join("a/small.mp4");
+        write(&small, 100);
+        let cfg = JanitorConfig {
+            grace_sec: 0,
+            min_archive_bytes: 2048,
+            ..Default::default()
+        };
+        let report = sweep_archive_fragments(&archive, &cfg, now_ms());
+        assert_eq!(report.fragments, 1);
+        assert!(!small.exists());
+    }
+
+    #[test]
+    fn empty_dir_sweep_is_bottom_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("archive");
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        let report = sweep_empty_dirs(&root);
+        assert_eq!(report.empty_dirs, 3);
+        assert!(root.exists(), "根本身要留着");
+    }
+
+    #[test]
+    fn empty_dir_sweep_keeps_nonempty() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("archive");
+        write(&root.join("a/b/x.mp4"), 10);
+        let report = sweep_empty_dirs(&root);
+        assert_eq!(report.empty_dirs, 0);
+        assert!(root.join("a/b").exists());
+    }
+
+    #[test]
+    fn config_from_values() {
+        let c = JanitorConfig::new(0, 2, RetentionPolicy::default(), -5);
+        assert_eq!(c.grace_sec, DEFAULT_GRACE_SEC);
+        assert_eq!(c.min_archive_bytes, 2 * 1024 * 1024);
+        assert_eq!(c.reserve_bytes, 0);
+    }
+
+    #[test]
+    fn report_merge_sums() {
+        let mut a = JanitorReport {
+            fragments: 1,
+            errors: vec!["x".into()],
+            ..Default::default()
+        };
+        let b = JanitorReport {
+            fragments: 2,
+            empty_dirs: 3,
+            ..Default::default()
+        };
+        a.merge(b);
+        assert_eq!(a.fragments, 3);
+        assert_eq!(a.empty_dirs, 3);
+        assert!(a.has_problems());
+        assert!(a.touched_anything());
+    }
+
+    #[test]
+    fn full_sweep_runs_all_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let archive = dir.path().join("archive");
+        write(&staging.join("p/h/20261204/orphan.flv"), 16);
+        write(&archive.join("p/h/20261204/small.mp4"), 10);
+        let cfg = JanitorConfig {
+            grace_sec: 0,
+            min_archive_bytes: 1024,
+            ..Default::default()
+        };
+        let report = sweep(
+            &staging,
+            &archive,
+            &HashSet::new(),
+            &cfg,
+            now_ms(),
+            Some(1 << 40),
+        );
+        assert_eq!(report.staging_dirs, 1);
+        assert_eq!(report.fragments, 1);
+        assert!(!report.has_problems());
+    }
+
+    #[test]
+    fn retention_honours_reserve_when_space_is_known() {
+        // 配额 10GB 远大于盘：只有硬预留闸能拦住写爆（红线 10）
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        write(&archive.join("p/h/20261204/a.mp4"), 2048);
+        write(&archive.join("p/h/20261204/b.mp4"), 2048);
+        let cfg = JanitorConfig {
+            grace_sec: 0,
+            min_archive_bytes: 0,
+            retention: RetentionPolicy {
+                max_total_gb: 10,
+                ..Default::default()
+            },
+            reserve_bytes: 100_000,
+            batch: RETENTION_BATCH,
+        };
+        // 剩余 1000 < 预留 100000：两片都得删
+        let report = sweep_retention_with_space(&archive, &cfg, now_ms(), Some(1000));
+        assert_eq!(report.retained_out, 2, "硬预留必须压过配额判断");
+        // 剩余已经高于预留：配额没超，一个都不删
+        let report = sweep_retention_with_space(&archive, &cfg, now_ms(), Some(10_000_000));
+        assert_eq!(report.retained_out, 0);
+    }
+
+    #[test]
+    fn date_dirs_on_missing_root_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(date_dirs(&dir.path().join("nope")).unwrap().is_empty());
+    }
+}

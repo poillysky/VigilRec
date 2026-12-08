@@ -1,0 +1,38 @@
+[package]
+name = "vigilrec-net"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+vigilrec-config = { path = "../config" }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream"] }
+# 指纹栈：wreq(BoringSSL) + wreq-util 模拟档（Chrome149 TLS/H2/头序指纹）
+wreq = { version = "0.16", features = ["json", "socks", "gzip", "brotli", "zstd", "cookies", "stream", "ws"] }
+wreq-util = { version = "0.2", features = ["emulation"] }
+# ECH 探活腿：与数据腿同一 BoringSSL 家族（btls），握手行为一致
+btls = "0.5.6"
+tokio-btls = "0.5.6"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+# `float_roundtrip`：默认的快速浮点解析不是精确往返，GBDT 模型落盘再读回
+# 会让叶子值差最后一位（`0.20755675541327254` → `...256`），整棵树逐字节不等，
+# 「同一份样本训两次结果一致」的断言就无法成立。
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "1"
+tokio = { version = "1", features = ["sync", "time", "rt", "net", "io-util", "macros"] }
+futures = "0.3"
+parking_lot = "0.12"
+rand = "0.8"
+tracing = "0.1"
+url = "2"
+# 信任库基座：Mozilla 精选根，与系统 CA 包并集后喂给 wreq（见 `src/trust.rs`）
+webpki-root-certs = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "vigilrec-media-ffmpeg"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+vigilrec-config = { path = "../config" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tracing = "0.1"
+parking_lot = "0.12"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "vigilrec-bigo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# BIGO 私有协议层：pJoinChannel 取原生连接参数、Linkd 握手、Native TCP 订阅。
+# 只做字节级协议编解码，不依赖 HTTP/适配器/落盘（由 sources / capture 组装）。
+[dependencies]
+thiserror = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt", "macros"] }
+rc4 = "0.1"
+rand = "0.8"
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+tracing = "0.1"
+# Linkd 拨号经 HTTP/SOCKS5 代理需要 URL 解析与 base64（HTTP CONNECT 的 Basic 认证）。
+url = "2"
+base64 = "0.22"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+
+[lints]
+workspace = true

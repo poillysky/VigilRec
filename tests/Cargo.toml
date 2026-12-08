@@ -1,0 +1,48 @@
+[package]
+name = "vigilrec-itest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "跨 crate 集成测试与故障注入（docs/1-架构/03-目录结构.md §6）"
+
+# 这个包没有 src/lib 的对外 API，只给集成测试用；`publish = false` 已挡住发布。
+# 目录结构固定为 e2e/ fixtures/ crash/ 三块（见 §6），测试文件用 [[test]] 显式登记，
+# 不放 Cargo 默认的 tests/ 子目录——否则真实路径会变成 tests/tests/e2e/xxx.rs，
+# 与文档写的 tests/e2e/ 对不上，后续按文档找文件会找不到。
+
+[dependencies]
+vigilrec-config = { path = "../crates/config" }
+vigilrec-state = { path = "../crates/state" }
+vigilrec-net = { path = "../crates/net" }
+vigilrec-media = { path = "../crates/media" }
+vigilrec-media-ffmpeg = { path = "../crates/media-ffmpeg" }
+vigilrec-capture = { path = "../crates/capture" }
+vigilrec-post = { path = "../crates/post" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
+async-trait = "0.1"
+serde_json = "1"
+tempfile = "3"
+tracing = "0.1"
+
+[[test]]
+name = "e2e_record"
+path = "e2e/record_pipeline.rs"
+
+[[test]]
+name = "e2e_post"
+path = "e2e/post_pipeline.rs"
+
+[[test]]
+name = "crash_recovery"
+path = "crash/recovery.rs"
+
+[[test]]
+name = "crash_degrade"
+path = "crash/degrade.rs"
+
+[[test]]
+name = "bad_fixtures"
+path = "fixtures/bad_samples.rs"
+
+[lints]
+workspace = true

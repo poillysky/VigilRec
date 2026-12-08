@@ -1,0 +1,6 @@
+# 依赖走国内镜像（rsproxy）；AGENTS.md 要求不直连慢速源
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"

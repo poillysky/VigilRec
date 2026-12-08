@@ -1,0 +1,149 @@
+# VigilRec 告警规则（Prometheus alerting rules）
+#
+# 对应 `docs/4-运维/21-可观测性与Grafana.md` §4.2。指标定义见同文 §2.1。
+# 用法：把本文件放进 Prometheus 的 `rule_files`，或用 `promtool check rules` 校验。
+#
+# 优先级：`RecordingGapsGrowing` 与 `FfmpegFallbackSpike` 是录制完整性的命门
+# （产物有空洞 / 走了兜底路径），高于任何吞吐类告警。
+
+groups:
+  - name: vigilrec
+    interval: 30s
+    rules:
+      # ---------------------------------------------------------------- 质量红线
+      - alert: RecordingGapsGrowing
+        expr: rate(vigilrec_recorder_gaps_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: capture
+        annotations:
+          summary: "房间 {{ $labels.room }} 持续产生缺口，产物有空洞"
+          description: >-
+            {{ $labels.room }}（{{ $labels.platform }}）在过去 5 分钟内缺口持续增长
+            （当前速率 {{ $value | printf "%.3f" }} 片/秒）。缺口意味着成品在对应
+            时间点没有画面，需查源端 CDN 与分片重试日志。
+          runbook: "docs/4-运维/20-执行与运维.md §2 产物空洞"
+
+      - alert: FfmpegFallbackSpike
+        expr: rate(vigilrec_ffmpeg_fallback_total[5m]) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          component: capture
+        annotations:
+          summary: "ffmpeg 兜底异常上升（红线：应为 0，查自研路径）"
+          description: >-
+            兜底速率 {{ $value | printf "%.3f" }} 次/秒（reason={{ $labels.reason }}）。
+            项目红线要求 HLS/FLV/Agora 全走自研路径，兜底出现说明有未覆盖的边界，
+            必须定位到具体失败样本，不能长期依赖兜底。
+          runbook: "docs/2-分层设计/11-媒体面.md"
+
+      # ------------------------------------------------------------------ 磁盘
+      - alert: DiskLow
+        expr: vigilrec_disk_used_ratio > 0.9
+        for: 5m
+        labels:
+          severity: critical
+          component: storage
+        annotations:
+          summary: "磁盘 {{ $labels.path }} 使用率 >90%"
+          description: >-
+            {{ $labels.path }} 已用 {{ $value | humanizePercentage }}。
+            到 `Watermark.stop_pct` 会直接停录（硬停，不是告警），
+            需立刻清理 archive 或扩容。
+          runbook: "docs/4-运维/20-执行与运维.md §4.1"
+
+      - alert: DiskProbeFailing
+        expr: absent(vigilrec_disk_used_ratio{path!="none"})
+        for: 5m
+        labels:
+          severity: warning
+          component: storage
+        annotations:
+          summary: "所有磁盘探测都失败了"
+          description: >-
+            指标里只剩 `path="none"` 的占位样本，说明 staging/archive 两个目录
+            都探测不到（权限、挂载丢失或路径配错）。此时水位判定不可信。
+          runbook: "docs/4-运维/20-执行与运维.md §4.1"
+
+      # ------------------------------------------------------------------ 卡流
+      - alert: RoomStuckRecording
+        expr: (vigilrec_room_state == 4) and on(room) (rate(vigilrec_recorder_bytes_total[10m]) == 0)
+        for: 10m
+        labels:
+          severity: warning
+          component: capture
+        annotations:
+          summary: "房间 {{ $labels.room }} 处于录制态但 10 分钟零字节（卡流）"
+          description: >-
+            状态机认为在录但写入为零，通常是源端静默断开而读超时没触发。
+            需查该房间的 `last_error` 与分片重试日志。
+          runbook: "docs/4-运维/20-执行与运维.md §2"
+
+      - alert: RoomStuckBackoff
+        expr: vigilrec_room_state == 6
+        for: 30m
+        labels:
+          severity: warning
+          component: capture
+        annotations:
+          summary: "房间 {{ $labels.room }} 在退避态停留超过 30 分钟"
+          description: >-
+            持续退避说明平台侧拒绝（风控、cookie 失效或房间已删）。
+            查 `/api/events/history` 的 `room_backoff` 事件详情。
+          runbook: "docs/4-运维/20-执行与运维.md §3"
+
+      # -------------------------------------------------------------- 进程与平台
+      - alert: ProcessDown
+        expr: absent(vigilrec_up) or vigilrec_up == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: process
+        annotations:
+          summary: "vigilrecd 抓取不到或上报 up=0"
+          description: >-
+            进程已退出或 /metrics 不可达（注意：`observe.prometheus=false`
+            时 /metrics 返 404，也会触发本告警——要么开启它，要么从抓取列表移除）。
+          runbook: "docs/4-运维/20-执行与运维.md §1"
+
+      - alert: CredentialInvalid
+        expr: sum by(room) (rate(vigilrec_errors_total{code="AUTH_EXPIRED"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: platform
+        annotations:
+          summary: "房间 {{ $labels.room }} 鉴权持续失效"
+          description: >-
+            cookie / token 已过期或被顶号。对应事件 `cookie_invalid`，
+            需在平台配置页更新凭据。
+          runbook: "docs/3-专题/23-平台谱系与优先级清单.md"
+
+      - alert: SegmentInvalidStorm
+        expr: sum by(room) (rate(vigilrec_errors_total{code="SEG_INVALID"}[5m])) > 0.2
+        for: 10m
+        labels:
+          severity: warning
+          component: capture
+        annotations:
+          summary: "房间 {{ $labels.room }} 分片持续无效"
+          description: >-
+            分片校验失败速率 {{ $value | printf "%.3f" }} 次/秒。
+            常见原因：CDN 返回 HTML 错误页、密钥轮换后旧分片解不开。
+          runbook: "docs/3-专题/18-分片落盘与转移.md"
+
+      # ------------------------------------------------------------------ 通知
+      - alert: NotifyChannelFailing
+        expr: sum by(channel) (rate(vigilrec_notify_sent_total{ok="false"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: notify
+        annotations:
+          summary: "通知渠道 {{ $labels.channel }} 持续投递失败"
+          description: >-
+            告警发不出去等于没有告警。查 `alert.channels` 的 url/extra 与
+            `/api/notifications` 的投递记录。
+          runbook: "docs/2-分层设计/18-通知与告警分发.md §5"

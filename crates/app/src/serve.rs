@@ -1,0 +1,539 @@
+//! 进程入口：起 HTTP 服务、等信号、优雅关闭。
+//!
+//! ## 为什么监听在这里而不是 `httpd`
+//!
+//! `httpd` 只提供 `build_router(state) -> Router`（一个纯函数），不认识
+//! `TcpListener`、不认识信号、不认识 `ShutdownCoordinator`。这样它可以在测试里
+//! 被 `tower::ServiceExt::oneshot` 直接驱动，不需要真开端口。
+//! 监听与关闭是「进程的生命周期」，属于 `app`。
+//!
+//! ## 优雅关闭的四段（顺序不能换）
+//!
+//! 1. **先让 serve 收到关闭信号**：`with_graceful_shutdown` 之后不再 accept，
+//!    但**已建立的连接会跑完**。SSE 长连接永远不「跑完」，所以后面必须有超时。
+//! 2. **取消所有录制任务**：每个房间的 `CancelFlag` 拉起来，写线程才会 `flush`
+//!    尾部。直接 `exit` 会丢掉最后几秒——直播录制里那几秒往往正是用户要的。
+//! 3. **跑 `ShutdownCoordinator`**：按 `ShutdownPhase` 顺序收尾、关库。
+//! 4. **等 serve 真正退出**，超时就放弃（连接可能是 SSE）。
+//!
+//! 若把第 3 步放到第 2 步之前，coordinator 会在写线程还在写的时候就去关库。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use vigilrec_config::obs::{global_process_sampler, now_wall_ms, SAMPLE_INTERVAL};
+use vigilrec_config::status::Liveness;
+use vigilrec_httpd::build_router;
+
+use crate::concurrency::ShutdownPhase;
+use crate::lifecycle::{ShutdownCoordinator, ShutdownReason, ShutdownReport};
+use crate::wiring::Wired;
+
+/// 关闭时留给「已建立连接跑完」的时间。
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// 关闭时留给写线程 flush 的时间。
+pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(20);
+/// 取消录制后等写线程收尾的时间（要短于 `FLUSH_TIMEOUT`）。
+pub const CANCEL_GRACE: Duration = Duration::from_millis(200);
+
+/// 进程采样节拍：默认用 `SAMPLE_INTERVAL`（500ms），可用环境变量覆写。
+///
+/// 暴露成Env而不是塞进 `config.yml`：采样节拍是排障/压测旋钮，不是业务配置，
+/// 不该多一个字段破坏「配置 1:1 对齐旧 Go」的红线。
+pub fn process_sample_interval() -> Duration {
+    std::env::var("VIGILREC_PROCESS_SAMPLE_INTERVAL_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(SAMPLE_INTERVAL)
+}
+
+/// 启动失败。
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("监听地址非法（{bind}）：{detail}")]
+    BadBind { bind: String, detail: String },
+    #[error("监听 {bind} 失败：{source}")]
+    Bind {
+        bind: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("HTTP 服务异常退出：{0}")]
+    Serve(String),
+}
+
+/// 解析 `rpc.bind`。
+///
+/// 支持 `:8080`（全部网卡）、`127.0.0.1:8080`、`[::1]:8080`。
+/// `:8080` 这种「只有端口」的写法 `ToSocketAddrs` 不认，要补 `0.0.0.0`。
+pub fn normalize_bind(bind: &str) -> Result<String, ServeError> {
+    let b = bind.trim();
+    if b.is_empty() {
+        return Err(ServeError::BadBind {
+            bind: bind.to_string(),
+            detail: "地址为空".to_string(),
+        });
+    }
+    if let Some(port) = b.strip_prefix(':') {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ServeError::BadBind {
+                bind: bind.to_string(),
+                detail: "端口必须是数字".to_string(),
+            });
+        }
+        return Ok(format!("0.0.0.0:{port}"));
+    }
+    Ok(b.to_string())
+}
+
+/// 跑起来，直到收到关闭信号。
+pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
+    let cfg = wired.store.load_full();
+    let bind = normalize_bind(&cfg.rpc.bind)?;
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .map_err(|source| ServeError::Bind {
+            bind: bind.clone(),
+            source,
+        })?;
+    let local = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind.clone());
+    tracing::info!(
+        addr = %local,
+        staging = %wired.layout.staging().display(),
+        archive = %wired.layout.archive().display(),
+        rooms = cfg.rooms.len(),
+        "vigilrecd 已启动"
+    );
+
+    // 重启收尾：上次进程遗留的 Recording/Interrupted 会话先走完归档。
+    // running_ids 里的房间正由本进程录制（或已在启动早期拉起），一律跳过。
+    let startup_sessions = wired.repo.sessions_needing_finalize().unwrap_or_default();
+    // running_ids 过滤：在录房间的媒体与 meta 由录制层持有，启动收尾一个字节都不碰。
+    // 把这些房间的媒体路径记下来，孤立清理时对它们保守保留（媒体可能还没落盘）。
+    let running_ids = wired.engine.running_ids();
+    let protected_videos: Vec<PathBuf> = startup_sessions
+        .iter()
+        .filter(|s| running_ids.contains(&s.room_id))
+        .map(|s| PathBuf::from(&s.media_path))
+        .collect();
+    let pending = wired.engine.filter_running_sessions(startup_sessions);
+
+    // 启动 meta 修复：崩溃可能留下缺失/损坏的 meta，后处理依赖它。
+    // 只对已经从 running_ids 过滤掉的遗留会话动手——正在录的房间 meta 由录制层写，
+    // 碰了会和活跃写线程抢同一个文件。
+    let meta_root = wired.layout.state_dir().join("meta");
+    let legacy_videos: Vec<PathBuf> = pending
+        .iter()
+        .map(|s| PathBuf::from(&s.media_path))
+        .collect();
+    let rebuilt = vigilrec_state::reconcile::rebuild_meta_for_videos(&meta_root, &legacy_videos);
+    if rebuilt.rebuilt > 0 || rebuilt.failed > 0 {
+        tracing::info!(
+            checked = rebuilt.checked,
+            rebuilt = rebuilt.rebuilt,
+            failed = rebuilt.failed,
+            "启动 meta 修复完成"
+        );
+    }
+
+    // S-7：启动期孤立 meta 清理接进扫描路径。protected_videos 来自 running_ids 过滤，
+    // 在录房间即便媒体暂时不存在也保守保留；其余按 §8.3 只认 video_path 存在性。
+    let orphan = vigilrec_state::reconcile::cleanup_orphan_meta_protecting(
+        &meta_root,
+        i64::try_from(now_wall_ms()).unwrap_or(0),
+        &protected_videos,
+    );
+    if orphan.deleted > 0 || orphan.tmp_removed > 0 || !orphan.errors.is_empty() {
+        tracing::info!(
+            scanned = orphan.scanned,
+            deleted = orphan.deleted,
+            tmp_removed = orphan.tmp_removed,
+            empty_dirs = orphan.empty_dirs,
+            errors = orphan.errors.len(),
+            "启动孤立 meta 清理完成"
+        );
+    }
+
+    let finalized = wired.engine.finalize_startup_sessions(pending).await;
+    if !finalized.is_empty() {
+        tracing::info!(count = finalized.len(), "启动收尾完成");
+    }
+
+    // 启动补合并：上次遗留的「run 已收尾但未合并」分片（合并失败 / 合并前退出）
+    // 在后台补做。放后台是因为 ffmpeg 直拼可能耗时较长，不能阻塞 HTTP 起来。
+    tokio::spawn({
+        let engine = wired.engine.clone();
+        async move {
+            let n = engine.merge_pending_runs().await;
+            if n > 0 {
+                tracing::info!(count = n, "启动补合并完成");
+            }
+        }
+    });
+
+    // 启动后处理任务恢复（对齐参考实现 recovery.rs 4a/4b）：
+    // 4a 把上次进程崩溃时停在 Running、心跳已超时的任务重排回 Pending（不清 cursor，
+    //    已完成节点不重跑）；
+    // 4b 给「成品已落盘、但没有任何任务」的死链补一条 Pending 任务（只补文件确实还在
+    //    的，避免僵尸失败任务）。
+    // 之后立刻消费所有 Pending：反查房间跑一遍 run_post 并标 Done/Failed——否则补出来
+    // 的任务没人消费，又变成新的僵尸。放后台，别阻塞 HTTP 起来。
+    tokio::spawn({
+        let engine = wired.engine.clone();
+        let repo = wired.repo.clone();
+        async move {
+            let now = i64::try_from(now_wall_ms()).unwrap_or(0);
+            // STALE：心跳超 5 分钟没更新的 Running 判死。
+            const STALE_MS: i64 = 5 * 60 * 1000;
+            match repo.requeue_stale_tasks(now, STALE_MS) {
+                Ok(ids) if !ids.is_empty() => {
+                    tracing::info!(count = ids.len(), "启动重排超时任务完成")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "启动重排超时任务失败"),
+            }
+            match repo.backfill_artifact_tasks(now) {
+                Ok(ids) if !ids.is_empty() => {
+                    tracing::info!(count = ids.len(), "启动补建后处理任务完成")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "启动补建后处理任务失败"),
+            }
+            let n = engine.resume_pending_post_tasks().await;
+            if n > 0 {
+                tracing::info!(count = n, "启动补后处理完成");
+            }
+        }
+    });
+
+    // 编排循环：进程起来就开始 reconcile，不等 HTTP 请求。
+    //
+    // 用独立的 `CancelFlag` 而不是 `engine.stop_all()` 一起停：先停调度（不再
+    // 开新录），再停录制（flush 已开的），顺序反了会在关闭过程中又开一场新的。
+    let scheduler_cancel = vigilrec_capture::CancelFlag::new();
+    let mut scheduler_task = tokio::spawn({
+        let sched = wired.scheduler.clone();
+        let cancel = scheduler_cancel.clone();
+        async move { sched.run(cancel).await }
+    });
+
+    // 进程级采样：本进程 / ffmpeg 子进程 / 后处理插件分账（17§13.1）。
+    // 这是 ProcessSampler 进入生产的唯一驱动点；接入层只读它写下的 last()。
+    // 用独立的 CancelFlag 关闭，和调度循环分开：采样只是读 /proc，不需要
+    // 走「先停调度再停录制」的顺序，关闭时直接拉 flag 即可。
+    let process_cancel = vigilrec_capture::CancelFlag::new();
+    let mut process_task = tokio::spawn({
+        let sampler = global_process_sampler().clone();
+        let cancel = process_cancel.clone();
+        async move {
+            let mut tick = tokio::time::interval(process_sample_interval());
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tick.tick() => {
+                        let at = i64::try_from(now_wall_ms()).unwrap_or(0);
+                        // sysinfo 刷新是阻塞的，丢到 blocking 池，别堵住 async worker。
+                        let s = sampler.clone();
+                        let _ = tokio::task::spawn_blocking(move || { s.sample(at); }).await;
+                    }
+                }
+            }
+        }
+    });
+
+    // 磁盘生命周期循环（L15-4）：探域水位 + 按留存策略清扫。
+    //
+    // 与调度循环共用 `scheduler_cancel`：关闭时「先停调度再停录制」的顺序对
+    // 磁盘循环同样成立——它只读状态库、只删无主文件，跟着调度一起停即可，
+    // 不需要独立阶段（它没有正在写的分片要 flush）。
+    let mut disk_task = tokio::spawn({
+        let wired = wired.clone();
+        let cancel = scheduler_cancel.clone();
+        async move { crate::disk_guard::run(wired, cancel).await }
+    });
+
+    // 后处理自适应并发（AIMD，对齐参考 `girlscam` post worker_loop 的负载采样 →
+    // observe_pressure）。采样走全局 `LoadSampler`（已在别处驱动/可按需快照），
+    // 每次快照喂给 PostService：CPU 高压乘性退避、内存临界压到 1、宽裕时加性增。
+    // `adaptive_concurrency` 关闭则本任务空转（不采样、不改并发）。跟调度一起停。
+    let mut aimd_task = tokio::spawn({
+        let post = wired.post.clone();
+        let store = wired.store.clone();
+        let cancel = scheduler_cancel.clone();
+        async move {
+            let sampler = vigilrec_config::obs::global_sampler().clone();
+            let mut tick = tokio::time::interval(SAMPLE_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tick.tick() => {
+                        let cfg = store.load_full();
+                        if !cfg.post.adaptive_concurrency {
+                            continue;
+                        }
+                        let snap = sampler.snapshot();
+                        // LoadSample.cpu 是 0..1 比例 → PressureSample 要 0..100。
+                        // mem 是「已用」比例 → mem_available_ratio = 1 - used。
+                        let cpu_pct = (snap.cpu * 100.0) as f32;
+                        let mem_avail = (1.0 - snap.mem).clamp(0.0, 1.0) as f32;
+                        let sample =
+                            vigilrec_post::PressureSample::new(cpu_pct, mem_avail);
+                        let (before, after) = post.observe_pressure_with(
+                            sample,
+                            cfg.post.cpu_high_pct as f32,
+                            cfg.post.cpu_low_pct as f32,
+                        );
+                        if before != after {
+                            tracing::info!(
+                                before,
+                                after,
+                                cpu = %format!("{:.0}%", cpu_pct),
+                                "后处理并发自适应调整"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut app = build_router(wired.state.clone());
+    // 转推端点（L7-9）：只在 `relay.enabled` 时挂上，且**必须在鉴权层外**——
+    // 播放器 `<video src>` 与 ffplay 不能带自定义头。安全性由「只绑回环/内网」
+    // 保证（`validate_relay`），不是由 token 保证。
+    if cfg.relay.enabled {
+        let bind = cfg.relay.effective_bind();
+        match crate::relay::start_listener(wired.relay.clone(), &bind).await {
+            Ok(port) => tracing::info!(port, bind = %bind, "转推端点已启动"),
+            Err(e) => {
+                // 绑不上不阻断启动：录制是主功能，转推是可选附加。
+                tracing::warn!(bind = %bind, "转推端点绑定失败，转推不可用：{e}");
+            }
+        }
+        app = app.merge(crate::relay::stream_router(wired.relay.clone()));
+    }
+    // 关闭信号通道：serve 等它，信号处理也等它。
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        // 接收端被 drop 时这里也会返回，等于「不等了，直接关」。
+        let _ = rx.await;
+    });
+    let mut server_task = tokio::spawn(async move { server.await });
+
+    // 等信号；期间若 serve 自己退出（端口被抢、内部错误），直接返回。
+    let reason = tokio::select! {
+        r = wait_for_signal() => r,
+        joined = &mut server_task => {
+            let detail = match joined {
+                Ok(Ok(())) => "服务在收到信号前自行退出".to_string(),
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => format!("服务任务 panic：{e}"),
+            };
+            scheduler_cancel.cancel();
+            process_cancel.cancel();
+            return Err(ServeError::Serve(detail));
+        }
+    };
+    tracing::info!(reason = reason.as_str(), "收到关闭信号，开始优雅关闭");
+
+    // 第 1 段：停止 accept（已建立的连接继续跑）。
+    let _ = tx.send(());
+
+    // 第 2 段：先停调度（不再开新录），再取消已开的录制。
+    scheduler_cancel.cancel();
+    // 进程采样跟着一起停：它没有写盘任务，取消后回收句柄即可。
+    process_cancel.cancel();
+    if tokio::time::timeout(DRAIN_TIMEOUT, &mut process_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("进程采样任务未在超时内退出");
+        process_task.abort();
+    }
+    if tokio::time::timeout(DRAIN_TIMEOUT, &mut scheduler_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("编排循环未在超时内退出");
+        scheduler_task.abort();
+    }
+    // 磁盘循环同样在 `scheduler_cancel` 上，这里只是回收任务句柄。
+    if tokio::time::timeout(DRAIN_TIMEOUT, &mut disk_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("磁盘生命周期循环未在超时内退出");
+        disk_task.abort();
+    }
+    // AIMD 采样任务同在 `scheduler_cancel` 上，回收句柄即可（无正在写的状态）。
+    if tokio::time::timeout(DRAIN_TIMEOUT, &mut aimd_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("后处理自适应并发循环未在超时内退出");
+        aimd_task.abort();
+    }
+    let stopped = wired.engine.stop_all();
+    if stopped > 0 {
+        tracing::info!(rooms = stopped, "已取消在跑的录制任务");
+        tokio::time::sleep(CANCEL_GRACE).await;
+    }
+
+    // 第 3 段：按阶段收尾。
+    let report = build_coordinator(&wired).run(reason);
+    tracing::info!(summary = %report.summary(), "关闭完成");
+
+    // 第 4 段：等 serve 真正退出。SSE 连接会拖到超时，这是预期行为。
+    if tokio::time::timeout(DRAIN_TIMEOUT, &mut server_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            secs = DRAIN_TIMEOUT.as_secs(),
+            "HTTP 连接未在超时内排空，放弃等待"
+        );
+        server_task.abort();
+    }
+    Ok(report)
+}
+
+/// 组装关闭协调器。
+fn build_coordinator(wired: &Wired) -> ShutdownCoordinator {
+    let liveness: Arc<Liveness> = wired.state.liveness.clone();
+    let repo = wired.repo.clone();
+    ShutdownCoordinator::new()
+        .with_liveness(liveness)
+        .on(ShutdownPhase::StopProbing, || Ok(()))
+        .on(ShutdownPhase::StopFetching, || Ok(()))
+        .on(ShutdownPhase::FlushWrites, move || {
+            // redb 每次写都是事务提交，这里只是把 WAL 收干净。
+            // 真正的写线程 flush 由 `stop_all` + `CANCEL_GRACE` 完成。
+            let _ = &repo;
+            Ok(())
+        })
+        .on(ShutdownPhase::Finalize, || Ok(()))
+        .on(ShutdownPhase::CommitState, || Ok(()))
+}
+
+/// 等 Ctrl-C 或 SIGTERM。
+async fn wait_for_signal() -> ShutdownReason {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "SIGTERM 监听注册失败，只等 Ctrl-C");
+                let _ = tokio::signal::ctrl_c().await;
+                return ShutdownReason::Signal;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => ShutdownReason::Signal,
+            _ = term.recv() => ShutdownReason::Signal,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        ShutdownReason::Signal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::fs;
+    use vigilrec_state::meta::{meta_path_for, write_meta, VideoMeta};
+    use vigilrec_state::reconcile::cleanup_orphan_meta_protecting;
+
+    #[test]
+    fn bare_port_becomes_all_interfaces() {
+        assert_eq!(normalize_bind(":8080").unwrap(), "0.0.0.0:8080");
+    }
+
+    #[test]
+    fn explicit_host_is_kept() {
+        assert_eq!(
+            normalize_bind("127.0.0.1:18080").unwrap(),
+            "127.0.0.1:18080"
+        );
+        assert_eq!(normalize_bind("[::1]:9000").unwrap(), "[::1]:9000");
+    }
+
+    #[test]
+    fn bad_binds_are_rejected() {
+        assert!(normalize_bind("").is_err());
+        assert!(normalize_bind(":abc").is_err());
+        assert!(normalize_bind(":").is_err());
+    }
+
+    #[test]
+    fn timeouts_leave_room_for_flush() {
+        // `Duration` 的比较不是 const fn，只能运行时断言。
+        assert!(FLUSH_TIMEOUT >= DRAIN_TIMEOUT);
+        assert!(CANCEL_GRACE < FLUSH_TIMEOUT);
+    }
+
+    #[test]
+    fn startup_orphan_cleanup_protects_running_media_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let now = i64::try_from(now_wall_ms()).unwrap_or(0);
+
+        // 在录房间：媒体还没落盘，video_path 指向不存在路径 → 必须保守保留
+        let running_video = root.join("running_20240101_120000.mp4");
+        let mut running_meta = VideoMeta::new(1, running_video.to_string_lossy().to_string());
+        write_meta(root, &mut running_meta, &running_video).unwrap();
+
+        // 真孤立：不在保护集合，媒体不存在 → 删除
+        let ghost_video = root.join("ghost_20240101_130000.mp4");
+        let mut ghost_meta = VideoMeta::new(2, ghost_video.to_string_lossy().to_string());
+        write_meta(root, &mut ghost_meta, &ghost_video).unwrap();
+
+        let report =
+            cleanup_orphan_meta_protecting(root, now, std::slice::from_ref(&running_video));
+        assert_eq!(report.deleted, 1, "只删不在保护集合里的孤立 meta");
+        assert_eq!(report.kept, 1);
+        assert!(meta_path_for(root, &running_video).exists());
+        assert!(!meta_path_for(root, &ghost_video).exists());
+    }
+
+    #[test]
+    fn startup_orphan_cleanup_keeps_conservative_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let now = i64::try_from(now_wall_ms()).unwrap_or(0);
+
+        // 解析失败 → 无法判定归属，保留
+        fs::write(root.join("broken.json"), b"{not json").unwrap();
+        // 缺 video_path 的老 meta → 无法判定，保留
+        fs::write(
+            root.join("old.json"),
+            r#"{"meta_version":2,"status":"finish","started_at":1,"size_bytes":0,
+                "segments_downloaded":0,"segments_failed":0}"#,
+        )
+        .unwrap();
+        // video_path 存在 → 保留
+        let alive = root.join("alive_20240101_120000.mp4");
+        fs::write(&alive, b"data").unwrap();
+        let mut m = VideoMeta::new(3, alive.to_string_lossy().to_string());
+        write_meta(root, &mut m, &alive).unwrap();
+
+        let report = cleanup_orphan_meta_protecting(root, now, &[]);
+        assert_eq!(report.kept, 3, "判据不变：解析失败/缺路径/路径存在都保留");
+        assert_eq!(report.deleted, 0);
+        assert!(root.join("broken.json").exists());
+        assert!(root.join("old.json").exists());
+    }
+}

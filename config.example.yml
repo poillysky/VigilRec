@@ -1,0 +1,155 @@
+# VigilRec 示例配置（脱敏，入库）
+#
+# 用法：cp config.example.yml config.yml 后按需修改；真实 config.yml 不入库。
+# 字段与 docs/2-分层设计/04-L0基础层.md §12.1 的样例 1:1（该样例由
+# `crates/config/src/lib.rs` 的 doc_sample_12_1_parses 测试守着）。
+#
+# 约定：
+#   - 凭据（password / cookie / token / webhook）只放本地 config.yml，禁止提交；
+#   - 未写的字段一律取默认值，本文件已列出全部默认值，便于对照；
+#   - 改完先跑 `vigilrecd --check-config config.yml` 再启动。
+
+rpc:
+  bind: :8080
+log:
+  dir: ./logs
+  keep_files: 10
+proxy:
+  url: ''
+  platforms: []
+output:
+  staging: ./media/staging
+  archive: ./media/archive
+  container: mp4
+  archive_mode: once
+  keep_source: false
+  min_archive_mb: 0
+  archive_merge_enabled: true
+  archive_merge_max_duration_sec: 7200
+  archive_merge_max_size_mb: 2048
+  archive_merge_gap_sec: 5
+  archive_merge_delete_parts: true
+relay:
+  enabled: false
+  bind: 127.0.0.1:0
+tiering:
+  cold_root: ''
+  hot_days: 0
+  min_free_gb: 0
+recorder:
+  interval: 20
+  max_concurrent: 4
+  start_gate_seconds: 3
+  ffmpeg_path: ffmpeg
+  ffprobe_path: ffprobe
+  max_duration: 1800
+  stall_timeout: 45
+  min_file_size_mb: 1
+  stall_err_divisor: 3
+  min_valid_duration: 0.0
+  segment_concurrency: 4
+  max_size_mb: 500
+  max_retries: 0
+  file_template: '{site}/{host}/{date}/{host}_{date}_{time}.mp4'
+  audio_only: false
+  flv:
+    rw_timeout_sec: 0
+    analyze_sec: 0
+    probe_size_mb: 0
+    buf_size_kb: 0
+    max_muxing_queue: 0
+    reconnect_delay_max: 0
+    no_realtime: false
+net:
+  browser_profile: chrome
+  ech_hosts:
+  - stripchat.com
+  proxies:
+    api: ''
+    cdn: ''
+    browse: ''
+    # 期望出口地区（ISO 3166-1，如 US）；空 = 不校验
+    expected_exit_loc: ''
+  limits:
+    per_host_rps: 8
+    # 平台分组 RPS（同一平台多 host 合计）；0 = 不设平台级闸
+    per_platform_rps: 0
+    global_concurrency: 64
+record:
+  poll_interval_ms: 1200
+  empty_round_limit: 10
+  pending_limit: 20
+  segment_fail_limit: 5
+  write_queue: 256
+post:
+  gen_srt: false
+  script: ''
+  workers: 2
+  queue_size: 64
+pipeline:
+  stages: []
+monitor:
+  disk_min_free_gb: 2
+  disk_check_interval: 60
+  heartbeat_timeout: 10
+  event_history: 500
+alert:
+  webhook: ''
+  channels: []
+  min_interval: 300
+  notify_on: []
+observe:
+  prometheus: false
+  metrics_path: /metrics
+  room_label_len: 8
+update:
+  tools_dir: tools
+  ffmpeg_mirror: ''
+  manifest_url: ''
+  allow_self_replace: false
+agora:
+  app_id: ''
+  token: ''
+  uid: '0'
+  max_size_mb: 0
+  identity_file: ''
+  sign_timeout: 15
+  audio_mode: ''
+  frame_rate_mode: ''
+mouflon:
+  worker_url: ''
+  auth_token: ''
+  sync_interval: 0
+mtproto:
+  api_id: 0
+  api_hash: ''
+  dc_id: 1
+  peer: ''
+  keys_file: ''
+  session_file: ''
+profiles:
+  default:
+    kind: fsw
+    platform_proxies: {}
+    probe_budget:
+      max_inflight: 0
+      min_interval_ms: 0
+    storage_root: ''
+    retention:
+      max_retain_days: 0
+      max_total_gb: 0
+      max_items: 0
+      delete_suspect_first: true
+    disk_watermark:
+      warn_pct: 15
+      stop_pct: 5
+      reserve_bytes: 5368709120
+    pipeline_ref: ''
+    nsfw_guard:
+      blur_thumbnails: null
+      skip_sensitive_frames: null
+      blur_radius: 0
+      require_confirm: null
+    poll_base_sec: 0
+platforms_cfg: {}
+rooms: []

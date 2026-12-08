@@ -1,0 +1,13 @@
+[package]
+name = "vigilrec-contract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# 中立契约 crate：只含跨层事件类型，不依赖任何其它 vigilrec-* crate。
+# L1(sources) / L2(capture protocol) / L3a/L3b(storage/archive) / L4(post)
+# 都只依赖它，彼此不依赖（见 docs/架构改造-分层解耦与故障隔离.md §4/§5.3）。
+[dependencies]
+
+[lints]
+workspace = true

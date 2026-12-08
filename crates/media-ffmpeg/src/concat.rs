@@ -1,0 +1,867 @@
+//! 分片合并（`docs/3-专题/18-分片落盘与转移.md` §5.4）。
+//!
+//! 三条路径，按优先级：
+//!
+//! 1. **单片组**：mp4 直接搬；非 mp4 用 `-c copy` 换封装（不重编码）。
+//! 2. **零转码直拼**：先逐片 [`normalize_args`]（时间戳归零 + 统一 mp4），
+//!    再用 concat demuxer `-c copy` 直拼。
+//! 3. **重编码保底**：归零失败才走 concat filter（`setpts`/`aresample` + `libx264`）。
+//!    这是全项目**唯一**允许转码的地方，必须显式调用并告警。
+//!
+//! # concat list 必须写绝对路径
+//!
+//! concat demuxer 以 **list 文件所在目录** 为基准解析相对路径。若 list 里写
+//! `media/staging/a.mp4`，而 list 自己在 `media/staging/`，ffmpeg 会去找
+//! `media/staging/media/staging/a.mp4`——报错信息只说「No such file」，
+//! 完全看不出是路径被拼了两次。所以 [`concat_list`] 里一律 `canonicalize`。
+//!
+//! # 时间戳为什么要归零
+//!
+//! 平台 CDN 的 FLV/TS 常带**绝对时间戳**（从某个纪元起算，动辄上千万毫秒）。
+//! 两个 part 各自带着自己的绝对起点直拼，接缝处时间戳会跳变甚至倒退，播放器
+//! 表现是「播到一半卡住」或「进度条乱跳」。`-avoid_negative_ts make_zero
+//! -reset_timestamps 1` 让每片从 0 开始，拼起来才连续。
+
+use std::path::{Path, PathBuf};
+
+use crate::proc::{run_with_timeout, ProcError, ProcOutput};
+
+/// 归零/统一封装用的视频时间基（90kHz 是 mp4 的常用时间基，兼容性最好）。
+pub const VIDEO_TIMESCALE: u32 = 90_000;
+
+/// 重编码保底的目标帧率（CFR）。
+pub const FALLBACK_FPS: u32 = 30;
+
+/// 重编码保底的 GOP（2 秒一个关键帧 @30fps）。
+pub const FALLBACK_GOP: u32 = 60;
+
+/// 重编码保底的 CRF。
+pub const FALLBACK_CRF: u32 = 18;
+
+/// 重编码保底的音频码率。
+pub const FALLBACK_AUDIO_BITRATE: &str = "128k";
+
+/// 重编码保底的音频采样率。
+pub const FALLBACK_AUDIO_RATE: &str = "48000";
+
+/// 合并类 ffmpeg 操作的默认超时（秒）。
+///
+/// 直拼是 IO 密集的 `-c copy`，2 小时素材在机械盘上也就几分钟；给 30 分钟
+/// 足够，同时避免卡死的 ffmpeg 永久占着进程槽。
+pub const CONCAT_TIMEOUT_SECS: u64 = 1800;
+
+/// 生成 concat demuxer 的 list 内容。
+///
+/// - 路径一律 `canonicalize`（绝对化 + 解符号链接）；失败则退回原路径的
+///   `absolute` 形式，**绝不写相对路径**；
+/// - 单引号按 ffmpeg 的转义规则写成 `'\''`（list 格式本身用单引号包裹路径，
+///   路径里含 `'` 时只能这样断开再续）；
+/// - 反斜杠统一成 `/`（Windows 路径 ffmpeg 也认）。
+pub fn concat_list(paths: &[PathBuf]) -> String {
+    concat_list_with_durations(paths, &[])
+}
+
+/// 带接缝时长的 concat list。
+///
+/// `durations[i]` 是第 i 片在 list 里的 `duration` 指令（作用于「下一片从哪
+/// 开始」）。直拼空洞的根因是每片归一化后首帧仍带 B 帧合成偏移，concat 按
+/// 容器时长推进就会多出一段空洞；用相邻两片的真实显示首尾 PTS 算出的
+/// `duration` 可以把接缝压到一帧以内，且仍是 `-c copy`。
+///
+/// 最后一片不需要 `duration`；`None` 表示该接缝回退容器时长（探测失败时）。
+pub fn concat_list_with_durations(paths: &[PathBuf], durations: &[Option<f64>]) -> String {
+    let mut out = String::with_capacity(paths.len() * 96);
+    for (i, p) in paths.iter().enumerate() {
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| absolutize(p));
+        let text = abs.to_string_lossy().replace('\\', "/");
+        out.push_str("file '");
+        out.push_str(&text.replace('\'', "'\\''"));
+        out.push_str("'\n");
+        if i + 1 < paths.len() {
+            if let Some(Some(d)) = durations.get(i) {
+                if d.is_finite() && *d > 0.0 {
+                    out.push_str(&format!("duration {d:.6}\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 接缝目标时长：让下一片的首帧接在上一片末帧后一个正常帧间隔。
+///
+/// `prev_max_pts` 是上一片最大显示 PTS，`next_min_pts` 是下一片最小显示 PTS，
+/// `next_comp_offset` 是下一片首包的合成偏移（PTS-DTS）。减去它是为了抵消
+/// concat/muxer 在下一片开头重新加上的那段偏移；再加上一个典型帧间隔，
+/// 避免两片在接缝处出现 0ms 重叠帧（重叠会让播放器连丢/连显几帧）。
+/// 返回 `None` 表示数据不可信，调用方应回退容器时长。
+pub fn seam_duration(
+    prev_max_pts: f64,
+    next_min_pts: f64,
+    next_comp_offset: f64,
+    next_frame_interval: f64,
+) -> Option<f64> {
+    let d = prev_max_pts - next_min_pts - next_comp_offset.max(0.0) + next_frame_interval.max(0.0);
+    if d.is_finite() && d > 0.0 {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+fn absolutize(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(p),
+        Err(_) => p.to_path_buf(),
+    }
+}
+
+/// 逐片归零 + 统一封装 mp4 的参数（`-c copy`，零转码）。
+///
+/// `-map 0:v:0 -map 0:a:0?` 只取主视频轨 + 可选主音频轨（对齐 girlscam
+/// `normalize_part`）：把每个分片收敛成固定轨道形态，concat demuxer 才能 copy
+/// 拼接。早期用 `-map 0`（全轨道）在多音轨/多字幕/数据轨的源上会因相邻分片
+/// 轨道数不一致而 concat 失败；且漏掉 `-map` 会让 ffmpeg 只挑一条「最佳」视频
+/// 轨、音频被静默丢弃。字幕/多音轨不属于录制归档必需物，弃之。
+///
+/// **输入侧 `-fflags +genpts`（对齐 girlscam `normalize_part`）**：必须放在
+/// `-i` **之前**。平台 CDN 的 FLV/TS 常带从某纪元起算的绝对 PTS（动辄上千万
+/// 毫秒）。只在输出侧加 `-fflags +genpts` 时，解码入口仍按原始绝对 PTS 组织
+/// 时间轴，`-avoid_negative_ts make_zero` 只处理负值、处理不了「起点是巨大正数」
+/// 的情况，直拼后总时长被撑大（实测 29.1s 的期望被撑成 35.0s → TooLong 误杀）。
+/// 输入侧 genpts 让入口就按缺失/异常时间戳重新生成，输出侧再保留一份兜底。
+pub fn normalize_args(input: &Path, output: &Path) -> Vec<String> {
+    vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-fflags".into(),
+        "+genpts".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        // 只取主视频轨 + 主音频轨（音频可缺省），对齐 girlscam `normalize_part`
+        // 的 `-map 0:v:0 -map 0:a:0?`。原 `-map 0`（全轨道）在多音轨/多字幕/
+        // 数据轨的源上会让 concat demuxer 因「相邻分片轨道数不一致」直接失败；
+        // 归一化阶段本就该把每个分片收敛成「首视频+首音频」这一种固定形态，
+        // 后面的 concat 才能 copy 拼接。字幕/多音轨不属于录制归档必需物，弃之。
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "0:a:0?".into(),
+        "-c".into(),
+        "copy".into(),
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
+        "-reset_timestamps".into(),
+        "1".into(),
+        "-video_track_timescale".into(),
+        VIDEO_TIMESCALE.to_string(),
+        "-fflags".into(),
+        "+genpts".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        output.to_string_lossy().into_owned(),
+    ]
+}
+
+/// concat demuxer 直拼参数（零转码）。
+pub fn concat_copy_args(list: &Path, output: &Path) -> Vec<String> {
+    vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-f".into(),
+        "concat".into(),
+        "-safe".into(),
+        "0".into(),
+        "-i".into(),
+        list.to_string_lossy().into_owned(),
+        "-c".into(),
+        "copy".into(),
+        // 同上：不钉 muxer 的话输入是 FLV/TS 时产物仍是原容器。
+        "-f".into(),
+        "mp4".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        output.to_string_lossy().into_owned(),
+    ]
+}
+
+/// 重编码保底（concat filter）参数——**唯一允许转码的路径**。
+///
+/// 每片 `setpts/asetpts=PTS-STARTPTS` 归零、`fps` 强制 CFR、
+/// `aresample=async=1:first_pts=0` 补齐音频起点，避免音画不同步。
+pub fn concat_filter_args(inputs: &[PathBuf], output: &Path) -> Vec<String> {
+    concat_filter_args_with_audio(inputs, output, true)
+}
+
+/// 同上，但可指定组内是否带音轨。
+///
+/// Agora 音视频分轨录制，个别分片可能没有音频流；此时 `[i:a:0]` 会让整个
+/// filtergraph 报 `Stream specifier ':a:0' ... matches no streams`，整组
+/// 合并失败、分片全留在 staging。缺音频时退化为纯视频 concat（出无声成片，
+/// 由质量检查标记 warning），比整组丢掉强。
+pub fn concat_filter_args_with_audio(
+    inputs: &[PathBuf],
+    output: &Path,
+    with_audio: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    for i in inputs {
+        args.push("-i".into());
+        args.push(i.to_string_lossy().into_owned());
+    }
+    let n = inputs.len();
+    let mut filter = String::new();
+    for i in 0..n {
+        filter.push_str(&format!("[{i}:v:0]setpts=PTS-STARTPTS[v{i}];"));
+    }
+    if with_audio {
+        for i in 0..n {
+            filter.push_str(&format!("[{i}:a:0]asetpts=PTS-STARTPTS[a{i}];"));
+        }
+        for i in 0..n {
+            filter.push_str(&format!("[v{i}][a{i}]"));
+        }
+        filter.push_str(&format!(
+            "concat=n={n}:v=1:a=1[vc][ac];\
+             [vc]fps={FALLBACK_FPS}[vout];\
+             [ac]aresample=async=1:first_pts=0[aout]"
+        ));
+    } else {
+        for i in 0..n {
+            filter.push_str(&format!("[v{i}]"));
+        }
+        filter.push_str(&format!(
+            "concat=n={n}:v=1:a=0[vc];\
+             [vc]fps={FALLBACK_FPS}[vout]"
+        ));
+    }
+    args.extend([
+        "-filter_complex".into(),
+        filter,
+        "-map".into(),
+        "[vout]".into(),
+    ]);
+    if with_audio {
+        args.extend(["-map".into(), "[aout]".into()]);
+    }
+    args.extend([
+        "-c:v".into(),
+        "libx264".into(),
+        "-preset".into(),
+        "fast".into(),
+        "-crf".into(),
+        FALLBACK_CRF.to_string(),
+        "-profile:v".into(),
+        "high".into(),
+        "-g".into(),
+        FALLBACK_GOP.to_string(),
+        "-fps_mode".into(),
+        "cfr".into(),
+    ]);
+    if with_audio {
+        args.extend([
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            FALLBACK_AUDIO_BITRATE.into(),
+            "-ar".into(),
+            FALLBACK_AUDIO_RATE.into(),
+        ]);
+    } else {
+        args.push("-an".into());
+    }
+    args.extend([
+        "-movflags".into(),
+        "+faststart".into(),
+        output.to_string_lossy().into_owned(),
+    ]);
+    args
+}
+
+/// 单片组：非 mp4 换封装（`-c copy`，不重编码）。
+pub fn remux_args(input: &Path, output: &Path) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        // 输入侧 genpts：FLV/TS 源常带绝对时间戳，先补 PTS 才能 reset。
+        "-fflags".into(),
+        "+genpts".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "0:a:0?".into(),
+        "-c".into(),
+        "copy".into(),
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
+        "-reset_timestamps".into(),
+        "1".into(),
+        "-video_track_timescale".into(),
+        VIDEO_TIMESCALE.to_string(),
+    ];
+    // **必须显式钉 muxer**：只写 `-movflags +faststart` 时 ffmpeg 按**输入流**
+    // 选封装，FLV 进 → FLV 出（`remux.mp4` 里装的还是 `FLV\x01`，播放器按 mp4
+    // 解析直接打不开），`movflags` 也被静默忽略。扩名对，字节不对，等于没换封装。
+    args.extend(muxer_args(output));
+    args.push(output.to_string_lossy().into_owned());
+    args
+}
+
+/// 按输出扩展名钉死 muxer。
+///
+/// 只有这三个容器会出现在归档/抽音轨路径上；其它扩展名（或缺扩展名）不钉，
+/// 保持 ffmpeg 的默认推断。
+fn muxer_args(output: &Path) -> Vec<String> {
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name = match ext.as_str() {
+        "mp4" => "mp4",
+        "mov" => "mov",
+        "flv" => "flv",
+        _ => return Vec::new(),
+    };
+    vec!["-f".into(), name.into()]
+}
+
+/// 合并错误。
+#[derive(Debug)]
+pub enum ConcatError {
+    /// ffmpeg 进程失败（含超时）。
+    Proc(ProcError),
+    /// 写 list 文件失败。
+    List(std::io::Error),
+    /// 输入不足（至少 1 个；0 个是调用方 bug）。
+    NoInput,
+    /// 归零失败（调用方据此决定是否降级重编码）。
+    Normalize {
+        /// 失败的片。
+        input: PathBuf,
+        /// 底层错误文本。
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for ConcatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Proc(e) => write!(f, "ffmpeg 执行失败：{e}"),
+            Self::List(e) => write!(f, "写 concat list 失败：{e}"),
+            Self::NoInput => write!(f, "合并输入为空"),
+            Self::Normalize { input, detail } => {
+                write!(f, "归零失败（{}）：{detail}", input.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConcatError {}
+
+impl From<ProcError> for ConcatError {
+    fn from(e: ProcError) -> Self {
+        Self::Proc(e)
+    }
+}
+
+fn run_ffmpeg(
+    ffmpeg: &str,
+    args: Vec<String>,
+    timeout: std::time::Duration,
+) -> Result<ProcOutput, ConcatError> {
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(&args);
+    Ok(run_with_timeout(cmd, timeout)?)
+}
+
+/// 逐片归零（写到 `work_dir/normalized_NNN.mp4`），返回归零后的路径列表。
+///
+/// 任何一片失败立刻返回 [`ConcatError::Normalize`]——调用方应回退重编码，
+/// 而不是拿「一半归零一半没归零」的列表去直拼（拼出来音画会错位）。
+pub fn normalize_all(
+    ffmpeg: &str,
+    inputs: &[PathBuf],
+    work_dir: &Path,
+    timeout: std::time::Duration,
+) -> Result<Vec<PathBuf>, ConcatError> {
+    if inputs.is_empty() {
+        return Err(ConcatError::NoInput);
+    }
+    std::fs::create_dir_all(work_dir).map_err(ConcatError::List)?;
+    let mut out = Vec::with_capacity(inputs.len());
+    for (i, src) in inputs.iter().enumerate() {
+        let dst = work_dir.join(format!("normalized_{i:03}.mp4"));
+        let args = normalize_args(src, &dst);
+        match run_ffmpeg(ffmpeg, args, timeout) {
+            Ok(_) if dst.exists() => out.push(dst),
+            Ok(o) => {
+                return Err(ConcatError::Normalize {
+                    input: src.clone(),
+                    detail: format!("输出未生成（stderr: {}）", o.stderr_tail),
+                })
+            }
+            Err(e) => {
+                return Err(ConcatError::Normalize {
+                    input: src.clone(),
+                    detail: e.to_string(),
+                })
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// concat demuxer 直拼（零转码）。
+pub fn concat_copy(
+    ffmpeg: &str,
+    inputs: &[PathBuf],
+    list_path: &Path,
+    output: &Path,
+    timeout: std::time::Duration,
+) -> Result<ProcOutput, ConcatError> {
+    concat_copy_with_durations(ffmpeg, inputs, &[], list_path, output, timeout)
+}
+
+/// 带接缝时长的零转码直拼（见 [`concat_list_with_durations`]）。
+pub fn concat_copy_with_durations(
+    ffmpeg: &str,
+    inputs: &[PathBuf],
+    durations: &[Option<f64>],
+    list_path: &Path,
+    output: &Path,
+    timeout: std::time::Duration,
+) -> Result<ProcOutput, ConcatError> {
+    if inputs.is_empty() {
+        return Err(ConcatError::NoInput);
+    }
+    std::fs::write(list_path, concat_list_with_durations(inputs, durations))
+        .map_err(ConcatError::List)?;
+    let args = concat_copy_args(list_path, output);
+    run_ffmpeg(ffmpeg, args, timeout)
+}
+
+/// 剪掉比视频更长的音频尾巴（`-c copy`，不转码）。
+///
+/// BIGO 原生断流时音频轨常比视频多出数秒，直拼后容器时长被音频拉长，
+/// 播放器会看到「画面结束但还在响」。用 `-shortest` 以最短流（视频）收尾，
+/// 不改任何编码。
+pub fn trim_to_shortest(
+    ffmpeg: &str,
+    input: &Path,
+    output: &Path,
+    timeout: std::time::Duration,
+) -> Result<ProcOutput, ConcatError> {
+    let args = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0".into(),
+        "-c".into(),
+        "copy".into(),
+        "-shortest".into(),
+        output.to_string_lossy().into_owned(),
+    ];
+    run_ffmpeg(ffmpeg, args, timeout)
+}
+
+/// 给「只有视频没有音频」的分片补一条静音音轨（视频 `-c:v copy` 不重编码）。
+///
+/// Agora 起播时音频订阅可能比视频晚几秒，首片就会没有 Opus 包；归档合并的
+/// concat filter 要求每段都有音轨，否则报 `:a:0 matches no streams`。补静音
+/// 只编码一条 AAC 空音轨，画面仍是 copy，不破坏零转码红线。
+pub fn pad_audio_silence(
+    ffmpeg: &str,
+    input: &Path,
+    output: &Path,
+    timeout: std::time::Duration,
+) -> Result<ProcOutput, ConcatError> {
+    let args = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        "anullsrc=channel_layout=stereo:sample_rate=48000".into(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "1:a:0".into(),
+        "-c:v".into(),
+        "copy".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "128k".into(),
+        "-shortest".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        output.to_string_lossy().into_owned(),
+    ];
+    run_ffmpeg(ffmpeg, args, timeout)
+}
+
+/// 重编码保底（唯一允许转码的入口）。
+pub fn concat_reencode(
+    ffmpeg: &str,
+    inputs: &[PathBuf],
+    output: &Path,
+    timeout: std::time::Duration,
+) -> Result<ProcOutput, ConcatError> {
+    concat_reencode_with_audio(ffmpeg, inputs, output, true, timeout)
+}
+
+/// 同 [`concat_reencode`]，可指定组内是否带音轨（缺音频时出无声成片）。
+pub fn concat_reencode_with_audio(
+    ffmpeg: &str,
+    inputs: &[PathBuf],
+    output: &Path,
+    with_audio: bool,
+    timeout: std::time::Duration,
+) -> Result<ProcOutput, ConcatError> {
+    if inputs.is_empty() {
+        return Err(ConcatError::NoInput);
+    }
+    let args = concat_filter_args_with_audio(inputs, output, with_audio);
+    run_ffmpeg(ffmpeg, args, timeout)
+}
+
+/// 单片换封装（`-c copy`）。
+pub fn remux(
+    ffmpeg: &str,
+    input: &Path,
+    output: &Path,
+    timeout: std::time::Duration,
+) -> Result<ProcOutput, ConcatError> {
+    let args = remux_args(input, output);
+    run_ffmpeg(ffmpeg, args, timeout)
+}
+
+/// 仅保留音轨的参数（`recorder.audio_only`）：先 `-c:a copy`，不碰音频编码。
+pub fn extract_audio_args(input: &Path, output: &Path) -> Vec<String> {
+    vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-vn".into(),
+        "-c:a".into(),
+        "copy".into(),
+        "-f".into(),
+        "mp4".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        output.to_string_lossy().into_owned(),
+    ]
+}
+
+/// copy 装不进 mp4 时的退路：显式转 AAC（与旧录制核 `-vn -c:a aac` 一致）。
+pub fn extract_audio_aac_args(input: &Path, output: &Path) -> Vec<String> {
+    vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-vn".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        FALLBACK_AUDIO_BITRATE.into(),
+        "-f".into(),
+        "mp4".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        output.to_string_lossy().into_owned(),
+    ]
+}
+
+/// 抽音轨（仅当 `recorder.audio_only` 为真时调用）。
+///
+/// 先 `-c:a copy`：AAC 源零转码；源音频是 Opus/PCM 等 mp4 不认的编码时
+/// copy 会失败，再退回 AAC 128k。**第一次失败不一定意味着源坏**，所以必须
+/// 有第二次尝试，否则 audio_only 在 Opus 平台上会直接没有产物。
+pub fn extract_audio(
+    ffmpeg: &str,
+    input: &Path,
+    output: &Path,
+    timeout: std::time::Duration,
+) -> Result<ProcOutput, ConcatError> {
+    match run_ffmpeg(ffmpeg, extract_audio_args(input, output), timeout) {
+        Ok(out) => Ok(out),
+        Err(first) => {
+            let _ = std::fs::remove_file(output);
+            match run_ffmpeg(ffmpeg, extract_audio_aac_args(input, output), timeout) {
+                Ok(out) => Ok(out),
+                Err(_) => Err(first),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn contains_pair(args: &[String], a: &str, b: &str) -> bool {
+        args.windows(2).any(|w| w[0] == a && w[1] == b)
+    }
+
+    #[test]
+    fn concat_list_uses_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.mp4");
+        std::fs::write(&f, b"x").unwrap();
+        let list = concat_list(std::slice::from_ref(&f));
+        let expect = std::fs::canonicalize(&f).unwrap();
+        assert!(
+            list.contains(&expect.to_string_lossy().into_owned()),
+            "必须是绝对路径：{list}"
+        );
+        assert!(list.starts_with("file '"));
+        assert!(list.ends_with("'\n"));
+    }
+
+    #[test]
+    fn concat_list_escapes_single_quotes() {
+        let list = concat_list(&[PathBuf::from("/tmp/it's here.mp4")]);
+        assert!(list.contains("'\\''"), "单引号必须转义：{list}");
+    }
+
+    #[test]
+    fn concat_list_normalizes_backslashes() {
+        let list = concat_list(&[PathBuf::from(r"C:\videos\a.mp4")]);
+        assert!(!list.contains('\\'), "反斜杠要转成 /：{list}");
+    }
+
+    #[test]
+    fn concat_list_writes_duration_only_between_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let list = concat_list_with_durations(&[a.clone(), b], &[Some(11.852), Some(99.0)]);
+        assert!(list.contains("duration 11.852000"), "{list}");
+        assert!(
+            !list.contains("duration 99.000000"),
+            "最后一片不该写 duration"
+        );
+    }
+
+    #[test]
+    fn seam_duration_aligns_real_junction() {
+        // 实测接缝：上一片末帧 12.048s，下一片首帧 0.098s、合成偏移 0.098s。
+        let d = seam_duration(12.048, 0.098, 0.098, 0.045).unwrap();
+        assert!((d - 11.897).abs() < 1e-9);
+        assert_eq!(
+            seam_duration(0.5, 0.6, 0.0, 0.045),
+            None,
+            "倒挂回退容器时长"
+        );
+    }
+
+    #[test]
+    fn normalize_args_zeroes_timestamps() {
+        let args = normalize_args(Path::new("in.flv"), Path::new("out.mp4"));
+        assert!(contains_pair(&args, "-avoid_negative_ts", "make_zero"));
+        assert!(contains_pair(&args, "-reset_timestamps", "1"));
+        assert!(contains_pair(
+            &args,
+            "-video_track_timescale",
+            &VIDEO_TIMESCALE.to_string()
+        ));
+        assert!(contains_pair(&args, "-c", "copy"), "归零不能转码");
+        // 对齐 girlscam `normalize_part`：只取首视频 + 可选首音频，收敛成固定
+        // 轨道形态，避免 concat demuxer 因分歧道数失败。
+        assert!(
+            contains_pair(&args, "-map", "0:v:0"),
+            "只取主视频轨（对齐参考）"
+        );
+        assert!(
+            contains_pair(&args, "-map", "0:a:0?"),
+            "只取可选主音频轨（对齐参考）"
+        );
+        assert!(
+            !contains_pair(&args, "-map", "0"),
+            "不应再用 -map 0 全轨道（会致 concat 失败）"
+        );
+    }
+
+    /// 输入侧 `-fflags +genpts` 必须出现在 `-i` 之前（对齐 girlscam
+    /// `normalize_part`）。放在 `-i` 之前才作用于解码入口的绝对 PTS。
+    #[test]
+    fn normalize_args_genpts_precedes_input() {
+        let args = normalize_args(Path::new("in.flv"), Path::new("out.mp4"));
+        let i_pos = args.iter().position(|a| a == "-i").expect("must have -i");
+        let input_genpts = args[..i_pos]
+            .windows(2)
+            .any(|w| w[0] == "-fflags" && w[1] == "+genpts");
+        assert!(
+            input_genpts,
+            "输入侧（-i 之前）必须有 -fflags +genpts：{args:?}"
+        );
+        // 输出侧仍保留一份兜底
+        let output_genpts = args[i_pos..]
+            .windows(2)
+            .any(|w| w[0] == "-fflags" && w[1] == "+genpts");
+        assert!(output_genpts, "输出侧保留 -fflags +genpts：{args:?}");
+    }
+
+    #[test]
+    fn concat_copy_args_use_demuxer_without_reencode() {
+        let args = concat_copy_args(Path::new("/tmp/l.txt"), Path::new("/tmp/o.mp4"));
+        assert!(contains_pair(&args, "-f", "concat"));
+        assert!(contains_pair(&args, "-safe", "0"));
+        assert!(contains_pair(&args, "-c", "copy"));
+        assert!(!args.iter().any(|a| a == "libx264"), "直拼绝不能带编码器");
+    }
+
+    #[test]
+    fn concat_filter_args_are_the_only_transcode_path() {
+        let inputs = vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")];
+        let args = concat_filter_args(&inputs, Path::new("out.mp4"));
+        let filter = args
+            .windows(2)
+            .find(|w| w[0] == "-filter_complex")
+            .map(|w| w[1].clone())
+            .unwrap();
+        assert!(filter.contains("concat=n=2:v=1:a=1"), "{filter}");
+        assert!(filter.contains("setpts=PTS-STARTPTS"), "{filter}");
+        assert!(filter.contains("asetpts=PTS-STARTPTS"), "{filter}");
+        assert!(filter.contains("aresample=async=1:first_pts=0"), "{filter}");
+        assert!(filter.contains(&format!("fps={FALLBACK_FPS}")), "{filter}");
+        assert!(contains_pair(&args, "-c:v", "libx264"));
+        assert!(contains_pair(&args, "-fps_mode", "cfr"));
+        assert!(contains_pair(&args, "-c:a", "aac"));
+        // 每个输入都要有 -i
+        assert_eq!(args.iter().filter(|a| *a == "-i").count(), 2);
+    }
+
+    #[test]
+    fn concat_filter_maps_both_outputs() {
+        let args = concat_filter_args(&[PathBuf::from("a.mp4")], Path::new("o.mp4"));
+        assert!(contains_pair(&args, "-map", "[vout]"));
+        assert!(contains_pair(&args, "-map", "[aout]"));
+    }
+
+    #[test]
+    fn remux_args_copy_all_streams() {
+        let args = remux_args(Path::new("a.flv"), Path::new("a.mp4"));
+        assert!(contains_pair(&args, "-c", "copy"));
+        // 只映射一路视频 + 可选音频（多流输入如 FLV 的 onMetaData/字幕流
+        // 直接进 mp4 会让 muxer 报错），不是 `-map 0` 全量。
+        assert!(contains_pair(&args, "-map", "0:v:0"));
+        assert!(contains_pair(&args, "-map", "0:a:0?"));
+        assert!(!args.iter().any(|a| a == "libx264"));
+    }
+
+    #[test]
+    fn extract_audio_copy_is_lossless_and_drops_video() {
+        let args = extract_audio_args(Path::new("a.mp4"), Path::new("a.audio.mp4"));
+        assert!(contains_pair(&args, "-c:a", "copy"));
+        assert!(args.iter().any(|a| a == "-vn"));
+        assert!(args.iter().any(|a| a == "+faststart"));
+        assert!(!args.iter().any(|a| a == "aac"), "copy 通路不该出现 aac");
+    }
+
+    #[test]
+    fn extract_audio_aac_fallback_is_explicit() {
+        let args = extract_audio_aac_args(Path::new("a.mp4"), Path::new("a.audio.mp4"));
+        assert!(contains_pair(&args, "-c:a", "aac"));
+        assert!(contains_pair(&args, "-b:a", FALLBACK_AUDIO_BITRATE));
+        assert!(args.iter().any(|a| a == "-vn"));
+    }
+
+    #[test]
+    fn remux_args_pin_output_muxer() {
+        let args = remux_args(Path::new("in.flv"), Path::new("out.mp4"));
+        // 不钉 muxer 就会「扩名对、字节还是 FLV」——这是 archive 不是 mp4 的根因。
+        assert!(contains_pair(&args, "-f", "mp4"), "{args:?}");
+        assert!(contains_pair(&args, "-c", "copy"), "换封装不能转码");
+        assert!(contains_pair(&args, "-avoid_negative_ts", "make_zero"));
+        assert!(contains_pair(&args, "-reset_timestamps", "1"));
+        assert!(!args.iter().any(|a| a == "libx264"), "换封装绝不能带编码器");
+        let mov = remux_args(Path::new("in.flv"), Path::new("out.mov"));
+        assert!(contains_pair(&mov, "-f", "mov"), "{mov:?}");
+        let odd = remux_args(Path::new("in.flv"), Path::new("out.bin"));
+        assert!(!odd.iter().any(|a| a == "-f"), "未知扩展名不钉 muxer");
+    }
+
+    #[test]
+    fn concat_copy_and_extract_pin_mp4_muxer() {
+        let args = concat_copy_args(Path::new("/tmp/l.txt"), Path::new("/tmp/o.mp4"));
+        assert!(contains_pair(&args, "-f", "mp4"), "{args:?}");
+        let audio = extract_audio_args(Path::new("a.flv"), Path::new("a.audio.mp4"));
+        assert!(contains_pair(&audio, "-f", "mp4"), "{audio:?}");
+        let audio_aac = extract_audio_aac_args(Path::new("a.flv"), Path::new("a.audio.mp4"));
+        assert!(contains_pair(&audio_aac, "-f", "mp4"), "{audio_aac:?}");
+    }
+
+    #[test]
+    fn empty_input_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = concat_copy(
+            "ffmpeg",
+            &[],
+            &dir.path().join("l.txt"),
+            &dir.path().join("o.mp4"),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConcatError::NoInput));
+        assert!(err.to_string().contains("为空"));
+        assert!(matches!(
+            normalize_all("ffmpeg", &[], dir.path(), std::time::Duration::from_secs(1))
+                .unwrap_err(),
+            ConcatError::NoInput
+        ));
+    }
+
+    #[test]
+    fn missing_ffmpeg_reports_proc_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = remux(
+            "/nonexistent/ffmpeg-xyz",
+            &dir.path().join("a.flv"),
+            &dir.path().join("a.mp4"),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConcatError::Proc(ProcError::NotFound(_))));
+    }
+
+    #[test]
+    fn timeout_is_bounded() {
+        const { assert!(CONCAT_TIMEOUT_SECS >= 60) };
+        const { assert!(CONCAT_TIMEOUT_SECS <= 7200) };
+    }
+}

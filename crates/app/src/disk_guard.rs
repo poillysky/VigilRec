@@ -1,0 +1,298 @@
+//! 域磁盘生命周期循环（`docs/2-分层设计/12-L3.5磁盘生命周期.md` §9.1–§9.3）。
+//!
+//! # 为什么需要这个循环
+//!
+//! [`vigilrec_capture::LifecycleSet`] 只是「探盘 → 判水位 → 按需清扫」的纯策略，
+//! 它不认识状态库、不会自己按周期醒来。没有本模块，它永远不会被调用：磁盘满了
+//! 没人清扫、留存策略永不执行、域水位永远是「没 tick 过」。
+//!
+//! # 为什么按域给引用集合
+//!
+//! `janitor::sweep_staging` 的判据是「日期目录下没有任何文件被引用 → 无主」。
+//! 若把全部域的会话路径塞进同一个集合，A 域的目录会因为「集合里有 B 域的文件」
+//! 而看着有主，永远清不掉；反过来传空集合会把所有目录当无主清光。所以按
+//! `SessionRecord.profile` 分流，一域一份。
+//!
+//! # 读不到会话表时只探盘不清扫
+//!
+//! 这是本模块唯一的安全底线。`sweep_staging` 对「集合里没有」的目录只做
+//! 宽限期判断，过了宽限期就删——所以**任何「凑合一个集合」的做法都等于误删**，
+//! 哨兵路径也不例外（它同样匹配不上真实文件）。读库失败时退化成
+//! [`vigilrec_capture::LifecycleSet::probe_all`]：水位照判（该停录就停录），
+//! 但这一轮一个字节都不删。
+//!
+//! # 为什么不在这里停录制
+//!
+//! 停新录制由调度器在 `try_start` 里判 `any_stopped()` 完成；已在录的房间让它
+//! 自然收尾——中途掐断会丢掉正在写的分片，而水位告警本来就是「先别开新的」，
+//! 不是「把在跑的也砍了」。
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use vigilrec_capture::{CancelFlag, LifecycleSet, TickReport, DEFAULT_SWEEP_INTERVAL_MS};
+use vigilrec_config::profile::DEFAULT_PROFILE_ID;
+use vigilrec_notify::event::AlertKind;
+use vigilrec_state::models::SessionRecord;
+
+use crate::wiring::Wired;
+
+/// 探盘间隔：`DEFAULT_SWEEP_INTERVAL_MS` 只决定**要不要扫**，判水位要更勤——
+/// 否则一个盘在两次清扫之间填满，调度器会继续放行新录制。
+pub const PROBE_INTERVAL_MS: i64 = 10_000;
+
+/// 某域的会话媒体路径集合（已归一）。
+///
+/// `profile` 为 `None` 的会话归 `default` 域：那是「房间没指定 profile」，
+/// 而 `resolve_profile(None)` 正是 default 域的来源。
+pub fn referenced_for(sessions: &[SessionRecord], domain: &str) -> HashSet<PathBuf> {
+    let mut out = HashSet::new();
+    for s in sessions {
+        let owner = s.profile.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+        if owner != domain || s.media_path.trim().is_empty() {
+            continue;
+        }
+        out.insert(vigilrec_capture::normalize(std::path::Path::new(
+            &s.media_path,
+        )));
+    }
+    out
+}
+
+/// 跑一轮：有会话表就「探盘 + 按需清扫」，读不到就只探盘。
+pub fn tick_once(
+    lifecycle: &mut LifecycleSet,
+    sessions: Option<&[SessionRecord]>,
+    now_ms: i64,
+) -> Vec<TickReport> {
+    match sessions {
+        Some(list) => lifecycle.tick_all(now_ms, false, |domain| referenced_for(list, domain)),
+        None => lifecycle.probe_all(),
+    }
+}
+
+/// 生命周期主循环。取消后立即返回。
+pub async fn run(wired: Arc<Wired>, cancel: CancelFlag) {
+    let interval = Duration::from_millis(u64::try_from(PROBE_INTERVAL_MS).unwrap_or(10_000));
+    tracing::info!(
+        probe_ms = PROBE_INTERVAL_MS,
+        sweep_ms = DEFAULT_SWEEP_INTERVAL_MS,
+        domains = wired.state.lifecycle.lock().len(),
+        "磁盘生命周期循环已启动"
+    );
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(interval) => {}
+        }
+        // 会话表在锁外读：`list_sessions` 要过 redb，别攥着 lifecycle 的锁做 IO。
+        let sessions = match wired.repo.list_sessions() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(error = %e, "读会话表失败，本轮只探水位不清扫");
+                None
+            }
+        };
+        let now = now_ms();
+        let reports = {
+            let mut guard = wired.state.lifecycle.lock();
+            tick_once(&mut guard, sessions.as_deref(), now)
+        };
+        // 桥接给录制主循环：**按域**置低水位。一个存储根满只停该域，
+        // 不会因为 A 域满把 B 域的在录房间也掐掉。
+        let stopped_domains: BTreeSet<String> = reports
+            .iter()
+            .filter(|r| r.level == vigilrec_state::disk::WaterLevel::Stop)
+            .map(|r| r.domain.clone())
+            .collect();
+        wired.engine.set_disk_low_domains(stopped_domains);
+        for r in &reports {
+            if let Some(j) = &r.janitor {
+                if j.touched_anything() {
+                    tracing::info!(
+                        domain = %r.domain,
+                        staging_dirs = j.staging_dirs,
+                        staging_bytes = j.staging_bytes,
+                        fragments = j.fragments,
+                        retained_out = j.retained_out,
+                        empty_dirs = j.empty_dirs,
+                        "磁盘清扫完成"
+                    );
+                }
+            }
+            for e in &r.errors {
+                tracing::warn!(domain = %r.domain, error = %e, "磁盘生命周期告警");
+                wired.engine.metrics.record_disk_error();
+                wired.engine.alert(AlertKind::DiskError, &r.domain, e).await;
+            }
+            // 每一轮都要报一次水位：record_disk_level 内部有锁存去抖，
+            // 只有 Ok↔Warn/Stop 翻转时才真的累加告警计数。
+            wired
+                .engine
+                .metrics
+                .record_disk_level(r.level.should_warn());
+            if r.should_warn() {
+                let detail = format!("域 {} 磁盘水位 {}", r.domain, r.level.as_str());
+                wired
+                    .engine
+                    .alert(AlertKind::DiskLow, &r.domain, &detail)
+                    .await;
+            }
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+    )
+    .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use vigilrec_capture::DomainLifecycle;
+    use vigilrec_config::profile::RetentionPolicy;
+    use vigilrec_state::disk::Watermark;
+    use vigilrec_state::models::SessionStatus;
+
+    fn session(id: u64, profile: Option<&str>, media: &str) -> SessionRecord {
+        SessionRecord {
+            id,
+            room_id: "r1".into(),
+            seq: id,
+            run_id: id,
+            part_no: 1,
+            protocol: "hls".into(),
+            platform: "stripchat".into(),
+            host_name: "h".into(),
+            profile: profile.map(str::to_string),
+            started_at: 0,
+            ended_at: None,
+            status: SessionStatus::Recording,
+            media_path: media.into(),
+            index_path: String::new(),
+            total_bytes: 0,
+            segment_count: 0,
+            missing_seqs: 0,
+            gap_count: 0,
+            artifact_id: None,
+            merged_into: None,
+            split_reason: None,
+        }
+    }
+
+    fn lifecycle(dir: &std::path::Path, domain: &str, reserve: u64) -> DomainLifecycle {
+        DomainLifecycle::new(
+            domain,
+            dir.join(domain).join("staging"),
+            dir.join(domain).join("archive"),
+            Watermark::new(15, 5, reserve),
+            // 直接构造而不是 `JanitorConfig::new`：后者会把 `grace_sec <= 0`
+            // 改写成默认 600s，测试里刚写的文件就会一直落在宽限期内。
+            vigilrec_capture::JanitorConfig {
+                grace_sec: 0,
+                min_archive_bytes: 0,
+                retention: RetentionPolicy::default(),
+                reserve_bytes: 0,
+                batch: vigilrec_capture::janitor::RETENTION_BATCH,
+            },
+        )
+    }
+
+    #[test]
+    fn sessions_split_by_profile_domain() {
+        let list = vec![
+            session(1, Some("nsfw-adult"), "/d/nsfw/staging/a.flv"),
+            session(2, Some("default"), "/d/fsw/staging/b.flv"),
+            // 没写 profile 的归 default 域——`resolve_profile(None)` 正是 default
+            session(3, None, "/d/fsw/staging/c.flv"),
+            session(4, Some("nsfw-adult"), "   "),
+        ];
+        let nsfw = referenced_for(&list, "nsfw-adult");
+        assert_eq!(nsfw.len(), 1, "空路径不算引用");
+        assert!(
+            nsfw.contains(&vigilrec_capture::normalize(std::path::Path::new(
+                "/d/nsfw/staging/a.flv"
+            )))
+        );
+
+        let fsw = referenced_for(&list, "default");
+        assert_eq!(fsw.len(), 2, "None 与 default 都归 default 域");
+        assert!(
+            fsw.contains(&vigilrec_capture::normalize(std::path::Path::new(
+                "/d/fsw/staging/c.flv"
+            )))
+        );
+    }
+
+    #[test]
+    fn referenced_never_leaks_across_domains() {
+        // A 域的会话不能出现在 B 域的引用集合里，否则 B 域的清扫会把 A 域的
+        // 目录当「有主」而永远清不掉。
+        let list = vec![session(1, Some("a"), "/a/staging/x.flv")];
+        assert!(referenced_for(&list, "b").is_empty());
+    }
+
+    #[test]
+    fn tick_once_without_sessions_only_probes() {
+        // 读不到会话表时：水位照判（该停录就停录），但一个文件都不许删。
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("fsw/staging");
+        let nested = staging.join("p/h/20261204");
+        std::fs::create_dir_all(&nested).unwrap();
+        let orphan = nested.join("orphan.flv");
+        std::fs::write(&orphan, vec![0u8; 64]).unwrap();
+
+        let mut set = LifecycleSet::new();
+        set.add(lifecycle(dir.path(), "fsw", u64::MAX / 2));
+
+        let reports = tick_once(&mut set, None, now_ms());
+        assert_eq!(reports.len(), 1);
+        assert!(!reports[0].swept, "无会话表时不许扫");
+        assert!(reports[0].janitor.is_none());
+        assert!(orphan.exists(), "文件必须还在");
+    }
+
+    #[test]
+    fn tick_once_with_sessions_sweeps_unreferenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("fsw/staging/p/h/20261204");
+        std::fs::create_dir_all(&nested).unwrap();
+        let orphan = nested.join("orphan.flv");
+        std::fs::write(&orphan, vec![0u8; 64]).unwrap();
+
+        let mut set = LifecycleSet::new();
+        set.add(lifecycle(dir.path(), "fsw", 0));
+
+        // 会话表里没有这个文件 → 无主 → 过了宽限期就该删
+        let list = vec![session(1, Some("fsw"), "/elsewhere/other.flv")];
+        let reports = tick_once(&mut set, Some(&list), now_ms());
+        assert!(reports[0].swept);
+        assert!(!orphan.exists(), "无主文件该被清掉");
+    }
+
+    #[test]
+    fn tick_once_keeps_referenced_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("fsw/staging/p/h/20261204");
+        std::fs::create_dir_all(&nested).unwrap();
+        let live = nested.join("live.flv");
+        std::fs::write(&live, vec![0u8; 64]).unwrap();
+
+        let mut set = LifecycleSet::new();
+        set.add(lifecycle(dir.path(), "fsw", 0));
+
+        let list = vec![session(1, Some("fsw"), &live.display().to_string())];
+        tick_once(&mut set, Some(&list), now_ms());
+        assert!(live.exists(), "在录文件不许被清");
+    }
+}

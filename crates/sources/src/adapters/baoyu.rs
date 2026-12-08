@@ -1,0 +1,1664 @@
+//! baoyu 适配器（对齐 06§6.2）。
+//!
+//! 鲍鱼盒子（聚合平台）适配器。私有平台无第三方参考，行为真源为
+//! refs/girlcams/app/internal/live/{baoyu_client.go,sites/baoyu.go}（按最标准 Rust 方案重写，
+//! 不照抄代码结构，但接口路径/参数/加密/分派逻辑逐字节对齐）。
+//!
+//! URL 约定：`baoyu://{plat_id}/{room_id}`。
+//!
+//! 取流分派（按 plat_id）：
+//! - 474 密语 / 475 Swag → encrypt_ext 直给 Agora token（string_uid=474）
+//! - 449 半糖 → Agora RTC（real_room_id=channel，token 由 kiwi 游客身份现场签发并缓存）
+//! - 383 小妲己 → getPrivateLimit 取 FLV 直链，失败回退通用 play_url
+//! - 440 番茄等 → HLS AES-128 自定义密文 key（本适配器挂 `key_decoder`）
+//! - 其它 → play_url 后缀 .flv / .m3u8 透传
+//!
+//! 登录态（关键约束）：会员重复登录会顶掉旧 token（旧 token 用报 1035），
+//! detail 高频请求触发 1003 观看次数不足。因此 token 必须持久化复用：
+//! 统一走 `vigilrec_net::TokenManager`（单属主 + 单飞 + 磁盘 `data/secrets/tokens/` 0600），
+//! 进程重启先读盘，未过期直接复用；服务端报 1035 时 `invalidate` 后强制重登。
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use serde::Deserialize;
+
+use crate::adapter::{AdapterCtx, SourceAdapter};
+use crate::error::SourceError;
+use crate::types::{
+    HlsPlan, LiveStatus, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan, VariantPolicy, WebRtcPlan,
+};
+
+use super::baoyu_crypto as bc;
+
+/// baoyu 适配器。
+pub struct Baoyu;
+
+/// 具体子平台 ID 常量。
+const PLAT_XIAODAJI: i64 = 383; // 小妲己：getPrivateLimit FLV
+const PLAT_BANTANG: i64 = 449; // 半糖：Agora（channel=real_room_id）
+const PLAT_MIYU: i64 = 474; // 密语：Agora encrypt_ext 直给（string_uid）
+/// Hot51：RTMP 源站，CDN 有地区白名单，缺省必须走代理。
+const PLAT_HOT51: i64 = 473;
+const PLAT_SWAG: i64 = 475; // Swag：Agora encrypt_ext 直给
+
+const BAOYU_UA_STREAM: &str =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15";
+
+/// 解析 `baoyu://plat_id/room_id`。
+pub fn parse_baoyu_url(url: &str) -> Result<(i64, String), SourceError> {
+    let s = url.trim();
+    let rest = s.strip_prefix("baoyu://").unwrap_or(s);
+    let parts: Vec<&str> = rest.splitn(2, '/').collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return Err(SourceError::Unsupported(format!(
+            "baoyu URL 需 baoyu://plat/room: {url}"
+        )));
+    }
+    let plat: i64 = parts[0]
+        .parse()
+        .map_err(|_| SourceError::Unsupported("plat_id 非数字".into()))?;
+    Ok((plat, parts[1].to_string()))
+}
+
+// ===== 业务接口响应（解密后 JSON）=====
+
+#[derive(Debug, Default, Deserialize)]
+struct ByResp {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
+    #[serde(default)]
+    msg: String,
+}
+
+impl ByResp {
+    fn code_of(&self) -> i64 {
+        self.code
+    }
+}
+
+/// room/detail 的 data 字段（松散 JSON，按需取）。
+#[derive(Debug, Default)]
+struct RoomDetail {
+    play_url: String,
+    real_room_id: String,
+    current_room_id: String,
+    name: String,
+    title: String,
+    cover: String,
+    encrypt_ext: Option<serde_json::Value>,
+}
+
+impl RoomDetail {
+    fn from_value(v: &serde_json::Value) -> Self {
+        let get = |k: &str| -> String { str_of(v.get(k)) };
+        Self {
+            play_url: get("play_url"),
+            real_room_id: get("real_room_id"),
+            current_room_id: get("current_room_id"),
+            name: get("name"),
+            title: get("title"),
+            // room detail 与房间列表同源，封面字段同为 `cover`；不取的话监控页
+            // 永远只有首字母占位，缓存里明明有图也没机会请求。
+            cover: get("cover"),
+            encrypt_ext: v.get("encrypt_ext").filter(|e| !e.is_null()).cloned(),
+        }
+    }
+    fn room_id(&self) -> String {
+        if !self.real_room_id.is_empty() {
+            self.real_room_id.clone()
+        } else {
+            self.current_room_id.clone()
+        }
+    }
+}
+
+/// JSON 值 → 字符串（对齐 Go str2：string/数字/bool 都转）。
+/// 取整数，兼容 `"4306222"` 与 `4306222` 两种形态。
+///
+/// 鲍鱼接口同一字段在不同端点里类型不一致（子平台 `id` 是数字，房间 `id` 是字符串），
+/// 只认一种就会静默拿到 0。
+fn int_of(v: Option<&serde_json::Value>) -> Option<i64> {
+    match v? {
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_u64().map(|u| u as i64)),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        serde_json::Value::Bool(b) => Some(i64::from(*b)),
+        _ => None,
+    }
+}
+
+fn str_of(v: Option<&serde_json::Value>) -> String {
+    match v {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                i.to_string()
+            } else if let Some(u) = n.as_u64() {
+                u.to_string()
+            } else if let Some(f) = n.as_f64() {
+                if f == f.trunc() {
+                    (f as i64).to_string()
+                } else {
+                    f.to_string()
+                }
+            } else {
+                String::new()
+            }
+        }
+        Some(serde_json::Value::Bool(b)) => {
+            if *b {
+                "1".into()
+            } else {
+                "0".into()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+// ===== 登录态（委托 vigilrec_net::TokenManager）=====
+
+/// 进程级 TokenManager（`data/secrets/tokens/`，0600，原子写）。
+///
+/// 单属主：全进程一份，按账号键分槽。**不要**在这里再套一层缓存——重复的
+/// 缓存层会绕过单飞，并发请求各自登录把前一个 token 顶掉（1035 的根因）。
+fn tokens() -> &'static vigilrec_net::TokenManager {
+    static M: std::sync::OnceLock<vigilrec_net::TokenManager> = std::sync::OnceLock::new();
+    M.get_or_init(|| vigilrec_net::TokenManager::new("data/secrets/tokens"))
+}
+
+/// 槽位键：会员按用户名分槽，未配凭据走 `guest` 槽（游客 token 与会员 token
+/// 寿命差 12 倍，混用会让游客 token 把会员 token 顶掉）。
+fn account_key(ctx: &AdapterCtx) -> String {
+    match ctx.platform_cfg() {
+        Some(c) if !c.username.trim().is_empty() => format!("baoyu-{}", c.username.trim()),
+        _ => GUEST_SLOT.to_string(),
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn norm_token(t: &str) -> String {
+    let t = t.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if t.to_lowercase().starts_with("bearer ") {
+        t.to_string()
+    } else {
+        format!("bearer {t}")
+    }
+}
+
+/// 取可用业务 token（`TokenRecord.token` 已带 `bearer ` 前缀）。
+///
+/// - `force=true` 且刚刷新过：`TokenManager` 直接返回上一份（防连点顶号）。
+/// - 服务端明确拒绝（1035）时先 `invalidate_baoyu_token` 再 `force`。
+async fn baoyu_token(
+    ctx: &AdapterCtx,
+    force: bool,
+) -> Result<vigilrec_net::TokenRecord, SourceError> {
+    let account = account_key(ctx);
+    let (user, pass) = ctx
+        .platform_cfg()
+        .map(|c| (c.username.trim().to_string(), c.password.clone()))
+        .unwrap_or_default();
+    // 登录/游客态是平台接口，走 api 腿（不是 cdn 腿）。
+    let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    // 接口域名在闭包外算好：`AdapterCtx` 不能跨 await 移进 'static 闭包。
+    let host = by_host(ctx);
+    let refresh: vigilrec_net::RefreshFn = std::sync::Arc::new(move || {
+        let http = http.clone();
+        let host = host.clone();
+        let user = user.clone();
+        let pass = pass.clone();
+        Box::pin(async move {
+            // TokenManager 只在缺 token / 过期 / 1035 失效后才会调这个闭包，
+            // 所以这里就是「真的发生了一次刷新」的语义点，不是每次业务请求。
+            vigilrec_config::metrics::global().record_token_refresh();
+            if !user.is_empty() && !pass.is_empty() {
+                match login(&http, &host, &user, &pass).await {
+                    Ok(rec) => return Ok(rec),
+                    // 会员登录失败仍走游客兜底：能看多少算多少，好过整条断
+                    Err(e) => {
+                        tracing::warn!(platform = "baoyu", error = %e, "会员登录失败，回退游客");
+                    }
+                }
+            }
+            guest_login(&http, &host)
+                .await
+                .map_err(|e| vigilrec_net::TokenError::Refresh(e.to_string()))
+        })
+    });
+    tokens()
+        .get_or_refresh(&account, force, refresh)
+        .await
+        .map_err(|e| SourceError::Auth(format!("baoyu 登录失败: {e}")))
+}
+
+/// 作废当前槽位（1035 时调用，允许立即重登）。
+async fn invalidate_baoyu_token(ctx: &AdapterCtx) {
+    tokens().invalidate(&account_key(ctx)).await;
+}
+
+// ===== 业务 API 调用（AES(body) + auth/once/ts，POST JSON 或 GET query）=====
+
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    Get,
+    Post,
+}
+
+/// 组签名参数：{version, auth, once, auth_timestamp_s, os, data}。
+fn signed_params(biz_json: &str) -> Vec<(String, String)> {
+    let ts = (now_ms() / 1000).to_string();
+    vec![
+        ("version".to_string(), bc::BY_VERSION.to_string()),
+        ("auth".to_string(), bc::by_auth(&ts)),
+        ("once".to_string(), bc::by_once()),
+        ("auth_timestamp_s".to_string(), ts),
+        ("os".to_string(), "android".to_string()),
+        ("data".to_string(), bc::by_encrypt(biz_json)),
+    ]
+}
+
+/// 调业务接口，返回解密后的 ByResp。重试 3 次（网络/解密/解析失败各重试）。
+/// 出厂接口域名（与 `baoyu_crypto::BY_HOST` 同值，此处供能力矩阵与健康检查引用）。
+pub const HOST_DEFAULT: &str = "https://103.44.236.131:8001";
+
+/// 当前生效的接口域名（`platforms_cfg.baoyu.extra.host` 可覆盖）。
+///
+/// 聚合平台的接口是 `IP:端口`，换 IP 时靠改配置就行。留空回落出厂值。
+fn by_host(ctx: &AdapterCtx) -> String {
+    ctx.platform_cfg()
+        .and_then(|c| c.extra.get("host"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| HOST_DEFAULT.to_string())
+}
+
+async fn call_api(
+    http: &std::sync::Arc<dyn vigilrec_net::HttpClient>,
+    host: &str,
+    path: &str,
+    biz_json: &str,
+    token: &str,
+    method: Method,
+) -> Result<ByResp, SourceError> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        let params = signed_params(biz_json);
+        let headers = {
+            let mut h = Vec::new();
+            if !token.is_empty() {
+                h.push(("authorization".to_string(), norm_token(token)));
+            }
+            h
+        };
+        let resp = if method == Method::Post {
+            let mut body = serde_json::Map::new();
+            for (k, v) in &params {
+                body.insert(k.clone(), serde_json::Value::String(v.clone()));
+            }
+            let bytes = serde_json::to_vec(&serde_json::Value::Object(body))
+                .map_err(|e| SourceError::Upstream(format!("baoyu body: {e}")))?;
+            let mut h = headers.clone();
+            h.push(("content-type".into(), "application/json".into()));
+            http.post(&format!("{host}{path}"), &h, bytes).await
+        } else {
+            let mut qs = String::new();
+            for (i, (k, v)) in params.iter().enumerate() {
+                if i > 0 {
+                    qs.push('&');
+                }
+                qs.push_str(k);
+                qs.push('=');
+                qs.push_str(&urlencode(v));
+            }
+            let url = format!("{host}{path}?{qs}");
+            http.get(&url, &headers).await
+        };
+        match resp {
+            Ok(r) if r.is_success() => {
+                let raw = String::from_utf8_lossy(&r.body).trim().to_string();
+                match bc::by_decrypt_b64(&raw) {
+                    Ok(dec) => match serde_json::from_str::<ByResp>(&dec) {
+                        Ok(by) => return Ok(by),
+                        Err(e) => last = format!("解析失败: {e}"),
+                    },
+                    Err(e) => last = format!("解密失败: {e}"),
+                }
+            }
+            Ok(r) => last = format!("http {}", r.status),
+            Err(e) => last = format!("网络: {e}"),
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    }
+    Err(SourceError::Upstream(format!(
+        "baoyu 接口失败 {path}: {last}"
+    )))
+}
+
+/// 会员登录：POST /api/login，取 data.access_token 或 data.token。
+async fn login(
+    http: &std::sync::Arc<dyn vigilrec_net::HttpClient>,
+    host: &str,
+    mobile: &str,
+    password: &str,
+) -> Result<vigilrec_net::TokenRecord, SourceError> {
+    let biz = serde_json::json!({
+        "source": "android",
+        "device": bc::gen_device_id(),
+        "login_type": "mobile",
+        "mobile": mobile,
+        "password": password,
+    })
+    .to_string();
+    let r = call_api(http, host, "/api/login", &biz, "", Method::Post).await?;
+    let data = r.data.as_ref().and_then(|d| d.as_object());
+    let tok = data
+        .and_then(|d| {
+            d.get("access_token")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            data.and_then(|d| {
+                d.get("token")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+        })
+        .unwrap_or_default();
+    if tok.trim().is_empty() {
+        return Err(SourceError::Auth("baoyu 会员登录未返回 token".into()));
+    }
+    // 会员 token 寿命 6h；服务端提前作废会报 1035，届时 invalidate 后重登
+    Ok(
+        vigilrec_net::TokenRecord::new(norm_token(&tok), now_ms() + 6 * 3600 * 1000)
+            .with_extra(serde_json::json!({ "member": true })),
+    )
+}
+
+/// 游客登录：GET /api/tourist_login。
+async fn guest_login(
+    http: &std::sync::Arc<dyn vigilrec_net::HttpClient>,
+    host: &str,
+) -> Result<vigilrec_net::TokenRecord, SourceError> {
+    let dev_id = bc::random_uuid();
+    let dev = serde_json::json!({
+        "brand": "Google", "model": "redfin", "device": "redfin",
+        "os": "android", "manufacturer": "Google",
+    })
+    .to_string();
+    let biz = serde_json::json!({
+        "device_id": dev_id,
+        "device": dev,
+        "source": "android",
+        "machine_info": "Google_redfin",
+        "os_version": "UE1A.230829.050_14_34",
+    })
+    .to_string();
+    let r = call_api(http, host, "/api/tourist_login", &biz, "", Method::Get).await?;
+    let tok = r
+        .data
+        .as_ref()
+        .and_then(|d| d.get("access_token").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if tok.trim().is_empty() {
+        return Err(SourceError::Auth("baoyu 游客登录未返回 token".into()));
+    }
+    // 游客 token 寿命 30min（远短于会员 6h），到期靠 TokenManager 自动续
+    Ok(
+        vigilrec_net::TokenRecord::new(norm_token(&tok), now_ms() + 30 * 60 * 1000)
+            .with_extra(serde_json::json!({ "member": false })),
+    )
+}
+
+// ===== room detail 短缓存（4s，减少探测轮询请求频率，降风控）=====
+
+struct DetailCache {
+    map: BTreeMap<String, (serde_json::Value, i64)>,
+}
+static DETAIL: std::sync::Mutex<Option<DetailCache>> = std::sync::Mutex::new(None);
+
+fn detail_cache_get(key: &str) -> Option<serde_json::Value> {
+    let g = DETAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.as_ref()?;
+    let (v, exp) = c.map.get(key)?;
+    if now_ms() < *exp {
+        Some(v.clone())
+    } else {
+        None
+    }
+}
+
+fn detail_cache_put(key: &str, v: serde_json::Value) {
+    let mut g = DETAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.get_or_insert_with(|| DetailCache {
+        map: BTreeMap::new(),
+    });
+    c.map.insert(key.to_string(), (v, now_ms() + 4000));
+}
+
+/// 取房间 detail data（带 token 失效 1035 自动重登一次 + 4s 短缓存）。
+async fn room_detail(
+    ctx: &AdapterCtx,
+    plat: i64,
+    room_id: &str,
+) -> Result<serde_json::Value, SourceError> {
+    let ckey = format!("{plat}/{room_id}");
+    if let Some(v) = detail_cache_get(&ckey) {
+        return Ok(v);
+    }
+    let biz = serde_json::json!({"id": room_id, "plat_id": plat}).to_string();
+    let tok = baoyu_token(ctx, false).await?;
+    let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let host = by_host(ctx);
+    let mut r = call_api(
+        &api,
+        &host,
+        "/api/live/room/detail",
+        &biz,
+        &tok.token,
+        Method::Get,
+    )
+    .await?;
+    // 1035 = 登录已失效（典型成因：另一处登录把这份 token 顶掉了）。
+    // 必须先 invalidate 清掉最小刷新间隔，否则 force 会被节流挡住、拿到同一份死 token。
+    if r.code_of() == 1035 {
+        invalidate_baoyu_token(ctx).await;
+        let tok2 = baoyu_token(ctx, true).await?;
+        r = call_api(
+            &api,
+            &host,
+            "/api/live/room/detail",
+            &biz,
+            &tok2.token,
+            Method::Get,
+        )
+        .await?;
+    }
+    if !is_ok_code(r.code_of()) {
+        // 房间记录已被平台回收（下播后删除/换房）时，detail 会明确说
+        // 「record not found」「不存在」。这不是上游故障，等价于已下线，
+        // 必须按 `Offline` 返回，否则调度会把它当成上游错误反复报警。
+        if room_gone(&r) {
+            return Err(SourceError::Offline);
+        }
+        return Err(api_error(&r, rate_limit_backoff(ctx)));
+    }
+    let data = r.data.unwrap_or(serde_json::Value::Null);
+    detail_cache_put(&ckey, data.clone());
+    Ok(data)
+}
+
+/// 鲍鱼业务成功码（对齐 girlscam `is_ok_code`）：`200` 与 `20000` 都算成功。
+fn is_ok_code(code: i64) -> bool {
+    matches!(code, 200 | 20000)
+}
+
+/// 观看次数不足（1003）的退避：读 `platforms_cfg.baoyu.extra.rate_limit_sec`，出厂 60s。
+const DEFAULT_RATE_LIMIT_SECS: u64 = 60;
+
+fn rate_limit_backoff(ctx: &AdapterCtx) -> std::time::Duration {
+    let secs = ctx
+        .platform_cfg()
+        .and_then(|c| c.extra.get("rate_limit_sec"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RATE_LIMIT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+/// 把 `code!=成功` 的业务响应映射为 SourceError（对齐 girlscam `api_error`）：
+/// `1003` 观看次数不足→RateLimited（带退避，不重登）；`1035` 登录失效→Auth；
+/// `1002` 房间不存在→Upstream；msg 含「不存在」也判 Upstream；其余→Upstream。
+fn api_error(resp: &ByResp, backoff: std::time::Duration) -> SourceError {
+    let code = resp.code_of();
+    let msg = resp.msg.trim();
+    let detail = if msg.is_empty() {
+        format!("code={code}")
+    } else {
+        msg.to_string()
+    };
+    match code {
+        1003 => SourceError::RateLimited {
+            message: format!("鲍鱼盒子观看次数不足: {detail}"),
+            retry_after: Some(backoff),
+        },
+        1035 => SourceError::Auth(format!("鲍鱼盒子登录已失效: {detail}")),
+        1002 => SourceError::Upstream(format!("鲍鱼盒子房间不存在: {detail}")),
+        _ if detail.contains("不存在") => {
+            SourceError::Upstream(format!("鲍鱼盒子房间不存在: {detail}"))
+        }
+        _ => SourceError::Upstream(format!("鲍鱼盒子接口错误: {detail}")),
+    }
+}
+
+/// 上游明确表示「房间记录不存在」。
+///
+/// 鲍鱼在主播下播后会回收房间记录，`room/detail` 返回
+/// `获取数据失败:record not found`（或 `1002` / 含「不存在」）。这类响应
+/// 与「上游取数失败」（如 `code != 200`）必须区分：前者是下线的终态事实，
+/// 按离线处理；后者才该作为可重试的上游异常。
+fn room_gone(resp: &ByResp) -> bool {
+    if resp.code_of() == 1002 {
+        return true;
+    }
+    let msg = resp.msg.to_lowercase();
+    msg.contains("record not found")
+        || msg.contains("not found")
+        || msg.contains("not exist")
+        || resp.msg.contains("不存在")
+}
+
+// ===== 383 getPrivateLimit → FLV 直链 =====
+
+/// 调 reqUrl 得 base64 密文 → token 派生 key 解密 → data.stream.flv_pull_url。
+async fn private_limit_flv(ctx: &AdapterCtx, req_url: &str, token: &str) -> String {
+    let headers = vec![
+        ("User-Agent".to_string(), "okhttp/4.8.0".to_string()),
+        ("X-Live-Butter2".into(), "knockknock".into()),
+        ("X-Live-Pretty".into(), "spring".into()),
+        ("x-accept-puzzle".into(), "cola,tiger,tiger2,panda".into()),
+        ("Authorization".into(), format!("Bearer {}", token.trim())),
+    ];
+    // getPrivateLimit 是控制面接口（签名 + token 都在 query/header 里），走 api 腿。
+    let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let resp = match api.get(req_url, &headers).await {
+        Ok(r) if r.status == 200 => r,
+        Ok(r) => {
+            tracing::warn!(status = r.status, "383 getPrivateLimit 返回非 200");
+            return String::new();
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "383 getPrivateLimit 请求失败");
+            return String::new();
+        }
+    };
+    let b64 = String::from_utf8_lossy(&resp.body).trim().to_string();
+    let dec = match bc::by_decrypt_private_b64(&b64, token.trim()) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "383 getPrivateLimit 解密失败");
+            return String::new();
+        }
+    };
+    let j: serde_json::Value = match serde_json::from_str(&dec) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "383 getPrivateLimit 解密结果非 JSON");
+            return String::new();
+        }
+    };
+    if j.get("code").and_then(|c| c.as_i64()).unwrap_or(0) != 0 {
+        tracing::warn!(
+            code = j.get("code").and_then(|c| c.as_i64()).unwrap_or(-1),
+            msg = %j.get("msg").and_then(|m| m.as_str()).unwrap_or(""),
+            "383 getPrivateLimit 业务码非 0"
+        );
+        return String::new();
+    }
+    let stream = j
+        .get("data")
+        .and_then(|d| d.get("stream"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let flv = match stream.get("flv_pull_url") {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(serde_json::Value::Object(m)) => ["high", "middle"]
+            .iter()
+            .find_map(|k| m.get(*k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                m.values()
+                    .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+            })
+            .map_or_else(String::new, ToString::to_string),
+        _ => stream
+            .get("pull_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    };
+    if flv.is_empty() {
+        tracing::warn!("383 getPrivateLimit 未返回 flv_pull_url");
+    }
+    flv
+}
+
+/// 子平台条目（`/api/live/plat/list` 的 data.list 一项）。
+///
+/// 鲍鱼是聚合平台：一个会员账号下有几十个子平台（小妲己 383、番茄 440、半糖 449…），
+/// 每个子平台有独立的房间号空间。前端要「选子平台 → 选房间」，所以这两个列表
+/// 必须由后端代取——签名与 AES 加解密在 `baoyu_crypto` 里，前端不可能自己拼。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BaoyuSubPlatform {
+    pub id: i64,
+    pub name: String,
+    pub channel: String,
+    pub cover: String,
+    pub room_count: i64,
+}
+
+/// 子平台下的房间（`/api/live/plat/detail` 的 data.room_list 一项）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BaoyuRoom {
+    pub id: i64,
+    pub room_id: i64,
+    pub name: String,
+    pub title: String,
+    pub cover: String,
+    pub online: bool,
+    pub viewers: i64,
+}
+
+/// 取业务 token；遇到 1035 时 invalidate 后强制重登一次再试。
+///
+/// 抽出来是因为子平台列表/房间列表/detail 三处都要这套「失效重登」，
+/// 各写一遍必然有一处忘了先 invalidate（那样 force 会被最小刷新间隔节流挡住，
+/// 拿到同一份死 token，表现为「重登了但还是 1035」）。
+async fn call_with_relogin<F, Fut, T>(ctx: &AdapterCtx, mut call: F) -> Result<T, SourceError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(i64, T), SourceError>>,
+{
+    let tok = baoyu_token(ctx, false).await?;
+    let (code, out) = call(tok.token.clone()).await?;
+    if code == 1035 {
+        invalidate_baoyu_token(ctx).await;
+        let tok2 = baoyu_token(ctx, true).await?;
+        let (_, out2) = call(tok2.token).await?;
+        return Ok(out2);
+    }
+    Ok(out)
+}
+
+/// 补齐子平台的房间数：`/api/live/plat/list` 的 `room_count` 不可靠。
+///
+/// 实测 `list` 里 `room_count` 会缺（青瑶 472 是 `null`，`plat_id` 字段甚至被塞了
+/// 一段 SQL 注入串 `78/**/and(select+1)>0waitfor/**/delay'0:0:0'/**/`），前端直接
+/// 拿它渲染就会出现「显示 0 间、点进去却有 81 间」。
+///
+/// `detail` 的 `data.room_count` 是可信的（服务端自己算的分页总数），而且
+/// `page_size=1` 也能拿到同一个值，所以只对**缺数的子平台**补一次请求：
+/// 列表里有几个缺就补几次，全都齐全时零额外请求。
+async fn fill_missing_room_counts(
+    ctx: &AdapterCtx,
+    api: &std::sync::Arc<dyn vigilrec_net::HttpClient>,
+    host: &str,
+    out: &mut [BaoyuSubPlatform],
+) {
+    for p in out.iter_mut().filter(|p| p.room_count <= 0) {
+        let biz = serde_json::json!({
+            "id": p.id, "room_type": 0, "page": 1, "page_size": 1,
+        })
+        .to_string();
+        let api = api.clone();
+        let host = host.to_string();
+        let got = call_with_relogin(ctx, |tok| {
+            let api = api.clone();
+            let host = host.clone();
+            let biz = biz.clone();
+            async move {
+                let r = call_api(
+                    &api,
+                    &host,
+                    "/api/live/plat/detail",
+                    &biz,
+                    &tok,
+                    Method::Get,
+                )
+                .await?;
+                let n = r
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("room_count"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                Ok((r.code_of(), n))
+            }
+        })
+        .await;
+        // 补数失败就保留 0：房间数只是列表上的展示值，为它让整个子平台列表失败不划算。
+        if let Ok(n) = got {
+            p.room_count = n;
+        }
+    }
+}
+
+impl Baoyu {
+    /// 列出全部子平台（供平台弹窗的「子平台」下拉）。
+    pub async fn sub_platforms(ctx: &AdapterCtx) -> Result<Vec<BaoyuSubPlatform>, SourceError> {
+        let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+        let host = by_host(ctx);
+        let biz = serde_json::json!({"module": "live"}).to_string();
+        let list = call_with_relogin(ctx, |tok| {
+            let api = api.clone();
+            let host = host.clone();
+            let biz = biz.clone();
+            async move {
+                let r =
+                    call_api(&api, &host, "/api/live/plat/list", &biz, &tok, Method::Get).await?;
+                let list = r
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("list"))
+                    .and_then(|l| l.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                Ok((r.code_of(), list))
+            }
+        })
+        .await?;
+        let mut out: Vec<BaoyuSubPlatform> = list
+            .iter()
+            .map(|p| BaoyuSubPlatform {
+                id: int_of(p.get("id")).unwrap_or(0),
+                name: str_of(p.get("name")),
+                channel: str_of(p.get("channel")),
+                cover: str_of(p.get("cover")),
+                room_count: int_of(p.get("room_count")).unwrap_or(0),
+            })
+            .collect();
+        fill_missing_room_counts(ctx, &api, &host, &mut out).await;
+        Ok(out)
+    }
+
+    /// 拉某子平台的房间列表；`keyword` 非空时按主播名/标题兜底过滤。
+    ///
+    /// 服务端的 `keyword` 参数实测不生效（对齐参考实现
+    /// `refs/girlcams/app/internal/live/sites/baoyu.go:511` 的兜底注释），
+    /// 所以本地再过滤一次——不然用户搜「小」会拿到整页房间。
+    pub async fn sub_rooms(
+        ctx: &AdapterCtx,
+        plat_id: i64,
+        keyword: &str,
+    ) -> Result<Vec<BaoyuRoom>, SourceError> {
+        let (items, complete) = fetch_plat_rooms(ctx, plat_id).await?;
+        // 弹窗刚拿到的整份列表直接进缓存：紧接的监控探测（30s 内）复用这一份。
+        store_plat_cache(plat_id, items.clone(), complete).await;
+        let kw = keyword.trim().to_lowercase();
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            if !kw.is_empty()
+                && !it.name.to_lowercase().contains(&kw)
+                && !it.title.to_lowercase().contains(&kw)
+            {
+                continue;
+            }
+            out.push(BaoyuRoom {
+                id: it.id,
+                room_id: it.room_id,
+                name: it.name,
+                title: it.title,
+                cover: it.cover,
+                online: it.online,
+                viewers: it.viewers,
+            });
+        }
+        Ok(out)
+    }
+
+    /// 用当前保存的账号密码立即强制登录一次（供「账号登录」按钮）。
+    ///
+    /// 强制而不复用：用户点这个按钮的意图就是「验证我刚填的账号密码对不对」，
+    /// 复用缓存 token 等于什么都没验证。`force=true` 会被 `TokenManager` 的
+    /// 最小刷新间隔节流（防连点顶号），所以这里先 `invalidate` 再 force。
+    pub async fn login_now(ctx: &AdapterCtx) -> Result<bool, SourceError> {
+        let (user, pass) = ctx
+            .platform_cfg()
+            .map(|c| (c.username.trim().to_string(), c.password.clone()))
+            .unwrap_or_default();
+        if user.is_empty() || pass.is_empty() {
+            return Err(SourceError::Auth("未填写账号或密码".into()));
+        }
+        invalidate_baoyu_token(ctx).await;
+        let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+        let host = by_host(ctx);
+        let rec = login(&http, &host, &user, &pass).await?;
+        // 写回 TokenManager 槽位，让后续 detail 直接复用这份刚验证过的 token。
+        let account = account_key(ctx);
+        tokens().store(&account, rec).await;
+        Ok(true)
+    }
+
+    /// 强制走游客登录一次（供「游客登录」按钮）。
+    ///
+    /// 与 [`Self::login_now`] 的差别不只是「换了个接口」：游客 token 写进
+    /// `baoyu-guest` 槽，会员 token 在 `baoyu-<用户名>` 槽，两者互不覆盖
+    /// （见 [`account_key`]）。所以点游客登录**不会**把已登录的会员态顶掉，
+    /// 用户想切回会员直接点「账号登录」即可。
+    ///
+    /// 游客态的价值是「不填账号也能先看看有哪些子站」：`/api/tourist_login`
+    /// 不需要凭据，但能看到的子平台通常不全、房间 detail 可能要求会员。
+    pub async fn guest_login_now(ctx: &AdapterCtx) -> Result<bool, SourceError> {
+        let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+        let host = by_host(ctx);
+        let rec = guest_login(&http, &host).await?;
+        tokens().store(GUEST_SLOT, rec).await;
+        Ok(true)
+    }
+
+    /// 当前 token 状态（给前端画「会员已登录 / 游客模式 / 未登录」）。
+    ///
+    /// 只看缓存不触发登录：这个方法是页面打开时调用的，自动登录会让「打开
+    /// 弹窗」这个动作产生网络请求与顶号风险。`member` 判据是 token 里存的
+    /// `extra.member`，而不是「配了账号密码」——填了错密码也是配了。
+    pub async fn token_state(ctx: &AdapterCtx) -> Result<TokenState, SourceError> {
+        let member_slot = account_key(ctx);
+        let member = tokens().peek(&member_slot).await;
+        let guest = tokens().peek(GUEST_SLOT).await;
+        let now = now_ms();
+        let member_ok = member.as_ref().is_some_and(|r| r.is_usable(now));
+        let guest_ok = guest.as_ref().is_some_and(|r| r.is_usable(now));
+        Ok(TokenState {
+            member: member_ok,
+            guest: guest_ok,
+            // 会员态优先：两个都有效时页面上该显示「会员已登录」
+            active: if member_ok {
+                "member"
+            } else if guest_ok {
+                "guest"
+            } else {
+                "none"
+            },
+            expires_at_ms: if member_ok {
+                member.map(|r| r.expires_at_ms)
+            } else {
+                guest.map(|r| r.expires_at_ms)
+            }
+            .unwrap_or(0),
+        })
+    }
+}
+
+/// 游客 token 的固定槽位。
+///
+/// 与 [`account_key`] 的 `baoyu-guest` 必须一致：那条路径在「没配账号」时
+/// 也走这个槽，两处写同一个常量才不会出现「自动登录写了 A、按钮写了 B」。
+const GUEST_SLOT: &str = "baoyu-guest";
+
+/// 鲍鱼登录态快照。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TokenState {
+    /// 会员 token 是否有效。
+    pub member: bool,
+    /// 游客 token 是否有效。
+    pub guest: bool,
+    /// 当前生效的身份：`member` / `guest` / `none`。
+    pub active: &'static str,
+    /// 当前生效 token 的过期时刻（Unix 毫秒，0 = 未知）。
+    pub expires_at_ms: i64,
+}
+
+/// 子平台房间列表缓存 TTL。
+///
+/// 鲍鱼 `/api/live/plat/detail` 一次返回整个子平台的 `room_list`（含 `online`），
+/// 30 秒一次就能覆盖该平台下所有房间的在线状态；比逐房间 `room/detail` 省掉
+/// N-1 次请求（房间多时还能显著降低 1003「观看次数不足」风险）。
+const PLAT_LIST_TTL: Duration = Duration::from_secs(30);
+
+/// 子平台房间列表里的一行（只取探测需要的字段）。
+#[derive(Debug, Clone)]
+struct PlatRoomItem {
+    id: i64,
+    room_id: i64,
+    name: String,
+    title: String,
+    cover: String,
+    online: bool,
+    viewers: i64,
+}
+
+impl PlatRoomItem {
+    fn from_value(m: &serde_json::Value) -> Option<Self> {
+        let id = int_of(m.get("id"));
+        let room_id = int_of(m.get("room_id")).filter(|v| *v != 0).or(id)?;
+        let mut name = str_of(m.get("name"));
+        let title = str_of(m.get("title"));
+        if name.is_empty() {
+            name = title.clone();
+        }
+        Some(Self {
+            id: id.unwrap_or(room_id),
+            room_id,
+            name,
+            title,
+            cover: str_of(m.get("cover")),
+            online: int_of(m.get("online")) == Some(1),
+            viewers: int_of(m.get("view_count")).unwrap_or(0),
+        })
+    }
+}
+
+struct PlatListCache {
+    at: Instant,
+    items: Vec<PlatRoomItem>,
+    /// 列表是否完整（已覆盖子平台全部在播房间）。
+    ///
+    /// 完整时「查不到该房间」等价于离线，可直接返回离线，不必再逐个
+    /// `room/detail`（那是一次慢请求，会让同平台的房间状态分批到达）。
+    complete: bool,
+}
+
+/// 单个子平台的列表缓存槽（`tokio` 锁保证同一平台只刷新一次）。
+type PlatSlot = Arc<tokio::sync::Mutex<Option<PlatListCache>>>;
+
+/// plat_id → 该子平台的房间列表缓存槽。
+///
+/// 槽内用 `tokio::sync::Mutex`：刷新网络请求期间别的房间探测会等待，
+/// 天然做到 single-flight，不会出现「同一平台 20 个房间并发打 20 次列表」。
+static PLAT_LISTS: LazyLock<std::sync::Mutex<HashMap<i64, PlatSlot>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// 拉某子平台的完整房间列表（`room_list`，page_size=1000）。
+///
+/// 与 [`Baoyu::sub_rooms`] 共用同一份请求/解析，避免两处字段口径漂移。
+async fn fetch_plat_rooms(
+    ctx: &AdapterCtx,
+    plat: i64,
+) -> Result<(Vec<PlatRoomItem>, bool), SourceError> {
+    let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let host = by_host(ctx);
+    let biz = serde_json::json!({
+        "id": plat, "room_type": 0, "page": 1, "page_size": 1000,
+    })
+    .to_string();
+    let backoff = rate_limit_backoff(ctx);
+    // 这份列表是子平台下**所有**房间状态的唯一来源：一次失败不能让整平台
+    // 退回逐房间慢探测（重启后个别房间要等十几秒才出状态就是这个原因）。
+    // 先快速重试一次，仍失败才交给调用方回退。
+    let mut tries = 0u8;
+    let (list, room_count) = loop {
+        let r = call_with_relogin(ctx, |tok| {
+            let api = api.clone();
+            let host = host.clone();
+            let biz = biz.clone();
+            async move {
+                let r = call_api(
+                    &api,
+                    &host,
+                    "/api/live/plat/detail",
+                    &biz,
+                    &tok,
+                    Method::Get,
+                )
+                .await?;
+                if !is_ok_code(r.code_of()) {
+                    return Err(api_error(&r, backoff));
+                }
+                let (list, room_count) = r
+                    .data
+                    .as_ref()
+                    .map(|d| {
+                        (
+                            d.get("room_list")
+                                .and_then(|l| l.as_array())
+                                .cloned()
+                                .unwrap_or_default(),
+                            int_of(d.get("room_count")),
+                        )
+                    })
+                    .unwrap_or_default();
+                Ok((r.code_of(), (list, room_count)))
+            }
+        })
+        .await;
+        match r {
+            Ok(v) => break v,
+            Err(e) if tries == 0 => {
+                tries = 1;
+                tracing::debug!(plat, error = %e, "子平台列表请求失败，300ms 后重试");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let items: Vec<PlatRoomItem> = list.iter().filter_map(PlatRoomItem::from_value).collect();
+    // 服务端返回的总数与本次拿到的条数一致才算完整；没有总数时以「不足一页」
+    // 近似（page_size=1000，真实子平台远小于这个量级）。
+    let complete = room_count.map_or(items.len() < 1000, |c| items.len() as i64 >= c);
+    tracing::debug!(
+        plat,
+        items = items.len(),
+        ?room_count,
+        complete,
+        "子平台房间列表"
+    );
+    Ok((items, complete))
+}
+
+/// 取某平台的缓存槽（没有就建一个空槽）。
+fn plat_slot(plat: i64) -> PlatSlot {
+    let mut m = PLAT_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    m.entry(plat)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+        .clone()
+}
+
+/// 把一份完整 `room_list` 写入缓存。
+///
+/// 添加弹窗刚拉过整份列表，这里顺手写入，接下来 30 秒内的探测直接复用，
+/// 不会出现「刚打开弹窗拉一次、马上监控又拉一次」的重复请求。
+async fn store_plat_cache(plat: i64, items: Vec<PlatRoomItem>, complete: bool) {
+    let slot = plat_slot(plat);
+    *slot.lock().await = Some(PlatListCache {
+        at: Instant::now(),
+        items,
+        complete,
+    });
+}
+
+/// 列表缓存查询结果。
+enum CachedRoom {
+    /// 列表里有这个房间（在线）。
+    Hit(PlatRoomItem),
+    /// 列表完整且没有该房间 → 已离线，可立即判定，无需慢速 detail。
+    Absent,
+    /// 列表不可用/不完整 → 回退单房间 `room/detail`。
+    Unknown,
+}
+
+/// 从缓存列表里查房间状态。
+async fn plat_room_cached(ctx: &AdapterCtx, plat: i64, rid: &str) -> CachedRoom {
+    let Ok(want) = rid.trim().parse::<i64>() else {
+        return CachedRoom::Unknown;
+    };
+    let slot = plat_slot(plat);
+    let mut guard = slot.lock().await;
+    let fresh = guard
+        .as_ref()
+        .is_some_and(|c| c.at.elapsed() < PLAT_LIST_TTL);
+    if !fresh {
+        match fetch_plat_rooms(ctx, plat).await {
+            Ok((items, complete)) => {
+                *guard = Some(PlatListCache {
+                    at: Instant::now(),
+                    items,
+                    complete,
+                });
+            }
+            Err(e) => {
+                // 失败不写缓存：下一轮探测会重试，期间逐房间 detail 兜底。
+                tracing::debug!(plat, error = %e, "子平台房间列表获取失败，回退逐房间探测");
+                return CachedRoom::Unknown;
+            }
+        }
+    }
+    let Some(cache) = guard.as_ref() else {
+        return CachedRoom::Unknown;
+    };
+    match cache
+        .items
+        .iter()
+        .find(|it| it.room_id == want || it.id == want)
+    {
+        Some(it) => CachedRoom::Hit(it.clone()),
+        None if cache.complete => CachedRoom::Absent,
+        None => CachedRoom::Unknown,
+    }
+}
+
+impl Baoyu {
+    /// 探测用：把 room detail 转 Probe。
+    async fn probe_room(
+        &self,
+        ctx: &AdapterCtx,
+        plat: i64,
+        room_id: &str,
+    ) -> Result<(RoomDetail, bool), SourceError> {
+        let data = room_detail(ctx, plat, room_id).await?;
+        let d = RoomDetail::from_value(&data);
+        let ext = d.encrypt_ext.as_ref();
+        // Agora 直给型（474/475）：无 play_url/real_room，靠 encrypt_ext 判在线。
+        let agora_live = (plat == PLAT_MIYU || plat == PLAT_SWAG)
+            && ext.is_some_and(|e| {
+                str_of(e.get("playType")) == "agora"
+                    && !str_of(e.get("token")).is_empty()
+                    && !str_of(e.get("channelId")).is_empty()
+            });
+        let playable = !d.room_id().is_empty() || agora_live;
+        let live = !d.play_url.is_empty() || playable;
+        Ok((d, live))
+    }
+}
+
+/// 子平台级代理开关：显式配置优先，缺省继承平台 `use_proxy`。
+///
+/// Hot51(473) 缺省为「走代理」：它的 RTMP 源站按出口地区/IP 做 ACL，
+/// 直连在生产环境拿不到流；其余子平台缺省跟随平台开关。
+fn sub_proxy_leg(ctx: &AdapterCtx, plat: i64) -> ProxyLeg {
+    let cfg = ctx.cfg.platforms_cfg.get("baoyu");
+    let explicit = cfg
+        .and_then(|p| p.sub_proxies.get(&plat.to_string()))
+        .copied();
+    let on = explicit.unwrap_or_else(|| {
+        if plat == PLAT_HOT51 {
+            true
+        } else {
+            cfg.map(|p| p.use_proxy).unwrap_or(false)
+        }
+    });
+    if on {
+        ProxyLeg::Cdn
+    } else {
+        ProxyLeg::Direct
+    }
+}
+
+#[async_trait]
+impl SourceAdapter for Baoyu {
+    fn name(&self) -> &'static str {
+        "baoyu"
+    }
+    fn matches(&self, url: &str) -> bool {
+        url.trim().starts_with("baoyu://")
+    }
+
+    async fn probe(&self, ctx: &AdapterCtx, room: &RoomRef<'_>) -> Result<Probe, SourceError> {
+        let (plat, rid) = parse_baoyu_url(room.url)?;
+        // 快路径：一个子平台的 `plat/detail` 一次返回整份 `room_list`（含 online），
+        // 30 秒缓存即可覆盖该平台下所有房间，避免逐个 `room/detail`。
+        match plat_room_cached(ctx, plat, &rid).await {
+            CachedRoom::Hit(it) => {
+                let name = if it.name.is_empty() {
+                    format!("鲍鱼{plat}-{rid}")
+                } else {
+                    it.name
+                };
+                let title = if it.title.is_empty() {
+                    name.clone()
+                } else {
+                    it.title
+                };
+                return Ok(Probe {
+                    live: it.online,
+                    status: if it.online {
+                        LiveStatus::Public
+                    } else {
+                        LiveStatus::Offline
+                    },
+                    title,
+                    streamer: name,
+                    cover: Some(it.cover).filter(|s| !s.trim().is_empty()),
+                    opaque: Some(ProbeData(serde_json::json!({
+                        "plat": plat, "rid": rid,
+                    }))),
+                });
+            }
+            // 列表完整但不含该房间 = 已下播：立即判离线，不再打一次慢速 detail。
+            // 这样同平台所有房间的在线状态在同一批列表里同时到达，不会分批显示。
+            CachedRoom::Absent => {
+                return Ok(Probe {
+                    live: false,
+                    status: LiveStatus::Offline,
+                    title: String::new(),
+                    streamer: String::new(),
+                    cover: None,
+                    opaque: Some(ProbeData(serde_json::json!({
+                        "plat": plat, "rid": rid,
+                    }))),
+                });
+            }
+            CachedRoom::Unknown => {}
+        }
+        // 列表未覆盖（分页截断/已删除/接口失败）：退回单房间 detail，行为不变。
+        //
+        // detail 明确说房间记录不存在时，`room_detail` 会返回 `Offline`：
+        // 这就是「主播已下线、房间被平台回收」，不能再变成探测错误去刷 ERROR。
+        let (d, live) = match self.probe_room(ctx, plat, &rid).await {
+            Ok(v) => v,
+            Err(SourceError::Offline) => {
+                // 房间记录已不存在：按离线返回。名字留空，让上层保留用户配置的
+                // 主播名（`probe_status` 只在 `streamer` 非空时覆盖面板字段）。
+                return Ok(Probe {
+                    live: false,
+                    status: LiveStatus::Offline,
+                    title: String::new(),
+                    streamer: String::new(),
+                    cover: None,
+                    opaque: Some(ProbeData(serde_json::json!({
+                        "plat": plat, "rid": rid,
+                    }))),
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let mut name = d.name.clone();
+        if name.is_empty() {
+            name = format!("鲍鱼{plat}-{rid}");
+        }
+        let title = if d.title.is_empty() {
+            name.clone()
+        } else {
+            d.title.clone()
+        };
+        Ok(Probe {
+            live,
+            status: if live {
+                LiveStatus::Public
+            } else {
+                LiveStatus::Offline
+            },
+            title,
+            streamer: name,
+            cover: Some(d.cover.clone()).filter(|s| !s.trim().is_empty()),
+            opaque: Some(ProbeData(serde_json::json!({
+                "plat": plat, "rid": rid,
+            }))),
+        })
+    }
+
+    async fn resolve(&self, ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
+        // 不在入口按 `probe.live` 直接拒绝：手动开录要求「平台说离线也真的试一次」，
+        // 由 Agora 的「无发布者/首帧超时」给出真实结论。下面各分支在拿不到可用
+        // 流时，若探测本身就是离线，则统一按 `Offline` 返回（而不是上游错误）。
+        let was_live = probe.live;
+        let d = probe
+            .opaque
+            .as_ref()
+            .ok_or_else(|| SourceError::Upstream("probe 缺少 opaque".into()))?;
+        let plat = d.0.get("plat").and_then(|v| v.as_i64()).unwrap_or(0);
+        let rid =
+            d.0.get("rid")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| SourceError::Upstream("probe 缺少 rid".into()))?
+                .to_string();
+
+        let data = room_detail(ctx, plat, &rid).await?;
+        let rd = RoomDetail::from_value(&data);
+        let rcode = data.get("code").and_then(|c| c.as_i64());
+        // room_detail 返回的是 data 段，这里重新拉整响应判断 code 不便；实际 code 已在 room_detail 校验。
+        let _ = rcode;
+
+        let ext = rd.encrypt_ext.as_ref();
+
+        // 474 密语 / 475 Swag：encrypt_ext 直给 Agora token（006/007 前缀内嵌 appid）
+        if plat == PLAT_MIYU || plat == PLAT_SWAG {
+            let Some(e) = ext else {
+                return Err(if was_live {
+                    SourceError::Upstream(format!(
+                        "baoyu {plat} encrypt_ext 缺失（可能未开播/VIP）"
+                    ))
+                } else {
+                    SourceError::Offline
+                });
+            };
+            let token = str_of(e.get("token"));
+            let mut channel = str_of(e.get("channelId"));
+            if channel.is_empty() {
+                channel = rd.room_id();
+            }
+            let uid_s = str_of(e.get("uid"));
+            if token.is_empty() || channel.is_empty() {
+                return Err(if was_live {
+                    SourceError::Upstream(format!("baoyu {plat} encrypt_ext 缺 token/channelId"))
+                } else {
+                    SourceError::Offline
+                });
+            }
+            let mut appid = String::new();
+            if (token.starts_with("006") || token.starts_with("007")) && token.len() >= 35 {
+                appid = token[3..35].to_string();
+            }
+            if appid.is_empty() {
+                appid = str_of(e.get("appId"));
+            }
+            let uid_num = uid_s.trim().parse::<u64>();
+            // Swag(475) 的 uid 是 UUID：按 Go 的做法走字符串身份（uid 字段传 0，
+            // 原文进 buffer.detail["6"]），否则 AP 只返回没有 cert/edges 的占位 buffer。
+            let string_uid = plat == PLAT_MIYU || (!uid_s.trim().is_empty() && uid_num.is_err());
+            return Ok(StreamPlan::WebRtc(WebRtcPlan {
+                app_id: appid,
+                channel,
+                token,
+                uid: uid_num.unwrap_or(0),
+                uid_str: uid_s,
+                string_uid,
+                proxy: ProxyLeg::Api,
+            }));
+        }
+
+        // 449 半糖：Agora（real_room_id=channel；token 由 kiwi 游客身份现场签发）
+        //
+        // 凭据优先级对齐 refs/girlcams manager.newAgoraRecorder：
+        // 平台直给（449 为空）→ 全局 config.agora → kiwi 签发。
+        // 手填 token 且 uid 明确时直接用；否则 uid=0 视为未指定，签发时换成身份 user_id。
+        if plat == PLAT_BANTANG {
+            let channel = rd.room_id();
+            if channel.is_empty() {
+                return Err(if was_live {
+                    SourceError::Upstream(
+                        "baoyu 半糖房间无 real_room_id（可能未开播/付费房）".into(),
+                    )
+                } else {
+                    SourceError::Offline
+                });
+            }
+
+            let agora = &ctx.cfg.agora;
+            let mut app_id = agora.app_id.trim().to_string();
+            let mut token = agora.token.trim().to_string();
+            let mut uid_s = agora.uid.trim().to_string();
+            if uid_s.is_empty() {
+                uid_s = "0".into();
+            }
+
+            if token.is_empty() {
+                let sign_uid = if uid_s == "0" {
+                    String::new()
+                } else {
+                    uid_s.clone()
+                };
+                let identity_file = agora.identity_file.clone();
+                let timeout = Duration::from_secs(if agora.sign_timeout > 0 {
+                    agora.sign_timeout as u64
+                } else {
+                    15
+                });
+                let ch = channel.clone();
+                let cred = tokio::task::spawn_blocking(move || {
+                    crate::kiwi::sign_cached(&identity_file, timeout, &ch, &sign_uid)
+                })
+                .await
+                .map_err(|e| SourceError::Upstream(format!("kiwi 签发任务失败: {e}")))?
+                .map_err(|e| SourceError::Upstream(e.to_string()))?;
+
+                token = cred.token;
+                uid_s = cred.uid;
+                if app_id.is_empty() {
+                    app_id = cred.app_id;
+                }
+            }
+
+            if app_id.is_empty() {
+                return Err(SourceError::Upstream(
+                    "baoyu 半糖缺少 agora.app_id，且 kiwi 签发未返回 appid".into(),
+                ));
+            }
+            let uid_num = uid_s.parse::<u64>().unwrap_or(0);
+            return Ok(StreamPlan::WebRtc(WebRtcPlan {
+                app_id,
+                channel,
+                token,
+                uid: uid_num,
+                uid_str: uid_s,
+                string_uid: false,
+                proxy: ProxyLeg::Api,
+            }));
+        }
+
+        // 383 小妲己：优先 getPrivateLimit FLV 直链
+        if plat == PLAT_XIAODAJI {
+            let (req_url, tok) = ext
+                .map(|e| (str_of(e.get("reqUrl")), str_of(e.get("token"))))
+                .unwrap_or_default();
+            if !req_url.is_empty() && !tok.is_empty() {
+                let flv = private_limit_flv(ctx, &req_url, &tok).await;
+                if !flv.is_empty() {
+                    return Ok(StreamPlan::Flv(crate::types::FlvPlan {
+                        url: flv,
+                        headers: vec![("user-agent".into(), BAOYU_UA_STREAM.into())],
+                        proxy: sub_proxy_leg(ctx, plat),
+                    }));
+                }
+            }
+            // 回退通用 play_url
+        }
+
+        // 通用：play_url 后缀分派
+        if rd.play_url.is_empty() {
+            return Err(if was_live {
+                SourceError::Upstream(format!("baoyu {plat} 房间无可用流（可能未开播）"))
+            } else {
+                SourceError::Offline
+            });
+        }
+        let low = rd.play_url.split('?').next().unwrap_or("").to_lowercase();
+        if low.ends_with(".flv") {
+            return Ok(StreamPlan::Flv(crate::types::FlvPlan {
+                url: rd.play_url.clone(),
+                headers: vec![("user-agent".into(), BAOYU_UA_STREAM.into())],
+                proxy: sub_proxy_leg(ctx, plat),
+            }));
+        }
+        if low.ends_with(".m3u8") {
+            // 440 番茄等：HLS AES-128 自定义密文 key，还原器随 plan 下发
+            return Ok(StreamPlan::Hls(HlsPlan {
+                url: rd.play_url.clone(),
+                alternates: Vec::new(),
+                headers: vec![("user-agent".into(), BAOYU_UA_STREAM.into())],
+                proxy: sub_proxy_leg(ctx, plat),
+                mouflon: None,
+                variant: VariantPolicy::HighestBitrate,
+                // 鲍鱼把 16B 明文包在 33B 自定义密文里（desc_data 位移 + base64），
+                // 还原函数留在本适配器，下游 capture 不认识「鲍鱼」这个名字。
+                key_decoder: Some(crate::adapters::baoyu_crypto::decrypt_key_payload),
+            }));
+        }
+        // 473 Hot51：play_url 是 RTMP（`rtmp://pp1.cdnsi.com/live/...`）。
+        // CDN 有地区白名单 + 按出口 IP 的 ACL，必须走 Cdn 代理腿；ffmpeg 侧还要
+        // 用原始域名做 tcUrl（见 `rtmp_driver`），否则握手阶段就被 CDN 断掉。
+        if low.starts_with("rtmp://") || low.starts_with("rtmps://") {
+            return Ok(StreamPlan::Rtmp(crate::types::RtmpPlan {
+                url: rd.play_url.clone(),
+                headers: vec![("user-agent".into(), BAOYU_UA_STREAM.into())],
+                proxy: sub_proxy_leg(ctx, plat),
+            }));
+        }
+        Err(SourceError::Unsupported(format!(
+            "baoyu 子平台 {plat} 取流方式暂不支持（play_url 尾部不识）"
+        )))
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_url() {
+        assert_eq!(
+            parse_baoyu_url("baoyu://474/12345").unwrap(),
+            (474, "12345".into())
+        );
+        assert!(parse_baoyu_url("baoyu://bad").is_err());
+        assert!(parse_baoyu_url("baoyu://383/").is_err());
+    }
+
+    #[test]
+    fn plat_room_item_parses_string_and_number_fields() {
+        // 真实响应里 id/room_id/online/view_count 字符串与数字混用。
+        let m = serde_json::json!({
+            "id": "4306222",
+            "room_id": "4306223",
+            "name": "主播A",
+            "title": "标题A",
+            "cover": "https://cdn/a.jpg",
+            "online": "1",
+            "view_count": "1234"
+        });
+        let it = PlatRoomItem::from_value(&m).unwrap();
+        assert_eq!((it.id, it.room_id), (4306222, 4306223));
+        assert_eq!((it.name.as_str(), it.title.as_str()), ("主播A", "标题A"));
+        assert!(it.online);
+        assert_eq!(it.viewers, 1234);
+
+        let m2 = serde_json::json!({"id": 7, "room_id": 0, "online": 0});
+        let it2 = PlatRoomItem::from_value(&m2).unwrap();
+        assert_eq!(it2.room_id, 7, "room_id 缺失时回落 id");
+        assert!(!it2.online);
+
+        assert!(PlatRoomItem::from_value(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn norm_token_prefix() {
+        assert_eq!(norm_token("abc"), "bearer abc");
+        assert_eq!(norm_token("bearer abc"), "bearer abc");
+        assert_eq!(norm_token("Bearer abc"), "Bearer abc");
+        assert_eq!(norm_token("  "), "");
+    }
+
+    #[test]
+    fn matches_baoyu_scheme() {
+        let b = Baoyu;
+        assert!(b.matches("baoyu://474/x"));
+        assert!(!b.matches("https://x"));
+    }
+
+    #[test]
+    fn str_of_variants() {
+        assert_eq!(str_of(Some(&serde_json::json!("abc"))), "abc");
+        assert_eq!(str_of(Some(&serde_json::json!(123))), "123");
+        assert_eq!(str_of(Some(&serde_json::json!(true))), "1");
+        assert_eq!(str_of(None), "");
+    }
+
+    /// 会员与游客必须落**不同槽位**：游客 token 寿命 30min、会员 6h，
+    /// 混用一个槽位会让游客 token 把会员 token 顶掉（反过来则白白浪费会员权益）。
+    #[test]
+    fn account_slot_separates_member_and_guest() {
+        let mut cfg = vigilrec_config::Config::default();
+        let pc = vigilrec_config::PlatformConfig {
+            username: "alice".into(),
+            password: "pw".into(),
+            ..Default::default()
+        };
+        cfg.platforms_cfg.insert("baoyu".into(), pc);
+
+        let member = AdapterCtx::bare(
+            vigilrec_net::PlainClient::new(),
+            std::sync::Arc::new(cfg),
+            "baoyu",
+        );
+        let guest = AdapterCtx::bare(
+            vigilrec_net::PlainClient::new(),
+            std::sync::Arc::new(vigilrec_config::Config::default()),
+            "baoyu",
+        );
+        assert_eq!(account_key(&member), "baoyu-alice");
+        assert_eq!(account_key(&guest), "baoyu-guest");
+        assert_ne!(account_key(&member), account_key(&guest));
+    }
+
+    #[test]
+    fn room_detail_parse() {
+        let v = serde_json::json!({
+            "play_url": "http://x/a.m3u8",
+            "real_room_id": "888",
+            "encrypt_ext": {"playType": "agora", "token": "006abc", "channelId": "ch1"},
+            "name": "主播A",
+            "title": "标题"
+        });
+        let d = RoomDetail::from_value(&v);
+        assert_eq!(d.play_url, "http://x/a.m3u8");
+        assert_eq!(d.room_id(), "888");
+        assert!(d.encrypt_ext.is_some());
+    }
+
+    // ===== 业务错误码分类（对齐 girlscam api_error：1003/1035/1002）=====
+    fn resp(code: i64, msg: &str) -> ByResp {
+        ByResp {
+            code,
+            data: None,
+            msg: msg.to_string(),
+        }
+    }
+
+    #[test]
+    fn code_1003_is_rate_limited() {
+        let backoff = std::time::Duration::from_secs(60);
+        let err = api_error(&resp(1003, "观看次数不足"), backoff);
+        match err {
+            SourceError::RateLimited {
+                message,
+                retry_after,
+            } => {
+                assert!(message.contains("观看次数不足"));
+                assert_eq!(retry_after, Some(backoff));
+            }
+            other => panic!("期望 RateLimited，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn code_1035_is_auth() {
+        match api_error(
+            &resp(1035, "登录已失效"),
+            std::time::Duration::from_secs(60),
+        ) {
+            SourceError::Auth(m) => assert!(m.contains("登录已失效")),
+            other => panic!("期望 Auth，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn code_1002_is_upstream_not_found() {
+        match api_error(
+            &resp(1002, "房间不存在"),
+            std::time::Duration::from_secs(60),
+        ) {
+            SourceError::Upstream(m) => assert!(m.contains("房间不存在")),
+            other => panic!("期望 Upstream，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn msg_containing_not_found_is_upstream() {
+        // 非标准码但 msg 含「不存在」→ Upstream（对齐 girlscam 兜底分支）。
+        match api_error(
+            &resp(500, "直播间不存在"),
+            std::time::Duration::from_secs(60),
+        ) {
+            SourceError::Upstream(m) => assert!(m.contains("不存在")),
+            other => panic!("期望 Upstream，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn record_not_found_is_room_gone() {
+        assert!(room_gone(&resp(500, "获取数据失败:record not found")));
+        assert!(room_gone(&resp(500, "直播间不存在")));
+        assert!(room_gone(&resp(1002, "")));
+        // 临时取数失败不是「房间没了」，仍按上游异常重试。
+        assert!(!room_gone(&resp(500, "获取数据失败:code != 200")));
+    }
+
+    #[test]
+    fn ok_code_accepts_200_and_20000() {
+        assert!(is_ok_code(200));
+        assert!(is_ok_code(20000));
+        assert!(!is_ok_code(1003));
+        assert!(!is_ok_code(0));
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "vigilrecd"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "vigilrecd"
+path = "src/main.rs"
+
+[dependencies]
+vigilrec-app = { path = "../../crates/app" }
+vigilrec-config = { path = "../../crates/config" }
+vigilrec-mtproto = { path = "../../crates/mtproto" }
+vigilrec-state = { path = "../../crates/state" }
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+
+[lints]
+workspace = true

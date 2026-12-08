@@ -1,0 +1,385 @@
+<!-- 鲍鱼盒子房间选择弹窗（二级）。
+     **为什么必须有这一层**：鲍鱼是聚合平台，房间链接是 `子平台ID/房间ID` 两段。
+     让用户手输 `383/4306222` 等于要求他先知道子平台 id 表，所以这里把
+     「登录 → 子平台 → 房间」这条链做成可视化的两步选择，勾选后批量建房间。
+
+     数据全部来自后端 `/api/platforms/baoyu/*`，本组件不硬编码任何子平台名。 -->
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import type { BaoyuRoom, BaoyuSubPlatform, BaoyuTokenState } from '../api/types'
+import { api } from '../api/client'
+import { coverUrl } from '../api/cover'
+import { describeError, ui } from '../stores/ui'
+import CheckBox from './CheckBox.vue'
+
+defineProps<{
+  /** 平台显示名（用于标题）。 */
+  platformLabel: string
+}>()
+
+const emit = defineEmits<{
+  close: []
+  /** 用户确认后回传要添加的 `子平台ID/房间ID` 列表与显示名。 */
+  pick: [items: Array<{ url: string; name: string }>]
+}>()
+
+/** 是否已填会员账号（决定能不能看会员池）。 */
+const member = ref(false)
+/** 当前登录态（会员/游客/未登录）。 */
+const tokenState = ref<BaoyuTokenState | null>(null)
+/**
+ * 封面加载失败的子平台 id。
+ *
+ * 上游封面域名（`yn7ux.ooat88.com`）已经整体 404，服务端还照样下发 URL。
+ * 不记这个集合的话每张卡都是浏览器的破图图标；记下来后退回首字母色块，
+ * 至少还能看出是哪个站。
+ */
+const brokenCovers = ref<Set<number>>(new Set())
+
+/**
+ * 封面加载失败的房间（按 `room_id`）。
+ *
+ * 与子平台封面分开两个集合：子平台 id 与房间 id 都是整数，共用一个 `Set`
+ * 会让「子平台 383 封面挂了」把「房间 383」也判成挂。
+ */
+const brokenRoomCovers = ref<Set<number>>(new Set())
+
+function markRoomCoverBroken(id: number): void {
+  const next = new Set(brokenRoomCovers.value)
+  next.add(id)
+  brokenRoomCovers.value = next
+}
+
+function roomCover(r: BaoyuRoom): string | null {
+  if (brokenRoomCovers.value.has(r.room_id)) return null
+  return coverUrl(r.cover)
+}
+
+function markCoverBroken(id: number): void {
+  const next = new Set(brokenCovers.value)
+  next.add(id)
+  brokenCovers.value = next
+}
+
+/** 封面可用（有 URL 且没加载失败过）。 */
+function hasCover(p: BaoyuSubPlatform): boolean {
+  return Boolean(p.cover) && !brokenCovers.value.has(p.id)
+}
+const platforms = ref<BaoyuSubPlatform[]>([])
+const rooms = ref<BaoyuRoom[]>([])
+/** 当前展开的子平台；0 表示还在第一层。 */
+const plat = ref<BaoyuSubPlatform | null>(null)
+const keyword = ref('')
+const busy = ref(false)
+const loginBusy = ref<'member' | 'guest' | null>(null)
+const error = ref('')
+/** 已勾选的房间 id（只在当前子平台内有效）。 */
+const picked = ref<Set<number>>(new Set())
+
+const filteredRooms = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  if (!kw) return rooms.value
+  return rooms.value.filter(
+    (r) => r.name.toLowerCase().includes(kw) || r.title.toLowerCase().includes(kw),
+  )
+})
+
+const allPicked = computed(
+  () => filteredRooms.value.length > 0 && filteredRooms.value.every((r) => picked.value.has(r.room_id)),
+)
+
+function toggle(id: number): void {
+  const next = new Set(picked.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  picked.value = next
+}
+
+function toggleAll(): void {
+  if (allPicked.value) {
+    picked.value = new Set()
+    return
+  }
+  picked.value = new Set(filteredRooms.value.map((r) => r.room_id))
+}
+
+/**
+ * 读登录态。
+ *
+ * 与 `loadPlatforms` 分开：拉列表会真的打上游接口（有风控与限流成本），
+ * 而登录态只读本地 token 缓存，打开弹窗就该立刻知道「现在是会员还是游客」。
+ */
+async function loadState(): Promise<void> {
+  try {
+    tokenState.value = await api.baoyuState()
+  } catch {
+    // 登录态读不到不该挡住房间浏览，静默留空
+    tokenState.value = null
+  }
+}
+
+async function loadPlatforms(): Promise<void> {
+  busy.value = true
+  error.value = ''
+  try {
+    const r = await api.baoyuPlatforms()
+    platforms.value = r.platforms
+    member.value = r.member
+  } catch (e) {
+    error.value = describeError(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function openPlat(p: BaoyuSubPlatform): Promise<void> {
+  plat.value = p
+  rooms.value = []
+  picked.value = new Set()
+  keyword.value = ''
+  busy.value = true
+  error.value = ''
+  try {
+    const r = await api.baoyuRooms(p.id)
+    rooms.value = r.rooms
+  } catch (e) {
+    error.value = describeError(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+/**
+ * 登录：`kind='member'` 走账号密码，`kind='guest'` 走游客。
+ *
+ * 两个按钮共用一个函数而不是各写一遍：成功后的动作（刷新登录态 + 重拉列表）
+ * 完全一样，分开写必然有一处忘了刷新列表，用户会看到「登录成功但子平台还是旧的」。
+ */
+async function doLogin(kind: 'member' | 'guest'): Promise<void> {
+  loginBusy.value = kind
+  error.value = ''
+  try {
+    const r = kind === 'member' ? await api.baoyuLogin() : await api.baoyuGuestLogin()
+    if (r.ok) {
+      ui.ok(r.message)
+      await loadState()
+      await loadPlatforms()
+    } else {
+      ui.err(r.message)
+    }
+  } catch (e) {
+    error.value = describeError(e)
+  } finally {
+    loginBusy.value = null
+  }
+}
+
+/** 登录态文案与配色。 */
+const stateBadge = computed(() => {
+  const s = tokenState.value
+  if (!s || s.active === 'none') {
+    return { text: '未登录', cls: 'bg-slate-100 text-slate-500' }
+  }
+  if (s.active === 'member') {
+    return { text: '会员已登录', cls: 'bg-emerald-50 text-emerald-600' }
+  }
+  return { text: '游客模式', cls: 'bg-amber-50 text-amber-600' }
+})
+
+function confirm(): void {
+  if (!plat.value) return
+  const list = rooms.value.filter((r) => picked.value.has(r.room_id))
+  if (!list.length) {
+    ui.warn('还没勾选任何房间')
+    return
+  }
+  emit(
+    'pick',
+    list.map((r) => ({
+      url: `${plat.value!.id}/${r.room_id}`,
+      name: r.name || r.title || String(r.room_id),
+    })),
+  )
+}
+
+onMounted(() => {
+  void loadState()
+  void loadPlatforms()
+})
+</script>
+
+<template>
+  <Teleport to="body">
+    <div class="fixed inset-0 z-[85] flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] px-4" @click.self="emit('close')">
+      <div class="bg-white rounded-2xl shadow-2xl ring-1 ring-slate-900/5 w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
+        <!-- 头部 -->
+        <div class="px-5 py-3.5 border-b border-slate-100 flex items-center gap-2 shrink-0">
+          <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+          <span class="text-base font-semibold text-slate-800">{{ platformLabel }} 房间</span>
+          <span class="text-[11px] px-1.5 py-0.5 rounded" :class="stateBadge.cls">
+            {{ stateBadge.text }}
+          </span>
+          <span
+            v-if="tokenState && tokenState.expires_at_ms > 0 && tokenState.active !== 'none'"
+            class="text-[10px] text-slate-400 tabular-nums"
+          >
+            {{ tokenState.active === 'guest' ? '30 分钟有效' : '6 小时有效' }}
+          </span>
+          <!-- 两个按钮并排：会员走账号密码，游客不需要凭据。
+               分开而不是一个「登录」加下拉：这两件事的失败原因完全不同
+               （账号错 vs 游客额度用尽），用户要能直接点对的那一个。 -->
+          <div class="ml-auto flex items-center gap-1.5">
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-md border border-slate-300 text-[11px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              :disabled="loginBusy !== null"
+              @click="doLogin('guest')"
+            >
+              {{ loginBusy === 'guest' ? '登录中…' : '游客登录' }}
+            </button>
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 disabled:opacity-50"
+              :disabled="loginBusy !== null"
+              @click="doLogin('member')"
+            >
+              {{ loginBusy === 'member' ? '登录中…' : '账号登录' }}
+            </button>
+          </div>
+          <button
+            type="button"
+            class="ml-1 w-7 h-7 shrink-0 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors text-lg leading-none"
+            @click="emit('close')"
+          >
+            ×
+          </button>
+        </div>
+
+        <!-- 面包屑 -->
+        <div class="px-5 py-2 border-b border-slate-100 bg-slate-50/40 flex items-center gap-1.5 text-xs shrink-0">
+          <button type="button" class="text-slate-500 hover:text-blue-600" @click="plat = null">子平台</button>
+          <template v-if="plat">
+            <span class="text-slate-300">/</span>
+            <span class="text-slate-800 font-medium">{{ plat.name }}</span>
+            <span class="text-slate-400 tabular-nums">· {{ rooms.length }} 间</span>
+          </template>
+          <span v-if="busy" class="ml-auto text-slate-400">加载中…</span>
+        </div>
+
+        <div class="px-5 py-3 overflow-auto flex-1 min-h-0">
+          <p v-if="error" class="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2 mb-2">
+            {{ error }}
+          </p>
+
+          <!-- 第一层：子平台 -->
+          <div v-if="!plat" class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              v-for="p in platforms"
+              :key="p.id"
+              type="button"
+              class="text-left rounded-xl border border-slate-200 hover:border-emerald-300 hover:shadow-sm transition-all px-3 py-2.5 flex items-center gap-2.5 bg-white"
+              @click="openPlat(p)"
+            >
+              <img
+                v-if="hasCover(p)"
+                :src="coverUrl(p.cover) ?? ''"
+                alt=""
+                class="w-9 h-9 rounded-lg object-cover bg-slate-100 shrink-0"
+                referrerpolicy="no-referrer"
+                @error="markCoverBroken(p.id)"
+              />
+              <span
+                v-else
+                class="w-9 h-9 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-500 text-white text-xs font-bold flex items-center justify-center shrink-0"
+              >
+                {{ (p.name || p.channel).slice(0, 1) }}
+              </span>
+              <span class="flex-1 min-w-0">
+                <span class="flex items-center gap-1.5 min-w-0">
+                  <span class="text-[13px] font-semibold text-slate-800 truncate">{{ p.name }}</span>
+                  <span class="text-[10px] text-slate-400 truncate shrink-0">{{ p.channel }}</span>
+                </span>
+                <span class="block mt-0.5 text-[11px] text-slate-500 tabular-nums">{{ p.room_count }} 间</span>
+              </span>
+              <span class="text-slate-300 shrink-0">›</span>
+            </button>
+            <p v-if="!platforms.length && !busy" class="col-span-2 text-xs text-slate-400 py-6 text-center">
+              没有拿到子平台列表，先点右上角「游客登录」或「账号登录」。
+            </p>
+          </div>
+
+          <!-- 第二层：房间 -->
+          <div v-else class="flex flex-col gap-2">
+            <div class="flex items-center gap-2">
+              <input
+                v-model="keyword"
+                class="flex-1 min-w-[160px] px-3 py-1.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
+                placeholder="搜索主播名"
+              />
+              <button
+                type="button"
+                class="px-2.5 py-1.5 rounded-lg border border-slate-200 text-[11px] text-slate-600 hover:border-blue-300 hover:text-blue-600"
+                @click="toggleAll"
+              >
+                {{ allPicked ? '取消全选' : '全选' }}
+              </button>
+            </div>
+            <div class="max-h-[46vh] overflow-auto flex flex-col">
+              <label
+                v-for="r in filteredRooms"
+                :key="r.room_id"
+                class="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                <CheckBox :checked="picked.has(r.room_id)" @change="toggle(r.room_id)" />
+                <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="r.online ? 'bg-emerald-500' : 'bg-slate-300'"></span>
+                <img
+                  v-if="roomCover(r)"
+                  :src="roomCover(r) ?? ''"
+                  alt=""
+                  class="w-6 h-6 rounded object-cover bg-slate-100 shrink-0"
+                  referrerpolicy="no-referrer"
+                  @error="markRoomCoverBroken(r.room_id)"
+                />
+                <span
+                  v-else
+                  class="w-6 h-6 rounded bg-slate-100 text-slate-400 text-[10px] font-semibold flex items-center justify-center shrink-0"
+                >
+                  {{ (r.name || '?').slice(0, 1) }}
+                </span>
+                <span class="text-[13px] text-slate-800 truncate flex-1 min-w-0">{{ r.name }}</span>
+                <span v-if="r.viewers" class="text-[11px] text-slate-400 tabular-nums shrink-0">{{ r.viewers }}</span>
+              </label>
+              <p v-if="!filteredRooms.length && !busy" class="text-xs text-slate-400 py-6 text-center">
+                这个子平台下没有房间。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- 底部 -->
+        <div class="px-5 py-3 border-t border-slate-100 bg-slate-50/40 flex items-center justify-between shrink-0">
+          <span class="text-[11px] text-slate-400 tabular-nums">
+            {{ plat ? `已勾选 ${picked.size} 间` : '选一个子平台继续' }}
+          </span>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class="px-3.5 py-1.5 rounded-lg border border-slate-200 text-sm text-slate-600 hover:bg-slate-50"
+              @click="emit('close')"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="px-4 py-1.5 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-50"
+              :disabled="!picked.size"
+              @click="confirm"
+            >
+              添加 {{ picked.size || '' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </Teleport>
+</template>

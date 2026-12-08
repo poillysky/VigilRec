@@ -1,0 +1,46 @@
+[package]
+name = "vigilrec-httpd"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+vigilrec-config = { path = "../config" }
+vigilrec-state = { path = "../state" }
+vigilrec-net = { path = "../net" }
+vigilrec-media = { path = "../media" }
+vigilrec-media-ffmpeg = { path = "../media-ffmpeg" }
+vigilrec-sources = { path = "../sources" }
+vigilrec-capture = { path = "../capture" }
+vigilrec-agora = { path = "../agora" }
+vigilrec-post = { path = "../post" }
+vigilrec-notify = { path = "../notify" }
+vigilrec-observe = { path = "../observe" }
+
+axum = { version = "0.8", features = ["macros"] }
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+tokio = { version = "1", features = ["sync", "time", "rt", "macros", "fs", "io-util", "net"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "1"
+tracing = "0.1"
+parking_lot = "0.12"
+async-trait = "0.1"
+notify = "6"
+percent-encoding = "2"
+sha2 = "0.10"
+getrandom = "0.2"
+url = "2"
+rust-embed = { version = "8.14.0", features = ["interpolate-folder-path"] }
+mime_guess = "2.0.5"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints]
+workspace = true

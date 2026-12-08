@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/*",
+    "bins/*",
+    # 跨 crate 集成测试与故障注入（docs/1-架构/03-目录结构.md §6）。
+    # 单独成包而不是各 crate 的 `tests/`：端到端要同时拉起 capture+media+state，
+    # 放在任一 crate 下都会让该 crate 的 dev-dependencies 反向依赖上层 crate，
+    # 违反 03§2 的依赖边约束。
+    "tests",
+]
+
+[workspace.dependencies]
+# 统一版本锚点（后续按需引入；见 docs/2-分层设计/03-目录结构.md）
+
+[profile.dev]
+incremental = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+# workspace 统一 lint 门禁（对齐 20-执行与运维 §1 与 AGENTS.md）
+[workspace.lints.rust]
+# 01§8-5 要求 `forbid`：deny 还能被单个 crate 的 `#[allow]` 覆盖，
+# forbid 不能——红线不允许任何局部放宽。
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+# 关键正确性 lint 升级为 deny
+unwrap_used = "warn"
+
+# 骨架期：空壳 crate 尚在按架构文档 §1 预声明下层依赖、未到真正使用阶段，
+# 暂将 cargo 的 unused_dependencies 降为 allow（非掩盖真问题——真实实现落地后
+# 应删除本节、恢复 -D warnings 严格校验）。见 03-目录结构.md §1 依赖边约束。
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+# wreq 0.16.5 + 私有补丁 `TlsOptions::ech_config_list`（ECH 腿必需，
+# 上游公开 API 只有 enable_ech_grease 无法发起真实 ECH）。升级 wreq 时需重新
+# 移植该补丁（见 vendor/wreq/README-PATCH.md）。
+[patch.crates-io]
+wreq = { path = "vendor/wreq" }

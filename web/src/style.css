@@ -1,0 +1,172 @@
+@import "tailwindcss";
+
+/* 主题变量沿用 girlscam：浅色、accent #2563ea、圆角 12px。
+   底部保留 VigilRec 旧变量别名，让还没改完的页面不炸。 */
+:root {
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --fg: #1a1d24;
+  --dim: #4b5563;
+  --dim2: #64748b;
+  --line: #e6e8ec;
+  --line2: #d3d7de;
+  --accent: #2563ea;
+  --accent-soft: #e8effd;
+  --ok: #16a34a;
+  --okbg: #e7f7ec;
+  --warn: #d97706;
+  --warnbg: #fdf3e3;
+  --bad: #dc2626;
+  --badbg: #fdecec;
+  --radius: 12px;
+  --radius-sm: 8px;
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
+
+  /* --- VigilRec 旧变量别名（迁移期兼容） --- */
+  --bg-soft: var(--panel);
+  --bg-elev: #fafbfc;
+  --bg-hover: #f1f3f6;
+  --border: var(--line);
+  --border-strong: var(--line2);
+  --fg-dim: var(--dim);
+  --fg-faint: var(--dim2);
+  --err: var(--bad);
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  font-family: var(--font);
+  color: var(--fg);
+  font-size: 14px;
+  /* macOS 上 antialiased 会把中文细到发灰——这是「黑度低」的主因。
+     subpixel 保留次像素渲染，笔画才实。 */
+  -webkit-font-smoothing: subpixel-antialiased;
+  -moz-osx-font-smoothing: auto;
+  text-rendering: optimizeLegibility;
+  /* 底色不再是一片死灰：极浅的冷调渐变 + 两处柔光，
+     远看仍是浅灰白，近看有层次，不抢内容。 */
+  background:
+    radial-gradient(1100px 520px at 12% -8%, #eef4ff 0%, transparent 62%),
+    radial-gradient(900px 460px at 92% 0%, #f3f0ff 0%, transparent 58%),
+    linear-gradient(180deg, #f8f9fc 0%, #f4f6fa 100%);
+  background-attachment: fixed;
+}
+
+/* ---------------------------------------------------------------- 外观类
+   设计语言：Linear / Vercel 一系的中性极简——
+   不用彩色色块、不用左侧竖条，只靠「极细边框 + 柔和阴影 + 字重与灰阶层次」
+   撑出质感。强调色只出现在关键数字和选中态上，一屏不超过三处。 */
+
+/* 卡片：近乎无边框（6% 黑），阴影分两层——贴地的一层定形，扩散的一层托起来。 */
+.card {
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  box-shadow:
+    0 1px 2px rgb(15 23 42 / 4%),
+    0 10px 28px -18px rgb(15 23 42 / 18%);
+}
+
+/* 卡片头：与旧项目一致——浅灰底 + 极淡分隔线，角标用实心彩色块。 */
+.card-head {
+  background: #f8fafc;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+/* 数据格：白底细边，靠 hover 的极浅底与阴影变化给反馈，不用彩条。 */
+.tile {
+  background: #fff;
+  border: 1px solid #f1f5f9;
+  border-radius: 12px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+.tile:hover {
+  background: #fcfdfe;
+  border-color: #e2e8f0;
+  box-shadow: 0 6px 18px -14px rgb(15 23 42 / 32%);
+}
+
+/* 表格头：极浅底 + 无强调线，靠字色与字重区分。 */
+.table-head {
+  background: #fbfcfe;
+  color: #64748b;
+  box-shadow: inset 0 -1px 0 0 rgb(15 23 42 / 5%);
+}
+
+/* 分区导航选中态：淡底 + 深字，无竖条。 */
+.nav-on {
+  background: #eff6ff;
+  color: #2563ea;
+  font-weight: 500;
+}
+
+/* ---------------------------------------------------------------- 配置字段控件
+   之前 `SettingsView` 里用的是 `class="cfgnum"` / `class="cfgtext"`，但这两个类
+   在我把 `styles/app.css` 换成 Tailwind 版 `style.css` 时丢了——输入框退回浏览器
+   裸样式（细灰边、无圆角、无 focus 环），与全站自绘控件视觉断层。
+
+   统一在这里定义，而不是每个 `<input>` 各写一串 Tailwind：配置页有 30+ 个输入，
+   逐处写必然漂移（宽度不一致、focus 环深浅不一）。宽度差异用 `w-full`/`flex-1`
+   在调用处覆盖。 */
+.cfgnum,
+.cfgtext {
+  display: block;
+  padding: 0.375rem 0.625rem;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  color: rgb(15 23 42);
+  background: #fff;
+  border: 1px solid rgb(203 213 225);
+  border-radius: 8px;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.cfgnum:focus,
+.cfgtext:focus {
+  border-color: rgb(96 165 250);
+  box-shadow: 0 0 0 3px rgb(191 219 254 / 60%);
+}
+
+.cfgnum:disabled,
+.cfgtext:disabled {
+  background: rgb(248 250 252);
+  color: rgb(148 163 184);
+}
+
+/* 数字字段：等宽右对齐，便于上下比对 */
+.cfgnum {
+  width: 112px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* 文本字段（路径、代理 URL）：占满，等宽 */
+.cfgtext {
+  width: 100%;
+  font-family: var(--mono);
+}
+
+/* 数字输入的上下箭头在紧凑行里很挤，隐藏；键盘上下键仍可用 */
+.cfgnum::-webkit-outer-spin-button,
+.cfgnum::-webkit-inner-spin-button {
+  appearance: none;
+  margin: 0;
+}
+.cfgnum {
+  appearance: textfield;
+}

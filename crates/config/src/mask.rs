@@ -1,0 +1,306 @@
+//! 敏感字段脱敏：token / cookie / 密码 / 密钥 在进入日志、事件、前端响应前
+//! 一律替换为 `***`。真实值只存在于服务端 `config.yml` 内存（红线 5）。
+//!
+//! 提供两类能力：
+//! - `mask_secret(s)`：单值脱敏，非空一律整段 `***`（不做部分脱敏）。
+//! - `Config::masked()`：返回一份脱敏后的克隆，安全用于 `/api/config` 等响应。
+
+use crate::model::{Config, PlatformConfig};
+use serde::Serialize;
+
+/// 掩码常量。
+pub const MASK: &str = "***";
+
+/// 该值是否**是**脱敏产物（而不是恰好含 `***` 的真实值）。
+///
+/// [`mask_secret`] 现在只产出 `***` 一种形态，判据本可以退化成全等比较，
+/// 但仍然保留「含 `***` 且两侧各不超过 2 个字符」的宽松形式，理由有两条：
+///
+/// - 前端可能持有旧版本服务端给出的 `ab***yz`，页面还开着的时候服务端
+///   升级了，回写时仍应被认成掩码；
+/// - 用户真的把密码设成 `***` 时无法再写回，这是有意的取舍——把「看起来
+///   像掩码」误判成真实值会静默把凭据改成星号串，代价远大于要求用户换
+///   一个不含连续星号的密码。
+///
+/// 判据不能放宽成「含 `***`」：真实的密码完全可能包含连续星号
+/// （`p***w0rd!`），把这类值判成掩码会让用户无法设置这种密码。
+pub fn is_masked(s: &str) -> bool {
+    let Some(pos) = s.find(MASK) else {
+        return false;
+    };
+    let head = s[..pos].chars().count();
+    let tail = s[pos + MASK.len()..].chars().count();
+    head <= 2 && tail <= 2
+}
+
+/// 单值脱敏：空 → 空；非空 → 整段 `***`。
+///
+/// 不做「保留首尾若干位」的部分脱敏。18§163 的原话是「部分脱敏等于泄露
+/// 长度与前缀」：`ab***gh` 已经把密码长度和前两个字符交出去了，而这两项
+/// 恰好是撞库字典最省事的筛选维度。整段打码没有信息量损失——前端只需要
+/// 知道「这里有个已配置的凭据」，`is_masked` 足以回答这个问题。
+///
+/// 另一层原因是口径统一：`net.proxy_auth.{api,cdn,browse}` 一直是整段
+/// `MASK`，同一个 `/api/config` 响应里一半凭据露两位、一半全遮，读起来
+/// 像是漏了一处。
+pub fn mask_secret(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    MASK.into()
+}
+
+impl Config {
+    /// 返回脱敏克隆：所有凭据字段替换为掩码，其余不变。可安全序列化给前端。
+    pub fn masked(&self) -> Config {
+        let mut c = self.clone();
+
+        // agora.token
+        c.agora.token = mask_opt(&c.agora.token);
+        // mouflon.auth_token
+        c.mouflon.auth_token = mask_opt(&c.mouflon.auth_token);
+        // mtproto.api_hash：`my.telegram.org` 的应用 hash，与 api_id 配对即可
+        // 冒充本应用登录；它和 token 同级，必须一起遮。
+        c.mtproto.api_hash = mask_opt(&c.mtproto.api_hash);
+        // alert.webhook 可能含 token
+        c.alert.webhook = mask_opt(&c.alert.webhook);
+        // 告警渠道 url/extra 可能含 webhook token
+        for ch in &mut c.alert.channels {
+            ch.url = mask_opt(&ch.url);
+            if !ch.extra.is_empty() {
+                ch.extra = MASK.into();
+            }
+        }
+        // 平台凭据
+        for p in c.platforms_cfg.values_mut() {
+            mask_platform(p);
+        }
+        // 域 Profile 的每平台代理腿可能含 user:pass（凭据只留在本地配置）
+        for p in c.profiles.values_mut() {
+            for g in p.platform_proxies.values_mut() {
+                g.api = mask_userinfo(&g.api);
+                g.cdn = mask_userinfo(&g.cdn);
+                g.browse = mask_userinfo(&g.browse);
+            }
+        }
+        // 代理 url 可能含 user:pass
+        c.proxy.url = mask_userinfo(&c.proxy.url);
+        c.net.proxies.api = mask_userinfo(&c.net.proxies.api);
+        c.net.proxies.cdn = mask_userinfo(&c.net.proxies.cdn);
+        c.net.proxies.browse = mask_userinfo(&c.net.proxies.browse);
+        // 分腿独立认证整段掩码（不露长度与前缀：部分脱敏等于泄露密码形态）
+        for cred in [
+            &mut c.net.proxy_auth.api,
+            &mut c.net.proxy_auth.cdn,
+            &mut c.net.proxy_auth.browse,
+        ] {
+            if !cred.username.is_empty() {
+                cred.username = MASK.into();
+            }
+            if !cred.password.is_empty() {
+                cred.password = MASK.into();
+            }
+        }
+
+        c
+    }
+}
+
+fn mask_opt(s: &str) -> String {
+    mask_secret(s)
+}
+
+fn mask_platform(p: &mut PlatformConfig) {
+    p.password = mask_opt(&p.password);
+    p.cookie = mask_opt(&p.cookie);
+    // `extra` 按 key 判定，而不是整段打码。
+    //
+    // 整段打码的代价是**所有平台私有参数都读不回来**：`douyin.quality` 是
+    // `origin|hd|sd` 的档位选择，`agora.app_id` 是公开的 App ID，前端拿到
+    // 一律 `***` 就不知道当前档位，用户每次保存都得重选一遍。而真正需要遮的
+    // 是 `stripchat.mouflon_keys`（密钥表）这类。
+    //
+    // 判据是「key 名像凭据」或「值本身像密钥」两者取或：
+    // - key 命中 `security::sensitive_keys()`（token/secret/cookie/password/
+    //   api_key/auth_token/webhook）或含 `key` 字样 → 遮；
+    // - 值命中 `security::looks_like_secret()`（Bearer/Basic/sk- 前缀、或
+    //   32 位以上 base64/hex 形态）→ 遮。
+    // 两条都不命中的按普通参数回显。
+    for (k, v) in p.extra.iter_mut() {
+        if v.is_empty() {
+            continue;
+        }
+        let key_lower = k.to_ascii_lowercase();
+        let key_secret = extra_key_is_secret(&key_lower);
+        if key_secret || crate::security::looks_like_secret(v) {
+            *v = MASK.into();
+        }
+    }
+}
+
+/// `extra` 的 key 是否指向凭据。
+fn extra_key_is_secret(key: &str) -> bool {
+    crate::security::sensitive_keys().contains(key) || key.contains("key") || key.contains("token")
+}
+
+/// 对 `scheme://user:pass@host` 形式的 userinfo 脱敏，保留 host。
+fn mask_userinfo(url: &str) -> String {
+    if url.is_empty() {
+        return String::new();
+    }
+    // 形如 http://user:pass@host:port/path
+    if let Some(scheme_end) = url.find("://") {
+        let after = &url[scheme_end + 3..];
+        if let Some(at) = after.find('@') {
+            let head = &url[..scheme_end + 3];
+            let host = &after[at + 1..];
+            return format!("{head}{MASK}@{host}");
+        }
+    }
+    url.to_string()
+}
+
+impl Serialize for MaskMarker {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(MASK)
+    }
+}
+
+/// 占位类型（给需要显式掩码字段的类型打标用，当前保留）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MaskMarker;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::from_str;
+
+    #[test]
+    fn mask_short_and_long() {
+        assert_eq!(mask_secret(""), "");
+        assert_eq!(mask_secret("abc"), MASK);
+        // 长密码同样整段打码：长度与前缀也是信息。
+        assert_eq!(mask_secret("abcdefgh"), MASK);
+        assert_eq!(mask_secret("0123456789abcdef0123456789abcdef"), MASK);
+    }
+
+    /// 空串保留空串语义：没配凭据和配了凭据是两件事，前端据此显示「未配置」。
+    #[test]
+    fn mask_keeps_empty_as_empty() {
+        assert_eq!(mask_secret(""), "");
+        assert!(!is_masked(&mask_secret("")));
+        assert!(is_masked(&mask_secret("x")));
+    }
+
+    /// 旧服务端下发的部分脱敏形态仍须被认成掩码，否则回写会把凭据改成星号串。
+    #[test]
+    fn legacy_partial_mask_is_still_recognized() {
+        assert!(is_masked("ab***yz"));
+        assert!(is_masked("***"));
+        assert!(!is_masked("p***w0rd!"));
+    }
+
+    #[test]
+    fn config_masked_hides_credentials() {
+        let text = r#"
+agora:
+  token: "supersecrettoken"
+platforms_cfg:
+  baoyu:
+    username: "user123"
+    password: "mypassword"
+    cookie: "session=abcdef"
+proxy:
+  url: "http://proxyuser:proxypass@127.0.0.1:7890"
+"#;
+        let c = from_str(text).unwrap();
+        let m = c.masked();
+        // 明文不得出现
+        let dump = serde_yaml::to_string(&m).unwrap();
+        assert!(!dump.contains("supersecrettoken"), "token 不得明文出现");
+        assert!(!dump.contains("mypassword"), "password 不得明文出现");
+        assert!(
+            !dump.contains("pxypass") && !dump.contains("proxypass"),
+            "代理密码不得明文"
+        );
+        assert!(!dump.contains("session=abcdef") || dump.contains(MASK));
+        // username 非敏感，保留
+        assert!(dump.contains("user123"));
+        // 原配置未被改动
+        assert_eq!(c.agora.token, "supersecrettoken");
+    }
+
+    /// 平台 `extra` 按 key 判定：公开参数回显原值，密钥类打码。
+    #[test]
+    fn platform_extra_masks_secrets_but_keeps_public_params() {
+        use std::collections::BTreeMap;
+        let mut c = Config::default();
+        let mut extra = BTreeMap::new();
+        extra.insert("quality".to_string(), "hd".to_string());
+        extra.insert("app_id".to_string(), "A1".to_string());
+        extra.insert("mouflon_keys".to_string(), "abc".to_string());
+        extra.insert("preferred_resolution".to_string(), "1080p".to_string());
+        c.platforms_cfg.insert(
+            "stripchat".into(),
+            PlatformConfig {
+                extra,
+                ..Default::default()
+            },
+        );
+
+        let m = c.masked();
+        let e = &m.platforms_cfg["stripchat"].extra;
+        // 公开参数读得回来，前端才能显示当前档位。
+        assert_eq!(e["quality"], "hd");
+        assert_eq!(e["app_id"], "A1");
+        assert_eq!(e["preferred_resolution"], "1080p");
+        // key 名带 key/token 的一律遮。
+        assert_eq!(e["mouflon_keys"], MASK);
+    }
+
+    /// 值本身像密钥时也遮，即使 key 名很无辜。
+    #[test]
+    fn platform_extra_masks_secret_looking_values() {
+        use std::collections::BTreeMap;
+        let mut c = Config::default();
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "auth_blob".to_string(),
+            "sk-abcdefghijklmnopqrstuvwxyz0123456789".to_string(),
+        );
+        c.platforms_cfg.insert(
+            "baoyu".into(),
+            PlatformConfig {
+                extra,
+                ..Default::default()
+            },
+        );
+        assert_eq!(c.masked().platforms_cfg["baoyu"].extra["auth_blob"], MASK);
+    }
+
+    /// mtproto.api_hash 必须进掩码：它与 api_id 配对即可冒充本应用登录。
+    #[test]
+    fn mtproto_api_hash_is_masked() {
+        let mut c = Config::default();
+        c.mtproto.api_hash = "0123456789abcdef0123456789abcdef".into();
+        let m = c.masked();
+        assert_ne!(m.mtproto.api_hash, c.mtproto.api_hash, "api_hash 明文外泄");
+        assert!(m.mtproto.api_hash.contains(MASK), "{}", m.mtproto.api_hash);
+    }
+
+    #[test]
+    fn userinfo_masked_keeps_host() {
+        assert_eq!(
+            mask_userinfo("http://u:p@127.0.0.1:7890"),
+            "http://***@127.0.0.1:7890"
+        );
+        assert_eq!(
+            mask_userinfo("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+    }
+}

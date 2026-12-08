@@ -1,0 +1,30 @@
+[package]
+name = "vigilrec-notify"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+vigilrec-config = { path = "../config" }
+vigilrec-net = { path = "../net" }
+# >2 GiB 的 MTProto 直传分支（`18§6.3` / N-7）。
+vigilrec-mtproto = { path = "../mtproto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+thiserror = "1"
+tracing = "0.1"
+parking_lot = "0.12"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros", "net", "fs"] }
+url = "2"
+percent-encoding = "2"
+base64 = "0.22"
+# SMTP：lettre 只用来构造邮件与 TLS 连接，出站仍走 vigilrec-net 的代理配置。
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "hostname", "pool", "ring", "rustls-native-certs"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+[lints]
+workspace = true

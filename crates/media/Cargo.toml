@@ -1,0 +1,23 @@
+[package]
+name = "vigilrec-media"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+vigilrec-config = { path = "../config" }
+thiserror = "1"
+base64 = "0.22"
+regex = "1"
+sha2 = "0.10"
+aes = "0.8"
+cbc = "0.1"
+cipher = { version = "0.4", features = ["alloc"] }
+url = "2"
+# MPD（DASH）解析：MPD 是标准 XML，手写分词器要处理命名空间/属性转义/自闭合，
+# 出错面比收益大。roxmltree 只依赖 memchr，零 unsafe，纯只读 DOM。
+roxmltree = { version = "0.21", default-features = false }
+tracing = "0.1"
+
+[lints]
+workspace = true

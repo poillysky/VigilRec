@@ -1,0 +1,267 @@
+//! 8003 引导：凭空构造设备身份，拿本次连接的 8 字节 session。
+//!
+//! 对齐 `refs/girlcams/app/internal/kiwi/bootstrap.go`：
+//! umid 格式为 `701#数字#7#hex`，服务端不校验；唯一动态的是节点 IP/端口与随机 session。
+
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::crypto::{base64_decode, decode_hex, hex_encode, rand_bytes, xor_byte};
+use super::KiwiError;
+
+const BOOTSTRAP_HOST: &str = "75a89a88ffdd4b5eab6d58994a3854a0.aliyunl.com";
+const BOOTSTRAP_PORT: u16 = 8003;
+const BOOTSTRAP_CONV: u32 = 0x0bea_d30f;
+const BOOTSTRAP_XOR: u8 = 0x3f;
+/// 参考实现的兜底入口。
+const BOOTSTRAP_FALLBACK_IP: [u8; 4] = [106, 55, 158, 133];
+/// 单轮等待上限。参考实现一次等满 timeout（12s），首包一丢就是 12s 白等；
+/// 这里每轮只等 3s，失败立刻换下一轮，最坏总耗时反而更短。
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+/// 同一轮内重发首包的间隔。8003 是 UDP，首包丢失或冷 NAT 映射未就绪时
+/// 不重发就只能干等到超时（实测本机经常整轮无响应、下一轮秒回）。
+const RESEND_INTERVAL: Duration = Duration::from_millis(600);
+
+/// 8003 引导 route 头（56 字节，`[3]=0x02` 表示引导）。
+const A1B2_HEADER_HEX: &str = "a1b2f7020000000078cbb2626affe4ed03003f3fe27eb56ff7\
+ec479dffe97b30a311f5105ee8db11ba4bb95756aeb7b7d2f1e75ee8de40df";
+
+/// 取本次会话的 8 字节 session；失败重试 3 轮，每轮有独立短超时。
+pub(crate) fn bootstrap_session(timeout: Duration) -> Result<Vec<u8>, KiwiError> {
+    let attempt = timeout.min(ATTEMPT_TIMEOUT);
+    let mut last: Option<KiwiError> = None;
+    for _ in 0..3 {
+        match bootstrap_once(attempt) {
+            Ok(session) => return Ok(session),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(KiwiError::msg(format!(
+        "bootstrap 失败: {}",
+        last.map(|e| e.to_string()).unwrap_or_default()
+    )))
+}
+
+fn bootstrap_once(timeout: Duration) -> Result<Vec<u8>, KiwiError> {
+    let umid = make_umid();
+    let android_id = hex_encode(&rand_bytes(8));
+
+    let addr = (BOOTSTRAP_HOST, BOOTSTRAP_PORT)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .unwrap_or_else(|| SocketAddr::from((BOOTSTRAP_FALLBACK_IP, BOOTSTRAP_PORT)));
+
+    let pkt = build_bootstrap_packet(&umid, &android_id);
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    sock.connect(addr)?;
+    sock.send(&pkt)?;
+
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut next_send = start + RESEND_INTERVAL;
+    let mut segs: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut buf = vec![0u8; 65535];
+    loop {
+        // 拿到完整 JSON 就立刻返回：原实现即使首包已含 session 也要空等到
+        // 读超时（12s），这就是半糖 Agora 签名慢的主因。
+        if let Ok(session) = extract_session(&segs) {
+            return Ok(session);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if now >= next_send {
+            // 首包可能丢在冷 NAT 映射上；重发同一份 KCP 段是幂等的，
+            // 服务端收到任一份都会回响应。
+            let _ = sock.send(&pkt);
+            next_send = now + RESEND_INTERVAL;
+        }
+        let wait = next_send.min(deadline).saturating_duration_since(now);
+        let _ = sock.set_read_timeout(Some(wait.max(Duration::from_millis(1))));
+        // 读超时/ICMP 不可达都继续循环：到点重发或到 deadline 退出。
+        if let Ok(n) = sock.recv(&mut buf) {
+            segs.extend(parse_bootstrap_segs(&buf[..n]));
+        }
+    }
+    if segs.is_empty() {
+        return Err(KiwiError::msg("8003 无响应"));
+    }
+    extract_session(&segs)
+}
+
+/// 生成 `701#<3位数字>#7#<8位hex>` 形式的设备标识。
+fn make_umid() -> String {
+    let a = rand_bytes(2);
+    let b = rand_bytes(2);
+    let n = (u32::from(a[0]) << 8) | u32::from(b[1]);
+    format!("701#{:03}#7#{}", n % 1000, hex_encode(&rand_bytes(4)))
+}
+
+/// 8003 引导首包：5701 声明 + 5703 声明 + a1b2 头 + 设备 JSON。
+fn build_bootstrap_packet(umid: &str, android_id: &str) -> Vec<u8> {
+    let device_json = build_device_json(umid, android_id);
+    let dev_xor = xor_byte(device_json.as_bytes(), BOOTSTRAP_XOR);
+    let header = decode_hex(A1B2_HEADER_HEX).unwrap_or_default();
+
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&bootstrap_seg(0, &[0x57, 0x01, 0x00, 0x00]));
+    pkt.extend_from_slice(&bootstrap_seg(1, &[0x57, 0x03, 0x00, 0x38]));
+    pkt.extend_from_slice(&bootstrap_seg(2, &header));
+
+    let mut len_prefix = vec![0x57, 0x03];
+    len_prefix.extend_from_slice(&(dev_xor.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&bootstrap_seg(3, &len_prefix));
+    pkt.extend_from_slice(&bootstrap_seg(4, &dev_xor));
+    pkt
+}
+
+/// 复刻参考实现的设备描述（紧凑 JSON，键按字典序，与 Go map 序列化一致）。
+fn build_device_json(umid: &str, android_id: &str) -> String {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let dev = serde_json::json!({
+        "appid": 53,
+        "umid": umid,
+        "sdkver": "A521",
+        "appname": "多--彩##com.dwdedmq.glvcbdiwubby",
+        "connection_detail": [],
+        "connection_count": 0,
+        "connection_count_failed": 0,
+        "connection_avg": 0,
+        "connection_avg_success": 0,
+        "network": "wifi",
+        "session": "init",
+        "device": {
+            "model": "google sdk_gphone64_arm64",
+            "os": "Android14",
+            "screen": "0*0",
+            "android_id": android_id,
+            "device_id": "Unknown DeviceID NoPermission",
+            "device_name": "sdk_gphone64_arm64",
+            "operator": "Unknown Operator 310260",
+            "install": now_ms,
+            "boot": 138,
+        },
+    });
+    serde_json::to_string(&dev).unwrap_or_default()
+}
+
+/// 构造一个 KCP 段（conv 固定为引导 conv）。
+fn bootstrap_seg(sn: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + payload.len());
+    out.extend_from_slice(&BOOTSTRAP_CONV.to_le_bytes());
+    out.push(0x51);
+    out.push(0);
+    out.extend_from_slice(&0x1000u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&sn.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// 解析 8003 响应里的段（无 AES 外层，明文 KCP）。
+fn parse_bootstrap_segs(w: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let mut segs = Vec::new();
+    let mut i = 0usize;
+    while i + 24 <= w.len() {
+        let conv = u32::from_le_bytes([w[i], w[i + 1], w[i + 2], w[i + 3]]);
+        if conv != BOOTSTRAP_CONV {
+            break;
+        }
+        let len = u32::from_le_bytes([w[i + 20], w[i + 21], w[i + 22], w[i + 23]]) as usize;
+        if i + 24 + len > w.len() {
+            break;
+        }
+        let sn = u32::from_le_bytes([w[i + 12], w[i + 13], w[i + 14], w[i + 15]]);
+        segs.push((sn, w[i + 24..i + 24 + len].to_vec()));
+        i += 24 + len;
+    }
+    segs
+}
+
+/// 从引导响应还原节点池 JSON 并取出 session。
+///
+/// 数据段以 0x3f XOR 加密，前 16 字节可能是 0x31 0x32 前缀，需要剥掉。
+fn extract_session(segs: &[(u32, Vec<u8>)]) -> Result<Vec<u8>, KiwiError> {
+    let mut body = Vec::new();
+    for (_, pay) in segs {
+        if pay.len() < 4 || pay[0] != 0x57 || pay[1] != 0x03 {
+            continue;
+        }
+        let dl = u16::from_be_bytes([pay[2], pay[3]]) as usize;
+        if 4 + dl > pay.len() {
+            continue;
+        }
+        let mut b = &pay[4..4 + dl];
+        if b.len() >= 16 && b[0] == 0x31 && b[1] == 0x32 {
+            b = &b[16..];
+        }
+        body.extend_from_slice(b);
+    }
+    if body.is_empty() {
+        return Err(KiwiError::msg("引导响应无数据段"));
+    }
+    let dec = xor_byte(&body, BOOTSTRAP_XOR);
+
+    let start = dec
+        .iter()
+        .position(|&b| b == b'{')
+        .ok_or_else(|| KiwiError::msg("引导响应不是 JSON"))?;
+    let mut depth = 0i32;
+    let mut end = start;
+    for (j, &b) in dec.iter().enumerate().skip(start) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = j + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let pool: serde_json::Value = serde_json::from_slice(&dec[start..end])
+        .map_err(|e| KiwiError::msg(format!("解析节点池失败: {e}")))?;
+    let session = pool
+        .get("session")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| KiwiError::msg("节点池缺少 session"))?;
+    let bytes = base64_decode(session)?;
+    if bytes.len() != 8 {
+        return Err(KiwiError::msg(format!("session 长度异常 {}", bytes.len())));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_json_is_compact_and_sorted() {
+        let s = build_device_json("701#123#7#deadbeef", "0011223344556677");
+        assert!(s.starts_with("{\"appid\":53,\"appname\":"));
+        assert!(!s.contains("\": "));
+        assert!(!s.contains(", \""));
+        assert!(s.contains("\"umid\":\"701#123#7#deadbeef\""));
+    }
+
+    #[test]
+    fn bootstrap_segment_round_trip() {
+        let payload = vec![0x57, 0x03, 0x00, 0x02, 0xaa, 0xbb];
+        let seg = bootstrap_seg(4, &payload);
+        let parsed = parse_bootstrap_segs(&seg);
+        assert_eq!(1, parsed.len());
+        assert_eq!(4, parsed[0].0);
+        assert_eq!(payload, parsed[0].1);
+    }
+}
