@@ -25,7 +25,7 @@
 5. 发现文档有错可直接改文档（以最正确实现为准），改完再改代码，并在汇报中点明。
 
 ## 文档入口
-先看 [docs/README.md](docs/README.md)。标准文档 00–05 按序读；历史在 `docs/归档/`，只溯源不维护。
+先看 [docs/README.md](docs/README.md)。标准文档 00–06 按序读；历史在 `docs/归档/`，只溯源不维护。
 
 | # | 文档 | 内容 |
 |---|---|---|
@@ -35,6 +35,7 @@
 | 03 | `docs/03-录制切片与归档规范.md` | staging/archive 契约、切片、合并、命名 |
 | 04 | `docs/04-平台适配与直播状态判定规范.md` | 平台枚举、统一管道、字段矩阵、缺口 |
 | 05 | `docs/05-构建测试与运维.md` | cargo、门禁、运行与排障 |
+| 06 | `docs/06-框架基座与平台扩展规范.md` | 基座不变量、扩展点、B1–B7 任务 |
 
 ## Rust 编译与测试
 - 默认轻量：`cargo check -p <crate>`（跨包 `--workspace --all-targets`）；未过 check 不 build、不跑全量。局部只跑 `cargo test -p <crate> <filter>`。
