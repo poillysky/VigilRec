@@ -228,14 +228,24 @@ impl SourceAdapter for DuoCai {
             .await
             .map_err(|e| SourceError::Upstream(format!("多彩 Agora 签发任务失败: {e}")))??;
 
-        let uid_num = cred.uid.parse::<u64>().unwrap_or(0);
+        // uid 可能不是纯数字（UUID 等）：非数字时走字符串身份，不能静默塞 0。
+        // 与通用 Agora URL 解析（agora.rs:52-54）保持同一判据。
+        let uid_str = cred.uid.trim().to_string();
+        let parsed_uid = uid_str.parse::<u64>().ok();
+        let string_uid = !uid_str.is_empty() && parsed_uid.is_none();
+        if string_uid {
+            tracing::warn!(
+                channel = %cred.channel,
+                "多彩 Agora uid 非数字，按字符串身份进房"
+            );
+        }
         Ok(StreamPlan::WebRtc(WebRtcPlan {
             app_id: cred.app_id,
             channel: cred.channel,
             token: cred.token,
-            uid: uid_num,
-            uid_str: cred.uid,
-            string_uid: false,
+            uid: parsed_uid.unwrap_or(0),
+            uid_str,
+            string_uid,
             proxy: ProxyLeg::Api,
         }))
     }

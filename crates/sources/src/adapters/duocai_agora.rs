@@ -230,7 +230,31 @@ fn token_cache_put(channel: &str, uid: &str, cred: &Cred) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&path, json);
+        let _ = write_private(&path, json.as_bytes());
+    }
+}
+
+/// 以 0600 写敏感文件（Unix）；其他平台退回普通写。
+///
+/// token 缓存含可进房的凭据，必须避免同机其他用户读取（常见 umask 会得到 0644）。
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        // 已存在的文件不会被 mode 改权限，显式收一次。
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        f.write_all(data)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)
     }
 }
 

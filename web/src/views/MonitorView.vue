@@ -403,6 +403,8 @@ watch(byPlat, () => {
 // ------------------------------------------------- Stripchat 分区 + 在线房间
 /** 上游报告的总条数，用于「加载更多」。 */
 const stripTotal = ref(0)
+/** 已向上游请求到的位置（不是展示条数：后端会按关键字本地过滤）。 */
+const stripOffset = ref(0)
 
 /** Stripchat 条目 → 通用候选结构（room_id 用 model_id，添加时用 url）。 */
 function stripToCand(r: {
@@ -428,9 +430,13 @@ function stripToCand(r: {
 async function loadStripchatRooms(append = false): Promise<void> {
   byRoomsLoading.value = true
   try {
-    const offset = append ? byRooms.value.length : 0
-    const d = await api.stripchatRooms(newTab.value, bySearch.value, 99, offset)
+    const limit = 99
+    // offset 必须是「上游已请求条数」，不能用 byRooms.length：后端按 q 本地
+    // 过滤后展示数会变少，用它续页会与上游重叠/漏页。
+    const offset = append ? stripOffset.value : 0
+    const d = await api.stripchatRooms(newTab.value, bySearch.value, limit, offset)
     stripTotal.value = d.total ?? 0
+    stripOffset.value = offset + limit
     const mapped = (d.rooms ?? []).map(stripToCand)
     byRooms.value = append ? [...byRooms.value, ...mapped] : mapped
   } catch (e) {
@@ -447,6 +453,7 @@ async function openStripchatRooms(): Promise<void> {
   bySelected.value = new Set()
   byRooms.value = []
   stripTotal.value = 0
+  stripOffset.value = 0
   showByRooms.value = true
   await loadStripchatRooms()
 }
@@ -484,6 +491,8 @@ async function addStripchatRoomIds(rooms: CandRoom[]): Promise<void> {
 
 // ------------------------------------------------- FC2 分区 + 在线房间
 const fc2Total = ref(0)
+/** 已向上游请求到的位置（后端按关键字本地过滤，不能用展示条数）。 */
+const fc2Offset = ref(0)
 
 /** FC2 条目 → 通用候选结构（room_id 用数字频道号，raw 用直播间地址）。 */
 function fc2ToCand(r: {
@@ -511,9 +520,11 @@ function fc2ToCand(r: {
 async function loadFc2Rooms(append = false): Promise<void> {
   byRoomsLoading.value = true
   try {
-    const offset = append ? byRooms.value.length : 0
-    const d = await api.fc2Rooms(newTab.value, bySearch.value, 120, offset)
+    const limit = 120
+    const offset = append ? fc2Offset.value : 0
+    const d = await api.fc2Rooms(newTab.value, bySearch.value, limit, offset)
     fc2Total.value = d.total ?? 0
+    fc2Offset.value = offset + limit
     const mapped = (d.rooms ?? []).map(fc2ToCand)
     byRooms.value = append ? [...byRooms.value, ...mapped] : mapped
   } catch (e) {
@@ -530,6 +541,7 @@ async function openFc2Rooms(): Promise<void> {
   bySelected.value = new Set()
   byRooms.value = []
   fc2Total.value = 0
+  fc2Offset.value = 0
   showByRooms.value = true
   await loadFc2Rooms()
 }
@@ -573,6 +585,8 @@ const nsfwTabs = computed(
   () => store.platforms.find((p) => p.id === nsfwPlatform.value)?.room_tabs ?? [],
 )
 const nsfwTotal = ref(0)
+/** 已向上游请求到的位置（后端按关键字本地过滤，不能用展示条数）。 */
+const nsfwOffset = ref(0)
 const nsfwPlatformName = computed(
   () => store.platforms.find((p) => p.id === nsfwPlatform.value)?.name || nsfwPlatform.value,
 )
@@ -631,9 +645,11 @@ async function loadNsfwRooms(append = false): Promise<void> {
   if (!nsfwPlatform.value) return
   byRoomsLoading.value = true
   try {
-    const offset = append ? byRooms.value.length : 0
-    const d = await api.nsfwRooms(nsfwPlatform.value, nsfwTab.value, bySearch.value, 60, offset)
+    const limit = 60
+    const offset = append ? nsfwOffset.value : 0
+    const d = await api.nsfwRooms(nsfwPlatform.value, nsfwTab.value, bySearch.value, limit, offset)
     nsfwTotal.value = d.total ?? 0
+    nsfwOffset.value = offset + limit
     const mapped = (d.rooms ?? []).map(nsfwToCand)
     byRooms.value = append ? [...byRooms.value, ...mapped] : mapped
   } catch (e) {
@@ -652,6 +668,7 @@ async function openNsfwRooms(platform: string): Promise<void> {
   bySelected.value = new Set()
   byRooms.value = []
   nsfwTotal.value = 0
+  nsfwOffset.value = 0
   showByRooms.value = true
   await loadNsfwRooms()
 }

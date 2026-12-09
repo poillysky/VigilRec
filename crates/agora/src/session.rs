@@ -99,9 +99,16 @@ pub struct SessionPlan {
 
 /// 首帧等待上限（秒）。
 ///
-/// 进房成功但主播没推流是常见状态（刚开播、断流重连）。等太久会让「已开录」
-/// 与「文件 0 字节」长时间并存，等太短会把慢启动的流误判为失败。
-pub const FIRST_FRAME_TIMEOUT_SECS: u64 = 15;
+/// 进房成功但主播没推流是常见状态（刚开播、断流重连）。归档设计与参考
+/// `girlcams recorder.go:30 videoStartSec=120` 都要求放宽到 120s：主播视频可能
+/// 晚来/断续（切后台、暂关摄像头），过早判失败会漏录开播初期。
+/// 「频道里完全没人推流」由更短的 [`NO_PUBLISHER_TIMEOUT_SECS`] 单独判。
+pub const FIRST_FRAME_TIMEOUT_SECS: u64 = 120;
+/// 「频道内无发布者」判定上限（秒）。
+///
+/// 只有连一路 `on_add_video_stream` 都没收到时才用：这是主播未开播/已下播的
+/// 正常情况，应尽快退场，不该陪着首帧等满 120s 占着并发槽位。
+pub const NO_PUBLISHER_TIMEOUT_SECS: u64 = 15;
 /// 视频轨静默多久判定断流（秒）。
 ///
 /// 与 `params::VIDEO_STALL_SEC` 保持一致：Agora 在主播暂停时会停发 RTP 但不断
@@ -2619,6 +2626,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
             let mut resub_count = 0u32;
             let mut first_frame_deadline =
                 tokio::time::Instant::now() + Duration::from_secs(FIRST_FRAME_TIMEOUT_SECS);
+            let mut publisher_deadline =
+                tokio::time::Instant::now() + Duration::from_secs(NO_PUBLISHER_TIMEOUT_SECS);
             let mut started = false;
             // 热备切换后若音频超前墙钟，跳过若干个包把漂移夹回 ±30ms。
             let mut skip_audio_packets = 0u32;
@@ -3109,6 +3118,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 started = started || video.is_started();
                                 first_frame_deadline =
                                     now + Duration::from_secs(FIRST_FRAME_TIMEOUT_SECS);
+                                publisher_deadline =
+                                    now + Duration::from_secs(NO_PUBLISHER_TIMEOUT_SECS);
                                 early_refresh_at =
                                     Some(now + Duration::from_secs(EARLY_REFRESH_SECS));
                                 tracing::info!(
@@ -3269,7 +3280,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                         }
                         if now >= check_at {
                             check_at = now + Duration::from_millis(SEGMENT_CHECK_MS);
-                            if !started && now >= first_frame_deadline {
+                            if !started && now >= publisher_deadline {
                                 // 连一路视频 on_add 都没收到：频道里根本没人推流，
                                 // 属于「主播未开播/已下播」，是正常情况，不该报错误。
                                 // 这个判断必须放在重进房计数之前：否则主播下播后
@@ -3283,10 +3294,12 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         "agora.no_publisher".to_string(),
                                         format!(
                                             "进房成功但频道内没有发布者（{} 秒内无视频 on_add），主播可能未开播",
-                                            FIRST_FRAME_TIMEOUT_SECS
+                                            NO_PUBLISHER_TIMEOUT_SECS
                                         ),
                                     ));
                                 }
+                            }
+                            if !started && now >= first_frame_deadline {
                                 if rejoin_count > 0 {
                                     // 有人推流但重进房后仍没等到新画面：再重连一轮，直到次数上限。
                                     break Ok(RoundEnd::Rejoin);

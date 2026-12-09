@@ -553,27 +553,31 @@ impl SourceAdapter for Stripchat {
         let chain = build_codec_chain(preferred_codec.as_deref());
 
         // 逐档拉取并校验编码：拉取失败直接报错不降级；仅"拉到了但缺编码"才降级；链末无条件接受。
-        let mut playlist_text: Option<String> = None;
+        let mut playlist: Option<(String, String)> = None;
         for (idx, codec) in chain.iter().enumerate() {
-            let text = fetch_auto_playlist(ctx, model_id, &token, *codec).await?;
+            let (tld, text) = fetch_auto_playlist(ctx, model_id, &token, *codec).await?;
             let last = idx + 1 == chain.len();
             if last || codec.is_none_or(|c| master_offers_codec(&text, c)) {
-                playlist_text = Some(text);
+                playlist = Some((tld, text));
                 break;
             }
         }
-        let playlist_text =
-            playlist_text.ok_or_else(|| SourceError::Upstream("stripchat codec 链为空".into()))?;
+        let (winning_tld, playlist_text) =
+            playlist.ok_or_else(|| SourceError::Upstream("stripchat codec 链为空".into()))?;
 
         let (variant_url, mouflon_pairs) =
             parse_master_playlist(&playlist_text, preferred_resolution, prefers_higher)
                 .ok_or_else(|| SourceError::Upstream("stripchat master 无可用变体".into()))?;
 
-        // 拼最终 URL：相对路径补 CDN 前缀（edge-hls.doppiocdn.com）。
+        // 拼最终 URL：相对路径补 **竞速胜出的那个** CDN 前缀。
+        //
+        // 之前固定用 `CDN_TLDS[0]`（doppiocdn.com），master 若从 .media/.net 等
+        // TLD 返回，variant 仍去 .com 拉，会 404 或长时间无帧
+        //（对齐 girlcams `masterUsed` 的解析方式）。
         let mut final_url = if variant_url.starts_with("http") {
             variant_url
         } else {
-            let base = format!("https://edge-hls.{}", CDN_TLDS[0]);
+            let base = format!("https://edge-hls.{winning_tld}");
             if variant_url.starts_with('/') {
                 format!("{base}{variant_url}")
             } else {
@@ -583,7 +587,8 @@ impl SourceAdapter for Stripchat {
 
         // MOUFLON：优先挑「能解密」的 pkey（内置密钥表 ∪ 用户配置 keys），
         // 绝不因为主清单第一对是未知诱饵 pkey 就选它——已知可解密的那对往往排在后面
-        //（对齐 girlscam pick_mouflon / KNOWN_PKEYS）。都无命中才回退第一对（保底）。
+        //（对齐 girlscam pick_mouflon / KNOWN_PKEYS）。都无命中才回退**最后一条**
+        //（对齐参考 manager.go 的 `pairs[len-1]`，首对常是不可解诱饵）。
         let mouflon = if mouflon_pairs.is_empty() {
             None
         } else {
@@ -593,7 +598,7 @@ impl SourceAdapter for Stripchat {
                 .iter()
                 .find(|(_, pkey)| known(pkey))
                 .cloned()
-                .unwrap_or_else(|| mouflon_pairs[0].clone());
+                .unwrap_or_else(|| mouflon_pairs[mouflon_pairs.len() - 1].clone());
             let sep = if final_url.contains('?') { "&" } else { "?" };
             final_url = format!("{final_url}{sep}psch={psch}&pkey={pkey}");
             Some(MouflonSpec { pkey: pkey.clone() })
@@ -852,7 +857,7 @@ async fn fetch_auto_playlist(
     model_id: i64,
     token: &str,
     codec: Option<&str>,
-) -> Result<String, SourceError> {
+) -> Result<(String, String), SourceError> {
     use vigilrec_net::{CdnCandidate, CdnRacer};
 
     let now = now_ms();
@@ -938,8 +943,10 @@ async fn fetch_auto_playlist(
             )),
         })?;
 
-    String::from_utf8(win.response.body)
-        .map_err(|e| SourceError::Upstream(format!("master 非 UTF-8: {e}")))
+    let body = String::from_utf8(win.response.body)
+        .map_err(|e| SourceError::Upstream(format!("master 非 UTF-8: {e}")))?;
+    // 把胜出的 TLD 一并返回：相对 variant 必须拼同一 TLD，否则跨 TLD 会 404。
+    Ok((win.tld, body))
 }
 
 fn urlencode(s: &str) -> String {
@@ -1258,9 +1265,10 @@ mod tests {
             std::sync::Arc::new(vigilrec_config::Config::default()),
             "stripchat",
         );
-        let body = fetch_auto_playlist(&ctx, 1234, "", Some("h264"))
+        let (tld, body) = fetch_auto_playlist(&ctx, 1234, "", Some("h264"))
             .await
             .unwrap();
+        assert_eq!(tld, "doppiocdn.com");
         assert!(body.contains("#EXT-X-STREAM-INF"));
         let seen = http.seen.lock().unwrap();
         assert!(seen
@@ -1284,7 +1292,9 @@ mod tests {
             std::sync::Arc::new(vigilrec_config::Config::default()),
             "stripchat",
         );
-        let body = fetch_auto_playlist(&ctx, 5678, "", None).await.unwrap();
+        let (tld, body) = fetch_auto_playlist(&ctx, 5678, "", None).await.unwrap();
+        // 扭亏为盈：相对 variant 必须拼「胜出的 .org」，不能退回首选 .com。
+        assert_eq!(tld, "doppiocdn.org");
         assert!(body.contains("#EXT-X-STREAM-INF"));
         let seen = http.seen.lock().unwrap();
         assert!(seen

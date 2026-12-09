@@ -660,14 +660,36 @@ impl HttpSegmentFetcher {
         let raw = match cached {
             Some(k) => k,
             None => {
-                let resp = self
-                    .client
-                    .get(uri, &self.headers)
-                    .await
-                    .map_err(|e| format!("取密钥失败: {e}"))?;
-                if !resp.is_success() {
-                    return Err(format!("取密钥返回 {}", resp.status));
+                // 密钥请求是**瞬时故障**高发点（代理抖动/边缘 5xx/429）。这里若
+                // 一次失败就返回 Err，上层会把它当永久错误把该分片永久跳过，
+                // 直接丢片。先做短重试；4xx（非 408/429）才是真永久。
+                let mut resp = None;
+                let mut last_err = String::new();
+                for attempt in 0..3u32 {
+                    match self.client.get(uri, &self.headers).await {
+                        Ok(r) if r.is_success() => {
+                            resp = Some(r);
+                            break;
+                        }
+                        Ok(r) if is_retryable_key_status(r.status) => {
+                            last_err = format!("取密钥返回 {}", r.status);
+                        }
+                        Ok(r) => {
+                            // 4xx：URI 错/权限不足/密钥已失效，重试无意义。
+                            return Err(format!("取密钥返回 {}", r.status));
+                        }
+                        Err(e) => {
+                            last_err = format!("取密钥失败: {e}");
+                        }
+                    }
+                    if attempt + 1 < 3 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            200 * u64::from(attempt + 1),
+                        ))
+                        .await;
+                    }
                 }
+                let resp = resp.ok_or(last_err)?;
                 let key = match self.key_decoder {
                     None => resp.body,
                     Some(decode) => decode(&resp.body)
@@ -686,6 +708,11 @@ impl HttpSegmentFetcher {
         }
         Ok(Some(out))
     }
+}
+
+/// 密钥请求里值得重试的状态码：超时/限流/上游 5xx。
+fn is_retryable_key_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
 }
 
 #[async_trait]
@@ -710,7 +737,8 @@ impl SegmentFetcher for HttpSegmentFetcher {
                     Ok(Some(k)) => req = req.with_key(k),
                     Ok(None) => {}
                     Err(reason) => {
-                        // 永久错误：重试改变不了密钥本身。
+                        // resolve_key 内部已对瞬时故障重试；到这里只剩永久错误
+                        //（SAMPLE-AES/未知方法/4xx/密钥长度非法），跳过该分片。
                         return SegmentOutcome::Skipped {
                             reason,
                             attempts: 0,
