@@ -10,6 +10,7 @@
 //! 本文件先提供地基：`Config` 的重新导出、`load()`/`save()`。
 //! `load()` 行为对齐旧 Go：文件不存在 → 落默认并写回；存在 → Default 打底 + 反序列化 + normalize。
 
+pub mod clock;
 pub mod command;
 pub mod errcode;
 pub mod layering;
@@ -18,11 +19,13 @@ pub mod metrics;
 pub mod model;
 pub mod normalize;
 pub mod obs;
+pub mod paths;
 pub mod process;
 pub mod profile;
 pub mod security;
 pub mod status;
 pub mod store;
+pub mod units;
 pub mod validate;
 pub mod watch;
 

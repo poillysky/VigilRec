@@ -1,7 +1,7 @@
 <!-- 全局骨架：顶部横向 header + tab 导航 + 通知铃铛 + 右侧统计条。
      布局与交互沿用 girlscam（顶部而非左侧栏），导航项按 VigilRec 的 5 组 IA。 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAppStore } from './stores/app'
 import { getToken } from './api/client'
@@ -24,7 +24,29 @@ const tabs = [
 ]
 
 const showNotify = ref(false)
+const notifyRoot = ref<HTMLElement | null>(null)
 let notifyTimer: ReturnType<typeof setInterval> | null = null
+
+/** 通知面板只展示错误：提示/警告属于过程信息，不该占用告警入口。 */
+const errorNotifications = computed(() =>
+  store.notifications.filter((n) => n.event.level === 'error'),
+)
+/** 角标也只统计未读错误，与面板内容一致。 */
+const errorUnread = computed(() => errorNotifications.value.filter((n) => !n.read).length)
+
+/**
+ * 点击通知面板以外的任意位置即关闭。
+ *
+ * 不能再用 `fixed inset-0` 遮罩：header 有 `backdrop-blur`，它会让 fixed 子元素
+ * 以 header 为包含块，遮罩只盖住 header 自身，点页面其它区域关不掉。
+ */
+function onDocPointerDown(e: Event): void {
+  if (!showNotify.value) return
+  const el = notifyRoot.value
+  if (el && e.target instanceof Node && el.contains(e.target)) return
+  showNotify.value = false
+}
+onMounted(() => document.addEventListener('mousedown', onDocPointerDown))
 
 const stat = computed(() => {
   const rooms = store.rooms
@@ -57,16 +79,6 @@ async function readOne(id: string): Promise<void> {
   await store.markRead([id]).catch(() => {})
 }
 
-function levelLabel(lv: string): string {
-  return lv === 'error' ? '错误' : lv === 'warn' ? '警告' : '提示'
-}
-function levelClass(lv: string): string {
-  return lv === 'error'
-    ? 'bg-red-100 text-red-600'
-    : lv === 'warn'
-      ? 'bg-amber-100 text-amber-600'
-      : 'bg-slate-100 text-slate-500'
-}
 function fmtTime(ms: number): string {
   const d = new Date(ms)
   const p = (n: number) => String(n).padStart(2, '0')
@@ -113,6 +125,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  document.removeEventListener('mousedown', onDocPointerDown)
   teardownBusiness()
 })
 </script>
@@ -159,7 +172,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 通知中心 -->
-      <div class="relative">
+      <div ref="notifyRoot" class="relative">
         <button
           class="relative w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-50 transition-colors"
           title="通知"
@@ -179,63 +192,114 @@ onBeforeUnmount(() => {
             />
           </svg>
           <span
-            v-if="store.unread > 0"
+            v-if="errorUnread > 0"
             class="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[10px] leading-4 font-bold text-center"
           >
-            {{ store.unread > 99 ? '99+' : store.unread }}
+            {{ errorUnread > 99 ? '99+' : errorUnread }}
           </span>
         </button>
-        <div v-if="showNotify" class="fixed inset-0 z-40" @click="showNotify = false"></div>
-        <div
-          v-if="showNotify"
-          class="card absolute right-0 mt-2 w-96 max-h-[70vh] overflow-y-auto shadow-xl border z-50"
-        >
+        <Transition name="notify-pop">
           <div
-            class="flex items-center justify-between px-4 py-2.5 border-b border-slate-100 sticky top-0 bg-white"
+            v-if="showNotify"
+            class="absolute right-0 z-50 mt-2 w-[380px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-[0_16px_40px_-16px_rgba(15,23,42,0.28)] ring-1 ring-black/[0.03]"
           >
-            <span class="text-sm font-semibold text-slate-700">通知</span>
-            <button
-              class="text-xs text-slate-500 hover:text-red-500"
-              @click="store.clearNotifications()"
+            <!-- 头部：图标 + 标题 + 未读错误数 + 清空 -->
+            <div class="flex items-center gap-2 border-b border-slate-100 px-4 py-3">
+              <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-red-50">
+                <svg
+                  viewBox="0 0 24 24"
+                  class="h-3.5 w-3.5 text-red-500"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M12 9v4m0 4h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"
+                  />
+                </svg>
+              </span>
+              <span class="text-sm font-semibold text-slate-800">错误通知</span>
+              <span
+                v-if="errorUnread > 0"
+                class="rounded-full bg-red-50 px-1.5 py-0.5 text-[11px] font-semibold text-red-600"
+              >
+                {{ errorUnread > 99 ? '99+' : errorUnread }}
+              </span>
+              <button
+                class="ml-auto text-xs text-slate-400 transition-colors hover:text-red-600"
+                @click="store.clearNotifications()"
+              >
+                清空
+              </button>
+            </div>
+            <!-- 空态 -->
+            <div
+              v-if="errorNotifications.length === 0"
+              class="flex flex-col items-center gap-2 px-4 py-10 text-center"
             >
-              清空
-            </button>
-          </div>
-          <div
-            v-if="store.notifications.length === 0"
-            class="px-4 py-8 text-center text-sm text-slate-500"
-          >
-            暂无通知
-          </div>
-          <div
-            v-for="n in store.notifications"
-            :key="n.id"
-            class="px-4 py-2.5 border-b border-slate-50 last:border-0 flex items-start gap-2.5"
-            :class="n.read ? 'opacity-60' : ''"
-          >
-            <span
-              class="mt-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0"
-              :class="levelClass(n.event.level)"
-            >
-              {{ levelLabel(n.event.level) }}
-            </span>
-            <div class="flex-1 min-w-0">
-              <div class="text-sm text-slate-700 break-words">
-                {{ notifyMessageKey(n.event.message_key) }}
-              </div>
-              <div class="text-[11px] text-slate-500 mt-0.5">
-                {{ fmtTime(n.event.at_ms) }} · {{ n.event.category }}
+              <span class="flex h-10 w-10 items-center justify-center rounded-full bg-emerald-50">
+                <svg
+                  viewBox="0 0 24 24"
+                  class="h-5 w-5 text-emerald-500"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path stroke-linecap="round" stroke-linejoin="round" d="m5 13 4 4L19 7" />
+                </svg>
+              </span>
+              <span class="text-sm text-slate-600">暂无错误</span>
+              <span class="text-[11px] text-slate-400">录制与探测正常</span>
+            </div>
+            <!-- 错误列表：未读左侧红条，hover 显示「已读」 -->
+            <div v-else class="notify-list max-h-[min(70vh,560px)] overflow-y-auto">
+              <div
+                v-for="n in errorNotifications"
+                :key="n.id"
+                class="group relative flex items-start gap-3 border-b border-slate-50 px-4 py-3 transition-colors last:border-0 hover:bg-slate-50/70"
+                :class="n.read ? 'opacity-55' : ''"
+              >
+                <span
+                  class="absolute bottom-3 left-0 top-3 w-[3px] rounded-full"
+                  :class="n.read ? 'bg-transparent' : 'bg-red-500'"
+                ></span>
+                <span
+                  class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-red-50"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    class="h-3.5 w-3.5 text-red-500"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                  >
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 8v5m0 3h.01" />
+                    <circle cx="12" cy="12" r="9" />
+                  </svg>
+                </span>
+                <div class="min-w-0 flex-1">
+                  <div class="break-words text-sm leading-5 text-slate-700">
+                    {{ notifyMessageKey(n.event.message_key) }}
+                  </div>
+                  <div class="mt-1 flex items-center gap-1.5 text-[11px] text-slate-400">
+                    <span class="truncate">{{ n.event.category }}</span>
+                    <span class="h-0.5 w-0.5 shrink-0 rounded-full bg-slate-300"></span>
+                    <span class="shrink-0">{{ fmtTime(n.event.at_ms) }}</span>
+                  </div>
+                </div>
+                <button
+                  v-if="!n.read"
+                  class="shrink-0 text-[11px] text-blue-500 opacity-0 transition-opacity hover:text-blue-700 group-hover:opacity-100"
+                  @click="readOne(n.id)"
+                >
+                  已读
+                </button>
               </div>
             </div>
-            <button
-              v-if="!n.read"
-              class="text-[11px] text-blue-500 hover:text-blue-700 shrink-0"
-              @click="readOne(n.id)"
-            >
-              已读
-            </button>
           </div>
-        </div>
+        </Transition>
       </div>
     </header>
 
@@ -247,3 +311,30 @@ onBeforeUnmount(() => {
     <ConfirmModal />
   </div>
 </template>
+
+<style scoped>
+/* 通知弹窗进出场：轻微下移 + 缩放，避免生硬出现。 */
+.notify-pop-enter-active,
+.notify-pop-leave-active {
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease;
+}
+.notify-pop-enter-from,
+.notify-pop-leave-to {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
+}
+
+/* 错误列表滚动条收细，避免默认滚动条压住右侧圆角。 */
+.notify-list::-webkit-scrollbar {
+  width: 6px;
+}
+.notify-list::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background: rgb(203 213 225);
+}
+.notify-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+</style>

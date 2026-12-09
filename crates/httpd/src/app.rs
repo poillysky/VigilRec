@@ -45,7 +45,8 @@ use vigilrec_config::store::ConfigStore;
 /// API 版本（`docs/1-架构/04-数据模型与API契约.md` §6）。破坏性变更才升 major。
 pub const API_VERSION: &str = "1.0";
 /// 能力矩阵版本：平台列表形状变化时递增，前端据此失效本地缓存。
-pub const PLATFORM_MATRIX_VERSION: u32 = 1;
+/// v2：新增 `room_tab_groups`（BIGO 大洲 → 地区），Stripchat/FC2 分类改由矩阵下发。
+pub const PLATFORM_MATRIX_VERSION: u32 = 2;
 /// 服务名。
 pub const SERVICE_NAME: &str = "vigilrecd";
 
@@ -56,6 +57,15 @@ pub struct ProbeResult {
     pub live: bool,
     /// 直播状态串（public/private/offline/not_found/rate_limited/...）。
     pub live_status: String,
+    /// 是否有主播在线（公开/私秀/P2P/群秀都为 `true`）。
+    ///
+    /// 与 `live_status` 并存：`live_status` 表达平台语义态，本字段回答前端
+    /// 最关心的「人在不在」。旧前端只读 `live_status`，不受影响。
+    #[serde(default)]
+    pub online: bool,
+    /// 在线二级形态（`lobby`/`private`/`p2p`/`group_show`；非在线为空串）。
+    #[serde(default)]
+    pub online_kind: String,
     /// 主播名。
     pub host_name: Option<String>,
     /// 房间标题。
@@ -113,6 +123,12 @@ pub struct RoomRuntimeView {
     pub state: String,
     /// 直播状态。
     pub live_status: String,
+    /// 是否有主播在线（公开/私秀/P2P/群秀都为 `true`）。
+    #[serde(default)]
+    pub online: bool,
+    /// 在线二级形态（`lobby`/`private`/`p2p`/`group_show`；非在线为空串）。
+    #[serde(default)]
+    pub online_kind: String,
     /// 主播名。
     pub host_name: String,
     /// 房间标题。
@@ -130,6 +146,12 @@ pub struct RoomRuntimeView {
     pub last_error: Option<ErrorBriefView>,
     /// 是否允许通知。
     pub notify_enabled: bool,
+    /// 是否已武装（开启监控）：武装后主播一开播就自动录制；停止监控即解除。
+    ///
+    /// 与 `enabled` 的区别：`enabled` 是「要不要探这个房间」，`armed` 是
+    /// 「探到在播要不要录」。新加房间默认不武装（只监控不录）。
+    #[serde(default)]
+    pub armed: bool,
     /// 录制中实时进度（未录制为 `None`）。
     ///
     /// 与参考实现 `recorder {bytes, segments, gaps, duration}` 同口径：引擎在录制
@@ -177,7 +199,8 @@ pub struct RuntimeRegistry {
     /// 运行态是内存态，进程重启或平台临时不可达时这些字段会丢，列表就退化成
     /// 房间 id/链接。持久化一份只读缓存后，离线房间仍能显示主播名和头像。
     meta: Mutex<std::collections::BTreeMap<String, RoomMeta>>,
-    meta_path: Mutex<Option<PathBuf>>,
+    /// 落盘仓储（redb `rooms` 表）。未接入时只保留内存缓存（单测/纯 API 模式）。
+    store: Mutex<Option<Arc<vigilrec_state::repo::Repo>>>,
 }
 
 /// 离线展示用的房间元数据（只存展示字段，不存任何凭据）。
@@ -186,12 +209,21 @@ pub struct RoomMeta {
     /// 主播名。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host_name: String,
+    /// 历次用过的旧主播名（不含当前名）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_aliases: Vec<String>,
     /// 房间标题。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub room_name: String,
     /// 封面原 URL（前端仍走 `/api/cover`，可命中磁盘图缓存）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    /// 上次已知的直播状态（`LiveStatus::as_str()` 线上值）。
+    ///
+    /// 重启后首屏没有探测结果，若 `live_status` 为空前端会停在「检测中…」。
+    /// 缓存一份只读状态即可先用上次结果渲染，下一轮探测会自然纠正。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_live_status: String,
 }
 
 impl RuntimeRegistry {
@@ -200,17 +232,65 @@ impl RuntimeRegistry {
         Self::default()
     }
 
-    /// 绑定元数据落盘文件并加载已有内容（服务启动时调用一次）。
-    pub fn set_meta_path(&self, path: PathBuf) {
-        if let Ok(raw) = std::fs::read(&path) {
-            match serde_json::from_slice::<std::collections::BTreeMap<String, RoomMeta>>(&raw) {
-                Ok(map) => *self.meta.lock() = map,
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "房间元数据缓存解析失败，忽略")
-                }
+    /// 接入状态库：把 `rooms` 表加载进内存缓存（首屏直接可用）。
+    pub fn attach_repo(&self, repo: Arc<vigilrec_state::repo::Repo>) {
+        self.reload_meta_from_store(&repo);
+        *self.store.lock() = Some(repo);
+    }
+
+    /// 旧版 `room_meta.json` 一次性迁移：只填空记录，不覆盖表中已有数据。
+    pub fn import_legacy_meta(&self, path: &Path) {
+        let Some(repo) = self.store.lock().clone() else {
+            return;
+        };
+        let Ok(raw) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(map) = serde_json::from_slice::<std::collections::BTreeMap<String, RoomMeta>>(&raw)
+        else {
+            tracing::warn!(path = %path.display(), "旧房间元数据缓存解析失败，跳过迁移");
+            return;
+        };
+        let now = vigilrec_config::clock::wall_ms();
+        let mut seeded = 0usize;
+        for (id, m) in &map {
+            match repo.seed_room_meta(
+                id,
+                &m.host_name,
+                &m.room_name,
+                m.cover.as_deref(),
+                &m.last_live_status,
+                now,
+            ) {
+                Ok(true) => seeded += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(room = %id, error = %e, "旧房间元数据迁移失败"),
             }
         }
-        *self.meta_path.lock() = Some(path);
+        if seeded > 0 {
+            self.reload_meta_from_store(&repo);
+            tracing::info!(seeded, "旧房间元数据已迁移到 rooms 表");
+        }
+    }
+
+    fn reload_meta_from_store(&self, repo: &vigilrec_state::repo::Repo) {
+        let Ok(rooms) = repo.list_rooms() else {
+            return;
+        };
+        let mut meta = self.meta.lock();
+        meta.clear();
+        for r in rooms {
+            meta.insert(
+                r.id,
+                RoomMeta {
+                    host_name: r.host_name,
+                    host_aliases: r.host_aliases,
+                    room_name: r.room_name,
+                    cover: r.cover,
+                    last_live_status: r.last_live_status,
+                },
+            );
+        }
     }
 
     /// 读一个房间的运行态（未登记返回默认值）。
@@ -228,6 +308,23 @@ impl RuntimeRegistry {
             if v.cover.is_none() {
                 v.cover.clone_from(&m.cover);
             }
+            // 首屏状态回填：只在内存态尚未探测过时用上次结果，避免旧状态
+            // 覆盖本轮已刷新的值。
+            if v.live_status.is_empty() {
+                v.live_status.clone_from(&m.last_live_status);
+            }
+        }
+        // `online`/`online_kind` 是 `live_status` 的派生视图，统一在这里归一化，
+        // 引擎与缓存回填两条路径都得到一致的两级状态。
+        Self::normalize(v)
+    }
+
+    /// 把 `live_status` 派生出的两级状态补齐（`online` / `online_kind`）。
+    fn normalize(mut v: RoomRuntimeView) -> RoomRuntimeView {
+        if let Some(status) = vigilrec_sources::LiveStatus::parse(&v.live_status) {
+            let kind = status.online_kind();
+            v.online = kind.is_some();
+            v.online_kind = kind.map(|k| k.as_str().to_string()).unwrap_or_default();
         }
         v
     }
@@ -261,61 +358,83 @@ impl RuntimeRegistry {
 
     /// 全部条目。
     pub fn snapshot(&self) -> std::collections::BTreeMap<String, RoomRuntimeView> {
-        self.rooms.lock().clone()
+        let raw = self.rooms.lock().clone();
+        raw.into_iter()
+            .map(|(id, v)| (id, Self::normalize(v)))
+            .collect()
     }
 
-    /// 把展示字段记进持久缓存；有变化才落盘（探测每 30s 一次，不能每次都写）。
+    /// 某房间的历史主播名（不含当前名）。
+    pub fn host_aliases(&self, room_id: &str) -> Vec<String> {
+        self.meta
+            .lock()
+            .get(room_id)
+            .map(|m| m.host_aliases.clone())
+            .unwrap_or_default()
+    }
+
+    /// 把展示字段写进内存缓存与 redb `rooms` 表；有变化才写（探测高频）。
     ///
     /// **空字段不覆盖上次已知值**：离线房间的探测拿不到封面/标题，若把空值写进
-    /// 缓存，重启后就会退化成占位图——而这份缓存存在的意义正是离线时还能显示。
+    /// 表，重启后就会退化成占位图——而这份数据存在的意义正是离线时还能显示。
     fn remember(&self, room_id: &str, view: &RoomRuntimeView) {
         let cover = view.cover.clone().filter(|c| !c.trim().is_empty());
-        if view.host_name.is_empty() && view.room_name.is_empty() && cover.is_none() {
+        let status = view.live_status.trim();
+        if view.host_name.is_empty()
+            && view.room_name.is_empty()
+            && cover.is_none()
+            && status.is_empty()
+        {
             return;
         }
-        let mut meta = self.meta.lock();
-        let e = meta.entry(room_id.to_string()).or_default();
-        let mut changed = false;
-        if !view.host_name.is_empty() && e.host_name != view.host_name {
-            e.host_name.clone_from(&view.host_name);
-            changed = true;
-        }
-        if !view.room_name.is_empty() && e.room_name != view.room_name {
-            e.room_name.clone_from(&view.room_name);
-            changed = true;
-        }
-        if let Some(c) = cover {
-            if e.cover.as_deref() != Some(c.as_str()) {
-                e.cover = Some(c);
+        let (changed, stored_status) = {
+            let mut meta = self.meta.lock();
+            let e = meta.entry(room_id.to_string()).or_default();
+            let mut changed = false;
+            if vigilrec_state::models::record_host_name(
+                &mut e.host_name,
+                &mut e.host_aliases,
+                &view.host_name,
+            ) {
                 changed = true;
             }
-        }
+            if !view.room_name.is_empty() && e.room_name != view.room_name {
+                e.room_name.clone_from(&view.room_name);
+                changed = true;
+            }
+            if let Some(c) = cover.as_ref() {
+                if e.cover.as_deref() != Some(c.as_str()) {
+                    e.cover = Some(c.clone());
+                    changed = true;
+                }
+            }
+            // 只缓存能还原的合法状态，脏值不写盘（下一轮探测会覆盖内存态）。
+            if !status.is_empty()
+                && vigilrec_sources::LiveStatus::parse(status).is_some()
+                && e.last_live_status != status
+            {
+                status.clone_into(&mut e.last_live_status);
+                changed = true;
+            }
+            (changed, e.last_live_status.clone())
+        };
         if !changed {
             return;
         }
-        let snapshot = meta.clone();
-        drop(meta);
-        self.flush_meta(&snapshot);
-    }
-
-    /// 原子落盘：tmp 写完再 rename，避免半截 JSON 让下次启动直接丢整份缓存。
-    fn flush_meta(&self, map: &std::collections::BTreeMap<String, RoomMeta>) {
-        let Some(path) = self.meta_path.lock().clone() else {
+        let Some(repo) = self.store.lock().clone() else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("json.tmp");
-        let Ok(bytes) = serde_json::to_vec_pretty(map) else {
-            return;
-        };
-        if let Err(e) = std::fs::write(&tmp, bytes) {
-            tracing::warn!(path = %tmp.display(), error = %e, "房间元数据缓存写入失败");
-            return;
-        }
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            tracing::warn!(path = %path.display(), error = %e, "房间元数据缓存替换失败");
+        let now = vigilrec_config::clock::wall_ms();
+        if let Err(e) = repo.patch_room_meta(
+            room_id,
+            &view.host_name,
+            &view.room_name,
+            cover.as_deref(),
+            &stored_status,
+            now,
+        ) {
+            // 写库失败不回滚内存态：下一次字段变化会再试。
+            tracing::warn!(room = %room_id, error = %e, "房间元数据写入 rooms 表失败");
         }
     }
 }
@@ -330,6 +449,13 @@ pub trait RoomControl: Send + Sync {
     async fn start(&self, room_id: &str) -> Result<(), ApiError>;
     /// 停止录制一个房间。
     async fn stop(&self, room_id: &str) -> Result<(), ApiError>;
+    /// 只开启监控（武装），不立刻探测/开录。
+    ///
+    /// 语义是「这个主播开播就录」：房间离线时也能开，等调度器探到在播再拉起。
+    /// 没接引擎时退回 `start`，行为与旧版一致。
+    async fn arm(&self, room_id: &str) -> Result<(), ApiError> {
+        self.start(room_id).await
+    }
     /// 立即探测一次。
     async fn probe(&self, room_id: &str) -> Result<ProbeResult, ApiError>;
 
@@ -426,6 +552,39 @@ pub trait RoomControl: Send + Sync {
         Err(ApiError::unavailable("录制引擎"))
     }
 
+    /// 多采子平台列表（复用鲍鱼聚合平台；多彩=449 同一后端）。
+    async fn duocai_platforms(
+        &self,
+    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuSubPlatform>, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    /// 多彩某子平台的房间列表。
+    async fn duocai_rooms(
+        &self,
+        _plat_id: i64,
+        _keyword: &str,
+    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuRoom>, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    /// 多彩账号强制登录。
+    async fn duocai_login(&self) -> Result<bool, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    /// 多彩游客登录。
+    async fn duocai_guest_login(&self) -> Result<bool, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    /// 多彩登录态快照。
+    async fn duocai_token_state(
+        &self,
+    ) -> Result<vigilrec_sources::adapters::baoyu::TokenState, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
     /// BIGO 官网在线房间列表（`tab` 已由接入层校验过大写白名单）。
     async fn bigo_rooms(
         &self,
@@ -457,6 +616,19 @@ pub trait RoomControl: Send + Sync {
         _limit: u32,
         _offset: u32,
     ) -> Result<(Vec<vigilrec_sources::adapters::fc2::Fc2Room>, u64), ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    /// 通用在线房间列表（Chaturbate / Cam4 等有列表接口的平台）。
+    ///
+    /// 默认 503：没接录制引擎时绝不用空列表冒充「没有在线房间」。
+    async fn nsfw_rooms(
+        &self,
+        _platform: &str,
+        _tab: &str,
+        _limit: u32,
+        _offset: u32,
+    ) -> Result<(Vec<vigilrec_sources::adapters::RoomSummary>, u64), ApiError> {
         Err(ApiError::unavailable("录制引擎"))
     }
 }
@@ -531,7 +703,12 @@ pub fn default_readiness(
         let guard = lifecycle.lock();
         for d in guard.domains() {
             let wm = d.watermark();
-            for path in [d.staging(), d.archive()] {
+            for path in d
+                .staging_roots()
+                .iter()
+                .map(std::path::PathBuf::as_path)
+                .chain(std::iter::once(d.archive()))
+            {
                 if !path.exists() {
                     // 目录还没建出来不算不就绪：首次启动时 staging 由录制层创建，
                     // 这里判失败会让新装实例永远起不来。
@@ -589,6 +766,11 @@ pub struct AppState {
     pub legs: Arc<vigilrec_net::LegRegistry>,
     /// 代理出口跟踪（PX-6：出口 IP 漂移检测）。
     pub exits: Arc<vigilrec_net::ExitTracker>,
+    /// 最近一次单腿探测结果（PX-6 周期任务写、`/api/proxy/status` 读）。
+    ///
+    /// 键是腿名；周期任务与手动 `/api/proxy/test` 共用同一份缓存，避免出现
+    /// 「刚测过但状态页看不到」或两套结果互相覆盖。
+    pub proxy_last: Arc<Mutex<std::collections::BTreeMap<String, crate::proxy_api::LastProbe>>>,
     /// 指纹档名（探测时复用同一档，避免「探测能通、录制不通」）。
     pub profile_name: String,
     /// 自更新进度槽（`update-progress` SSE 的唯一来源）。
@@ -704,6 +886,7 @@ impl AppState {
             notify,
             legs,
             exits: Arc::new(vigilrec_net::ExitTracker::new()),
+            proxy_last: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             profile_name,
             config,
             bus,
@@ -737,9 +920,9 @@ impl AppState {
     ) -> Self {
         self.state_dir = state_dir;
         self.secrets_dir = secrets_dir;
-        // 离线展示缓存：主播名/标题/封面原 URL 落 `data/state/room_meta.json`。
+        // 旧版 `room_meta.json` 只做一次性迁移：读过即止，之后新数据只写 redb。
         self.runtime
-            .set_meta_path(self.state_dir.join("room_meta.json"));
+            .import_legacy_meta(&self.state_dir.join("room_meta.json"));
         self.predictor = predictor;
         self.cdn = cdn;
         self
@@ -811,6 +994,39 @@ impl AppState {
         self.control.baoyu_token_state().await
     }
 
+    /// 多彩子平台列表（委托录制引擎，见 `RoomControl::duocai_platforms`）。
+    pub async fn duocai_platforms(
+        &self,
+    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuSubPlatform>, ApiError> {
+        self.control.duocai_platforms().await
+    }
+
+    /// 多彩子平台房间列表。
+    pub async fn duocai_rooms(
+        &self,
+        plat_id: i64,
+        keyword: &str,
+    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuRoom>, ApiError> {
+        self.control.duocai_rooms(plat_id, keyword).await
+    }
+
+    /// 多彩强制登录。
+    pub async fn duocai_login(&self) -> Result<bool, ApiError> {
+        self.control.duocai_login().await
+    }
+
+    /// 多彩游客登录。
+    pub async fn duocai_guest_login(&self) -> Result<bool, ApiError> {
+        self.control.duocai_guest_login().await
+    }
+
+    /// 多彩登录态快照。
+    pub async fn duocai_token_state(
+        &self,
+    ) -> Result<vigilrec_sources::adapters::baoyu::TokenState, ApiError> {
+        self.control.duocai_token_state().await
+    }
+
     /// BIGO 官网在线房间列表（委托录制引擎，见 `RoomControl::bigo_rooms`）。
     pub async fn bigo_rooms(
         &self,
@@ -845,6 +1061,17 @@ impl AppState {
         self.control.fc2_rooms(tab, limit, offset).await
     }
 
+    /// 通用在线房间列表（委托录制引擎，见 `RoomControl::nsfw_rooms`）。
+    pub async fn nsfw_rooms(
+        &self,
+        platform: &str,
+        tab: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<(Vec<vigilrec_sources::adapters::RoomSummary>, u64), ApiError> {
+        self.control.nsfw_rooms(platform, tab, limit, offset).await
+    }
+
     /// 换录制引擎。
     #[must_use]
     pub fn with_control(mut self, control: Arc<dyn RoomControl>) -> Self {
@@ -872,6 +1099,9 @@ impl AppState {
     /// 接状态库。
     #[must_use]
     pub fn with_repo(mut self, repo: Arc<vigilrec_state::repo::Repo>) -> Self {
+        // 房间元数据以 redb `rooms` 表为唯一本地来源：接入时先把表读进内存缓存，
+        // 列表首屏即可显示主播名/标题/封面，不必等本轮探测。
+        self.runtime.attach_repo(repo.clone());
         self.repo = Some(repo);
         self
     }
@@ -1068,6 +1298,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(crate::routes_sse::mark_notifications_read),
         )
         .route("/api/auth/logout", post(auth_logout))
+        .merge(crate::meta_api::router())
         .merge(crate::proxy_api::router())
         .merge(crate::diagnose_api::router())
         .merge(crate::alert_api::router())
@@ -1077,12 +1308,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(crate::cache_api::router())
         .merge(crate::secret_api::router())
         .merge(crate::mouflon_api::router())
-        .merge(crate::baoyu_api::router())
-        .merge(crate::bigo_api::router())
-        .merge(crate::stripchat_api::router())
-        .merge(crate::fc2_api::router())
         .merge(crate::platform_health_api::router())
-        .merge(crate::cover_cache::router())
+        .merge(crate::cover_cache::router());
+
+    // 平台专属接口统一由 `platform_api::routers()` 提供：装配层不认识平台名，
+    // 新增平台只改那一张表。必须在 `.layer(require_auth)` 之前合并，否则后并进来
+    // 的路由会绕过鉴权层。
+    let protected = crate::platform_api::routers()
+        .into_iter()
+        .fold(protected, |acc, r| acc.merge(r))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -1344,7 +1578,12 @@ async fn system_disk(State(st): State<Arc<AppState>>) -> Json<Value> {
     let guard = st.lifecycle.lock();
     for d in guard.domains() {
         let watermark = d.watermark();
-        for (role, path) in [("staging", d.staging()), ("archive", d.archive())] {
+        let disk_paths = d
+            .staging_roots()
+            .iter()
+            .map(|p| ("staging", p.as_path()))
+            .chain(std::iter::once(("archive", d.archive())));
+        for (role, path) in disk_paths {
             let key = path.to_path_buf();
             if !seen.insert(key) {
                 continue;
@@ -1609,6 +1848,14 @@ impl AppState {
             tracing::warn!(error = %e, "配置热重载：代理三腿重建失败，继续使用旧出口");
         }
         reload_lifecycle(self);
+        // 房间清单一律以配置为权威：热重载后同步进 redb `rooms` 表，
+        // 但不覆盖表里已有的主播名/标题/封面/上次状态与统计。
+        if let Some(repo) = &self.repo {
+            let cfg = self.config.store().load_full();
+            if let Err(e) = repo.sync_rooms(&cfg.rooms, vigilrec_config::clock::wall_ms()) {
+                tracing::warn!(error = %e, "热重载同步房间元数据表失败");
+            }
+        }
         Ok(out)
     }
 
@@ -1622,6 +1869,22 @@ impl AppState {
         tokio::spawn(async move {
             hub.notify(&ev, ts).await;
         });
+    }
+
+    /// 记录某腿最近一次探测结果（PX-6）。
+    pub fn record_last_probe(
+        &self,
+        leg: vigilrec_net::ProxyLeg,
+        outcome: crate::proxy_api::LastProbe,
+    ) {
+        self.proxy_last
+            .lock()
+            .insert(leg.as_str().to_string(), outcome);
+    }
+
+    /// 读某腿最近一次探测结果（`/api/proxy/status`）。
+    pub fn last_probe(&self, leg: vigilrec_net::ProxyLeg) -> Option<crate::proxy_api::LastProbe> {
+        self.proxy_last.lock().get(leg.as_str()).cloned()
     }
 }
 
@@ -1782,10 +2045,7 @@ fn generate_token() -> String {
     use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::SeqCst);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = vigilrec_config::clock::wall_nanos();
     let seed = format!("{}:{}:{}:{}", std::process::id(), nanos, seq, now_wall_ms());
     let a = vigilrec_state::models::room_id_for(&seed);
     let b = vigilrec_state::models::room_id_for(&format!("{seed}:salt"));
@@ -1974,50 +2234,46 @@ mod tests {
         assert_eq!(r.get("a").state, "");
     }
 
+    fn mem_repo() -> Arc<vigilrec_state::repo::Repo> {
+        Arc::new(vigilrec_state::repo::Repo::in_memory().unwrap())
+    }
+
     #[test]
-    fn runtime_meta_survives_restart_and_fills_offline_rows() {
-        let dir = std::env::temp_dir().join(format!(
-            "vigilrec-roommeta-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let path = dir.join("room_meta.json");
+    fn runtime_meta_persists_in_rooms_table_and_survives_restart() {
+        let repo = mem_repo();
         let r = RuntimeRegistry::new();
-        r.set_meta_path(path.clone());
+        r.attach_repo(repo.clone());
         r.update("room-1", |v| {
             v.host_name = "阿离".into();
             v.room_name = "今晚一起看".into();
             v.cover = Some("https://cdn.example/a.jpg".into());
         });
-        assert!(path.exists(), "元数据应落盘");
+        assert!(
+            repo.get_room("room-1").unwrap().is_some(),
+            "展示字段应写入 rooms 表"
+        );
+        // 主播改名：旧名进历史，当前名更新。
+        r.update("room-1", |v| v.host_name = "新名".into());
+        let rec = repo.get_room("room-1").unwrap().unwrap();
+        assert_eq!(rec.host_name, "新名");
+        assert_eq!(rec.host_aliases, vec!["阿离".to_string()]);
 
-        // 模拟进程重启：新注册表只加载磁盘缓存，没有任何运行态。
+        // 模拟进程重启：新注册表从表里恢复，没有任何运行态。
         let r2 = RuntimeRegistry::new();
-        r2.set_meta_path(path);
+        r2.attach_repo(repo);
         let v = r2.get("room-1");
-        assert_eq!(v.host_name, "阿离");
+        assert_eq!(v.host_name, "新名");
+        assert_eq!(r2.host_aliases("room-1"), vec!["阿离".to_string()]);
         assert_eq!(v.room_name, "今晚一起看");
         assert_eq!(v.cover.as_deref(), Some("https://cdn.example/a.jpg"));
         assert_eq!(v.state, "", "运行态不应被缓存伪造");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn runtime_meta_keeps_last_known_fields_on_empty_update() {
-        let dir = std::env::temp_dir().join(format!(
-            "vigilrec-roommeta-keep-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let path = dir.join("room_meta.json");
+        let repo = mem_repo();
         let r = RuntimeRegistry::new();
-        r.set_meta_path(path.clone());
+        r.attach_repo(repo.clone());
         r.update("room-1", |v| {
             v.host_name = "阿离".into();
             v.room_name = "今晚一起看".into();
@@ -2026,11 +2282,63 @@ mod tests {
         // 离线探测拿不到展示字段，只更新状态：不能把上次已知封面清掉。
         r.update("room-1", |v| v.live_status = "offline".into());
         let r2 = RuntimeRegistry::new();
-        r2.set_meta_path(path);
+        r2.attach_repo(repo);
         let v = r2.get("room-1");
         assert_eq!(v.host_name, "阿离");
         assert_eq!(v.room_name, "今晚一起看");
         assert_eq!(v.cover.as_deref(), Some("https://cdn.example/a.jpg"));
+    }
+
+    /// 首屏状态缓存：重启后没有探测结果时，用上次状态回填并派生两级在线态。
+    #[test]
+    fn runtime_meta_restores_last_live_status_and_online_kind() {
+        let repo = mem_repo();
+        let r = RuntimeRegistry::new();
+        r.attach_repo(repo.clone());
+        r.update("room-1", |v| v.live_status = "private".into());
+        assert_eq!(
+            repo.get_room("room-1").unwrap().unwrap().last_live_status,
+            "private"
+        );
+
+        let r2 = RuntimeRegistry::new();
+        r2.attach_repo(repo);
+        let v = r2.get("room-1");
+        assert_eq!(v.live_status, "private", "首屏应显示上次状态");
+        assert!(v.online);
+        assert_eq!(v.online_kind, "private");
+    }
+
+    /// 旧 `room_meta.json` 只迁移进空记录，之后不再覆盖表里的新数据。
+    #[test]
+    fn legacy_room_meta_json_is_migrated_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "vigilrec-roommeta-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("room_meta.json");
+        std::fs::write(
+            &path,
+            r#"{"room-1":{"host_name":"阿离","room_name":"标题","cover":"https://cdn/x.jpg","last_live_status":"live"}}"#,
+        )
+        .unwrap();
+        let repo = mem_repo();
+        let r = RuntimeRegistry::new();
+        r.attach_repo(repo);
+        r.import_legacy_meta(&path);
+        let v = r.get("room-1");
+        assert_eq!(v.host_name, "阿离");
+        assert_eq!(v.cover.as_deref(), Some("https://cdn/x.jpg"));
+
+        // 表里已有数据后再次导入：不能把更新的值覆盖回去。
+        r.update("room-1", |v| v.host_name = "新人".into());
+        r.import_legacy_meta(&path);
+        assert_eq!(r.get("room-1").host_name, "新人");
         let _ = std::fs::remove_dir_all(dir);
     }
 

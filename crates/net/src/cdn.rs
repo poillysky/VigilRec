@@ -660,19 +660,21 @@ pub fn extract_node_id(url: &str, _src_tld: &str) -> Option<String> {
 ///
 /// 两种之外返回 `None`。
 pub fn parse_media_url(url: &str) -> Option<(String, String)> {
+    let (_, host, path) = crate::urlx::split_url(url)?;
     // .live 节点子域形态优先（host 前缀更具体）
-    if let Some(rest) = url.strip_prefix("https://b-hls-") {
-        if let Some((node, tail)) = rest.split_once(".doppiocdn.live/hls/") {
+    if let Some(node) = host
+        .strip_suffix(".doppiocdn.live")
+        .and_then(|rest| rest.strip_prefix("b-hls-"))
+    {
+        if let Some(tail) = path.strip_prefix("/hls/") {
             return Some((format!("b-hls-{node}"), tail.to_string()));
         }
     }
     // media-hls.{tld}/b-hls-{node}/{rest}
-    if url.contains("media-hls.") {
-        if let Some(pos) = url.find("/b-hls-") {
-            // +1 跳过斜杠，path = "b-hls-{node}/{rest}"
-            let path = &url[pos + 1..];
-            if let Some((node, tail)) = path.split_once('/') {
-                return Some((node.to_string(), tail.to_string()));
+    if host.contains("media-hls.") {
+        if let Some(tail) = path.strip_prefix("/b-hls-") {
+            if let Some((node, rest)) = tail.split_once('/') {
+                return Some((format!("b-hls-{node}"), rest.to_string()));
             }
         }
     }

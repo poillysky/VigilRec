@@ -649,11 +649,7 @@ pub fn leave_json() -> String {
 /// 必被踢一次——这是 WS 反复断开的根因，不只是靠重连兜底。
 #[must_use]
 pub fn ping_json() -> String {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0);
+    let ts = vigilrec_config::clock::wall_ms();
     format!(
         "{{\"_id\":\"{}\",\"_type\":\"ping\",\"_message\":{{\"ts\":{ts}}}}}",
         rand_hex(3)

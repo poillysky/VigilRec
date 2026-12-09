@@ -477,7 +477,7 @@ pub fn probe_with_timeout(
 ) -> Result<MediaProbe, ProbeError> {
     let _guard = in_use();
     let entries = "format=format_name,duration,start_time,bit_rate:\
-                   stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate";
+                   stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,duration";
     let out = run_with_timeout(probe_command(ffprobe, path, entries), timeout)?;
     parse_probe_json(&out.stdout)
 }
@@ -787,6 +787,23 @@ mod tests {
             VerifyOutcome::Unplayable { .. }
         ));
         assert!(!judge_probe(&p, 10.0).is_ok());
+    }
+
+    #[test]
+    fn stream_duration_is_parsed_for_av_tail() {
+        // BIGO 的场景：音频尾比视频长，容器时长被音频拉长。帧率与剪尾都必须
+        // 拿到「视频流自身时长」，不能退回容器时长。
+        let json = r#"{
+            "streams": [
+                {"codec_type":"video","avg_frame_rate":"2235/100","duration":"70.528556"},
+                {"codec_type":"audio","duration":"94.849320"}
+            ],
+            "format": {"format_name":"mov,mp4","duration":"96.467325","start_time":"0.000000"}
+        }"#;
+        let p = parse_probe_json(json).unwrap();
+        assert_eq!(p.video_duration(), Some(70.528556));
+        assert_eq!(p.audio_duration(), Some(94.849320));
+        assert_eq!(p.playable_duration(), Some(96.467325));
     }
 
     #[test]

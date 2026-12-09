@@ -44,7 +44,10 @@ pub struct ArtifactNotifier {
     store: Arc<ConfigStore>,
     /// 凭据目录（`data/secrets/`）：Telegram 公钥表、MTProto 会话。
     secrets_dir: std::path::PathBuf,
+    /// 纯文本/JSON 投递（api 腿）。
     client: Client,
+    /// 封面与视频 multipart 上传（upload 腿，避免与大文件下载抢带宽）。
+    upload_client: Client,
 }
 
 impl std::fmt::Debug for ArtifactNotifier {
@@ -63,11 +66,13 @@ impl ArtifactNotifier {
         store: Arc<ConfigStore>,
         secrets_dir: impl Into<std::path::PathBuf>,
         client: Client,
+        upload_client: Client,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
             secrets_dir: secrets_dir.into(),
             client,
+            upload_client,
         })
     }
 
@@ -155,7 +160,7 @@ impl ArtifactNotifier {
         let body = form.finish();
         let headers = vec![("Content-Type".to_string(), form.content_type())];
         let resp = self
-            .client
+            .upload_client
             .post(url, &headers, body)
             .await
             .map_err(|e| format!("Discord 上传失败：{e}"))?;
@@ -225,7 +230,7 @@ impl ArtifactNotifier {
         let headers = vec![("Content-Type".to_string(), form.content_type())];
         let endpoint = format!("https://api.telegram.org/bot{token}/sendVideo");
         let resp = self
-            .client
+            .upload_client
             .post(&endpoint, &headers, body)
             .await
             // 错误里不能带出 endpoint（含 token）。
@@ -427,7 +432,12 @@ mod tests {
             extra: String::new(),
         });
         let store = Arc::new(ConfigStore::from_config(dir.path().join("config.yml"), cfg));
-        let notifier = ArtifactNotifier::new(store, dir.path(), Client::new(Arc::new(DummyClient)));
+        let notifier = ArtifactNotifier::new(
+            store,
+            dir.path(),
+            Client::new(Arc::new(DummyClient)),
+            Client::new(Arc::new(DummyClient)),
+        );
         let text = format!("{notifier:?}");
         assert!(
             !text.contains("SUPERSECRET"),
@@ -441,7 +451,12 @@ mod tests {
         let mut cfg = vigilrec_config::Config::default();
         cfg.normalize();
         let store = Arc::new(ConfigStore::from_config(dir.path().join("config.yml"), cfg));
-        let notifier = ArtifactNotifier::new(store, dir.path(), Client::new(Arc::new(DummyClient)));
+        let notifier = ArtifactNotifier::new(
+            store,
+            dir.path(),
+            Client::new(Arc::new(DummyClient)),
+            Client::new(Arc::new(DummyClient)),
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -458,7 +473,12 @@ mod tests {
         let mut cfg = vigilrec_config::Config::default();
         cfg.normalize();
         let store = Arc::new(ConfigStore::from_config(dir.path().join("config.yml"), cfg));
-        let notifier = ArtifactNotifier::new(store, dir.path(), Client::new(Arc::new(DummyClient)));
+        let notifier = ArtifactNotifier::new(
+            store,
+            dir.path(),
+            Client::new(Arc::new(DummyClient)),
+            Client::new(Arc::new(DummyClient)),
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

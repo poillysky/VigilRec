@@ -13,6 +13,23 @@ pub enum ProxyLeg {
     Browse,
 }
 
+impl ProxyLeg {
+    /// 计划腿 → 配置腿的唯一映射（C12）。
+    ///
+    /// `Direct` 不是第四腿，而是「不走代理」，所以返回 `None`；其余三腿与
+    /// `config::ProfileLeg` 同名对应。装配层只准调用本方法，不许再各写一份
+    /// match——两处映射就是两条会漂移的真相。
+    #[must_use]
+    pub fn profile_leg(self) -> Option<vigilrec_config::ProfileLeg> {
+        match self {
+            Self::Direct => None,
+            Self::Api => Some(vigilrec_config::ProfileLeg::Api),
+            Self::Cdn => Some(vigilrec_config::ProfileLeg::Cdn),
+            Self::Browse => Some(vigilrec_config::ProfileLeg::Browse),
+        }
+    }
+}
+
 /// 目标容器（DirectPlan 用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
@@ -45,13 +62,62 @@ pub enum VariantPolicy {
 /// 返回 `None` 表示「这段字节不是我能还原的形态」——`capture` 据此报
 /// 「密钥还原失败」并跳过该分片，而不是把密文当 AES key 用（那样每个分片都
 /// 解出不同的垃圾，表现为整段录制全花屏，比报错难查得多）。
-pub type KeyDecoder = fn(&[u8]) -> Option<Vec<u8>>;
+pub use vigilrec_contract::KeyDecoder;
 
 /// MOUFLON 私有加密参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MouflonSpec {
     /// #EXT-X-MOUFLON:PSCH:v2:<pkey>
     pub pkey: String,
+}
+
+/// 一个 HLS 流的「密钥来源」声明（C2）。
+///
+/// 两个字段**语义正交**，所以是结构体而不是互斥枚举：
+///
+/// - [`Self::decoder`]：`#EXT-X-KEY` 取回的字节不是裸 AES key，需要平台还原；
+/// - [`Self::mouflon`]：分片**文件名**本身被 MOUFLON 混淆，需要密钥表解名。
+///
+/// 同一路流可以两者都需要（密钥密文 + 分片名混淆），也可以都不需要（明文 +
+/// 明文名）。把「怎么拿到可用的 key」收敛成一个入口，新平台只需填这个结构体，
+/// 不用在 `capture` 里加分支。
+///
+/// 不 derive `PartialEq`：`decoder` 是函数指针，比较函数地址没有意义
+/// （同一函数在不同 codegen unit 地址可能不同），编译器也会警告。
+#[derive(Debug, Clone, Default)]
+pub struct HlsKeys {
+    /// 平台专用密钥还原器；`None` 表示 key 响应就是 16/24/32 字节明文。
+    ///
+    /// 明文场景（抖音 / Stripchat / 通用直链）留 `None` 即可，不用为了对称写
+    /// 一个恒等函数——恒等函数会让「该还原却忘了接还原器」与「本来就不用还原」
+    /// 在类型上长得一样。
+    pub decoder: Option<KeyDecoder>,
+    /// MOUFLON 分片名混淆参数；`None` 表示分片名是明文。
+    pub mouflon: Option<MouflonSpec>,
+}
+
+impl HlsKeys {
+    /// 明文流：既不还原 key，也不解分片名。
+    pub const PLAIN: Self = Self {
+        decoder: None,
+        mouflon: None,
+    };
+
+    /// 只需密钥还原器。
+    pub fn decoder(decoder: KeyDecoder) -> Self {
+        Self {
+            decoder: Some(decoder),
+            mouflon: None,
+        }
+    }
+
+    /// 只需 MOUFLON 解名。
+    pub fn mouflon(spec: MouflonSpec) -> Self {
+        Self {
+            decoder: None,
+            mouflon: Some(spec),
+        }
+    }
 }
 
 /// 统一取流请求头。
@@ -66,14 +132,9 @@ pub struct HlsPlan {
     pub alternates: Vec<String>,
     pub headers: Headers,
     pub proxy: ProxyLeg,
-    pub mouflon: Option<MouflonSpec>,
+    /// 密钥来源声明（见 [`HlsKeys`]）。
+    pub keys: HlsKeys,
     pub variant: VariantPolicy,
-    /// 平台专用密钥还原器；`None` 表示 key 响应就是 16/24/32 字节明文。
-    ///
-    /// 明文场景（抖音 / Stripchat / 通用直链）留 `None` 即可，不用为了对称写
-    /// 一个恒等函数——恒等函数会让「该还原却忘了接还原器」与「本来就不用还原」
-    /// 在类型上长得一样。
-    pub key_decoder: Option<KeyDecoder>,
 }
 
 /// DASH（MPD）取流计划。
@@ -179,11 +240,46 @@ impl StreamPlan {
     }
 }
 
+/// 探测原始事实里的布尔标志位。
+///
+/// 适配器只负责把平台字段翻译成标志（是否被拉黑、是否地区受限），**不直接决定
+/// 最终状态**；最终状态由 [`crate::status::Signals::resolve`] 统一叠加，避免每家
+/// 各写一遍「封禁优先于在播」的判序且兜底不一致（docs/04 §3）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbeFlags(u32);
+
+impl ProbeFlags {
+    /// 无任何标志。
+    pub const NONE: Self = Self(0);
+    /// 被主播拉黑 / 封禁。
+    pub const BLOCKED: Self = Self(1 << 0);
+    /// 地区限制 / IP 封禁 / 风控。
+    pub const RESTRICTED: Self = Self(1 << 1);
+
+    /// 是否包含 `other` 的全部位。
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// 置位（适配器按平台字段逐项插入）。
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
 /// 探测结果（probe 产出）。
+///
+/// **`status` 是唯一真值**：是否在播由 [`Self::live`] 从 `status` 派生，不再单独
+/// 维护一个可能与之漂移的 `live` 布尔（历史上正是两套口径并存导致各适配器填法
+/// 不一致）。适配器把平台原始事实填进 `raw_status` / `flags`，再经
+/// [`crate::status`] 归一成 `status`。
 #[derive(Debug, Clone)]
 pub struct Probe {
-    pub live: bool,
     pub status: LiveStatus,
+    /// 平台原始状态串 / 业务码（排障与事件用，**不参与判定**）。
+    pub raw_status: Option<String>,
+    /// 原始事实标志位（封禁/受限），已由 [`crate::status::Signals`] 叠加进 `status`。
+    pub flags: ProbeFlags,
     pub title: String,
     pub streamer: String,
     pub cover: Option<String>,
@@ -195,13 +291,19 @@ impl Probe {
     /// 构造一个「未开播」探测结果。
     pub fn offline(streamer: impl Into<String>, status: LiveStatus) -> Self {
         Self {
-            live: false,
             status,
+            raw_status: None,
+            flags: ProbeFlags::NONE,
             title: String::new(),
             streamer: streamer.into(),
             cover: None,
             opaque: None,
         }
+    }
+
+    /// 是否在播（唯一由 [`LiveStatus::is_live`] 派生）。
+    pub fn live(&self) -> bool {
+        self.status.is_live()
     }
 }
 
@@ -216,29 +318,28 @@ pub enum LiveStatus {
     Private,
     P2P,
     GroupShow,
+    /// 门票房（付费入场），在播但需要票。
+    Ticket,
+    /// 在线但无流：平台接口仍报在播，实际取不到任何播放清单（主播断流/编码器掉线）。
+    Stalled,
     Offline,
     LongOffline,
     NotFound,
     RateLimited,
     Restricted,
     Blocked,
+    /// 需登录/需关注/需年龄验证，本机无有效凭据。
+    AuthRequired,
+    /// 无法判定（网络错/5xx/解析失败/未知状态串）。
+    Unknown,
 }
 
 impl LiveStatus {
     /// 该状态对应的建议暂停时长（None=走常规轮询间隔）。
     /// 对齐 05§3.6 分级退避：Private 5s / Offline 走轮询 / LongOffline 300s / RateLimited 180s。
     pub fn backoff(&self) -> Option<Duration> {
-        match self {
-            LiveStatus::Public => None,
-            LiveStatus::Private | LiveStatus::P2P | LiveStatus::GroupShow => {
-                Some(Duration::from_secs(5))
-            }
-            LiveStatus::Offline => None,
-            LiveStatus::LongOffline => Some(Duration::from_secs(300)),
-            LiveStatus::NotFound => Some(Duration::from_secs(300)),
-            LiveStatus::RateLimited => Some(Duration::from_secs(180)),
-            LiveStatus::Restricted | LiveStatus::Blocked => Some(Duration::from_secs(300)),
-        }
+        // 数值只在 `RetryPolicy` 维护（U4）：状态侧与错误侧共用一张表。
+        crate::retry::RetryPolicy::default().for_status(*self)
     }
 
     /// 是否属于「终止监控」的终态（仅 NotFound：主播已删）。
@@ -257,18 +358,131 @@ impl LiveStatus {
             LiveStatus::Private => "private",
             LiveStatus::P2P => "p2p",
             LiveStatus::GroupShow => "group_show",
+            LiveStatus::Ticket => "ticket",
+            LiveStatus::Stalled => "stalled",
             LiveStatus::Offline => "offline",
             LiveStatus::LongOffline => "long_offline",
             LiveStatus::NotFound => "not_found",
             LiveStatus::RateLimited => "rate_limited",
             LiveStatus::Restricted => "restricted",
             LiveStatus::Blocked => "blocked",
+            LiveStatus::AuthRequired => "auth_required",
+            LiveStatus::Unknown => "unknown",
+        }
+    }
+
+    /// 全部状态（固定顺序，供 `/api/meta/live-statuses` 遍历）。
+    pub const ALL: [Self; 14] = [
+        Self::Public,
+        Self::Private,
+        Self::P2P,
+        Self::GroupShow,
+        Self::Ticket,
+        Self::Stalled,
+        Self::Offline,
+        Self::LongOffline,
+        Self::NotFound,
+        Self::RateLimited,
+        Self::Restricted,
+        Self::Blocked,
+        Self::AuthRequired,
+        Self::Unknown,
+    ];
+
+    /// 展示分组：online / offline / pending / blocked / terminal。
+    ///
+    /// 前端按组上色、按 `online_kind` 决定「在线·X」，不再各写一份 match。
+    pub fn group(&self) -> &'static str {
+        match self {
+            Self::Public
+            | Self::Private
+            | Self::P2P
+            | Self::GroupShow
+            | Self::Ticket
+            | Self::Stalled => "online",
+            Self::Offline | Self::LongOffline => "offline",
+            Self::Unknown | Self::RateLimited => "pending",
+            Self::Restricted | Self::Blocked | Self::AuthRequired => "blocked",
+            Self::NotFound => "terminal",
+        }
+    }
+
+    /// 默认中文短标签（前端可覆盖措辞，但不该各自硬编码一套）。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Public => "在线",
+            Self::Private => "私秀",
+            Self::P2P => "P2P",
+            Self::GroupShow => "群秀",
+            Self::Ticket => "门票",
+            Self::Stalled => "在线·停流",
+            Self::Offline => "离线",
+            Self::LongOffline => "长期离线",
+            Self::NotFound => "账号不存在",
+            Self::RateLimited => "限流中",
+            Self::Restricted => "受限",
+            Self::Blocked => "被封禁",
+            Self::AuthRequired => "需登录",
+            Self::Unknown => "未知",
+        }
+    }
+
+    /// 颜色档（前端映射到具体 class；`green/fuchsia/orange/indigo/cyan` 仅在线用）。
+    pub fn color(&self) -> &'static str {
+        match self {
+            Self::Public => "green",
+            Self::Private => "fuchsia",
+            Self::Ticket => "orange",
+            Self::Stalled => "amber",
+            Self::P2P => "indigo",
+            Self::GroupShow => "cyan",
+            Self::Offline | Self::LongOffline | Self::NotFound => "slate",
+            Self::RateLimited | Self::AuthRequired | Self::Unknown => "amber",
+            Self::Restricted | Self::Blocked => "red",
         }
     }
 
     /// 是否在播（只有 `Public` 算）。
     pub fn is_live(&self) -> bool {
         matches!(self, LiveStatus::Public)
+    }
+
+    /// 在线时的二级形态；非在线（离线/不存在/限流/受限/封禁/需登录/未知）返回 `None`。
+    ///
+    /// 「在播」不止一种：公开大厅、私秀、门票、P2P、群秀都是主播在场，但采集策略
+    /// 完全不同。对外视图用 `online + online_kind` 两级表达，本方法是唯一派生
+    /// 入口，避免前端/接入层各写一份 `match`。
+    pub fn online_kind(&self) -> Option<OnlineKind> {
+        match self {
+            LiveStatus::Public => Some(OnlineKind::Lobby),
+            LiveStatus::Stalled => Some(OnlineKind::Stalled),
+            LiveStatus::Private => Some(OnlineKind::Private),
+            LiveStatus::Ticket => Some(OnlineKind::Ticket),
+            LiveStatus::P2P => Some(OnlineKind::P2P),
+            LiveStatus::GroupShow => Some(OnlineKind::GroupShow),
+            LiveStatus::Offline
+            | LiveStatus::LongOffline
+            | LiveStatus::NotFound
+            | LiveStatus::RateLimited
+            | LiveStatus::Restricted
+            | LiveStatus::Blocked
+            | LiveStatus::AuthRequired
+            | LiveStatus::Unknown => None,
+        }
+    }
+
+    /// HTTP 状态码 → 语义态（只映射能确定的鉴权/受限/限流）。
+    ///
+    /// 401/403/429 是「平台明确拒绝」而非网络故障：适配器据此返回一个带状态的
+    /// `Probe`（而不是 `Err`），面板才能显示「需登录/受限/限流」并按状态退避。
+    /// 其余码返回 `None`，由调用方按上游故障处理。
+    pub fn from_http_status(code: u16) -> Option<Self> {
+        match code {
+            401 => Some(LiveStatus::AuthRequired),
+            403 => Some(LiveStatus::Restricted),
+            429 => Some(LiveStatus::RateLimited),
+            _ => None,
+        }
     }
 
     /// [`Self::as_str`] 的反函数。
@@ -283,12 +497,60 @@ impl LiveStatus {
             "private" => Some(LiveStatus::Private),
             "p2p" => Some(LiveStatus::P2P),
             "group_show" | "groupshow" => Some(LiveStatus::GroupShow),
+            "ticket" => Some(LiveStatus::Ticket),
+            "stalled" | "online_stalled" => Some(LiveStatus::Stalled),
             "offline" => Some(LiveStatus::Offline),
             "long_offline" | "longoffline" => Some(LiveStatus::LongOffline),
             "not_found" | "notfound" => Some(LiveStatus::NotFound),
             "rate_limited" | "ratelimited" => Some(LiveStatus::RateLimited),
             "restricted" => Some(LiveStatus::Restricted),
             "blocked" => Some(LiveStatus::Blocked),
+            "auth_required" | "authrequired" | "auth" => Some(LiveStatus::AuthRequired),
+            "unknown" => Some(LiveStatus::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// 在线二级形态（对外视图 `online_kind`，见 docs/04 §2.3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnlineKind {
+    /// 公开大厅（公开在播）。
+    Lobby,
+    /// 私密秀。
+    Private,
+    /// 门票房。
+    Ticket,
+    /// 一对多（P2P）。
+    P2P,
+    /// 群秀。
+    GroupShow,
+    /// 在线但无流（平台接口仍报在播）。
+    Stalled,
+}
+
+impl OnlineKind {
+    /// 线上值（`ProbeResult.online_kind` / `RoomRuntimeView.online_kind`）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnlineKind::Lobby => "lobby",
+            OnlineKind::Private => "private",
+            OnlineKind::Ticket => "ticket",
+            OnlineKind::P2P => "p2p",
+            OnlineKind::GroupShow => "group_show",
+            OnlineKind::Stalled => "stalled",
+        }
+    }
+
+    /// 从线上值还原；空串/未知返回 `None`（= 非在线）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lobby" => Some(OnlineKind::Lobby),
+            "private" => Some(OnlineKind::Private),
+            "ticket" => Some(OnlineKind::Ticket),
+            "p2p" => Some(OnlineKind::P2P),
+            "group_show" | "groupshow" => Some(OnlineKind::GroupShow),
+            "stalled" => Some(OnlineKind::Stalled),
             _ => None,
         }
     }
@@ -310,7 +572,18 @@ mod tests {
     #[test]
     fn status_backoff_table() {
         assert_eq!(LiveStatus::Public.backoff(), None);
-        assert_eq!(LiveStatus::Private.backoff(), Some(Duration::from_secs(5)));
+        for gate in [
+            LiveStatus::Private,
+            LiveStatus::P2P,
+            LiveStatus::GroupShow,
+            LiveStatus::Ticket,
+        ] {
+            assert_eq!(
+                gate.backoff(),
+                Some(Duration::from_secs(5)),
+                "{gate:?} 走 5s 快探"
+            );
+        }
         assert_eq!(
             LiveStatus::LongOffline.backoff(),
             Some(Duration::from_secs(300))
@@ -319,6 +592,12 @@ mod tests {
             LiveStatus::RateLimited.backoff(),
             Some(Duration::from_secs(180))
         );
+        assert_eq!(
+            LiveStatus::AuthRequired.backoff(),
+            Some(Duration::from_secs(300))
+        );
+        // 无法判定不硬塞退避：交给 ErrPolicy / 常规轮询。
+        assert_eq!(LiveStatus::Unknown.backoff(), None);
     }
 
     #[test]
@@ -327,11 +606,16 @@ mod tests {
         for s in [
             LiveStatus::Public,
             LiveStatus::Private,
+            LiveStatus::P2P,
+            LiveStatus::GroupShow,
+            LiveStatus::Ticket,
             LiveStatus::Offline,
             LiveStatus::LongOffline,
             LiveStatus::Restricted,
             LiveStatus::Blocked,
             LiveStatus::RateLimited,
+            LiveStatus::AuthRequired,
+            LiveStatus::Unknown,
         ] {
             assert!(!s.is_terminal(), "{s:?} 不应是终态");
         }
@@ -347,6 +631,39 @@ mod tests {
         assert_eq!(p.protocol(), "flv");
     }
 
+    /// C12 守卫：计划腿 → 配置腿必须一一同名，`Direct` 永远映射为「不走代理」。
+    /// 任何一侧改名/加腿，这条测试先失败，避免映射散落回各调用点。
+    #[test]
+    fn proxy_leg_maps_to_config_leg_by_name() {
+        use vigilrec_config::ProfileLeg;
+        assert_eq!(ProxyLeg::Direct.profile_leg(), None);
+        let pairs = [
+            (ProxyLeg::Api, ProfileLeg::Api),
+            (ProxyLeg::Cdn, ProfileLeg::Cdn),
+            (ProxyLeg::Browse, ProfileLeg::Browse),
+        ];
+        for (plan, cfg) in pairs {
+            assert_eq!(plan.profile_leg(), Some(cfg));
+            assert_eq!(
+                plan.profile_leg().map(ProfileLeg::as_str),
+                Some(cfg.as_str()),
+                "计划腿与配置腿的配置口径名必须一致"
+            );
+        }
+        // 计划侧只覆盖取流腿；`Upload` 是封面/上传专用，不属于任何 StreamPlan。
+        for cfg in ProfileLeg::ALL {
+            if cfg == ProfileLeg::Upload {
+                continue;
+            }
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(p, c)| *c == cfg && p.profile_leg() == Some(cfg)),
+                "配置腿 {cfg:?} 在计划侧没有同名映射"
+            );
+        }
+    }
+
     #[test]
     fn live_status_round_trips_through_str() {
         for s in [
@@ -354,26 +671,119 @@ mod tests {
             LiveStatus::Private,
             LiveStatus::P2P,
             LiveStatus::GroupShow,
+            LiveStatus::Ticket,
             LiveStatus::Offline,
             LiveStatus::LongOffline,
             LiveStatus::NotFound,
             LiveStatus::RateLimited,
             LiveStatus::Restricted,
             LiveStatus::Blocked,
+            LiveStatus::AuthRequired,
+            LiveStatus::Unknown,
         ] {
             assert_eq!(LiveStatus::parse(s.as_str()), Some(s), "{s:?} 不能往返");
         }
     }
 
     #[test]
-    fn live_status_parse_accepts_debug_names_and_unknown_is_none() {
+    fn live_status_parse_accepts_debug_names_and_unknown_is_a_state() {
         // 前端/旧数据里可能存的是 Debug 名或带空格的串，都要认
         assert_eq!(LiveStatus::parse("Public"), Some(LiveStatus::Public));
         assert_eq!(
             LiveStatus::parse(" GroupShow "),
             Some(LiveStatus::GroupShow)
         );
-        assert_eq!(LiveStatus::parse("unknown"), None);
+        // `unknown` 现在是合法状态（无法判定），不再是「解析失败」。
+        assert_eq!(LiveStatus::parse("unknown"), Some(LiveStatus::Unknown));
+        assert_eq!(
+            LiveStatus::parse("auth_required"),
+            Some(LiveStatus::AuthRequired)
+        );
         assert_eq!(LiveStatus::parse(""), None);
+        assert_eq!(LiveStatus::parse("whatever"), None);
+    }
+
+    #[test]
+    fn http_status_maps_only_gate_codes() {
+        assert_eq!(
+            LiveStatus::from_http_status(401),
+            Some(LiveStatus::AuthRequired)
+        );
+        assert_eq!(
+            LiveStatus::from_http_status(403),
+            Some(LiveStatus::Restricted)
+        );
+        assert_eq!(
+            LiveStatus::from_http_status(429),
+            Some(LiveStatus::RateLimited)
+        );
+        for code in [200u16, 204, 206, 404, 410, 500, 503] {
+            assert_eq!(
+                LiveStatus::from_http_status(code),
+                None,
+                "{code} 不应被当成可判定状态"
+            );
+        }
+    }
+
+    /// C13 守卫：在线二级形态唯一由 `LiveStatus` 派生，且线上值可往返。
+    #[test]
+    fn online_kind_is_unique_for_online_states() {
+        let pairs = [
+            (LiveStatus::Public, OnlineKind::Lobby),
+            (LiveStatus::Private, OnlineKind::Private),
+            (LiveStatus::Ticket, OnlineKind::Ticket),
+            (LiveStatus::P2P, OnlineKind::P2P),
+            (LiveStatus::GroupShow, OnlineKind::GroupShow),
+        ];
+        for (status, kind) in pairs {
+            assert_eq!(status.online_kind(), Some(kind), "{status:?}");
+            assert_eq!(OnlineKind::parse(kind.as_str()), Some(kind));
+        }
+        for status in [
+            LiveStatus::Offline,
+            LiveStatus::LongOffline,
+            LiveStatus::NotFound,
+            LiveStatus::RateLimited,
+            LiveStatus::Restricted,
+            LiveStatus::Blocked,
+            LiveStatus::AuthRequired,
+            LiveStatus::Unknown,
+        ] {
+            assert_eq!(status.online_kind(), None, "{status:?} 不该有在线二级形态");
+        }
+        assert_eq!(OnlineKind::parse(""), None);
+    }
+
+    /// T2 守卫：`Probe.live()` 只能由 `status` 派生，不允许再出现第二套布尔口径。
+    #[test]
+    fn probe_live_is_derived_from_status_only() {
+        let online = Probe::offline("host", LiveStatus::Public);
+        assert!(online.live());
+        for status in [
+            LiveStatus::Offline,
+            LiveStatus::Ticket,
+            LiveStatus::Private,
+            LiveStatus::Unknown,
+            LiveStatus::RateLimited,
+            LiveStatus::NotFound,
+        ] {
+            assert!(
+                !Probe::offline("host", status).live(),
+                "{status:?} 不应被当成在播"
+            );
+        }
+    }
+
+    /// `ProbeFlags` 是位标志：插入互不覆盖，`contains` 精确匹配。
+    #[test]
+    fn probe_flags_are_bitwise() {
+        let mut f = ProbeFlags::NONE;
+        assert!(!f.contains(ProbeFlags::BLOCKED));
+        f.insert(ProbeFlags::RESTRICTED);
+        assert!(f.contains(ProbeFlags::RESTRICTED));
+        assert!(!f.contains(ProbeFlags::BLOCKED));
+        f.insert(ProbeFlags::BLOCKED);
+        assert!(f.contains(ProbeFlags::RESTRICTED) && f.contains(ProbeFlags::BLOCKED));
     }
 }

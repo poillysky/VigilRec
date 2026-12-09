@@ -13,6 +13,11 @@
 //!
 //! 已知的合法例外写在 `ALLOWED` 里并注明理由；新增例外必须在 PR 里说明为什么
 //! 它不是泄漏。
+//!
+//! **2026-12-08（06§5.1 B1）：`ALLOWED` 已清空。** 最后一条例外是
+//! `schedule.rs` 的域谱系清单，已下沉到 `vigilrec_sources::lineage`——谱系
+//! 描述的是平台固有属性，本就属于 L1。现在 `capture/src` 里出现平台名一律
+//! 视为抽象破裂，不再有豁免。
 
 use std::path::{Path, PathBuf};
 
@@ -25,12 +30,10 @@ const PLATFORM_NAMES: &[&str] = &["baoyu", "stripchat", "douyin"];
 
 /// 允许出现平台名/平台专用模块的 (文件, 理由)。
 ///
-/// 判据是「这行代码是不是在按平台名做决策」。注释里说明来源不算；测试夹具里
-/// 造一个名为 `stripchat` 的目录名不算（那只是路径字符串）。
-const ALLOWED: &[(&str, &str)] = &[(
-    "schedule.rs",
-    "域谱系清单（15§11.4）：按域分流轮询节奏，不涉取流解密",
-)];
+/// **必须保持为空。** 判据是「这行代码是不是在按平台名做决策」；如果确实需要
+/// 平台知识，正确做法是把它放进 `sources`（适配器 / 能力矩阵 / 谱系），而不是
+/// 在这里开例外。
+const ALLOWED: &[(&str, &str)] = &[];
 
 fn rust_sources(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -71,33 +74,47 @@ fn production_part(text: &str) -> &str {
     }
 }
 
+/// 录制侧源码根（L3a + L3b，两侧都不得认识平台）。
+fn capture_roots() -> Vec<PathBuf> {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    vec![
+        base.join("../capture-core/src"),
+        base.join("../capture-archive/src"),
+    ]
+}
+
 #[test]
 fn capture_layer_does_not_name_platforms() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let allowed: Vec<&str> = ALLOWED.iter().map(|(f, _)| *f).collect();
     let mut violations = Vec::new();
 
-    for path in rust_sources(&root) {
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if allowed.iter().any(|a| rel == *a) {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).expect("源码可读");
-        for (idx, raw) in production_part(&text).lines().enumerate() {
-            let code = strip_comment(raw).to_ascii_lowercase();
-            for name in PLATFORM_NAMES {
-                if code.contains(name) {
-                    violations.push(format!(
-                        "{}:{} 出现了平台名 `{}`：{}",
-                        rel,
-                        idx + 1,
-                        name,
-                        raw.trim()
-                    ));
+    for root in capture_roots() {
+        let crate_name = root
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for path in rust_sources(&root) {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if allowed.iter().any(|a| rel == *a) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("源码可读");
+            for (idx, raw) in production_part(&text).lines().enumerate() {
+                let code = strip_comment(raw).to_ascii_lowercase();
+                for name in PLATFORM_NAMES {
+                    if code.contains(name) {
+                        violations.push(format!(
+                            "{crate_name}/{rel}:{} 出现了平台名 `{}`：{}",
+                            idx + 1,
+                            name,
+                            raw.trim()
+                        ));
+                    }
                 }
             }
         }
@@ -117,19 +134,25 @@ fn capture_layer_does_not_import_adapter_internals() {
     // `vigilrec_sources::adapters::*` 是平台实现细节。通用层直接引用它，等于
     // 绕过 StreamPlan 拿平台私有函数——比按名字分支更隐蔽，因为 grep 平台名
     // 抓不到。
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut violations = Vec::new();
 
-    for path in rust_sources(&root) {
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let text = std::fs::read_to_string(&path).expect("源码可读");
-        for (idx, raw) in production_part(&text).lines().enumerate() {
-            if strip_comment(raw).contains("vigilrec_sources::adapters") {
-                violations.push(format!("{}:{} {}", rel, idx + 1, raw.trim()));
+    for root in capture_roots() {
+        let crate_name = root
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for path in rust_sources(&root) {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&path).expect("源码可读");
+            for (idx, raw) in production_part(&text).lines().enumerate() {
+                if strip_comment(raw).contains("vigilrec_sources::adapters") {
+                    violations.push(format!("{crate_name}/{rel}:{} {}", idx + 1, raw.trim()));
+                }
             }
         }
     }

@@ -40,6 +40,8 @@ pub struct RoomObject {
     pub important: bool,
     /// 展示名。
     pub name: String,
+    /// 历史主播名（不含当前名，最近使用的在末尾）。
+    pub host_aliases: Vec<String>,
     /// 运行态（只读派生）。
     pub runtime: RoomRuntimeView,
 }
@@ -97,6 +99,7 @@ pub fn router() -> Router<Arc<AppState>> {
                 .delete(delete_room),
         )
         .route("/api/rooms/{id}/start", post(start_room))
+        .route("/api/rooms/{id}/arm", post(arm_room))
         .route("/api/rooms/{id}/stop", post(stop_room))
         .route("/api/rooms/{id}/probe", post(probe_room))
         .route("/api/rooms/{id}/sessions", get(room_sessions))
@@ -132,6 +135,18 @@ async fn agora_sign_test(
 }
 
 /// 把配置里的一个房间投影成对外对象。
+/// 把配置里的房间清单同步进 redb `rooms` 表。
+///
+/// 只更新配置派生字段；主播名/标题/封面/上次状态/统计保留（见 `Repo::sync_rooms`）。
+fn sync_room_records(st: &AppState, cfg: &vigilrec_config::Config) {
+    let Some(repo) = &st.repo else {
+        return;
+    };
+    if let Err(e) = repo.sync_rooms(&cfg.rooms, vigilrec_config::clock::wall_ms()) {
+        tracing::warn!(error = %e, "同步房间元数据表失败");
+    }
+}
+
 pub fn room_object(st: &AppState, id: &str, r: &vigilrec_config::RoomConfig) -> RoomObject {
     RoomObject {
         id: id.to_string(),
@@ -141,6 +156,7 @@ pub fn room_object(st: &AppState, id: &str, r: &vigilrec_config::RoomConfig) -> 
         enabled: r.is_enabled(),
         important: r.important,
         name: r.name.clone(),
+        host_aliases: st.runtime.host_aliases(id),
         runtime: st.runtime.get(id),
     }
 }
@@ -193,11 +209,15 @@ fn is_known_live_status(s: &str) -> bool {
             | "private"
             | "p2p"
             | "group_show"
+            | "ticket"
+            | "stalled"
             | "long_offline"
             | "not_found"
             | "rate_limited"
             | "restricted"
             | "blocked"
+            | "auth_required"
+            | "unknown"
     )
 }
 
@@ -376,6 +396,7 @@ async fn create_room(
     })?;
 
     let cfg = st.config.store().load_full();
+    sync_room_records(&st, &cfg);
     // 新加房间默认未武装（对齐参考实现）：显式解除一次武装，清掉同 URL 旧房间
     // 可能残留的武装状态——否则「删掉再添加」会带着旧武装立刻开录，表现为
     // 「刚添加就一瞬间变成录制中」。已存在的房间不动（幂等添加不应打断录制）。
@@ -395,7 +416,7 @@ async fn create_room(
         });
         // 添加即预热：后台把封面取下来落盘，列表第一次渲染就走本地缓存，
         // 不依赖「先渲染再取图」那一拍（代理慢时那一拍可能几秒甚至空白）。
-        crate::cover_cache::warm_cover(st.clone(), cover.to_string());
+        crate::cover_cache::warm_cover(st.clone(), cover.to_string(), input.platform.clone());
     }
     // 播种主播名/标题/在线状态：添加弹窗刚刚探测过（或来自子平台房间列表），
     // 直接写运行态，列表首次渲染就是真实信息，不必等下一轮后台探测。
@@ -624,6 +645,7 @@ async fn apply_room_update(
         st.runtime.remove(&id);
     }
     let cfg = st.config.store().load_full();
+    sync_room_records(&st, &cfg);
     let idx = find_room_index(&cfg, &resolved_id)
         .ok_or_else(|| ApiError::internal("房间写入后找不到"))?;
     // 更新后若房间被禁用，立即解除武装并收尾（与 PATCH 单字段行为一致）。
@@ -683,6 +705,18 @@ async fn start_room(
     Ok(Json(json!({ "ok": true, "room": id })))
 }
 
+/// `POST /api/rooms/{id}/arm`
+///
+/// 只开启监控（武装），不立刻探测/开录：离线房间也能「开着监控等开播」。
+async fn arm_room(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    ensure_room_exists(&st, &id)?;
+    st.control.arm(&id).await?;
+    Ok(Json(json!({ "ok": true, "room": id })))
+}
+
 /// `POST /api/rooms/{id}/stop`
 async fn stop_room(
     State(st): State<Arc<AppState>>,
@@ -720,7 +754,15 @@ async fn probe_room(
         st.control.probe(&id).await?
     };
     st.runtime.update(&id, |v| {
-        v.live_status = result.live_status.clone();
+        // unknown 不覆盖上次已知状态（与引擎 set_live 同口径）。
+        let keep_prev = result.live_status == "unknown"
+            && !v.live_status.is_empty()
+            && v.live_status != "unknown";
+        if !keep_prev {
+            v.live_status = result.live_status.clone();
+            v.online = result.online;
+            v.online_kind = result.online_kind.clone();
+        }
         if let Some(h) = &result.host_name {
             v.host_name = h.clone();
         }
@@ -807,6 +849,11 @@ async fn list_platforms(State(st): State<Arc<AppState>>) -> Json<Value> {
             "is_hls": cap.form.is_hls(),
             "prerequisites": vigilrec_sources::plan_for(cap.form).prerequisites,
             "protocols": cap.protocols,
+            "capabilities": cap.capabilities,
+            // 在线列表分类（前端据此渲染下拉）。空数组表示该平台没有分类。
+            "room_tabs": cap.room_tabs,
+            // 两级分类（大洲 → 地区）；与 room_tabs 二选一，当前只有 BIGO 使用。
+            "room_tab_groups": cap.room_tab_groups,
             "needs_credential": cap.needs_credential,
             "priority": cap.priority.as_str(),
             "fields": cap.fields,
@@ -890,6 +937,8 @@ async fn get_platform(
         "form_label": cap.form.label(),
         "reuses": cap.form.reuses(),
         "protocols": cap.protocols,
+        "room_tabs": cap.room_tabs,
+        "room_tab_groups": cap.room_tab_groups,
         "needs_credential": cap.needs_credential,
         "priority": cap.priority.as_str(),
         "priority_label": cap.priority.label(),

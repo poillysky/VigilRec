@@ -467,16 +467,7 @@ pub fn parse_timestamp_from_stem(path: &Path) -> Option<i64> {
 
 /// 剥掉 `-Pnn` 轮转后缀。
 fn strip_part_suffix(stem: &str) -> String {
-    match stem.rsplit_once('-') {
-        Some((head, tail))
-            if tail.len() > 1
-                && tail.starts_with('P')
-                && tail[1..].chars().all(|c| c.is_ascii_digit()) =>
-        {
-            head.to_string()
-        }
-        _ => stem.to_string(),
-    }
+    vigilrec_state::layout::strip_part_suffix(stem).to_string()
 }
 
 /// 目录里所有录制的开始时间戳（给前端做时间轴用）。

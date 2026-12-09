@@ -1,0 +1,281 @@
+use super::helpers::{JobHandle, MergeWorkerState};
+use super::*;
+
+/// 每个房间的可变状态。
+///
+/// 从 `Engine` 收进来，方法只依赖本结构字段，不碰 Engine 的 IO/网络，
+/// 因此可以脱离 Engine 直接单测。
+pub(crate) struct RoomState {
+    pub(super) jobs: Mutex<BTreeMap<String, JobHandle>>,
+    pub(super) merge_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(super) merge_workers: Mutex<BTreeMap<String, MergeWorkerState>>,
+    pub(super) armed: Mutex<BTreeSet<String>>,
+    /// 「立即探测」唤醒集合：`arm`/`start` 后由编排器消费，清零退避与终态。
+    pub(super) wake: Mutex<BTreeSet<String>>,
+    pub(super) split_continue: Mutex<BTreeSet<String>>,
+    pub(super) no_media_streak: Mutex<BTreeMap<String, u32>>,
+    pub(super) resolve_fail_streak: Mutex<BTreeMap<String, u32>>,
+    pub(super) soft_error_at: Mutex<BTreeMap<String, i64>>,
+    pub(super) no_publisher_at: Mutex<BTreeMap<String, i64>>,
+    /// 本轮到 Stop 的 staging 根（多根时只停落在这根上的房间）。
+    pub(super) disk_low_roots: Mutex<BTreeSet<PathBuf>>,
+    /// archive 单根是否到 Stop（全机共享，满了所有新会话都停）。
+    pub(super) disk_low_archive: std::sync::atomic::AtomicBool,
+}
+
+impl Default for RoomState {
+    fn default() -> Self {
+        Self {
+            jobs: Mutex::new(BTreeMap::new()),
+            merge_gates: Mutex::new(BTreeMap::new()),
+            merge_workers: Mutex::new(BTreeMap::new()),
+            armed: Mutex::new(BTreeSet::new()),
+            wake: Mutex::new(BTreeSet::new()),
+            split_continue: Mutex::new(BTreeSet::new()),
+            no_media_streak: Mutex::new(BTreeMap::new()),
+            resolve_fail_streak: Mutex::new(BTreeMap::new()),
+            soft_error_at: Mutex::new(BTreeMap::new()),
+            no_publisher_at: Mutex::new(BTreeMap::new()),
+            disk_low_roots: Mutex::new(BTreeSet::new()),
+            disk_low_archive: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    vigilrec_config::clock::wall_ms()
+}
+
+impl RoomState {
+    /// 该房间是否已武装（探测到在播时允许自动开录）。
+    pub(super) fn is_armed(&self, room_id: &str) -> bool {
+        self.armed.lock().contains(room_id)
+    }
+
+    /// 该房间实际落根的 staging 是否已进入低水位（`Stop`）。
+    pub(super) fn disk_low_at(&self, root: &std::path::Path) -> bool {
+        self.disk_low_roots.lock().contains(root)
+    }
+
+    /// archive 根是否低水位（全机共享）。
+    pub(super) fn disk_low_archive(&self) -> bool {
+        self.disk_low_archive
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 由 `disk_guard` 每轮 tick 后写入：记录本轮到 `Stop` 的 staging 根与 archive。
+    pub(super) fn set_disk_low(&self, roots: BTreeSet<PathBuf>, archive_low: bool) {
+        let mut cur = self.disk_low_roots.lock();
+        if *cur != roots {
+            *cur = roots;
+        }
+        drop(cur);
+        self.disk_low_archive
+            .store(archive_low, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 该房间的合并串行锁。
+    ///
+    /// 惰性创建并复用：滚动合并与 run 结束合并必须排队执行，否则同一批
+    /// staging 分片会被两个 ffmpeg 同时读取、先后删源，产出重复成品。
+    pub(super) fn merge_gate(&self, room_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.merge_gates
+            .lock()
+            .entry(room_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// 设置武装状态。新加房间不在集合里，即默认未武装。
+    pub(super) fn set_armed(&self, room_id: &str, on: bool) {
+        let mut armed = self.armed.lock();
+        if on {
+            armed.insert(room_id.to_string());
+        } else {
+            armed.remove(room_id);
+        }
+    }
+
+    /// 请求编排器立刻探测该房间（清退避与终态用）。
+    pub(super) fn wake(&self, room_id: &str) {
+        self.wake.lock().insert(room_id.to_string());
+    }
+
+    /// 取出并清空唤醒集合。
+    pub(super) fn take_wakes(&self) -> BTreeSet<String> {
+        std::mem::take(&mut *self.wake.lock())
+    }
+
+    /// 标记房间处于「切分续录」（对齐 girlscam `split_continue`）。
+    ///
+    /// 编排器 `try_start` 见到在册就跳过 `start_gate` 串行闸门，避免每切一段
+    /// 就空等 `start_gate_seconds` 秒，接缝处丢内容。
+    pub(super) fn set_split_continue(&self, room_id: &str, on: bool) {
+        let mut set = self.split_continue.lock();
+        if on {
+            set.insert(room_id.to_string());
+        } else {
+            set.remove(room_id);
+        }
+    }
+
+    /// 该房间当前是否处于切分续录（编排器据此免等启动闸门）。
+    pub(super) fn is_split_continue(&self, room_id: &str) -> bool {
+        self.split_continue.lock().contains(room_id)
+    }
+
+    /// 连续「在线但无视频」计数 +1，返回新值。
+    pub(super) fn bump_no_media(&self, room_id: &str) -> u32 {
+        let mut m = self.no_media_streak.lock();
+        let n = m.entry(room_id.to_string()).or_insert(0);
+        *n = n.saturating_add(1);
+        *n
+    }
+
+    /// 成功录到媒体 / 确认下播后清零连续异常计数。
+    pub(super) fn reset_no_media(&self, room_id: &str) {
+        self.no_media_streak.lock().remove(room_id);
+    }
+
+    /// 记录一次上游解析失败，返回连续失败次数。
+    pub(super) fn bump_resolve_fail(&self, room_id: &str) -> u32 {
+        let mut m = self.resolve_fail_streak.lock();
+        let n = m.entry(room_id.to_string()).or_insert(0);
+        *n = n.saturating_add(1);
+        *n
+    }
+
+    /// 解析成功 / 确认离线后清零上游连续失败计数。
+    pub(super) fn reset_resolve_fail(&self, room_id: &str) {
+        self.resolve_fail_streak.lock().remove(room_id);
+        self.soft_error_at.lock().remove(room_id);
+    }
+
+    /// 上游连续失败次数（调度器据此做指数退避）。
+    pub(super) fn resolve_fail_streak(&self, room_id: &str) -> u32 {
+        self.resolve_fail_streak
+            .lock()
+            .get(room_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 记录一次软失败时刻（不写面板错误，只供调度器退避）。
+    pub(super) fn note_soft_error(&self, room_id: &str) {
+        self.soft_error_at
+            .lock()
+            .insert(room_id.to_string(), now_ms());
+    }
+
+    /// 最近一次软失败时刻（Unix 毫秒）。
+    pub(super) fn last_soft_error_at(&self, room_id: &str) -> Option<i64> {
+        self.soft_error_at.lock().get(room_id).copied()
+    }
+
+    /// 记录「频道内无人推流」（正常未开播，不报警），供调度器冷却。
+    pub(super) fn note_no_publisher(&self, room_id: &str) {
+        self.no_publisher_at
+            .lock()
+            .insert(room_id.to_string(), now_ms());
+    }
+
+    /// 最近一次「频道内无人推流」的时刻（Unix 毫秒）。
+    pub(super) fn last_no_publisher_at(&self, room_id: &str) -> Option<i64> {
+        self.no_publisher_at.lock().get(room_id).copied()
+    }
+
+    /// 确认下播 / 成功录制后清掉空频道冷却，主播一上线就能立即开录。
+    pub(super) fn clear_no_publisher(&self, room_id: &str) {
+        self.no_publisher_at.lock().remove(room_id);
+    }
+
+    /// 是否处于「频道空、平台状态滞后」的覆盖窗口内。
+    pub(super) fn no_publisher_active(&self, room_id: &str) -> bool {
+        self.last_no_publisher_at(room_id)
+            .is_some_and(|at| now_ms().saturating_sub(at) < NO_PUBLISHER_RETRY_MS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn armed_toggles_independently_per_room() {
+        let st = RoomState::default();
+        assert!(!st.is_armed("a"));
+        st.set_armed("a", true);
+        st.set_armed("b", false);
+        assert!(st.is_armed("a"));
+        assert!(!st.is_armed("b"));
+        st.set_armed("a", false);
+        assert!(!st.is_armed("a"));
+    }
+
+    #[test]
+    fn split_continue_toggles() {
+        let st = RoomState::default();
+        assert!(!st.is_split_continue("r"));
+        st.set_split_continue("r", true);
+        assert!(st.is_split_continue("r"));
+        st.set_split_continue("r", false);
+        assert!(!st.is_split_continue("r"));
+    }
+
+    #[test]
+    fn no_media_streak_bumps_and_resets() {
+        let st = RoomState::default();
+        assert_eq!(st.bump_no_media("r"), 1);
+        assert_eq!(st.bump_no_media("r"), 2);
+        st.reset_no_media("r");
+        assert_eq!(st.bump_no_media("r"), 1);
+    }
+
+    #[test]
+    fn resolve_fail_streak_clears_soft_error_too() {
+        let st = RoomState::default();
+        assert_eq!(st.bump_resolve_fail("r"), 1);
+        st.note_soft_error("r");
+        assert!(st.last_soft_error_at("r").is_some());
+        st.reset_resolve_fail("r");
+        assert_eq!(st.resolve_fail_streak("r"), 0);
+        assert_eq!(st.last_soft_error_at("r"), None);
+    }
+
+    #[test]
+    fn no_publisher_note_and_clear() {
+        let st = RoomState::default();
+        assert!(!st.no_publisher_active("r"));
+        st.note_no_publisher("r");
+        assert!(st.no_publisher_active("r"));
+        assert!(st.last_no_publisher_at("r").is_some());
+        st.clear_no_publisher("r");
+        assert!(!st.no_publisher_active("r"));
+    }
+
+    #[test]
+    fn merge_gate_is_reused_per_room_and_distinct_across_rooms() {
+        let st = RoomState::default();
+        let a1 = st.merge_gate("a");
+        let a2 = st.merge_gate("a");
+        let b = st.merge_gate("b");
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b));
+    }
+
+    #[test]
+    fn disk_low_roots_replace_on_set() {
+        let st = RoomState::default();
+        let r1 = PathBuf::from("/mnt/d1/staging");
+        assert!(!st.disk_low_at(&r1));
+        assert!(!st.disk_low_archive());
+        let mut set = BTreeSet::new();
+        set.insert(r1.clone());
+        st.set_disk_low(set, true);
+        assert!(st.disk_low_at(&r1));
+        assert!(!st.disk_low_at(std::path::Path::new("/mnt/d2/staging")));
+        assert!(st.disk_low_archive());
+        st.set_disk_low(BTreeSet::new(), false);
+        assert!(!st.disk_low_at(&r1));
+    }
+}

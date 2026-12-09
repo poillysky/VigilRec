@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 /// 默认告警水位（剩余百分比）。
 pub const DEFAULT_WARN_PCT: u8 = 15;
@@ -33,7 +33,7 @@ pub const DEFAULT_WARN_PCT: u8 = 15;
 pub const DEFAULT_STOP_PCT: u8 = 5;
 
 /// 默认硬预留缓冲（5 GiB）。
-pub const DEFAULT_RESERVE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const DEFAULT_RESERVE_BYTES: u64 = 5 * vigilrec_config::units::GB;
 
 /// 陈旧临时文件阈值（秒）。
 ///
@@ -390,12 +390,9 @@ impl IoRates {
     }
 }
 
-/// 当前毫秒（墙钟）。
+/// 当前毫秒（墙钟；委托 [`vigilrec_config::clock`]）。
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
+    u64::try_from(vigilrec_config::clock::wall_ms()).unwrap_or(0)
 }
 
 /// 判断一个路径是否「陈旧」（mtime 早于 `max_age_secs`）。

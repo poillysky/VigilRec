@@ -29,9 +29,11 @@ use crate::db::{
     KV_NEXT_SESSION_ID, KV_NEXT_TASK_SEQ, T_ARTIFACTS, T_EVENTS, T_ROOMS, T_SEGMENTS, T_SESSIONS,
     T_TASKS,
 };
+use vigilrec_config::RoomConfig;
+
 use crate::models::{
-    ArtifactRecord, EventRecord, RoomRecord, SegmentRecord, SessionRecord, SessionStatus,
-    TaskRecord, TaskStatus,
+    record_host_name, room_id_for, ArtifactRecord, EventRecord, RoomRecord, SegmentRecord,
+    SessionRecord, SessionStatus, TaskRecord, TaskStatus,
 };
 
 /// 事件保留上限（`docs/4-运维/20-执行与运维.md`）。
@@ -110,6 +112,60 @@ impl Repo {
         }
     }
 
+    /// 标记/解除房间终态（账号不存在已摘队，见 docs/04 §2.1）。
+    ///
+    /// `at_ms = Some(ts)` 写入摘队时刻并停止探测；`None` 解除（24h 自动重探或
+    /// 用户重新启用）。返回是否真的发生变更；记录不存在时返回 `false`。
+    pub fn set_room_terminal(&self, id: &str, at_ms: Option<i64>) -> Result<bool, StoreError> {
+        let txn = self.store.db().begin_write()?;
+        let changed = {
+            let mut t = txn.open_table(T_ROOMS)?;
+            let existing: Option<RoomRecord> = match t.get(id)? {
+                Some(v) => Some(from_json(v.value(), "房间记录")?),
+                None => None,
+            };
+            match existing {
+                Some(mut rec) if rec.terminal_at != at_ms => {
+                    rec.terminal_at = at_ms;
+                    rec.updated_at = at_ms.unwrap_or(rec.updated_at);
+                    let json = to_json(&rec)?;
+                    t.insert(id, json.as_str())?;
+                    true
+                }
+                _ => false,
+            }
+        };
+        txn.commit()?;
+        Ok(changed)
+    }
+
+    /// 标记房间是否开启自动录制（武装状态）。
+    ///
+    /// 与 [`Self::set_room_terminal`] 同形：武装要跨进程重启存活，否则 24h
+    /// 监控会在重启后退化成「只探测不录」。记录不存在时返回 `false`。
+    pub fn set_room_armed(&self, id: &str, armed: bool) -> Result<bool, StoreError> {
+        let txn = self.store.db().begin_write()?;
+        let changed = {
+            let mut t = txn.open_table(T_ROOMS)?;
+            let existing: Option<RoomRecord> = match t.get(id)? {
+                Some(v) => Some(from_json(v.value(), "房间记录")?),
+                None => None,
+            };
+            match existing {
+                Some(mut rec) if rec.armed != armed => {
+                    rec.armed = armed;
+                    rec.updated_at = vigilrec_config::clock::wall_ms();
+                    let json = to_json(&rec)?;
+                    t.insert(id, json.as_str())?;
+                    true
+                }
+                _ => false,
+            }
+        };
+        txn.commit()?;
+        Ok(changed)
+    }
+
     /// 全部房间（按 id 升序）。
     pub fn list_rooms(&self) -> Result<Vec<RoomRecord>, StoreError> {
         let txn = self.store.db().begin_read()?;
@@ -138,6 +194,207 @@ impl Repo {
     pub fn room_count(&self) -> Result<u64, StoreError> {
         let txn = self.store.db().begin_read()?;
         Ok(txn.open_table(T_ROOMS)?.len()?)
+    }
+
+    /// 按配置清单同步房间表（启动、热重载、新建/改名房间）。
+    ///
+    /// 只更新配置派生字段；主播名/标题/封面/上次状态/统计一律保留。配置里
+    /// 删掉的房间不从表里删——用户可能删了又加回来，历史数据仍应可用。
+    pub fn sync_rooms(&self, rooms: &[RoomConfig], at_ms: i64) -> Result<(), StoreError> {
+        if rooms.is_empty() {
+            return Ok(());
+        }
+        let txn = self.store.db().begin_write()?;
+        {
+            let mut t = txn.open_table(T_ROOMS)?;
+            for r in rooms {
+                let id = room_id_for(&r.url);
+                let mut rec = match t.get(id.as_str())? {
+                    Some(v) => from_json(v.value(), "房间记录")?,
+                    None => RoomRecord {
+                        id: id.clone(),
+                        live_url: r.url.clone(),
+                        platform: r.platform.clone(),
+                        profile: r.profile.clone(),
+                        enabled: r.is_enabled(),
+                        armed: false,
+                        name: r.name.clone(),
+                        host_name: String::new(),
+                        host_aliases: Vec::new(),
+                        room_name: String::new(),
+                        cover: None,
+                        last_live_status: String::new(),
+                        terminal_at: None,
+                        created_at: at_ms,
+                        probed_at: 0,
+                        updated_at: at_ms,
+                        session_count: 0,
+                        last_error: None,
+                    },
+                };
+                rec.live_url = r.url.clone();
+                rec.platform = r.platform.clone();
+                rec.profile = r.profile.clone();
+                rec.enabled = r.is_enabled();
+                rec.name = r.name.clone();
+                rec.updated_at = at_ms;
+                let json = to_json(&rec)?;
+                t.insert(id.as_str(), json.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// 写入一次探测得到的展示字段（主播/标题/封面/上次状态）。
+    ///
+    /// 空字段不覆盖旧值：离线探测拿不到封面/标题，不能把上次已知信息抹掉。
+    /// 返回是否真的发生变更（便于调用方决定是否记日志）。
+    pub fn patch_room_meta(
+        &self,
+        id: &str,
+        host_name: &str,
+        room_name: &str,
+        cover: Option<&str>,
+        last_live_status: &str,
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let txn = self.store.db().begin_write()?;
+        let changed = {
+            let mut t = txn.open_table(T_ROOMS)?;
+            let mut rec = match t.get(id)? {
+                Some(v) => from_json(v.value(), "房间记录")?,
+                None => RoomRecord {
+                    id: id.to_string(),
+                    live_url: String::new(),
+                    platform: String::new(),
+                    profile: None,
+                    enabled: true,
+                    armed: false,
+                    name: String::new(),
+                    host_name: String::new(),
+                    host_aliases: Vec::new(),
+                    room_name: String::new(),
+                    cover: None,
+                    last_live_status: String::new(),
+                    terminal_at: None,
+                    created_at: at_ms,
+                    probed_at: 0,
+                    updated_at: 0,
+                    session_count: 0,
+                    last_error: None,
+                },
+            };
+            let mut changed = false;
+            if record_host_name(&mut rec.host_name, &mut rec.host_aliases, host_name) {
+                changed = true;
+            }
+            if !room_name.is_empty() && rec.room_name != room_name {
+                room_name.clone_into(&mut rec.room_name);
+                changed = true;
+            }
+            if let Some(c) = cover.filter(|c| !c.trim().is_empty()) {
+                if rec.cover.as_deref() != Some(c) {
+                    rec.cover = Some(c.to_string());
+                    changed = true;
+                }
+            }
+            if !last_live_status.is_empty() && rec.last_live_status != last_live_status {
+                last_live_status.clone_into(&mut rec.last_live_status);
+                changed = true;
+            }
+            if changed {
+                rec.probed_at = at_ms;
+                rec.updated_at = at_ms;
+                let json = to_json(&rec)?;
+                t.insert(id, json.as_str())?;
+            }
+            changed
+        };
+        txn.commit()?;
+        Ok(changed)
+    }
+
+    /// 旧 `room_meta.json` 迁移用：只在表里没有展示字段时写入，绝不覆盖新数据。
+    pub fn seed_room_meta(
+        &self,
+        id: &str,
+        host_name: &str,
+        room_name: &str,
+        cover: Option<&str>,
+        last_live_status: &str,
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let txn = self.store.db().begin_write()?;
+        let seeded = {
+            let mut t = txn.open_table(T_ROOMS)?;
+            let existing = match t.get(id)? {
+                Some(v) => Some(from_json::<RoomRecord>(v.value(), "房间记录")?),
+                None => None,
+            };
+            let has_display = existing.as_ref().is_some_and(|r| {
+                !r.host_name.is_empty()
+                    || !r.room_name.is_empty()
+                    || r.cover.is_some()
+                    || !r.last_live_status.is_empty()
+            });
+            if has_display {
+                false
+            } else {
+                let mut rec = existing.unwrap_or(RoomRecord {
+                    id: id.to_string(),
+                    live_url: String::new(),
+                    platform: String::new(),
+                    profile: None,
+                    enabled: true,
+                    armed: false,
+                    name: String::new(),
+                    host_name: String::new(),
+                    host_aliases: Vec::new(),
+                    room_name: String::new(),
+                    cover: None,
+                    last_live_status: String::new(),
+                    terminal_at: None,
+                    created_at: at_ms,
+                    probed_at: 0,
+                    updated_at: 0,
+                    session_count: 0,
+                    last_error: None,
+                });
+                if rec.created_at == 0 {
+                    rec.created_at = at_ms;
+                }
+                rec.host_name = host_name.to_string();
+                rec.room_name = room_name.to_string();
+                rec.cover = cover.map(str::to_string);
+                rec.last_live_status = last_live_status.to_string();
+                rec.updated_at = at_ms;
+                let json = to_json(&rec)?;
+                t.insert(id, json.as_str())?;
+                true
+            }
+        };
+        txn.commit()?;
+        Ok(seeded)
+    }
+
+    /// 新会话开始时累计房间录制场次（表里没有该房间则忽略）。
+    pub fn bump_room_session(&self, id: &str) -> Result<(), StoreError> {
+        let txn = self.store.db().begin_write()?;
+        {
+            let mut t = txn.open_table(T_ROOMS)?;
+            let existing = match t.get(id)? {
+                Some(v) => Some(from_json::<RoomRecord>(v.value(), "房间记录")?),
+                None => None,
+            };
+            if let Some(mut rec) = existing {
+                rec.session_count = rec.session_count.saturating_add(1);
+                let json = to_json(&rec)?;
+                t.insert(id, json.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     // ------------------------------------------------------------- sessions
@@ -926,6 +1183,10 @@ impl Repo {
             split_reason: split_reason.map(str::to_string),
         };
         self.put_session(&rec)?;
+        // 会话数统计写回房间表；失败不影响开录（统计是旁路数据）。
+        if let Err(e) = self.bump_room_session(room_id) {
+            tracing::warn!(room = %room_id, error = %e, "房间会话数统计写入失败");
+        }
         Ok(rec)
     }
 }
@@ -943,13 +1204,119 @@ mod tests {
             platform: "douyin".into(),
             profile: None,
             enabled: true,
+            armed: false,
+            name: "备注".into(),
             host_name: "主播".into(),
+            host_aliases: vec!["旧名".into()],
             room_name: "标题".into(),
+            cover: Some("https://cdn.example/a.jpg".into()),
+            last_live_status: "live".into(),
+            terminal_at: None,
             created_at: 1,
             probed_at: 2,
+            updated_at: 3,
             session_count: 0,
             last_error: None,
         }
+    }
+
+    #[test]
+    fn sync_rooms_updates_config_fields_and_keeps_metadata() {
+        let r = Repo::in_memory().unwrap();
+        let url = "https://example.com/live/1";
+        let id = room_id_for(url);
+        let mut rec = room(&id);
+        rec.live_url = url.into();
+        rec.host_name = "主播".into();
+        rec.cover = Some("https://cdn/a.jpg".into());
+        rec.session_count = 7;
+        rec.created_at = 11;
+        r.put_room(&rec).unwrap();
+
+        r.sync_rooms(
+            &[RoomConfig {
+                platform: "stripchat".into(),
+                url: url.into(),
+                name: "备注2".into(),
+                enabled: Some(false),
+                important: true,
+                profile: Some("p1".into()),
+            }],
+            99,
+        )
+        .unwrap();
+
+        let got = r.get_room(&id).unwrap().unwrap();
+        assert_eq!(got.platform, "stripchat");
+        assert_eq!(got.name, "备注2");
+        assert!(!got.enabled);
+        assert_eq!(got.host_name, "主播", "展示字段不能被配置同步覆盖");
+        assert_eq!(got.cover.as_deref(), Some("https://cdn/a.jpg"));
+        assert_eq!(got.session_count, 7);
+        assert_eq!(got.created_at, 11);
+        assert_eq!(got.updated_at, 99);
+    }
+
+    /// 摘队终态必须能落库、能读回、能解除（docs/04 §2.1）。
+    #[test]
+    fn room_terminal_roundtrip_and_clear() {
+        let r = Repo::in_memory().unwrap();
+        let id = room_id_for("https://example.com/live/terminal");
+        r.put_room(&room(&id)).unwrap();
+        assert_eq!(r.get_room(&id).unwrap().unwrap().terminal_at, None);
+
+        assert!(r.set_room_terminal(&id, Some(1234)).unwrap());
+        assert_eq!(r.get_room(&id).unwrap().unwrap().terminal_at, Some(1234));
+        assert!(
+            !r.set_room_terminal(&id, Some(1234)).unwrap(),
+            "同值不重复写"
+        );
+
+        assert!(r.set_room_terminal(&id, None).unwrap());
+        assert_eq!(r.get_room(&id).unwrap().unwrap().terminal_at, None);
+        assert!(!r.set_room_terminal("missing", Some(1)).unwrap());
+    }
+
+    /// 旧库记录没有 `terminal_at`，反序列化必须回落到 `None` 而不是报错。
+    #[test]
+    fn room_record_without_terminal_at_deserializes() {
+        let json = r#"{"id":"x","live_url":"https://e/1","platform":"p","profile":null,
+            "enabled":true,"name":"","host_name":"","host_aliases":[],"room_name":"",
+            "last_live_status":"offline","created_at":1,"probed_at":0,"updated_at":0,
+            "session_count":0,"last_error":null}"#;
+        let rec: RoomRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(rec.terminal_at, None);
+    }
+
+    #[test]
+    fn patch_room_meta_never_clears_known_fields() {
+        let r = Repo::in_memory().unwrap();
+        assert!(r
+            .patch_room_meta("r1", "主播", "标题", Some("https://cdn/a.jpg"), "live", 1)
+            .unwrap());
+        // 离线探测的空字段不能抹掉上次已知值。
+        assert!(!r.patch_room_meta("r1", "", "", None, "", 2).unwrap());
+        let got = r.get_room("r1").unwrap().unwrap();
+        assert_eq!(got.host_name, "主播");
+        assert_eq!(got.room_name, "标题");
+        assert_eq!(got.cover.as_deref(), Some("https://cdn/a.jpg"));
+        assert_eq!(got.last_live_status, "live");
+    }
+
+    #[test]
+    fn patch_room_meta_records_rename_history() {
+        let r = Repo::in_memory().unwrap();
+        r.patch_room_meta("r1", "阿离", "", None, "", 1).unwrap();
+        r.patch_room_meta("r1", "新名", "", None, "", 2).unwrap();
+        let got = r.get_room("r1").unwrap().unwrap();
+        assert_eq!(got.host_name, "新名");
+        assert_eq!(got.host_aliases, vec!["阿离".to_string()]);
+
+        // 改回旧名：旧名从历史移除，当前名回到阿离，新名进历史。
+        r.patch_room_meta("r1", "阿离", "", None, "", 3).unwrap();
+        let got = r.get_room("r1").unwrap().unwrap();
+        assert_eq!(got.host_name, "阿离");
+        assert_eq!(got.host_aliases, vec!["新名".to_string()]);
     }
 
     fn session(id: u64, room_id: &str) -> SessionRecord {

@@ -18,6 +18,13 @@ pub enum SourceError {
     },
     #[error("上游协议/结构变化: {0}")]
     Upstream(String),
+    /// 无法判定（平台返回的对象不存在/空体等，但不足以判死）。
+    ///
+    /// 专门给「404 不等于下播、也不等于删号」这类场景用（docs/04 §5 硬规则 3）：
+    /// 适配器把它翻译成 [`crate::types::LiveStatus::Unknown`]，由编排层保留上次
+    /// 状态并按常规间隔重试，**不摘队、不误判离线**。
+    #[error("无法判定: {0}")]
+    Unknown(String),
     #[error("暂不支持: {0}")]
     Unsupported(String),
     #[error("网络错误: {0}")]
@@ -35,15 +42,8 @@ impl SourceError {
     /// 建议的暂停时长（None=常规轮询间隔 / 按 retry_after）。
     /// 对齐 §4 分类表：Auth 10min、Upstream/Unsupported 5min、Decrypt 永久。
     pub fn pause(&self) -> Option<Duration> {
-        match self {
-            SourceError::Auth(_) => Some(Duration::from_secs(600)),
-            SourceError::Upstream(_) | SourceError::Unsupported(_) => {
-                Some(Duration::from_secs(300))
-            }
-            SourceError::RateLimited { retry_after, .. } => *retry_after,
-            SourceError::Offline | SourceError::Network(_) => None,
-            SourceError::Decrypt(_) => None,
-        }
+        // 与 `LiveStatus::backoff` 共用 `RetryPolicy`（U4），避免两张表口径漂移。
+        crate::retry::RetryPolicy::default().for_error(self)
     }
 
     /// 错误类别短名（事件/日志用）。
@@ -53,6 +53,7 @@ impl SourceError {
             SourceError::Auth(_) => "auth",
             SourceError::RateLimited { .. } => "rate_limited",
             SourceError::Upstream(_) => "upstream",
+            SourceError::Unknown(_) => "unknown",
             SourceError::Unsupported(_) => "unsupported",
             SourceError::Network(_) => "network",
             SourceError::Decrypt(_) => "decrypt",
@@ -83,6 +84,10 @@ mod tests {
             Some(Duration::from_secs(300))
         );
         assert_eq!(SourceError::Offline.pause(), None);
+        // 无法判定不硬塞退避（404/空体不该冻结房间 5 分钟）。
+        assert_eq!(SourceError::Unknown("404".into()).pause(), None);
+        assert_eq!(SourceError::Unknown("404".into()).kind(), "unknown");
+        assert!(SourceError::Unknown("404".into()).retryable());
         assert_eq!(
             SourceError::RateLimited {
                 message: "x".into(),

@@ -20,6 +20,8 @@ pub mod notify_bridge;
 pub mod orchestrator;
 pub mod pipeline;
 pub mod relay;
+/// 探测节奏算法（活跃度 → 间隔）。从 `capture-core` 上移：它是编排策略，不是录制实现。
+pub mod schedule;
 pub mod serve;
 pub mod tiering;
 pub mod wiring;
@@ -140,9 +142,9 @@ mod tests {
         //
         // 不能靠「把 staging 指到不可写目录」：`build_with` 的数据目录固定是
         // `DEFAULT_DATA_DIR`（`./data`），与 `output.staging` 无关，装配照样成功，
-        // 然后 `run` 会真的起一个监听 8080 的服务并永久阻塞——测试进程挂死。
+        // 然后 `run` 会真的起一个监听 18080 的服务并永久阻塞——测试进程挂死。
         //
-        // 清空必须在 `normalize()` 之后：normalize 会把空串补回 `:8080`。
+        // 清空必须在 `normalize()` 之后：normalize 会把空串补回 `:18080`。
         let mut cfg = Config::default();
         cfg.normalize();
         cfg.log.dir.clear(); // 别在仓库里建 ./logs

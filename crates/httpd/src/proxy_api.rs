@@ -68,6 +68,66 @@ pub struct LegStatus {
     pub has_auth: bool,
     /// 该腿累计降级次数。
     pub degraded: u64,
+    /// 最近一次探测结果（从未探测过时为 `None`）。
+    ///
+    /// PX-6 周期任务与手动 `/api/proxy/test` 都会写这份缓存，运维不必连点
+    /// 两次 test 才知道「代理现在到底通不通、出口在哪」。
+    pub last_probe: Option<LastProbe>,
+}
+
+/// 最近一次单腿探测结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastProbe {
+    /// 探测时刻（ms）。
+    pub at_ms: i64,
+    /// 是否直连。
+    pub direct: bool,
+    /// 链路是否连通。
+    pub ok: bool,
+    /// 总耗时（毫秒）。
+    pub latency_ms: i64,
+    /// 目标站状态码。
+    pub status: Option<u16>,
+    /// 出口 IP。
+    pub exit_ip: Option<String>,
+    /// 出口地区码。
+    pub exit_loc: Option<String>,
+    /// 失败分类短名。
+    pub failure: String,
+    /// 处置建议。
+    pub hint: String,
+    /// 原始错误（已脱敏）。
+    pub error: Option<String>,
+    /// 本次触发的出口漂移。
+    pub drift: Option<DriftInfo>,
+}
+
+/// 出口漂移信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriftInfo {
+    /// 告警键（`proxy_exit_mismatch` 等）。
+    pub kind: String,
+    /// 中文说明。
+    pub message: String,
+}
+
+/// 周期探测默认间隔（秒）。
+///
+/// 10 分钟：足以在代理半夜挂掉/换 IP 后及时告警，又不会让诊断请求本身变成
+/// 额外负担（三腿顺序探测，每腿一次 trace）。
+pub const PERIODIC_PROBE_INTERVAL_SECS: u64 = 600;
+
+/// 周期探测间隔（环境变量可覆写）。
+///
+/// 不塞进 `config.yml`：探测节拍是排障/压测旋钮，新增字段会破坏配置与旧 Go
+/// 1:1 的红线（与 `process_sample_interval` 同一取舍）。
+pub fn periodic_probe_interval() -> Duration {
+    std::env::var("VIGILREC_PROXY_PROBE_INTERVAL_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&secs| secs >= 30)
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(PERIODIC_PROBE_INTERVAL_SECS))
 }
 
 /// 探测请求体。
@@ -192,6 +252,7 @@ async fn proxy_status(State(st): State<Arc<AppState>>) -> Json<ProxyStatus> {
                 endpoint: cfg.masked(),
                 has_auth: cfg.auth().is_some(),
                 degraded: reg.degrade().count(*leg),
+                last_probe: st.last_probe(*leg),
             }
         })
         .collect();
@@ -220,8 +281,6 @@ async fn proxy_test(
         // 省略时测 cdn 腿：录制数据面最常出问题，也是用户最想确认的那条。
         None => vigilrec_net::ProxyLeg::Cdn,
     };
-    let cfg = st.legs.configured(leg);
-    let proxy = if req.direct { None } else { Some(cfg) };
     let target = req
         .target
         .as_deref()
@@ -236,6 +295,42 @@ async fn proxy_test(
         })?;
     }
 
+    // 与周期任务共用同一份「探测 → 漂移判定 → 通知 → 缓存」实现。
+    let endpoint = if req.direct {
+        String::new()
+    } else {
+        st.legs.configured(leg).masked()
+    };
+    let outcome = probe_leg(&st, leg, req.direct, target).await;
+
+    Ok(Json(json!({
+        "leg": leg.as_str(),
+        "direct": outcome.direct,
+        "endpoint": endpoint,
+        "ok": outcome.ok,
+        "latency_ms": outcome.latency_ms,
+        "status": outcome.status,
+        "exit_ip": outcome.exit_ip,
+        "exit_loc": outcome.exit_loc,
+        "failure": outcome.failure,
+        "hint": outcome.hint,
+        "error": outcome.error,
+        "drift": outcome.drift,
+    })))
+}
+
+/// 探测一条腿并把结果写进 `AppState` 缓存（PX-6 周期任务与手动 test 共用）。
+///
+/// 两条触发路径共用同一份「探测 → 漂移判定 → 通知」实现：否则周期任务和
+/// 手动 test 各写一套，漂移判定口径迟早漂移。
+pub async fn probe_leg(
+    st: &AppState,
+    leg: vigilrec_net::ProxyLeg,
+    direct: bool,
+    target: Option<&str>,
+) -> LastProbe {
+    let cfg = st.legs.configured(leg);
+    let proxy = if direct { None } else { Some(cfg) };
     let profile = vigilrec_net::ClientProfile::browser(&st.profile_name);
     let probe = vigilrec_net::probe_proxy(
         profile,
@@ -244,55 +339,60 @@ async fn proxy_test(
         Some(Duration::from_secs(PROBE_TIMEOUT_SECS)),
     )
     .await;
+    let drift = record_drift(st, leg, &probe);
+    let outcome = LastProbe {
+        at_ms: i64::try_from(vigilrec_config::obs::now_wall_ms()).unwrap_or(0),
+        direct: proxy.as_ref().map(|c| c.is_direct()).unwrap_or(true),
+        ok: probe.ok,
+        latency_ms: probe.latency_ms,
+        status: probe.status,
+        exit_ip: probe.exit_ip,
+        exit_loc: probe.exit_loc,
+        failure: probe.failure.as_str().to_string(),
+        hint: probe.hint,
+        error: probe.error,
+        drift,
+    };
+    st.record_last_probe(leg, outcome.clone());
+    outcome
+}
 
-    // 出口漂移判定（PX-6）：只在探测成功且有出口 IP 时有意义。
-    let mut drift = Value::Null;
-    if probe.ok {
-        if let Some(ip) = probe.exit_ip.as_deref() {
-            let loc = probe.exit_loc.clone().unwrap_or_default();
-            let expected = st
-                .config
-                .store()
-                .load_full()
-                .net
-                .proxies
-                .expected_exit_loc
-                .clone();
-            let expected = if expected.trim().is_empty() {
-                None
-            } else {
-                Some(expected.as_str())
-            };
-            if let Some(d) = st.exits.observe(leg, ip, &loc, expected) {
-                drift = json!({
-                    "kind": d.alert_key(),
-                    "message": d.message(),
-                });
-                // 漂移要进通知中心与外部渠道：IP 变了通常意味着几小时后被封。
-                let ev = vigilrec_notify::drift_event(
-                    &d,
-                    leg,
-                    i64::try_from(vigilrec_config::obs::now_wall_ms()).unwrap_or(0),
-                );
-                st.spawn_notify(ev);
-            }
-        }
+/// 出口漂移判定 + 通知（探测成功且有出口 IP 时才生效）。
+fn record_drift(
+    st: &AppState,
+    leg: vigilrec_net::ProxyLeg,
+    probe: &vigilrec_net::ProxyProbe,
+) -> Option<DriftInfo> {
+    if !probe.ok {
+        return None;
     }
-
-    Ok(Json(json!({
-        "leg": leg.as_str(),
-        "direct": proxy.as_ref().map(|c| c.is_direct()).unwrap_or(true),
-        "endpoint": proxy.as_ref().map(|c| c.masked()).unwrap_or_default(),
-        "ok": probe.ok,
-        "latency_ms": probe.latency_ms,
-        "status": probe.status,
-        "exit_ip": probe.exit_ip,
-        "exit_loc": probe.exit_loc,
-        "failure": probe.failure.as_str(),
-        "hint": probe.hint,
-        "error": probe.error,
-        "drift": drift,
-    })))
+    let ip = probe.exit_ip.as_deref()?;
+    let loc = probe.exit_loc.clone().unwrap_or_default();
+    let expected = st
+        .config
+        .store()
+        .load_full()
+        .net
+        .proxies
+        .expected_exit_loc
+        .clone();
+    let expected = if expected.trim().is_empty() {
+        None
+    } else {
+        Some(expected.as_str())
+    };
+    let drift = st.exits.observe(leg, ip, &loc, expected)?;
+    // 漂移要进通知中心与外部渠道：IP 变了通常意味着几小时后被封。
+    let ev = vigilrec_notify::drift_event(
+        &drift,
+        leg,
+        i64::try_from(vigilrec_config::obs::now_wall_ms()).unwrap_or(0),
+    );
+    st.spawn_notify(ev);
+    Some(DriftInfo {
+        kind: drift.alert_key().to_string(),
+        message: drift.message(),
+    })
 }
 
 /// `POST /api/proxy/reload`：按当前配置重建三腿客户端。
@@ -322,6 +422,13 @@ mod tests {
             "https://www.cloudflare.com/cdn-cgi/trace"
         );
         assert_eq!(PROBE_TIMEOUT_SECS, 8);
+    }
+
+    /// PX-6 周期探测：默认 10 分钟，且低到 30s 以下的环境变量被忽略。
+    #[test]
+    fn periodic_probe_interval_has_sane_default() {
+        assert_eq!(PERIODIC_PROBE_INTERVAL_SECS, 600);
+        assert!(periodic_probe_interval() >= Duration::from_secs(30));
     }
 
     #[test]
@@ -360,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn status_shape_has_all_three_legs() {
+    fn status_shape_has_all_four_legs() {
         let legs: Vec<LegStatus> = vigilrec_net::ProxyLeg::ALL
             .iter()
             .map(|leg| LegStatus {
@@ -369,10 +476,12 @@ mod tests {
                 endpoint: String::new(),
                 has_auth: false,
                 degraded: 0,
+                last_probe: None,
             })
             .collect();
-        assert_eq!(legs.len(), 3);
+        assert_eq!(legs.len(), 4);
         assert_eq!(legs[0].leg, "api");
         assert_eq!(legs[2].leg, "browse");
+        assert_eq!(legs[3].leg, "upload");
     }
 }

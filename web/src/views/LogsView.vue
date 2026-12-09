@@ -2,13 +2,13 @@
      通知只提供「已读/静默」这两个附加态（后端 `publish_notifiable`）。这样普通
      `publish` 出来的日志（房间错误、阶段变化、平台熔断等）也能在这里看到。 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
 import SelDropdown from '../components/SelDropdown.vue'
 import SwToggle from '../components/SwToggle.vue'
 import { describeError, ui } from '../stores/ui'
 import { notifyMessageKey } from '../i18n/notify'
-import type { BusEvent, Notification } from '../api/types'
+import type { BusEvent, Notification, Room } from '../api/types'
 
 const store = useAppStore()
 
@@ -145,28 +145,47 @@ function detailText(e: BusEvent): string {
   for (const [en, zh] of Object.entries(PHASE_LABEL)) {
     out = out.replace(new RegExp(`\\b${en}\\b`, 'g'), zh)
   }
-  return shortenPaths(out)
+  // 代理出口告警的固定尾巴没有信息量，界面上直接去掉，避免每条都重复一遍。
+  return shortenPaths(out).replace(/（代理池轮换，评估风控）$/, '')
+}
+
+/**
+ * 事件 → 房间。
+ *
+ * 事件的 `room` 有两种形态：内部房间 id（哈希）和平台房间号（抖音数字 id，
+ * 来自调度器/平台告警）。后者按 `live_url` 回查。**只认当前本地房间**：
+ * 房间删掉后历史事件仍然保留，但不能在筛选器里堆出一串「未知直播间」。
+ */
+function findRoom(e: BusEvent): Room | undefined {
+  if (!e.room) return undefined
+  return store.rooms.find((x) => x.id === e.room) || store.rooms.find((x) => x.live_url === e.room)
+}
+
+/** 房间筛选的归一化键：同一房间的 id / live_url 两种事件形态都归到 `room.id`。 */
+function roomIdentity(e: BusEvent): string | null {
+  return findRoom(e)?.id ?? null
 }
 
 /**
  * 事件 → 房间展示名。
  *
- * 事件的 `room` 有两种形态：内部房间 id（哈希）和平台房间号（抖音数字 id，
- * 来自调度器/平台告警）。后者直接按 id 查不到，要再按 `live_url` 回查。
- * 展示优先级：配置名 → 运行态主播名 → 平台链接 → 「未知房间」，不露裸 id。
+ * 展示优先级：配置名 → 运行态主播名 → 平台链接；已删除房间给短标识，
+ * 让历史行仍可区分，而不是一屏全是「未知房间」。
  */
 function roomName(e: BusEvent): string {
   if (!e.room) return ''
-  const byId = store.rooms.find((x) => x.id === e.room)
-  const r = byId || store.rooms.find((x) => x.live_url === e.room)
+  const r = findRoom(e)
   if (r) return r.name || r.runtime?.host_name || r.live_url || '未知房间'
-  return '未知房间'
+  const short = e.room.length > 18 ? `${e.room.slice(0, 10)}…` : e.room
+  return `未知房间（${short}）`
 }
 
 const category = ref('')
 const level = ref('')
 const room = ref('')
 const unreadOnly = ref(false)
+/** 精简模式：把同一房间/类型的连续重复事件合并成一行（默认开，避免刷屏）。 */
+const mergeRepeats = ref(true)
 const q = ref('')
 
 const categoryOptions = [
@@ -184,17 +203,21 @@ const levelOptions = [
   { value: 'warn', label: '警告' },
   { value: 'error', label: '错误' },
 ]
-const roomOptions = computed(() => {
-  const seen = new Map<string, string>()
-  for (const e of store.events) {
-    if (e.room && !seen.has(e.room)) seen.set(e.room, roomName(e))
-  }
-  for (const r of store.rooms) {
-    if (!seen.has(r.id)) seen.set(r.id, r.name || r.runtime?.host_name || r.live_url)
-  }
-  return [{ value: '', label: '全部直播间' }].concat(
-    [...seen.entries()].map(([v, label]) => ({ value: v, label })),
-  )
+/**
+ * 直播间筛选只列**当前本地房间**（配置里还在的），不再从历史事件里收集——
+ * 否则删掉的房间会以「未知直播间」堆满下拉框。事件行的匹配用
+ * `roomIdentity` 归一化，内部 id 与平台房间号两种形态都能命中同一个选项。
+ */
+const roomOptions = computed(() => [
+  { value: '', label: '全部直播间' },
+  ...store.rooms.map((r) => ({
+    value: r.id,
+    label: r.name || r.runtime?.host_name || r.live_url,
+  })),
+])
+watch(roomOptions, (opts) => {
+  // 当前选中的房间被删掉后，回到「全部」而不是留下一个空列表。
+  if (room.value && !opts.some((o) => o.value === room.value)) room.value = ''
 })
 
 /** 列表行：事件 + 匹配到的通知（没有通知 = 只读事件，视为已读）。 */
@@ -208,7 +231,7 @@ const filtered = computed(() => {
     if (unreadOnly.value && (!n || n.read)) return false
     if (category.value && e.category !== category.value) return false
     if (level.value && e.level !== level.value) return false
-    if (room.value && e.room !== room.value) return false
+    if (room.value && roomIdentity(e) !== room.value) return false
     if (kw) {
       const hay = `${keyLabel(e.message_key)} ${e.message_key} ${detailText(e)} ${roomName(e)}`.toLowerCase()
       if (!hay.includes(kw)) return false
@@ -255,19 +278,91 @@ function dayLabel(ms: number): string {
 
 type TimelineItem =
   | { kind: 'day'; key: string; label: string }
-  | { kind: 'row'; key: string; e: BusEvent; n?: Notification }
+  | ({ kind: 'row'; key: string } & CondensedRow)
+
+/** 同一类事件连续出现的合并窗口；存储「入库/合并」成对出现，窗口收紧到 1 分钟。 */
+const MERGE_WINDOW_MS = 10 * 60 * 1000
+const ARTIFACT_WINDOW_MS = 60 * 1000
+
+interface CondensedRow {
+  e: BusEvent
+  n?: Notification
+  unread: boolean
+  count: number
+  label: string
+  /** 组内最新 / 最早时间（列表是新→旧，所以 first 最新、last 最早）。 */
+  firstMs: number
+  lastMs: number
+}
+
+/** 分组键：同类型、同级别、同房间的同类事件才合并；存储两条成对事件归一组。 */
+function rowGroupKey(e: BusEvent): string {
+  if (e.message_key === 'artifact.created' || e.message_key === 'artifact.merged') {
+    return `${e.category}|${e.room ?? ''}|artifact`
+  }
+  return `${e.category}|${e.level}|${e.room ?? ''}|${e.message_key}`
+}
+
+/** 精简后的行：重复事件折叠成「×N」，详情保留最新一条。 */
+const condensed = computed<CondensedRow[]>(() => {
+  const out: CondensedRow[] = []
+  if (!mergeRepeats.value) {
+    for (const { e, n } of filtered.value) {
+      out.push({
+        e,
+        n,
+        unread: !!n && !n.read,
+        count: 1,
+        label: keyLabel(e.message_key),
+        firstMs: e.at_ms,
+        lastMs: e.at_ms,
+      })
+    }
+    return out
+  }
+  let cur: CondensedRow | null = null
+  let curKey = ''
+  for (const { e, n } of filtered.value) {
+    const key = rowGroupKey(e)
+    const windowMs = key.endsWith('|artifact') ? ARTIFACT_WINDOW_MS : MERGE_WINDOW_MS
+    if (
+      cur &&
+      curKey === key &&
+      dayKey(cur.firstMs) === dayKey(e.at_ms) &&
+      cur.lastMs - e.at_ms <= windowMs
+    ) {
+      cur.count += 1
+      cur.lastMs = e.at_ms
+      if (n && !n.read) cur.unread = true
+      if (!cur.n) cur.n = n
+      continue
+    }
+    cur = {
+      e,
+      n,
+      unread: !!n && !n.read,
+      count: 1,
+      label: key.endsWith('|artifact') ? '产物归档' : keyLabel(e.message_key),
+      firstMs: e.at_ms,
+      lastMs: e.at_ms,
+    }
+    curKey = key
+    out.push(cur)
+  }
+  return out
+})
 
 /** 扁平化成「日期分隔行 + 事件行」，模板只需一层循环。 */
 const timeline = computed<TimelineItem[]>(() => {
   const out: TimelineItem[] = []
   let lastDay = ''
-  for (const { e, n } of filtered.value) {
-    const day = dayKey(e.at_ms)
+  for (const row of condensed.value) {
+    const day = dayKey(row.e.at_ms)
     if (day !== lastDay) {
       lastDay = day
-      out.push({ kind: 'day', key: `day-${day}`, label: dayLabel(e.at_ms) })
+      out.push({ kind: 'day', key: `day-${day}`, label: dayLabel(row.e.at_ms) })
     }
-    out.push({ kind: 'row', key: `event-${e.seq}`, e, n })
+    out.push({ kind: 'row', key: `event-${row.e.seq}`, ...row })
   }
   return out
 })
@@ -300,6 +395,8 @@ async function clearAll(): Promise<void> {
 
 let timer: ReturnType<typeof setInterval> | null = null
 onMounted(async () => {
+  // 房间筛选必须对应本地配置：直开日志页时 store.rooms 可能还没拉过。
+  await store.refreshRooms().catch((e) => ui.err(describeError(e)))
   // 事件流水优先用 store（SSE 实时）；页面直开、首帧还没到时用历史接口补一次。
   await store.refreshEvents().catch((e) => ui.err(describeError(e)))
   // 通知只为拿「已读/未读」态，跟铃铛同节奏刷新即可。
@@ -318,7 +415,9 @@ onBeforeUnmount(() => {
       <div class="card-head flex items-center gap-2 px-4 py-2.5">
         <span class="w-1 h-3.5 rounded-full bg-indigo-500"></span>
         <span class="text-xs font-semibold text-slate-700">日志与通知</span>
-        <span class="ml-auto text-[11px] text-slate-400">共 {{ store.events.length }} 条 · 显示 {{ filtered.length }}</span>
+        <span class="ml-auto text-[11px] text-slate-400">
+          共 {{ store.events.length }} 条 · 显示 {{ filtered.length }}{{ mergeRepeats ? ` · 精简为 ${condensed.length} 行` : '' }}
+        </span>
       </div>
       <div class="flex items-center gap-3 flex-wrap p-3">
         <SelDropdown v-model="category" :options="categoryOptions" class="w-32" />
@@ -330,6 +429,7 @@ onBeforeUnmount(() => {
           class="w-48 px-3 py-1.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200"
         />
         <div class="ml-auto flex items-center gap-3">
+          <SwToggle v-model="mergeRepeats" size="sm" label="合并重复" />
           <SwToggle v-model="unreadOnly" size="sm" label="只看未读" />
           <button type="button" class="px-3 py-1.5 rounded-lg border border-blue-200 text-blue-600 text-sm hover:bg-blue-50" @click="markAll">
             全部已读
@@ -366,13 +466,14 @@ onBeforeUnmount(() => {
             {{ catMeta(item.e.category).label }}
           </span>
           <span class="shrink-0 w-[92px] font-medium text-[13px] leading-6 truncate" :class="levelCls(item.e.level)" :title="keyLabel(item.e.message_key)">
-            {{ keyLabel(item.e.message_key) }}
+            {{ item.label }}
           </span>
           <div class="min-w-0 flex-1 text-[12.5px] leading-6 text-slate-600 break-words">
+            <span v-if="item.count > 1" class="mr-2 inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[11px] font-medium align-middle" :title="`${fmtTime(item.lastMs)} ~ ${fmtTime(item.firstMs)} 共 ${item.count} 条`">×{{ item.count }}</span>
             <span v-if="item.e.room" class="mr-2 text-slate-500">[{{ roomName(item.e) }}]</span>
             {{ detailText(item.e) }}
           </div>
-          <span v-if="item.n && !item.n.read" class="shrink-0 mt-1.5 text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-600">未读</span>
+          <span v-if="item.unread" class="shrink-0 mt-1.5 text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-600">未读</span>
         </div>
       </template>
     </div>

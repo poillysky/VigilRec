@@ -3727,11 +3727,23 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vigilrec-agora"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "futures-util",
  "rand 0.8.8",
+ "rtc",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
  "vigilrec-config",
+ "vigilrec-contract",
  "vigilrec-media",
+ "vigilrec-media-ffmpeg",
+ "vigilrec-net",
+ "vigilrec-state",
+ "webrtc",
 ]
 
 [[package]]
@@ -3752,6 +3764,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "vigilrec-agora",
+ "vigilrec-bigo",
  "vigilrec-capture",
  "vigilrec-config",
  "vigilrec-contract",
@@ -3777,31 +3790,66 @@ dependencies = [
  "num-traits",
  "rand 0.8.8",
  "rc4",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
  "url",
+ "vigilrec-config",
+ "vigilrec-contract",
+ "vigilrec-media",
+ "vigilrec-state",
 ]
 
 [[package]]
 name = "vigilrec-capture"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
+ "tokio",
+ "vigilrec-capture-archive",
+ "vigilrec-capture-core",
+ "vigilrec-config",
+ "vigilrec-state",
+]
+
+[[package]]
+name = "vigilrec-capture-archive"
+version = "0.1.0"
+dependencies = [
  "async-trait",
  "futures-util",
  "parking_lot",
  "rand 0.8.8",
- "rtc",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
- "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
- "vigilrec-agora",
- "vigilrec-bigo",
+ "vigilrec-capture-core",
+ "vigilrec-config",
+ "vigilrec-media",
+ "vigilrec-media-ffmpeg",
+ "vigilrec-state",
+]
+
+[[package]]
+name = "vigilrec-capture-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "parking_lot",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "vigilrec-config",
  "vigilrec-contract",
  "vigilrec-media",
@@ -3809,7 +3857,6 @@ dependencies = [
  "vigilrec-net",
  "vigilrec-sources",
  "vigilrec-state",
- "webrtc",
 ]
 
 [[package]]
@@ -3900,10 +3947,15 @@ dependencies = [
  "base64 0.22.1",
  "cbc",
  "cipher",
+ "parking_lot",
  "regex",
  "roxmltree",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
  "url",
  "vigilrec-config",
@@ -4029,6 +4081,7 @@ dependencies = [
  "base64 0.22.1",
  "cbc",
  "cipher",
+ "flate2",
  "futures",
  "md-5",
  "rand 0.8.8",
@@ -4041,6 +4094,7 @@ dependencies = [
  "tracing",
  "vigilrec-bigo",
  "vigilrec-config",
+ "vigilrec-contract",
  "vigilrec-net",
 ]
 

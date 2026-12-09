@@ -17,6 +17,8 @@ export interface ConfirmOptions {
   message: string
   confirmText?: string
   cancelText?: string
+  /** 只读提示：隐藏「取消」，只留一个确认按钮。 */
+  hideCancel?: boolean
   /** 危险操作：确认按钮用红色。 */
   danger?: boolean
 }

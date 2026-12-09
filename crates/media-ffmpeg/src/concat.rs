@@ -460,15 +460,25 @@ pub fn concat_copy_with_durations(
 /// 剪掉比视频更长的音频尾巴（`-c copy`，不转码）。
 ///
 /// BIGO 原生断流时音频轨常比视频多出数秒，直拼后容器时长被音频拉长，
-/// 播放器会看到「画面结束但还在响」。用 `-shortest` 以最短流（视频）收尾，
-/// 不改任何编码。
-pub fn trim_to_shortest(
+/// 播放器会看到「画面结束但还在响」。
+///
+/// **不能用 `-shortest`**：`-c copy` 下音视频包交错，`-shortest` 只会在
+/// 收到视频 EOF 后停止复用，实测 24s 的音频尾只剪到 14s；必须显式按视频
+/// 时长 `-t` 截断，容器时长才会与画面一致。
+pub fn trim_to_duration(
     ffmpeg: &str,
     input: &Path,
     output: &Path,
+    seconds: f64,
     timeout: std::time::Duration,
 ) -> Result<ProcOutput, ConcatError> {
-    let args = vec![
+    let args = trim_duration_args(input, output, seconds);
+    run_ffmpeg(ffmpeg, args, timeout)
+}
+
+/// `trim_to_duration` 的参数（纯函数，便于单测校验 `-t` 确实生效）。
+pub fn trim_duration_args(input: &Path, output: &Path, seconds: f64) -> Vec<String> {
+    vec![
         "-y".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -479,10 +489,10 @@ pub fn trim_to_shortest(
         "0".into(),
         "-c".into(),
         "copy".into(),
-        "-shortest".into(),
+        "-t".into(),
+        format!("{seconds:.3}"),
         output.to_string_lossy().into_owned(),
-    ];
-    run_ffmpeg(ffmpeg, args, timeout)
+    ]
 }
 
 /// 给「只有视频没有音频」的分片补一条静音音轨（视频 `-c:v copy` 不重编码）。
@@ -633,6 +643,14 @@ mod tests {
 
     fn contains_pair(args: &[String], a: &str, b: &str) -> bool {
         args.windows(2).any(|w| w[0] == a && w[1] == b)
+    }
+
+    #[test]
+    fn trim_args_cut_by_explicit_duration() {
+        // `-shortest` 在 `-c copy` 下剪不干净，必须显式 `-t`。
+        let args = trim_duration_args(Path::new("in.mp4"), Path::new("out.mp4"), 70.5);
+        assert!(contains_pair(&args, "-t", "70.500"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "-shortest"));
     }
 
     #[test]

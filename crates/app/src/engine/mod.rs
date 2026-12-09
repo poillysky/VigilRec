@@ -1,0 +1,870 @@
+//! 录制引擎：把 `RoomControl` / `PostControl` 两个接缝接到真实实现。
+//!
+//! ## 为什么引擎在 `app` 而不在 `capture` 或 `httpd`
+//!
+//! 依赖方向是 `app → httpd` 与 `app → capture`（`docs/1-架构/03-目录结构.md`）。
+//! 引擎要同时用两端：`httpd::RoomControl` 是它实现的 trait，`capture::SessionRunner`
+//! 是它驱动的机器。放在 `capture` 里会让 `capture` 反向依赖 `httpd`（成环）；
+//! 放在 `httpd` 里会让 HTTP 层直接知道「怎么录」，`NoopControl` 那套接缝就白设计了。
+//! 所以引擎落在 `app`——装配层本来就是这个位置。
+//!
+//! ## 一次录制由什么组成
+//!
+//! `probe`（是否在播）→ `resolve`（拿 StreamPlan）→ 按协议驱动取流
+//! → `SessionWriter` 落盘 → 收尾判活 → 归档 → 后处理。本文件负责编排，
+//! 每一段的实现都在下游 crate 里（`capture` / `media-ffmpeg` / `post`），
+//! 这里只做三件它们做不了的事：
+//!
+//! 1. **状态广播**：`RuntimeRegistry`（面板）+ `EventBus`（SSE）+ `PipelineMetrics`（指标）
+//!    必须由同一次状态跃迁同时写，三处各自算会漂移。
+//! 2. **任务生命周期**：一个房间一个任务，`stop` 走 `CancelFlag` 而不是 `abort`
+//!    （`abort` 会让写线程来不及 flush，尾部几秒全丢）。
+//! 3. **失败归口**：任何一段失败都折成 `ErrorBrief` 落进运行态 + 一条事件，
+//!    用户看到的是「哪个房间为什么停了」，不是一行 tracing 日志。
+
+pub(super) use std::collections::BTreeMap;
+pub(super) use std::collections::BTreeSet;
+pub(super) use std::path::{Path, PathBuf};
+pub(super) use std::sync::{Arc, OnceLock, Weak};
+pub(super) use std::time::{Duration, Instant};
+
+pub(super) use async_trait::async_trait;
+pub(super) use parking_lot::Mutex;
+
+/// 「频道内没有发布者」的冷却/状态覆盖窗口（毫秒）。
+///
+/// 平台列表可能滞后数分钟仍报在线，而 Agora 频道里已经没人推流。
+/// 这个窗口内面板显示离线、调度不重复进房；窗口结束后若平台仍报在线，
+/// 再进一次房确认。90 秒是「及时性」与「空频道重连成本」的折中。
+pub(crate) const NO_PUBLISHER_RETRY_MS: i64 = 90_000;
+
+pub(super) use vigilrec_capture::dash::HttpDashSource;
+pub(super) use vigilrec_capture::hls::{HttpPlaylistSource, HttpSegmentFetcher};
+pub(super) use vigilrec_capture::{
+    judge_keep, place, probe_duration, probe_head, prune_empty_dirs, remove_session, writer_config,
+    CancelFlag, ConcurrencyGate, DirectDownloader, DownloadRateLimiter, DownloadTimeouts, KeepRule,
+    KeepVerdict, Mp4Downloader, RoomCache, RoomLiveState, SegmentDownloader, SessionConfig,
+    SessionRunner, SessionWriter, StateHub, DEFAULT_METADATA_TIMEOUT_SECS,
+    DEFAULT_MP4_TIMEOUT_SECS,
+};
+pub(super) use vigilrec_config::metrics::PipelineMetrics;
+pub(super) use vigilrec_config::obs::now_wall_ms;
+pub(super) use vigilrec_config::store::ConfigStore;
+pub(super) use vigilrec_config::Config;
+pub(super) use vigilrec_config::ErrCode;
+pub(super) use vigilrec_config::ResolvedProfile;
+pub(super) use vigilrec_contract::{
+    ArtifactReady, Layer, LayerError, PartBoundary, PartRef, PostOutcome, PostStatus,
+};
+pub(super) use vigilrec_httpd::events::{BusEvent, EventBus, EventLevel, NotifyCategory};
+pub(super) use vigilrec_httpd::{
+    AgoraSignTestResult, ApiError, ErrorBriefView, PostControl, ProbeResult, RecorderProgressView,
+    RoomControl, RoomRuntimeView, RuntimeRegistry, StreamPlanTag,
+};
+pub(super) use vigilrec_net::{HttpClient, ProxyLeg};
+pub(super) use vigilrec_notify::{AlertKind, Event, NotifyHub};
+pub(super) use vigilrec_post::{GuardPolicy, PostService, RunOutcome, RunRequest};
+pub(super) use vigilrec_sources::{
+    AdapterCtx, AdapterRegistry, LegEndpoints, LiveStatus, RoomRef, SourceAdapter, SourceError,
+    StreamPlan,
+};
+pub(super) use vigilrec_state::models::{SessionStatus, TaskStatus};
+pub(super) use vigilrec_state::{artifact_id, room_id_for, Layout, Repo};
+
+mod control;
+mod finalize;
+mod helpers;
+mod probe;
+mod room_state;
+mod run;
+
+#[cfg(test)]
+mod tests;
+
+use helpers::*;
+use room_state::RoomState;
+
+/// 媒体扩展名判定（对外 API，保持 `vigilrec_app::engine::is_media_file` 路径）。
+pub use helpers::is_media_file;
+
+/// 引擎装配件。字段全公开是为了让 `wiring.rs` 按名填——十来个参数的位置参数
+/// 构造器每加一个字段就要改全部调用点，而这里每个字段都长得差不多（`Arc<...>`）。
+pub struct EngineParts {
+    pub store: Arc<ConfigStore>,
+    pub repo: Arc<Repo>,
+    pub layout: Layout,
+    pub runtime: Arc<RuntimeRegistry>,
+    pub metrics: Arc<PipelineMetrics>,
+    pub notify: Arc<NotifyHub>,
+    pub legs: Arc<vigilrec_net::LegRegistry>,
+    pub bus: Arc<Mutex<EventBus>>,
+    /// 房间实时状态权威缓存（与 httpd 的 SSE 订阅共享同一份）。
+    pub state_hub: Arc<Mutex<StateHub>>,
+    pub post: Arc<PostService>,
+    /// MOUFLON 密钥表（内置 4 条 + 同步服务补的）。
+    ///
+    /// 由装配层构造一次并共享：`parse_playlist` 每轮轮询都要查表，每次现建一张
+    /// 会让 Worker 同步的结果永远用不上（新建的表里只有内置 4 条）。
+    pub mouflon: Arc<parking_lot::RwLock<vigilrec_media::m3u8::MouflonKeys>>,
+    /// CDN 主机选路器（L2-14/L2-15）。装配层造好并挂上预测引擎后传进来。
+    pub cdn: Option<Arc<vigilrec_net::CdnSelector>>,
+    /// ECH 通道池（清单/分片竞速的兜底腿）。
+    pub ech: Arc<vigilrec_net::EchClients>,
+}
+
+/// 录制引擎。
+pub struct Engine {
+    pub(crate) store: Arc<ConfigStore>,
+    pub(crate) repo: Arc<Repo>,
+    pub(crate) layout: Layout,
+    runtime: Arc<RuntimeRegistry>,
+    pub(crate) metrics: Arc<PipelineMetrics>,
+    notify: Arc<NotifyHub>,
+    legs: Arc<vigilrec_net::LegRegistry>,
+    bus: Arc<Mutex<EventBus>>,
+    state_hub: Arc<Mutex<StateHub>>,
+    /// 直播状态世代号与刷新票据：真实录制路径在这里做 `generation` 防护。
+    live_cache: Mutex<RoomCache>,
+    /// 房间状态（武装/切分/失败计数/任务/合并门），可脱离 Engine 单测。
+    pub(crate) rooms: RoomState,
+    adapters: AdapterRegistry,
+    post: Arc<PostService>,
+    mouflon: Arc<parking_lot::RwLock<vigilrec_media::m3u8::MouflonKeys>>,
+    /// 在线预测引擎（L2-15）。装配层在 `build_with` 里挂上，缺席时预测全走 EWMA/直方图。
+    ///
+    /// 用 `OnceLock` 而不是构造参数：`Engine::new` 的 `EngineParts` 已有十个字段，
+    /// 而预测引擎是**可选增强**——缺席时选路与调度必须照常工作，把它做成必填参数
+    /// 会让所有测试都要造一份带磁盘目录的 `PredictionEngine`。
+    predictor: OnceLock<Arc<vigilrec_net::PredictionEngine>>,
+    /// 开播规律学习器（L2-15 的 schedule 侧）。同样可选。
+    schedule: OnceLock<Arc<vigilrec_capture::ModelSchedule>>,
+    /// CDN 主机选路器（L2-14/L2-15）。装配层挂上后适配器才会用它排 TLD 顺序。
+    ///
+    /// 放 `Option<Arc<...>>` 而不是 `OnceLock`：选路器要在 `Engine::new` 里就
+    /// 存在（适配器上下文每次探测都要 `clone` 一份），而挂预测引擎是之后的事
+    /// （`set_predictor` 内部走锁），所以生命周期与 `predictor` 不同。
+    cdn: Option<Arc<vigilrec_net::CdnSelector>>,
+    /// ECH 通道池：HLS 清单/分片的竞速兜底腿。
+    ech: Arc<vigilrec_net::EchClients>,
+    /// 指向自己的弱引用。
+    ///
+    /// `RoomControl::start` 只拿到 `&self`，而启动录制要 `Arc<Self>`（后台任务必须持有引擎）。
+    /// 拿到 `Arc` 的常规手法是 `Arc::increment_strong_count` + `from_raw`，那是 `unsafe`，
+    /// 而 workspace 的 `unsafe_code = "forbid"` 直接禁掉；`Arc::new_cyclic` 也拿不到强引用。
+    /// 所以在 `new()` 里登记自己的弱引用，`start` 时升级。
+    me: OnceLock<Weak<Engine>>,
+    /// 录制任务单调编号（`JobHandle.token` 用）。
+    next_job_id: std::sync::atomic::AtomicU64,
+}
+
+impl Engine {
+    /// 装配引擎。
+    pub fn new(p: EngineParts) -> Arc<Self> {
+        let me: OnceLock<Weak<Engine>> = OnceLock::new();
+        // 装配层传进来的就是 AppState/HTTP 共用的那份账本；把它登记为进程级
+        // 单例，让拿不到 Engine 引用的 capture / sources / post 也能往同一本账
+        // 累加（分片重试、token 刷新、后处理 actor 明细）。
+        let metrics = p.metrics.clone();
+        vigilrec_config::metrics::set_global(metrics.clone());
+        let engine = Arc::new(Self {
+            store: p.store,
+            repo: p.repo,
+            layout: p.layout,
+            runtime: p.runtime,
+            metrics,
+            notify: p.notify,
+            legs: p.legs,
+            bus: p.bus,
+            state_hub: p.state_hub,
+            live_cache: Mutex::new(RoomCache::new()),
+            rooms: RoomState::default(),
+            adapters: AdapterRegistry::builtin(),
+            post: p.post,
+            mouflon: p.mouflon,
+            predictor: OnceLock::new(),
+            schedule: OnceLock::new(),
+            cdn: p.cdn,
+            ech: p.ech,
+            me,
+            next_job_id: std::sync::atomic::AtomicU64::new(1),
+        });
+        // 登记失败只可能是「已登记过」，`new` 里不可能发生，但也不值得 panic。
+        let _ = engine.me.set(Arc::downgrade(&engine));
+        engine
+    }
+
+    /// 挂上在线预测引擎与开播规律学习器。
+    ///
+    /// 重复挂载直接忽略：`OnceLock` 一旦写入就不可替换，而重挂意味着装配层被调了两次
+    /// （测试里偶发），换掉旧引擎会让正在训练的样本流断成两截。
+    pub fn attach_predictor(
+        &self,
+        predictor: Arc<vigilrec_net::PredictionEngine>,
+        schedule: Arc<vigilrec_capture::ModelSchedule>,
+    ) {
+        let _ = self.predictor.set(predictor);
+        let _ = self.schedule.set(schedule);
+    }
+
+    /// 在线预测引擎（未挂载时 `None`）。
+    pub fn predictor(&self) -> Option<&Arc<vigilrec_net::PredictionEngine>> {
+        self.predictor.get()
+    }
+
+    /// 开播规律学习器（未挂载时 `None`）。
+    pub fn schedule_learning(&self) -> Option<&Arc<vigilrec_capture::ModelSchedule>> {
+        self.schedule.get()
+    }
+
+    /// 把自己升级成 `Arc`（`RoomControl::start` 需要）。
+    fn arc(&self) -> Option<Arc<Engine>> {
+        self.me.get().and_then(Weak::upgrade)
+    }
+
+    /// 当前在跑的房间数（诊断用）。
+    pub fn running_rooms(&self) -> usize {
+        self.rooms.jobs.lock().len()
+    }
+
+    /// 当前在跑的房间 id（编排层用来发现「已从配置里消失但还在录」的房间）。
+    pub(crate) fn running_ids(&self) -> Vec<String> {
+        self.rooms.jobs.lock().keys().cloned().collect()
+    }
+
+    /// 该房间是否正在录制。
+    ///
+    /// 编排层每轮都要问一次，所以做成不取 `Arc` 的只读查询：`RoomControl::start`
+    /// 在已录时返回 `conflict`，把冲突当控制流用会让日志里全是假的 409。
+    pub(crate) fn is_running(&self, room_id: &str) -> bool {
+        self.rooms.jobs.lock().contains_key(room_id)
+    }
+
+    /// 取消单个房间的录制，返回是否真的取消了一个任务。
+    ///
+    /// 与 `RoomControl::stop` 的区别是「空闲时不算错」：编排层看到房间已下播就要
+    /// 收尾，此时任务可能刚好自己结束，报错只会制造噪音。
+    pub(crate) fn cancel_room(&self, room_id: &str) -> bool {
+        // 只被「房间已移除/已禁用」的收割路径调用：一并解除武装，避免重新启用后
+        // 仍带着旧的武装状态自动开录。
+        self.set_armed(room_id, false);
+        // **不摘句柄**：任务收尾（finalize 可能数十秒）期间句柄必须留着占位，
+        // 否则调度会以为房间空闲而再开一场。任务自己收尾时按 token 摘除。
+        let newly = match self.rooms.jobs.lock().get(room_id) {
+            Some(h) if !h.cancel.is_cancelled() => {
+                h.cancel.cancel();
+                true
+            }
+            _ => false,
+        };
+        if newly {
+            self.push_event(
+                EventLevel::Info,
+                NotifyCategory::Recording,
+                "room.stopping",
+                room_id,
+            );
+        }
+        newly
+    }
+
+    /// 取消全部录制任务，返回取消的数量。
+    ///
+    /// 进程退出前必须调：`CancelFlag` 拉起后写线程才会 `flush` 尾部，
+    /// 直接 `exit` 会丢掉最后几秒——直播录制里那几秒往往正是用户要的。
+    /// 这里**不等待**任务结束（它们会在几百毫秒内自行收尾），调用方按需 sleep。
+    pub fn stop_all(&self) -> usize {
+        let mut jobs = self.rooms.jobs.lock();
+        let n = jobs.len();
+        for h in jobs.values() {
+            h.cancel.cancel();
+        }
+        jobs.clear();
+        n
+    }
+
+    // ---------------------------------------------------------- 启动收尾
+
+    /// 剔除当前正在录制的房间：重启收尾绝不能碰它们的写线程与文件。
+    pub(crate) fn filter_running_sessions(
+        &self,
+        sessions: Vec<vigilrec_state::SessionRecord>,
+    ) -> Vec<vigilrec_state::SessionRecord> {
+        let running = self.running_ids();
+        sessions
+            .into_iter()
+            .filter(|s| !running.contains(&s.room_id))
+            .collect()
+    }
+
+    /// 重启收尾入口：对每条遗留会话恢复水位线 → 收尾写线程 → 归档/后处理。
+    ///
+    /// 返回成功走完归档的会话 id。`sessions` 由装配层在启动时从
+    #[cfg(test)]
+    pub(crate) fn mark_running_for_test(&self, room_id: &str) {
+        self.rooms.jobs.lock().insert(
+            room_id.to_string(),
+            JobHandle {
+                cancel: CancelFlag::new(),
+                platform: "test".to_string(),
+                token: 0,
+            },
+        );
+    }
+
+    // ---------------------------------------------------------- 状态广播
+
+    pub(crate) fn ts_ms() -> i64 {
+        i64::try_from(now_wall_ms()).unwrap_or(0)
+    }
+
+    /// 一次状态跃迁同时写三处：运行态、事件总线、指标。
+    pub(crate) fn set_state(&self, room_id: &str, state: &str) {
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            v.state = state.to_string();
+            // 离开录制态就撤掉实时进度，避免前端在收尾/退避时还显示「正在录制」。
+            if state != "Recording" {
+                v.recorder = None;
+            }
+        });
+        self.push_event(
+            EventLevel::Info,
+            NotifyCategory::Recording,
+            &format!("room.{}", state.to_ascii_lowercase()),
+            room_id,
+        );
+    }
+
+    pub(crate) fn set_live(&self, room_id: &str, status: LiveStatus) {
+        // 「无法判定」不覆盖上次已知状态（docs/04 §2.1）：一次空响应/网络抖动
+        // 不该把「在线」翻成「未知」。只有从未有过状态时才落 unknown。
+        if matches!(status, LiveStatus::Unknown) {
+            let prev = self.runtime.get(room_id).live_status;
+            if !prev.is_empty() && prev != "unknown" {
+                return;
+            }
+        }
+        let at = Self::ts_ms();
+        let kind = status.online_kind();
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            v.live_status = status.as_str().to_string();
+            v.online = kind.is_some();
+            v.online_kind = kind.map(|k| k.as_str().to_string()).unwrap_or_default();
+        });
+        // 真实录制路径上的状态发布：先过 RoomCache 的世代号票据，再进 StateHub。
+        Self::publish_live_state(
+            &self.live_cache,
+            &self.state_hub,
+            room_id,
+            status.is_live(),
+            at,
+            None,
+        );
+    }
+
+    /// 房间直播状态落到缓存 + 状态总线的唯一入口。
+    ///
+    /// `RoomCache::finish_refresh` 用刷新票据校验 `generation`：上一场迟到的探测
+    /// 结果不会覆盖本场状态。只有被采纳的状态才发布给 StateHub 的 SSE 订阅者。
+    fn publish_live_state(
+        cache: &Mutex<RoomCache>,
+        hub: &Mutex<StateHub>,
+        room_id: &str,
+        live: bool,
+        at_ms: i64,
+        viewers: Option<u64>,
+    ) -> bool {
+        let mut cache = cache.lock();
+        if cache.generation(room_id) == 0 {
+            cache.register(room_id);
+        }
+        let was_online = cache.is_online(room_id);
+        let generation = if live && !was_online {
+            cache.next_generation(room_id)
+        } else {
+            cache.generation(room_id)
+        };
+        let Some(ticket) = cache.begin_refresh(room_id, at_ms) else {
+            return false;
+        };
+        let mut state = RoomLiveState::new(live, at_ms, generation);
+        if let Some(v) = viewers {
+            state = state.with_viewers(v);
+        }
+        if !cache.finish_refresh(&ticket, state.clone()) {
+            return false;
+        }
+        drop(cache);
+        hub.lock().publish(room_id, state);
+        true
+    }
+
+    /// 记录一次带层标签的失败（日志 + `/metrics`）。
+    ///
+    /// 只在**跨层边界**调用一次：同一失败若在多个地方打点，指标会翻倍，
+    /// 运维看到的就是「一次故障、两次计数」。
+    fn record_layer_failure(&self, code: &str, context: &str) {
+        let raw_code = code;
+        let (layer, code, retryable) = classify_layer(code);
+        let err = LayerError::new(layer, code, retryable, context);
+        // 「进房成功但没有发布者视频」是主播离线/未推流的常态，不是程序故障：
+        // 半糖的 real_room_id 在主播离线后仍然存在，探测会继续报在播，若这里
+        // 按 ERROR 打印，日志会被每轮重试刷满。调度侧另有 5 分钟冷却。
+        if matches!(raw_code, "agora.no_frame" | "agora.empty") {
+            tracing::warn!(
+                layer = err.layer.as_str(),
+                code = err.code,
+                retryable = err.retryable,
+                context = %err.context,
+                "主播未出流（离线/未推流）"
+            );
+        } else {
+            tracing::error!(
+                layer = err.layer.as_str(),
+                code = err.code,
+                retryable = err.retryable,
+                context = %err.context,
+                "分层错误"
+            );
+        }
+        self.metrics
+            .record_layer_error(err.layer.as_str(), err.code, err.retryable);
+    }
+
+    /// 读取最近一次会话失败（错误码 + 时刻），供调度器判断「主播离线」冷却。
+    pub(crate) fn last_error_code_at(&self, room_id: &str) -> Option<(String, i64)> {
+        self.runtime.get(room_id).last_error.map(|e| (e.code, e.at))
+    }
+
+    /// 清掉房间的最近错误显示。
+    ///
+    /// 正常下播或成功录制后必须清：否则编排器会把上一场的
+    /// `agora.no_media_live` 当成当前状态，主播重新上线后还要白等 5 分钟。
+    fn clear_error(&self, room_id: &str) {
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            v.last_error = None;
+        });
+    }
+
+    /// 只更新错误快照，不推事件/不打日志（用于连续异常的去重冷却）。
+    pub(crate) fn set_error_quiet(&self, room_id: &str, code: &str, message: &str) {
+        let code = self.display_error_code(room_id, code);
+        let at = Self::ts_ms();
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            v.last_error = Some(ErrorBriefView {
+                code: code.clone(),
+                message: message.to_string(),
+                at,
+            });
+        });
+    }
+
+    pub(crate) fn set_error(&self, room_id: &str, code: &str, message: &str) {
+        let code = self.display_error_code(room_id, code);
+        let at = Self::ts_ms();
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            v.last_error = Some(ErrorBriefView {
+                code: code.clone(),
+                message: message.to_string(),
+                at,
+            });
+        });
+        let mut ev = BusEvent::new(
+            EventLevel::Error,
+            NotifyCategory::Recording,
+            "room.error",
+            at,
+        )
+        .with_room(room_id)
+        .with_detail("code", code.as_str())
+        .with_detail("message", message);
+        ev.seq = 0;
+        self.bus.lock().publish(ev);
+    }
+
+    /// 房间所属平台名（房间已删/找不到返回 `None`）。
+    fn room_platform(&self, room_id: &str) -> Option<String> {
+        let cfg = self.store.load_full();
+        self.room_cfg(&cfg, room_id).map(|r| r.platform)
+    }
+
+    /// 对外错误展示码：按平台能力收敛实现专属码，避免「没接 Agora 的平台
+    /// 报 `agora.*`」这类串台（docs/04 §2.3）。
+    ///
+    /// **只作用于面板视图**：原始码仍由 [`Self::record_layer_failure`] 写日志
+    /// 与 `/metrics`，否则排查时会丢掉真实分层信息。
+    fn display_error_code(&self, room_id: &str, raw: &str) -> String {
+        Self::display_error_code_for(self.room_platform(room_id).as_deref(), raw)
+    }
+
+    /// [`Self::display_error_code`] 的纯函数形态（便于单测，不碰引擎状态）。
+    ///
+    /// 平台能力以能力矩阵声明的协议为准：`agora.*` 只给声明了 `webrtc` 的平台，
+    /// `native_*` 只给声明了 `native` 的平台，其余一律收敛成通用 `session_failed`。
+    fn display_error_code_for(platform: Option<&str>, raw: &str) -> String {
+        let cap = platform.and_then(vigilrec_sources::capability::find);
+        let supports = |proto: &str| {
+            cap.as_ref()
+                .is_some_and(|c| c.protocols.iter().any(|p| p == proto))
+        };
+        if raw.starts_with("agora.") {
+            return if supports("webrtc") {
+                raw.to_string()
+            } else {
+                "session_failed".to_string()
+            };
+        }
+        if matches!(raw, "native_dead" | "native_write") {
+            return if supports("native") {
+                raw.to_string()
+            } else {
+                "session_failed".to_string()
+            };
+        }
+        raw.to_string()
+    }
+
+    /// 代理降级事件队列（编排循环每轮 drain 一次）。
+    pub(crate) fn drain_proxy_degrade(&self) -> Vec<vigilrec_net::ProxyDegradeEvent> {
+        self.legs.degrade().drain()
+    }
+
+    /// 把代理降级事件搬进事件总线。
+    ///
+    /// `crates/notify/src/proxy_events.rs` 给的是 `notify::Event`（渠道告警
+    /// 用的形状），前端事件流要的是 `BusEvent`，两者字段不同，这里做一次
+    /// 映射。**只搬 `detail` 文本，不搬结构化字段**：`notify::Event.detail`
+    /// 已经做过脱敏（只有腿名/原因/下一步），代理 URL 与凭据从不进事件。
+    pub(crate) fn publish_degrade_events(&self, recs: &[vigilrec_net::ProxyDegradeEvent]) {
+        for ev in vigilrec_notify::degrade_events(recs) {
+            let level = match ev.level {
+                vigilrec_notify::Level::Info => EventLevel::Info,
+                vigilrec_notify::Level::Warn => EventLevel::Warn,
+                vigilrec_notify::Level::Error => EventLevel::Error,
+            };
+            let mut bus = BusEvent::new(
+                level,
+                NotifyCategory::Network,
+                "notify.proxy_degraded",
+                ev.ts,
+            );
+            bus.detail.insert("message".to_string(), ev.detail);
+            self.bus.lock().publish(bus);
+        }
+    }
+
+    pub(crate) fn push_event(
+        &self,
+        level: EventLevel,
+        category: NotifyCategory,
+        key: &str,
+        room_id: &str,
+    ) {
+        let ev = BusEvent::new(level, category, key, Self::ts_ms()).with_room(room_id);
+        self.bus.lock().publish(ev);
+    }
+
+    /// 发一条告警（走 `notify_on` 过滤与去重，与应用内通知同一条路）。
+    pub(crate) async fn alert(&self, kind: AlertKind, room_id: &str, detail: &str) {
+        let ev = Event::new(kind, detail, Self::ts_ms()).with_room(room_id);
+        self.notify.notify(&ev, Self::ts_ms()).await;
+    }
+
+    /// 把降级事件同时投给外部渠道（告警去重与节流由 `notify` 负责）。
+    ///
+    /// 只对 `is_urgent` 的降级发：`direct` 兜底意味着真实 IP 已经暴露，
+    /// `give_up` 意味着这条腿彻底不可用——两者都该进手机。`backup` 只是
+    /// 换了条备用线路，进事件流足够。
+    pub(crate) async fn alert_degrade(&self, recs: &[vigilrec_net::ProxyDegradeEvent]) {
+        for rec in recs.iter().filter(|r| vigilrec_notify::is_urgent(r)) {
+            let ev = vigilrec_notify::degrade_event(rec);
+            self.notify.notify(&ev, Self::ts_ms()).await;
+        }
+    }
+
+    /// `mouflon.sync_interval`（秒，`<= 0` 表示不周期同步）。
+    pub(crate) fn sync_interval_secs(&self) -> i64 {
+        self.store.load_full().mouflon.sync_interval
+    }
+
+    /// 用 Worker 拉回的密钥表补本地（只补缺的，本地已有永不覆盖）。
+    ///
+    /// 返回新增条目数。**不缓存 `updated_at` 做跳过**：本地表在内存里，进程重启
+    /// 就没了，按哈希跳过会让重启后的第一次同步什么都不补。
+    pub(crate) async fn sync_mouflon_keys(&self) -> Result<usize, String> {
+        let cfg = self.store.load_full();
+        let url = cfg.mouflon.worker_url.trim().to_string();
+        if url.is_empty() {
+            return Err("mouflon.worker_url 未配置".into());
+        }
+        let client = self.legs.client(ProxyLeg::Api);
+        let worker =
+            vigilrec_capture::fetch_worker(client.as_ref(), &url, cfg.mouflon.auth_token.as_str())
+                .await?;
+        let report = vigilrec_capture::merge_worker(&mut self.mouflon.write(), worker);
+        if report.dropped > 0 {
+            tracing::warn!(
+                dropped = report.dropped,
+                "Worker 推来的 keystream 有非法条目，已忽略"
+            );
+        }
+        if report.changed() {
+            tracing::info!(
+                added = report.added,
+                total = report.total,
+                updated_at = report.updated_at.as_deref().unwrap_or("-"),
+                "MOUFLON 密钥表已更新"
+            );
+            self.push_event(
+                EventLevel::Info,
+                NotifyCategory::Platform,
+                "mouflon.keys_updated",
+                "",
+            );
+        }
+        Ok(report.added)
+    }
+
+    // ---------------------------------------------------------- 配置解析
+
+    /// 按房间 id 找配置项。
+    ///
+    /// `room_id` 是 URL 派生的 hash，配置里没有这一列，所以只能全表扫
+    /// （与 `httpd::rooms_api::find_room_index` 同口径）。
+    pub(crate) fn room_cfg(
+        &self,
+        cfg: &Config,
+        room_id: &str,
+    ) -> Option<vigilrec_config::RoomConfig> {
+        cfg.rooms
+            .iter()
+            .find(|r| room_id_for(&r.url) == room_id)
+            .cloned()
+    }
+
+    /// 该房间的 effective profile（探测/录制/落盘/后处理全链唯一读入口）。
+    ///
+    /// 每次现算，不缓存：07§4.2 要求「改 profile 只影响下一次探测/落盘，
+    /// 不打断在录房间」——缓存就得处理失效，而现算本来就是对的。
+    fn profile_for(&self, room: &vigilrec_config::RoomConfig, cfg: &Config) -> ResolvedProfile {
+        cfg.resolve_room_profile(room)
+    }
+
+    /// 该房间某条腿的出口客户端。
+    ///
+    /// 全局三腿是单例（`LegRegistry`），只有「该域对该平台做了逐腿覆盖」时
+    /// 才现建一个域级客户端——否则多域共用同一槽位，最后写入的域会污染另一个
+    /// 域的出口。判据用 `overrides_leg` 而不是比较 URL：把平台腿显式覆盖成
+    /// 与全局相同的 URL 时也该走域级客户端（那是「钉死这条腿」的语义）。
+    fn client_for_leg(
+        &self,
+        profile: &ResolvedProfile,
+        platform: &str,
+        leg: vigilrec_config::ProfileLeg,
+    ) -> Arc<dyn HttpClient> {
+        let net_leg = proxy_leg_of(leg);
+        // 平台级 `use_proxy = false`：这条腿必须直连，域 Profile 与全局腿都
+        // 不再生效。判据放在这里而不是 `choose_leg` 里，是因为「强制直连」
+        // 与「用哪条代理」是两件事：前者要现建一个无代理客户端，后者只是挑
+        // 一个 URL。
+        if !self.platform_allows_proxy(platform) {
+            return self.direct_leg_client(net_leg, platform);
+        }
+        let url = match choose_leg(profile, platform, leg) {
+            LegChoice::Global => {
+                // 全局腿有备份/兜底时包一层降级链：`net.proxy_backups` 与
+                // `net.proxy_fallback` 只有在这条路径上才真正生效。
+                // 主腿直连且无备份时 `fallback_client` 返回 `None`（包一层
+                // 只是白多一次分派），直接给单例客户端。
+                return match self.legs.fallback_client(net_leg) {
+                    Some(c) => c.with_platform(platform),
+                    None => self.legs.client(net_leg).with_platform(platform),
+                };
+            }
+            LegChoice::Domain(u) => u,
+        };
+        let proxy = vigilrec_net::proxy::ProxyConfig::new(url.as_str());
+        match self.legs.build_for(Some(&proxy), net_leg) {
+            Ok(c) => c.with_platform(platform),
+            Err(e) => {
+                // 域级代理建不起来（URL 非法等）时退回全局腿，并留一条告警：
+                // 静默直连会让本该走代理的域裸奔，比慢一点危险得多。
+                tracing::warn!(
+                    platform,
+                    leg = net_leg.as_str(),
+                    // 只打去凭据后的 URL：`socks5://user:pass@host` 的
+                    // userinfo 是凭据，进日志就等于泄露（红线 8）。
+                    url = %vigilrec_config::security::strip_userinfo(&url),
+                    error = %e,
+                    "域级代理腿构造失败，退回全局腿"
+                );
+                self.legs.client(net_leg).with_platform(platform)
+            }
+        }
+    }
+
+    /// 显式直连的客户端（计划声明 `ProxyLeg::Direct` 时用）。
+    ///
+    /// 不能拿 `self.legs.client(Api)` 顶替：全局 api 腿可能配了代理，那就不再是
+    /// 直连了。这里现建一个不带代理的客户端（`build_for(None, ..)` 内部走
+    /// `no_proxy()`，不读环境变量）。
+    fn direct_client(&self) -> Arc<dyn HttpClient> {
+        match self.legs.build_for(None, ProxyLeg::Api) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "直连客户端构造失败，退回 api 腿");
+                self.legs.client(ProxyLeg::Api)
+            }
+        }
+    }
+
+    /// 某平台被强制直连时的腿客户端（不带任何代理）。
+    ///
+    /// 与 [`Self::direct_client`] 的差别只在腿槽位：这里保留 `net_leg`，让
+    /// 限速、ECH、UA 等按腿区分的策略仍然生效，只是把代理摘掉。
+    fn direct_leg_client(
+        &self,
+        net_leg: vigilrec_net::ProxyLeg,
+        platform: &str,
+    ) -> Arc<dyn HttpClient> {
+        match self.legs.build_for(None, net_leg) {
+            Ok(c) => c.with_platform(platform),
+            Err(e) => {
+                tracing::warn!(
+                    platform,
+                    leg = net_leg.as_str(),
+                    error = %e,
+                    "强制直连客户端构造失败，退回全局腿"
+                );
+                self.legs.client(net_leg).with_platform(platform)
+            }
+        }
+    }
+
+    /// 该平台是否允许走代理（配置缺失视为允许）。
+    ///
+    /// 缺省允许：`platforms_cfg` 出厂是空表，缺省禁止会让 `net.proxies.*`
+    /// 里配好的代理在用户点开弹窗前全部静默失效。
+    fn platform_allows_proxy(&self, platform: &str) -> bool {
+        self.store
+            .load_full()
+            .platforms_cfg
+            .get(platform)
+            .map(|p| p.use_proxy)
+            .unwrap_or(true)
+    }
+
+    /// 探测用的出口客户端：一律走该域的 `api` 腿。
+    fn client_for(&self, room: &vigilrec_config::RoomConfig, cfg: &Config) -> Arc<dyn HttpClient> {
+        let profile = self.profile_for(room, cfg);
+        self.client_for_leg(&profile, &room.platform, vigilrec_config::ProfileLeg::Api)
+    }
+
+    /// 本房间三条腿的出口（适配器按腿发请求用）。
+    ///
+    /// 三腿一起给：适配器在 `resolve` 里可能同时打 api（房间详情）和 cdn
+    /// （CDN 清单竞速），两条腿的域策略可能完全不同，装配层分不清它要用哪条，
+    /// 所以整组交出去，由适配器经 `ctx.http_for(leg)` 自取。
+    fn endpoints_for(&self, profile: &ResolvedProfile, platform: &str) -> LegEndpoints {
+        LegEndpoints::new(
+            self.client_for_leg(profile, platform, vigilrec_config::ProfileLeg::Api),
+            self.client_for_leg(profile, platform, vigilrec_config::ProfileLeg::Cdn),
+            self.client_for_leg(profile, platform, vigilrec_config::ProfileLeg::Browse),
+            self.client_for_leg(profile, platform, vigilrec_config::ProfileLeg::Upload),
+        )
+    }
+
+    /// 组装适配器上下文（四处调用点共用，免得每处都手写五个字段）。
+    fn adapter_ctx(
+        &self,
+        cfg: &Arc<Config>,
+        room: &vigilrec_config::RoomConfig,
+        profile: &ResolvedProfile,
+        http: Arc<dyn HttpClient>,
+    ) -> AdapterCtx {
+        AdapterCtx {
+            http,
+            cfg: cfg.clone(),
+            platform: room.platform.clone(),
+            cdn: self.cdn.clone(),
+            profile: Some(Arc::new(profile.clone())),
+            endpoints: Some(Arc::new(self.endpoints_for(profile, &room.platform))),
+        }
+    }
+}
+
+/// 一次录制的成果。
+pub(super) struct Recorded {
+    session_id: u64,
+    bytes: u64,
+    fragments: u64,
+    /// part0 的**最终**媒体路径。开启合并时入口即 `-P01`；关闭合并且未切分时
+    /// 就是入口 `paths.media`。`finalize_and_post` 必须用它而不是入口的旧名。
+    final_media: std::path::PathBuf,
+}
+
+// 对外兼容转发：这些状态方法原先在 `Engine` 上，迁到 `RoomState` 后
+// 保留同签名转发，`disk_guard` / `orchestrator` 调用点零改动。
+impl Engine {
+    pub(crate) fn is_armed(&self, room_id: &str) -> bool {
+        self.rooms.is_armed(room_id)
+    }
+    /// 取出并清空「立即探测」唤醒集合（编排器消费）。
+    pub(crate) fn take_wakes(&self) -> BTreeSet<String> {
+        self.rooms.take_wakes()
+    }
+    pub(crate) fn set_armed(&self, room_id: &str, on: bool) {
+        self.rooms.set_armed(room_id, on);
+        // 武装要跨重启存活：否则重启后所有房间退化成「只探测不录」。
+        if let Err(e) = self.repo.set_room_armed(room_id, on) {
+            tracing::warn!(room = %room_id, error = %e, "武装状态落库失败");
+        }
+        if on {
+            // 开启监控要尽快生效：让编排器下一轮清退避/终态并立即探测。
+            self.rooms.wake(room_id);
+        }
+        // 武装状态要能被前端读到（按钮语义是「监控开关」，不随录制状态自变）。
+        self.runtime
+            .update(room_id, |v: &mut vigilrec_httpd::RoomRuntimeView| {
+                v.armed = on;
+                // 停止监控/摘队时清掉软失败留下的 Backoff，否则前端「监控状态」
+                // 会一直显示「重试中…」，看起来像还在录。
+                if !on && v.state == "Backoff" {
+                    v.state = "Idle".to_string();
+                }
+            });
+    }
+
+    /// 取下一个录制任务号。
+    pub(crate) fn next_job_token(&self) -> u64 {
+        self.next_job_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 探测确认当前不在播后，清掉上一场软失败留下的 `Backoff`。
+    ///
+    /// 只回退 `Backoff → Idle`，不碰录制/收尾等其它状态：下播或不再重试时，
+    /// 「监控状态」应该回到「等待开播」，而不是永远停在「重试中…」。
+    pub(crate) fn clear_backoff(&self, room_id: &str) {
+        self.runtime
+            .update(room_id, |v: &mut vigilrec_httpd::RoomRuntimeView| {
+                if v.state == "Backoff" {
+                    v.state = "Idle".to_string();
+                }
+            });
+    }
+    pub(crate) fn is_split_continue(&self, room_id: &str) -> bool {
+        self.rooms.is_split_continue(room_id)
+    }
+    pub(crate) fn set_disk_low(&self, roots: BTreeSet<PathBuf>, archive_low: bool) {
+        self.rooms.set_disk_low(roots, archive_low)
+    }
+    pub(crate) fn resolve_fail_streak(&self, room_id: &str) -> u32 {
+        self.rooms.resolve_fail_streak(room_id)
+    }
+    pub(crate) fn last_soft_error_at(&self, room_id: &str) -> Option<i64> {
+        self.rooms.last_soft_error_at(room_id)
+    }
+    pub(crate) fn last_no_publisher_at(&self, room_id: &str) -> Option<i64> {
+        self.rooms.last_no_publisher_at(room_id)
+    }
+}

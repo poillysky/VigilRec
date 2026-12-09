@@ -1,0 +1,32 @@
+[package]
+name = "vigilrec-capture-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+vigilrec-contract = { path = "../contract" }
+vigilrec-config = { path = "../config" }
+vigilrec-state = { path = "../state" }
+vigilrec-net = { path = "../net" }
+vigilrec-media = { path = "../media" }
+vigilrec-media-ffmpeg = { path = "../media-ffmpeg" }
+thiserror = "1"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros", "fs", "io-util", "process", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rand = "0.8"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tempfile = "3"
+# 仅测试用：真实平台解密/候选函数属于 L1，生产代码只依赖 contract 形状。
+vigilrec-sources = { path = "../sources" }
+
+[lints]
+workspace = true

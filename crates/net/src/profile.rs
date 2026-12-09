@@ -226,6 +226,7 @@ impl ClientProfile {
         let mut builder = wreq::Client::builder()
             .user_agent(self.user_agent())
             .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
             .redirect(wreq::redirect::Policy::limited(10))
             .gzip(true)
             .brotli(true)
@@ -318,6 +319,7 @@ impl ClientProfile {
         builder = cookie.apply(builder);
         let builder = builder
             .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
             // API 轮询间隔通常 30s 以上，比代理/中间网络丢弃空闲隧道的阈值还长。
             // 复用一条已被对端静默关闭的连接，首包就会拿到 `unexpected EOF`。
             // 5 秒空闲即回收：下一轮探测必然新建 TLS 连接（等价 curl 每次直连），
@@ -388,6 +390,12 @@ impl LegProfile {
 pub const API_H2_PING_INTERVAL: Duration = Duration::from_secs(20);
 /// 等待 HTTP/2 PING 回应的超时，超时即关闭该连接。
 pub const API_H2_PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// TCP 连接建立超时。
+///
+/// 客户端上的 `timeout(30s)` 是**整请求**上限：代理端口不通时，握手会在
+/// 连接阶段白占近 30 秒，降级链与熔断（`legs::BreakerSet`）拿不到及时
+/// 信号。显式 5 秒让「候选已死」尽快暴露；直连同样受益于快速失败。
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 由借用配置构建 TLS 选项：模拟档的 `TlsOptions` + 注入 `ech_config_list`。
 ///

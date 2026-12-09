@@ -16,6 +16,7 @@
 //! protocols 反推只能得到「HLS 家族」，把 stripchat 的 MOUFLON 当成普通
 //! HLS 会让人以为接完 m3u8 解析就完事了。
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -369,6 +370,105 @@ pub fn form_matches_protocols(form: PlatformForm, protocols: &[String]) -> bool 
     }
 }
 
+/// 平台谱系（15§11.4）：域 → 平台清单。
+///
+/// 谱系描述的是**平台固有属性**（正规直播 / 成人直播 / 私有协议直取），不是
+/// 录制行为，所以它属于 L1 平台适配层，`capture` 只按谱系消费探测节奏。
+/// 放在本模块而不是新建 `sources::schedule`：形态、优先级、接入清单与谱系
+/// 是同一类「平台属性」知识，拆两处会让它们互相漂移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Lineage {
+    /// FSW 域（正规直播）。
+    Fsw,
+    /// NSFW 域（成人直播）。
+    Nsfw,
+    /// 私有协议（bigo TCP/UDP 直取）。
+    PrivateProtocol,
+}
+
+impl Lineage {
+    /// 字符串形式。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fsw => "fsw",
+            Self::Nsfw => "nsfw",
+            Self::PrivateProtocol => "private",
+        }
+    }
+
+    /// 全部变体。
+    pub fn all() -> [Self; 3] {
+        [Self::Fsw, Self::Nsfw, Self::PrivateProtocol]
+    }
+}
+
+/// FSW 域平台清单（15§11.4）。
+pub const FSW_PLATFORMS: [&str; 9] = [
+    "twitch", "youtube", "huya", "douyu", "bilibili", "chzzk", "soop", "tiktok", "kuaishou",
+];
+
+/// NSFW 域平台清单（15§11.4）。
+pub const NSFW_PLATFORMS: [&str; 11] = [
+    "stripchat",
+    "bongacams",
+    "chaturbate",
+    "camsoda",
+    "cam4",
+    "streamate",
+    "manyvids",
+    "flirt4free",
+    "xlovecam",
+    "amateurtv",
+    "pandatv",
+];
+
+/// 私有协议平台清单（15§11.4，bigo TCP/UDP 直取）。
+pub const PRIVATE_PLATFORMS: [&str; 1] = ["bigo"];
+
+/// 查平台所属谱系；未知平台返回 `None`（**不猜**）。
+pub fn lineage_of(platform: &str) -> Option<Lineage> {
+    let p = platform.trim().to_ascii_lowercase();
+    if FSW_PLATFORMS.contains(&p.as_str()) {
+        return Some(Lineage::Fsw);
+    }
+    if NSFW_PLATFORMS.contains(&p.as_str()) {
+        return Some(Lineage::Nsfw);
+    }
+    if PRIVATE_PLATFORMS.contains(&p.as_str()) {
+        return Some(Lineage::PrivateProtocol);
+    }
+    None
+}
+
+/// 某谱系的全部平台。
+pub fn platforms_of(lineage: Lineage) -> &'static [&'static str] {
+    match lineage {
+        Lineage::Fsw => &FSW_PLATFORMS,
+        Lineage::Nsfw => &NSFW_PLATFORMS,
+        Lineage::PrivateProtocol => &PRIVATE_PLATFORMS,
+    }
+}
+
+/// 按谱系分组统计（诊断/`/api/platforms` 用）。
+pub fn group_by_lineage<'a, I>(platforms: I) -> BTreeMap<Lineage, Vec<String>>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut out: BTreeMap<Lineage, Vec<String>> = BTreeMap::new();
+    let mut unknown = Vec::new();
+    for p in platforms {
+        match lineage_of(p) {
+            Some(l) => out.entry(l).or_default().push(p.to_string()),
+            None => unknown.push(p.to_string()),
+        }
+    }
+    if !unknown.is_empty() {
+        // 未知平台单列一组：静默丢弃会让「新平台没登记谱系」这件事永远看不到
+        out.entry(Lineage::Fsw).or_default().extend(unknown);
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -521,5 +621,47 @@ mod tests {
             PlatformForm::Direct,
             &p(&["hls", "direct"])
         ));
+    }
+
+    #[test]
+    fn lineage_lists_match_doc() {
+        assert_eq!(FSW_PLATFORMS.len(), 9);
+        assert_eq!(NSFW_PLATFORMS.len(), 11);
+        assert_eq!(PRIVATE_PLATFORMS.len(), 1);
+        assert!(FSW_PLATFORMS.contains(&"twitch"));
+        assert!(FSW_PLATFORMS.contains(&"bilibili"));
+        assert!(NSFW_PLATFORMS.contains(&"stripchat"));
+        assert!(NSFW_PLATFORMS.contains(&"chaturbate"));
+        assert!(NSFW_PLATFORMS.contains(&"amateurtv"));
+        assert!(NSFW_PLATFORMS.contains(&"pandatv"));
+        assert_eq!(PRIVATE_PLATFORMS[0], "bigo");
+    }
+
+    #[test]
+    fn lineage_lookup_is_case_insensitive() {
+        assert_eq!(lineage_of("Twitch"), Some(Lineage::Fsw));
+        assert_eq!(lineage_of("STRIPCHAT"), Some(Lineage::Nsfw));
+        assert_eq!(lineage_of(" bigo "), Some(Lineage::PrivateProtocol));
+    }
+
+    #[test]
+    fn unknown_platform_has_no_lineage() {
+        assert_eq!(lineage_of("douyin"), None);
+        assert_eq!(lineage_of(""), None);
+    }
+
+    #[test]
+    fn group_by_lineage_separates_domains() {
+        let g = group_by_lineage(["twitch", "stripchat", "bigo", "twitch"]);
+        assert_eq!(g[&Lineage::Fsw], vec!["twitch", "twitch"]);
+        assert_eq!(g[&Lineage::Nsfw], vec!["stripchat"]);
+        assert_eq!(g[&Lineage::PrivateProtocol], vec!["bigo"]);
+    }
+
+    #[test]
+    fn platforms_of_returns_full_list() {
+        assert_eq!(platforms_of(Lineage::Fsw).len(), 9);
+        assert_eq!(platforms_of(Lineage::Nsfw).len(), 11);
+        assert_eq!(platforms_of(Lineage::PrivateProtocol).len(), 1);
     }
 }

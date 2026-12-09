@@ -30,9 +30,12 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::{AdapterCtx, SourceAdapter};
 use crate::error::SourceError;
 use crate::types::{
-    HlsPlan, LiveStatus, MouflonSpec, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan,
+    HlsKeys, HlsPlan, LiveStatus, MouflonSpec, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan,
     VariantPolicy,
 };
+
+/// 当前毫秒时间戳（共享件 C11）。
+use vigilrec_net::now_ms;
 
 /// stripchat 适配器。
 pub struct Stripchat;
@@ -216,15 +219,48 @@ struct CamInfo {
 
 /// 状态字符串 → LiveStatus（对齐 StripchatRecorder status 映射）。
 fn map_status(status: &str) -> LiveStatus {
-    match status.to_lowercase().as_str() {
-        "public" => LiveStatus::Public,
-        "private" => LiveStatus::Private,
-        "virtualprivate" => LiveStatus::Private,
-        "p2p" | "p2pvoice" => LiveStatus::P2P,
-        "groupshow" => LiveStatus::GroupShow,
-        "off" | "idle" | "" => LiveStatus::Offline,
-        _ => LiveStatus::Offline,
+    use std::sync::OnceLock;
+    static MAP: OnceLock<crate::status::StatusMap> = OnceLock::new();
+    MAP.get_or_init(|| {
+        crate::status::StatusMap::new(
+            &[
+                ("public", LiveStatus::Public),
+                ("private", LiveStatus::Private),
+                ("virtualprivate", LiveStatus::Private),
+                ("p2p", LiveStatus::P2P),
+                ("p2pvoice", LiveStatus::P2P),
+                ("groupshow", LiveStatus::GroupShow),
+                ("off", LiveStatus::Offline),
+                ("idle", LiveStatus::Offline),
+                ("", LiveStatus::Offline),
+            ],
+            // 未知状态串不兜底成离线（docs/04 §5 规则 4）：一次上游改词表就
+            // 把在播房间标成「未开播」比显示「未知」更难排查。
+            LiveStatus::Unknown,
+        )
+    })
+    .map(status)
+}
+
+/// 把「接口状态 + cam 事实 + 封禁标志」合成最终状态。
+///
+/// 判定顺序对齐 `refs/StreaMonitor/streamonitor/sites/stripchat.py:237-250`：
+/// 删号优先于在线/受限；`public` 必须 `isCamAvailable && isCamActive`，否则是
+/// 「在线但没流」（Stalled）；离线状态不会被删号/封禁覆盖。
+fn resolve_status(
+    base: LiveStatus,
+    deleted: bool,
+    cam_unavailable: bool,
+    flags: crate::types::ProbeFlags,
+) -> LiveStatus {
+    let mut status = crate::status::Signals::from_flags(base, flags).resolve();
+    if deleted && status != LiveStatus::Offline {
+        return LiveStatus::NotFound;
     }
+    if status == LiveStatus::Public && cam_unavailable {
+        status = LiveStatus::Stalled;
+    }
+    status
 }
 
 /// master 变体（对齐 StripchatRecorder parse_master_playlist 的 Variant）。
@@ -374,12 +410,15 @@ impl SourceAdapter for Stripchat {
         };
 
         let uid = item.model_id.unwrap_or(0);
-        let status = if item.is_live && item.status.eq_ignore_ascii_case("groupshow") {
+        // `is_live` 是平台单独的在线标志：它说未开播时，状态串偶尔仍停在
+        // public/private，不能据此判在播（旧口径 `live = is_live && status==Public`）。
+        let base = if !item.is_live {
+            LiveStatus::Offline
+        } else if item.status.eq_ignore_ascii_case("groupshow") {
             LiveStatus::GroupShow
         } else {
             map_status(&item.status)
         };
-        let live = item.is_live && matches!(status, LiveStatus::Public);
 
         // 始终打一次 cam：在线取拉流 token(modelToken)，离线取封面（v1 离线无 previewUrl）。
         let cam = if uid > 0 {
@@ -387,6 +426,35 @@ impl SourceAdapter for Stripchat {
         } else {
             None
         };
+
+        // 封禁 / 地区受限覆盖在线态（对齐 04§4 矩阵：isGeoBanned→restricted、isBlocked→blocked）。
+        // 这两种情况下即便平台仍报 public，我们也拉不到流，判在播只会每轮开录失败。
+        let mut flags = crate::types::ProbeFlags::NONE;
+        let mut deleted = false;
+        let mut cam_unavailable = false;
+        if let Some(c) = cam.as_ref() {
+            let model = c
+                .user
+                .as_ref()
+                .and_then(|u| u.user.as_ref())
+                .or(c.model.as_ref());
+            if let Some(m) = model {
+                deleted = m.is_deleted;
+                if m.is_blocked {
+                    flags.insert(crate::types::ProbeFlags::BLOCKED);
+                }
+            }
+            if c.user.as_ref().is_some_and(|u| u.is_geo_banned) {
+                flags.insert(crate::types::ProbeFlags::RESTRICTED);
+            }
+            // 对齐 StreaMonitor `stripchat.py:238`：public 必须 `isCamAvailable &&
+            // isCamActive` 同时成立，否则接口只是「挂着在线」，实际没有流。
+            if let Some(ci) = c.cam.as_ref() {
+                cam_unavailable = !(ci.available && ci.active);
+            }
+        }
+        let status = resolve_status(base, deleted, cam_unavailable, flags);
+        let live = status.is_live();
         let token = if live {
             cam.as_ref()
                 .and_then(|c| c.cam.as_ref().map(|ci| ci.token.clone()))
@@ -417,8 +485,9 @@ impl SourceAdapter for Stripchat {
             });
 
         Ok(Probe {
-            live,
             status,
+            raw_status: Some(item.status.clone()),
+            flags,
             title: String::new(),
             streamer: if item.username.is_empty() {
                 username
@@ -438,7 +507,7 @@ impl SourceAdapter for Stripchat {
     }
 
     async fn resolve(&self, ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
-        if !probe.live {
+        if !probe.live() {
             return Err(SourceError::Offline);
         }
         let data = probe
@@ -538,9 +607,11 @@ impl SourceAdapter for Stripchat {
                 ("origin".into(), sc_ref_host(ctx)),
             ],
             proxy: ProxyLeg::Cdn,
-            mouflon,
+            keys: match mouflon {
+                Some(spec) => HlsKeys::mouflon(spec),
+                None => HlsKeys::PLAIN,
+            },
             variant: VariantPolicy::HighestBitrate,
-            key_decoder: None,
         }))
     }
 }
@@ -742,13 +813,9 @@ impl Stripchat {
 /// 一次性的 `uniq` 查询参数（纳秒时间戳 + 进程内自增，避免同毫秒撞）。
 fn rand_uniq() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
+    let nanos = vigilrec_config::clock::wall_nanos();
     format!("{nanos:x}{seq:x}")
 }
 
@@ -875,21 +942,8 @@ async fn fetch_auto_playlist(
         .map_err(|e| SourceError::Upstream(format!("master 非 UTF-8: {e}")))
 }
 
-/// 当前时间戳（毫秒）。
-///
-/// 本 crate 不依赖 `chrono`，而 `SystemTime` 的 `duration_since(UNIX_EPOCH)`
-/// 在时钟被回拨时会 `Err`——回退到 0 会让选路器的冷却判断全部失效
-/// （`now - cooldown` 变负数，所有主机看起来都在冷却中）。
-fn now_ms() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
-        Err(e) => {
-            // 时钟早于 1970：用「负的偏差」而不是 0，保持相对顺序。
-            let back = i64::try_from(e.duration().as_millis()).unwrap_or(i64::MAX);
-            -back
-        }
-    }
+fn urlencode(s: &str) -> String {
+    vigilrec_net::percent_encode(s)
 }
 
 /// 编码名规范化到 VIDEO_CODECS（大小写不敏感、忽略空白）；非法返回 None。
@@ -944,25 +998,40 @@ fn build_cover(item: &BroadcastItem) -> Option<String> {
     }
 }
 
-fn urlencode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 type SeenRace = (String, Vec<(String, String)>);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn public_requires_cam_available_and_active() {
+        let none = crate::types::ProbeFlags::NONE;
+        assert_eq!(
+            resolve_status(LiveStatus::Public, false, true, none),
+            LiveStatus::Stalled
+        );
+        assert_eq!(
+            resolve_status(LiveStatus::Public, false, false, none),
+            LiveStatus::Public
+        );
+    }
+
+    #[test]
+    fn deleted_beats_online_but_not_offline() {
+        let none = crate::types::ProbeFlags::NONE;
+        assert_eq!(
+            resolve_status(LiveStatus::Public, true, false, none),
+            LiveStatus::NotFound
+        );
+        assert_eq!(
+            resolve_status(LiveStatus::Offline, true, false, none),
+            LiveStatus::Offline
+        );
+    }
+
     #[test]
     fn is_gone_body_precise() {
         // title 命中且 description 精确命中 → gone
@@ -1014,8 +1083,6 @@ mod tests {
         assert!(!master_offers_codec(pl3, "h264"));
     }
 
-    use super::*;
-
     #[test]
     fn username_and_reserved() {
         assert_eq!(
@@ -1034,6 +1101,8 @@ mod tests {
         assert_eq!(map_status("groupShow"), LiveStatus::GroupShow);
         assert_eq!(map_status("off"), LiveStatus::Offline);
         assert_eq!(map_status("idle"), LiveStatus::Offline);
+        // 未知串落 Unknown，不再误判离线。
+        assert_eq!(map_status("something_new"), LiveStatus::Unknown);
     }
 
     #[test]

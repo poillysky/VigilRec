@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{SocketAddr, UdpSocket};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::crypto::{
     aes_cfb_decrypt, aes_cfb_encrypt, base64_encode, crc32_ieee, decode_hex, encrypt_path,
@@ -463,10 +463,7 @@ fn be16_get(b: &[u8]) -> u16 {
 }
 
 fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    u64::try_from(vigilrec_config::clock::wall_ms()).unwrap_or(0)
 }
 
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {

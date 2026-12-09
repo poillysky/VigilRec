@@ -9,24 +9,32 @@ pub mod capability;
 pub mod cdn;
 pub mod error;
 pub mod health;
+pub mod htmlx;
+pub mod jsonx;
 pub mod kiwi;
 pub mod lineage;
 pub mod quality;
 pub mod registry;
+pub mod retry;
 pub mod roundoutcome;
+
+pub use retry::RetryPolicy;
+pub mod status;
 pub mod types;
 
 pub use adapter::{AdapterCtx, LegEndpoints, SourceAdapter};
 pub use capability::{PlatformCapability, PlatformField, PlatformKind};
-pub use cdn::hls_cdn_candidates;
+pub use cdn::{cdn_candidates_for, CdnCandidateFn};
 pub use error::SourceError;
 pub use lineage::{
-    checklist, classify_protocols, form_matches_protocols, plan_for, AdmissionPlan, AdmissionStep,
-    PlatformForm, Priority,
+    checklist, classify_protocols, form_matches_protocols, group_by_lineage, lineage_of, plan_for,
+    platforms_of, AdmissionPlan, AdmissionStep, Lineage, PlatformForm, Priority, FSW_PLATFORMS,
+    NSFW_PLATFORMS, PRIVATE_PLATFORMS,
 };
 pub use registry::AdapterRegistry;
+pub use status::{from_live, Signals, StatusMap};
 pub use types::{
-    Container, DashPlan, DirectPlan, FlvPlan, HlsPlan, KeyDecoder, LiveStatus, MouflonSpec,
-    NativePlan, Probe, ProbeData, ProxyLeg, RoomRef, RtmpPlan, StreamPlan, VariantPolicy,
-    WebRtcPlan,
+    Container, DashPlan, DirectPlan, FlvPlan, HlsKeys, HlsPlan, KeyDecoder, LiveStatus,
+    MouflonSpec, NativePlan, OnlineKind, Probe, ProbeData, ProxyLeg, RoomRef, RtmpPlan, StreamPlan,
+    VariantPolicy, WebRtcPlan,
 };

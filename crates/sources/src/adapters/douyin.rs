@@ -5,8 +5,6 @@
 //! 走 webcast/room/web/enter 接口，需 a_bogus 签名（见 douyin_abogus.rs，逐字节对齐 streamget）+ ttwid Cookie。
 //! 输出 HLS：ORIGIN 最高档置首 + hls_pull_url_map 各档，按 streamget 方案可达性校验降档。
 
-use std::sync::Mutex;
-
 use async_trait::async_trait;
 use regex::Regex;
 use serde::Deserialize;
@@ -14,7 +12,7 @@ use serde::Deserialize;
 use crate::adapter::{AdapterCtx, SourceAdapter};
 use crate::error::SourceError;
 use crate::types::{
-    FlvPlan, HlsPlan, LiveStatus, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan, VariantPolicy,
+    FlvPlan, HlsKeys, HlsPlan, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan, VariantPolicy,
 };
 
 const DY_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36";
@@ -84,14 +82,11 @@ async fn resolve_rid(ctx: &AdapterCtx, raw: &str) -> Result<String, SourceError>
 }
 
 /// 进程内 ttwid 缓存（失效自动重取）。
-struct TtwsidCache {
-    value: String,
-    exp: Option<std::time::Instant>,
-}
-static TTWID: Mutex<TtwsidCache> = Mutex::new(TtwsidCache {
-    value: String::new(),
-    exp: None,
-});
+///
+/// 用共享件 [`vigilrec_net::WarmupCredential`]：匿名 cookie 预热不是抖音独有
+/// （C4），判定/缓存/重取规则收敛到 net 层，这里只提供「怎么抓」。
+static TTWID: vigilrec_net::WarmupCredential =
+    vigilrec_net::WarmupCredential::new(std::time::Duration::from_secs(7200));
 
 fn web_rid(url: &str) -> Result<String, SourceError> {
     let s = url.trim();
@@ -287,25 +282,17 @@ impl Douyin {
                 return pc.cookie.clone();
             }
         }
-        {
-            let g = TTWID.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.value.is_empty() {
-                if let Some(exp) = g.exp {
-                    if std::time::Instant::now() < exp {
-                        return format!("ttwid={}", g.value);
-                    }
+        TTWID
+            .get_or_refresh(|| async {
+                let t = self.fetch_ttwid(ctx).await;
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(format!("ttwid={t}"))
                 }
-            }
-        }
-        // 抓首页 ttwid
-        let t = self.fetch_ttwid(ctx).await;
-        if t.is_empty() {
-            return String::new();
-        }
-        let mut g = TTWID.lock().unwrap_or_else(|e| e.into_inner());
-        g.value = t.clone();
-        g.exp = Some(std::time::Instant::now() + std::time::Duration::from_secs(7200));
-        format!("ttwid={t}")
+            })
+            .await
+            .unwrap_or_default()
     }
 
     async fn fetch_ttwid(&self, ctx: &AdapterCtx) -> String {
@@ -352,6 +339,14 @@ impl Douyin {
             let api_http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
             match api_http.get(&api, &h).await {
                 Ok(resp) => {
+                    // 429 是平台限流，不是网络/解析故障：带上退避语义交给上层，
+                    // 否则会被 TTL 重试逻辑吞成普通 Upstream。
+                    if resp.status == 429 {
+                        return Err(SourceError::RateLimited {
+                            message: "抖音接口 429 限流".into(),
+                            retry_after: None,
+                        });
+                    }
                     if resp.is_success() {
                         if let Ok(r) = serde_json::from_slice::<DyResp>(&resp.body) {
                             if r.status_code != 0 {
@@ -369,12 +364,10 @@ impl Douyin {
                             return Ok(r);
                         }
                     }
-                    // 空 body / 解析失败：ttwid 可能过期，重取一次
+                    // 空 body / 解析失败：ttwid 可能过期，清缓存后重取一次
                     if attempt == 0 {
                         attempt += 1;
-                        let mut g = TTWID.lock().unwrap_or_else(|e| e.into_inner());
-                        g.value.clear();
-                        g.exp = None;
+                        TTWID.invalidate().await;
                         continue;
                     }
                     return Err(SourceError::Upstream("抖音接口返回异常".into()));
@@ -388,16 +381,7 @@ impl Douyin {
 }
 
 fn urlencode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
+    vigilrec_net::percent_encode(s)
 }
 
 /// 能力矩阵的 `quality` 取值（`origin`/`hd`/`sd`）→ 统一档位。
@@ -443,17 +427,44 @@ impl SourceAdapter for Douyin {
 
     async fn probe(&self, ctx: &AdapterCtx, room: &RoomRef<'_>) -> Result<Probe, SourceError> {
         let rid = resolve_rid(ctx, room.url).await?;
-        let resp = self.enter(ctx, &rid).await?;
+        let resp = match self.enter(ctx, &rid).await {
+            Ok(r) => r,
+            // 下播时接口返回空 `data`，但这与「房间被删/风控空体」无法区分，
+            // 不能直接判离线（docs/04 §4：空 data 属未知，需连续确认）。
+            // 返回 Unknown 让上层保留上次状态；当成 Err 会虚增探测失败次数。
+            Err(SourceError::Offline) => {
+                return Ok(Probe::offline("", crate::types::LiveStatus::Unknown))
+            }
+            // 限流同理：落状态按 180s 退避，比每轮当上游错误重试更稳。
+            Err(SourceError::RateLimited { .. }) => {
+                return Ok(Probe::offline("", crate::types::LiveStatus::RateLimited))
+            }
+            Err(e) => return Err(e),
+        };
         let r = &resp.data.data[0];
         let host = resp.data.user.nickname.clone();
-        let live = r.status == 2;
+        // 对齐 04§4 矩阵：`status==2` 必须**同时有拉流地址**才算公开在播；
+        // 有状态无地址是门票/私密（GATED）。`status==4` 是平台明确的下播；
+        // 其余码（含空 data 之外的未知值）不兜底成离线。
+        let has_pull = !r
+            .stream_url
+            .live_core_sdk_data
+            .pull_data
+            .stream_data
+            .is_empty()
+            || !r.stream_url.flv_pull_url.is_empty()
+            || !r.stream_url.hls_pull_url_map.is_empty()
+            || !r.stream_url.hls_pull_url.is_empty();
+        let status = match r.status {
+            2 if has_pull => crate::types::LiveStatus::Public,
+            2 => crate::types::LiveStatus::Private,
+            4 => crate::types::LiveStatus::Offline,
+            _ => crate::types::LiveStatus::Unknown,
+        };
         Ok(Probe {
-            live,
-            status: if live {
-                LiveStatus::Public
-            } else {
-                LiveStatus::Offline
-            },
+            status,
+            raw_status: Some(format!("status={}", r.status)),
+            flags: crate::types::ProbeFlags::NONE,
             title: r.title.clone(),
             streamer: host,
             cover: resp.data.user.avatar_thumb.url_list.first().cloned(),
@@ -464,7 +475,7 @@ impl SourceAdapter for Douyin {
     }
 
     async fn resolve(&self, ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
-        if !probe.live {
+        if !probe.live() {
             return Err(SourceError::Offline);
         }
         let rid = probe
@@ -727,9 +738,8 @@ fn make_plan(cand: &DyCandidate, headers: &[(String, String)]) -> Option<StreamP
             alternates: Vec::new(),
             headers: headers.to_vec(),
             proxy: ProxyLeg::Direct,
-            mouflon: None,
+            keys: HlsKeys::PLAIN,
             variant: VariantPolicy::HighestBitrate,
-            key_decoder: None,
         }));
     }
     None

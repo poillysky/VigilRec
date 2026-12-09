@@ -290,6 +290,10 @@ fn detect_mime(content_type: Option<&str>, body: &[u8]) -> Option<String> {
 pub struct CoverQuery {
     /// 原始外站图片 URL。
     u: String,
+    /// 封面所属平台（可选）。用于按 `platforms.<p>.use_proxy` 决定是否走代理；
+    /// 缺省时按「走代理」处理（外站 CDN 直连失败概率更高）。
+    #[serde(default)]
+    p: Option<String>,
 }
 
 /// 回包元信息（`GET /api/cover/stat`）。
@@ -335,7 +339,7 @@ pub(crate) enum CoverOutcome {
 }
 
 /// 取一张封面并保证落盘：HTTP 展示与「添加房间预热」共用同一条路径。
-pub(crate) async fn obtain_cover(st: &AppState, url: &str) -> CoverOutcome {
+pub(crate) async fn obtain_cover(st: &AppState, url: &str, platform: Option<&str>) -> CoverOutcome {
     let key = cache_key(&key_url(url));
     let cache = st.covers.clone();
 
@@ -371,14 +375,33 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str) -> CoverOutcome {
         };
     }
 
-    // 3) 取图。封面走 **cdn 腿**：它才是「大流量、可缓存」的那条出口，
-    //    走 api 腿会跟平台签名请求抢限流配额。
+    // 3) 取图。**优先 upload 腿，但它必须真的配了代理**：常见配置里
+    //    `net.proxies.upload` 留空（直连），而封面源（FC2 等）在国内网络直连
+    //    不可达——此时继续走 upload 等于把所有封面变成 1x1 占位。upload 直连
+    //    就回退 cdn 腿，借用已配置的代理。
     //
-    //    这里必须走**降级链**而不是单例客户端：代理挂掉时 `LegRegistry`
-    //    会按 `net.proxy_fallback` 退到直连。直接用 `client(Cdn)` 会让
-    //    整个封面层跟着代理一起超时 → 负缓存 → 全站封面空白。
-    //    每腿单独计时 4s：正常直连只打一次，不会把首屏拖到十几秒。
-    let chain = st.legs.chain(vigilrec_net::ProxyLeg::Cdn);
+    //    走**降级链**而不是单例客户端：代理挂掉时 `LegRegistry` 会按
+    //    `net.proxy_fallback` 退到直连。每腿单独计时 4s：正常直连只打一次，
+    //    不会把首屏拖到十几秒。
+    let cover_leg = if st.legs.is_direct(vigilrec_net::ProxyLeg::Upload) {
+        vigilrec_net::ProxyLeg::Cdn
+    } else {
+        vigilrec_net::ProxyLeg::Upload
+    };
+    // 平台自己的代理开关优先：`use_proxy=false` 的平台（抖音等）封面直连，
+    // 不该为了取图把全部流量塞进代理；未带平台参数时保守走代理。
+    let want_proxy = match platform.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => st
+            .config
+            .store()
+            .load_full()
+            .platforms_cfg
+            .get(p)
+            .map(|c| c.use_proxy)
+            .unwrap_or(true),
+        None => true,
+    };
+    let chain = st.legs.chain(cover_leg);
     let headers: vigilrec_net::Headers = vec![
         // 部分 CDN 对空 UA 直接 403。
         (
@@ -393,33 +416,63 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str) -> CoverOutcome {
         ),
     ];
     let fetch_url = url.to_string();
-    let fetched = vigilrec_net::run_chain(&chain, None, 0, |proxy| {
-        let url = fetch_url.clone();
-        let headers = headers.clone();
-        async move {
-            let client = st
-                .legs
-                .build_for(proxy.as_ref(), vigilrec_net::ProxyLeg::Cdn)
-                .map_err(|e| {
+    type FetchErr = (
+        Option<vigilrec_net::ProxyConfig>,
+        Vec<(Option<String>, vigilrec_net::AttemptError)>,
+    );
+    let fetched: Result<vigilrec_net::HttpResponse, FetchErr> = if want_proxy {
+        vigilrec_net::run_chain(&chain, None, 0, |proxy| {
+            let url = fetch_url.clone();
+            let headers = headers.clone();
+            async move {
+                let client = st.legs.build_for(proxy.as_ref(), cover_leg).map_err(|e| {
                     vigilrec_net::AttemptError::new(
                         vigilrec_net::AttemptFailure::Config,
                         e.to_string(),
                     )
                 })?;
-            match tokio::time::timeout(FETCH_TIMEOUT, client.get(&url, &headers)).await {
-                Ok(Ok(r)) => Ok(r),
-                Ok(Err(e)) => Err(vigilrec_net::AttemptError::from_net(&e)),
-                Err(_) => Err(vigilrec_net::AttemptError::new(
-                    vigilrec_net::AttemptFailure::Timeout,
-                    format!("取图超时（{}s）", FETCH_TIMEOUT.as_secs()),
-                )),
+                fetch_image(&client, &url, &headers).await
+            }
+        })
+        .await
+        .map(|out| out.value)
+    } else {
+        // 直连优先（平台声明 `use_proxy=false` 时封面也不该平白绕一圈），
+        // 但**直连失败要退回代理重试一次**：平台主站可直连不代表封面 CDN 也
+        // 可直连——鲍鱼的 `jrbanquan.com` 头像直连会被 RST，只有代理能取到。
+        // 只对传输层失败回退；上游 404 不回退，避免给本来就没有的封面打两次。
+        let direct = match st.legs.build_for(None, cover_leg) {
+            Ok(client) => fetch_image(&client, &fetch_url, &headers).await,
+            Err(e) => Err(vigilrec_net::AttemptError::new(
+                vigilrec_net::AttemptFailure::Config,
+                e.to_string(),
+            )),
+        };
+        match direct {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                tracing::debug!(error = %e.detail, "封面直连失败，改走代理重试");
+                vigilrec_net::run_chain(&chain, None, 0, |proxy| {
+                    let url = fetch_url.clone();
+                    let headers = headers.clone();
+                    async move {
+                        let client = st.legs.build_for(proxy.as_ref(), cover_leg).map_err(|e| {
+                            vigilrec_net::AttemptError::new(
+                                vigilrec_net::AttemptFailure::Config,
+                                e.to_string(),
+                            )
+                        })?;
+                        fetch_image(&client, &url, &headers).await
+                    }
+                })
+                .await
+                .map(|out| out.value)
             }
         }
-    })
-    .await;
+    };
 
     let resp = match fetched {
-        Ok(out) => out.value,
+        Ok(resp) => resp,
         Err((_used, failures)) => {
             // 只保留最后一腿的原因：链上前面几腿的代理地址不该回给前端。
             let detail = failures
@@ -480,14 +533,30 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str) -> CoverOutcome {
     }
 }
 
+/// 单次取图（4s 预算），供代理链与直连两条路径共用。
+async fn fetch_image(
+    client: &vigilrec_net::NetClient,
+    url: &str,
+    headers: &vigilrec_net::Headers,
+) -> Result<vigilrec_net::HttpResponse, vigilrec_net::AttemptError> {
+    match tokio::time::timeout(FETCH_TIMEOUT, client.get(url, headers)).await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(vigilrec_net::AttemptError::from_net(&e)),
+        Err(_) => Err(vigilrec_net::AttemptError::new(
+            vigilrec_net::AttemptFailure::Timeout,
+            format!("取图超时（{}s）", FETCH_TIMEOUT.as_secs()),
+        )),
+    }
+}
+
 /// 预热：后台把封面拉下来落盘（添加房间时调用）。
 ///
 /// 失败只记 debug，不影响添加房间：列表展示时 `GET /api/cover` 还会再按
 /// 正常路径取一次。日志**不打 URL**（doppiocdn 的缩略图 URL 带 token）。
-pub(crate) fn warm_cover(st: Arc<AppState>, url: String) {
+pub(crate) fn warm_cover(st: Arc<AppState>, url: String, platform: Option<String>) {
     tokio::spawn(async move {
         let key = cache_key(&key_url(&url));
-        match obtain_cover(&st, &url).await {
+        match obtain_cover(&st, &url, platform.as_deref()).await {
             CoverOutcome::Ready {
                 bytes, from_cache, ..
             } => {
@@ -507,7 +576,7 @@ async fn fetch_cover(State(st): State<Arc<AppState>>, Query(q): Query<CoverQuery
         return ApiError::bad_request("cover.bad_url", "封面地址不是合法的 http/https URL")
             .into_response();
     };
-    match obtain_cover(&st, &url).await {
+    match obtain_cover(&st, &url, q.p.as_deref()).await {
         CoverOutcome::Ready {
             mime,
             bytes,
@@ -552,11 +621,12 @@ fn image_response(mime: String, body: Vec<u8>, from_cache: bool) -> Response {
     if let Ok(v) = axum::http::HeaderValue::from_str(&mime) {
         h.insert(header::CONTENT_TYPE, v);
     }
-    // 浏览器侧也缓存一天：同一 URL 的封面内容不会变（URL 带时间戳），
-    // 让浏览器少打后端一次。`immutable` 明确告诉它「别来 revalidate」。
+    // 浏览器侧缓存 10 分钟而不是一天：封面 URL 虽带时间戳（内容不变），但传输
+    // 中断产生的半截响应一旦被长缓存钉住，用户会一直看到碎图。短缓存 + 前端
+    // `_r=N` 重试，坏响应能在一分钟内被换掉；正常封面命中本地缓存，代价可忽略。
     h.insert(
         header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("public, max-age=86400, immutable"),
+        axum::http::HeaderValue::from_static("public, max-age=600, stale-while-revalidate=86400"),
     );
     h.insert(
         "x-cover-cache",

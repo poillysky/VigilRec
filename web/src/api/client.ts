@@ -13,12 +13,14 @@ import type {
   BaoyuRoomsReply,
   BigoRoomsReply,
   Fc2RoomsReply,
+  NsfwRoomsReply,
   StripchatRoomsReply,
   MouflonKey,
   MouflonSyncReply,
   MouflonView,
   PlatformHealth,
   AlertStatus,
+  LiveStatusMeta,
   AlertTestReply,
   ApiErrorBody,
   AppSnapshot,
@@ -173,6 +175,17 @@ export const api = {
   baoyuLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/baoyu/login'),
   baoyuGuestLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/baoyu/guest'),
 
+  // ---- 多彩：与鲍鱼 449 同一后端，视图/选房/登录接口形态与鲍鱼一致
+  duocaiPlatforms: () => request<BaoyuPlatformsReply>('GET', '/api/platforms/duocai/platforms'),
+  duocaiRooms: (plat: number, q?: string) =>
+    request<BaoyuRoomsReply>(
+      'GET',
+      `/api/platforms/duocai/rooms?plat=${plat}${q ? '&q=' + encodeURIComponent(q) : ''}`,
+    ),
+  duocaiState: () => request<BaoyuTokenState>('GET', '/api/platforms/duocai/state'),
+  duocaiLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/duocai/login'),
+  duocaiGuestLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/duocai/guest'),
+
   // ---- BIGO：官网在线房间列表（tab 为地区分类，q 为本地关键字过滤）
   bigoRooms: (tab: string, q?: string) =>
     request<BigoRoomsReply>(
@@ -195,6 +208,14 @@ export const api = {
         q ? '&q=' + encodeURIComponent(q) : ''
       }`,
     ),
+  /** 通用在线房间列表（Chaturbate / Cam4 等）；tab 为后端下发的分类。 */
+  nsfwRooms: (platform: string, tab = 'all', q?: string, limit = 60, offset = 0) =>
+    request<NsfwRoomsReply>(
+      'GET',
+      `/api/platforms/nsfw/rooms?platform=${encodeURIComponent(platform)}&tab=${encodeURIComponent(tab)}&limit=${limit}&offset=${offset}${
+        q ? '&q=' + encodeURIComponent(q) : ''
+      }`,
+    ),
   mouflon: () => request<MouflonView>('GET', '/api/mouflon'),
   mouflonKeys: () => request<MouflonKey[]>('GET', '/api/mouflon/keys'),
   mouflonAddKey: (pkey: string, pdkey?: string, keystream?: string) =>
@@ -212,6 +233,7 @@ export const api = {
    * 概览页必须把这件事显示出来，不能等出事了才发现没人收到通知。
    */
   alertStatus: () => request<AlertStatus>('GET', '/api/alert/status'),
+  liveStatuses: () => request<{ items: LiveStatusMeta[] }>('GET', '/api/meta/live-statuses'),
 
   /**
    * `POST /api/alert/test`：给每个渠道发一条测试消息，回逐渠道结果。
@@ -330,6 +352,10 @@ export const api = {
   stopRoom: (id: string) =>
     request<{ ok: boolean }>('POST', `/api/rooms/${encodeURIComponent(id)}/stop`),
 
+  /** 只开监控（武装），不立刻开录：离线房间也能「开着监控等开播」。 */
+  armRoom: (id: string) =>
+    request<{ ok: boolean }>('POST', `/api/rooms/${encodeURIComponent(id)}/arm`),
+
   /**
    * 探测房间。
    *
@@ -432,6 +458,14 @@ export const api = {
   artifactDownloadUrl: (id: string) =>
     `/api/artifacts/${encodeURIComponent(id)}/download${token ? `?token=${encodeURIComponent(token)}` : ''}`,
 
+  /** 浏览器内播放（inline + Range，可拖进度条）。 */
+  artifactStreamUrl: (id: string) =>
+    `/api/artifacts/${encodeURIComponent(id)}/stream${token ? `?token=${encodeURIComponent(token)}` : ''}`,
+
+  /** 首帧缩略图（后端按 id+mtime 缓存）。 */
+  artifactThumbUrl: (id: string) =>
+    `/api/artifacts/${encodeURIComponent(id)}/thumb${token ? `?token=${encodeURIComponent(token)}` : ''}`,
+
   listTasks: () => request<{ tasks: TaskRecord[] }>('GET', '/api/tasks'),
 
   getTask: (id: string) =>
@@ -456,6 +490,23 @@ export const api = {
     request<{ path: string }>('POST', '/api/fs/rename', { from, to }),
 
   fsDrives: () => request<{ drives: string[] }>('GET', '/api/fs/drives'),
+
+  /** `POST /api/fs/purge-dir`：删目录内 OS 垃圾与空目录（非索引文件保留）。 */
+  fsPurgeDir: (path: string) =>
+    request<{
+      path: string
+      junk_files: number
+      removed_dirs: number
+      kept_files: number
+      errors: string[]
+    }>('POST', '/api/fs/purge-dir', { path }),
+  /** 手动清理 staging：无引用残骸 + 空目录（root 空 = 默认 staging 根）。 */
+  fsCleanup: (root: string) =>
+    request<{ root: string; files: number; bytes: number; empty_dirs: number; errors: string[] }>(
+      'POST',
+      '/api/fs/cleanup',
+      { root },
+    ),
 
   fsProbe: (root: string, rel: string) => {
     const qs = new URLSearchParams({ root, rel })

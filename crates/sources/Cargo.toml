@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+vigilrec-contract = { path = "../contract" }
 vigilrec-config = { path = "../config" }
 vigilrec-net = { path = "../net" }
 vigilrec-bigo = { path = "../bigo" }
@@ -21,6 +22,7 @@ futures = "0.3"
 base64 = "0.22"
 sha2 = "0.10"
 rand = "0.8"
+flate2 = "1"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
 

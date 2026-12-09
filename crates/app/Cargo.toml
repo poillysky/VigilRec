@@ -14,6 +14,7 @@ vigilrec-sources = { path = "../sources" }
 vigilrec-capture = { path = "../capture" }
 vigilrec-contract = { path = "../contract" }
 vigilrec-agora = { path = "../agora" }
+vigilrec-bigo = { path = "../bigo" }
 vigilrec-post = { path = "../post" }
 vigilrec-httpd = { path = "../httpd" }
 vigilrec-notify = { path = "../notify" }

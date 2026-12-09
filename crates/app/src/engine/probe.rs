@@ -1,0 +1,404 @@
+use super::helpers::*;
+use super::*;
+
+impl Engine {
+    /// 房间名 → 房间 ID（转推端点用 URL 里的房间名寻址）。
+    pub(crate) fn room_id_by_name(&self, name: &str) -> Option<String> {
+        let cfg = self.store.load_full();
+        cfg.rooms
+            .iter()
+            .find(|r| r.name == name)
+            .map(|r| room_id_for(&r.url))
+    }
+
+    /// 录中周期刷新元数据（标题/主播/封面/在线）——只更新运行态，**不**中断录制
+    /// （对齐参考 `manager.rs:699 actor.refresh_probe()`）。探测失败静默忽略。
+    pub(crate) async fn refresh_room_meta(&self, room_id: &str) -> Result<(), (String, String)> {
+        let cfg = self.store.load_full();
+        let room = self
+            .room_cfg(&cfg, room_id)
+            .ok_or_else(|| ("room_missing".to_string(), format!("房间不存在：{room_id}")))?;
+        let adapter = self
+            .adapters
+            .for_platform(&room.platform)
+            .ok_or_else(|| ("unknown_platform".to_string(), room.platform.clone()))?;
+        let client = self.client_for(&room, &cfg);
+        let profile = self.profile_for(&room, &cfg);
+        let ctx = self.adapter_ctx(&cfg, &room, &profile, client);
+        let roomref = RoomRef {
+            platform: &room.platform,
+            url: &room.url,
+            name: &room.name,
+        };
+        let probe = adapter
+            .probe(&ctx, &roomref)
+            .await
+            .map_err(|e| (source_error_code(&e), e.to_string()))?;
+        let host = if probe.streamer.is_empty() {
+            room.name.clone()
+        } else {
+            probe.streamer.clone()
+        };
+        // 对齐参考 `actor.rs:650 refresh_probe`：录制中周期探测发现标题/主播变更时
+        // 发 `title_changed` 事件（可观测性）。先取旧值再写，避免 update 闭包里再锁。
+        let prev = self.runtime.get(room_id);
+        let title_changed = !probe.title.is_empty() && probe.title != prev.room_name;
+        let host_changed = !probe.streamer.is_empty() && probe.streamer != prev.host_name;
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            v.host_name = host;
+            v.room_name = probe.title.clone();
+            if probe.cover.is_some() {
+                v.cover = probe.cover.clone();
+            }
+        });
+        if title_changed {
+            self.push_event(
+                EventLevel::Info,
+                NotifyCategory::Recording,
+                "title_changed",
+                room_id,
+            );
+        }
+        if host_changed {
+            self.push_event(
+                EventLevel::Info,
+                NotifyCategory::Recording,
+                "host_changed",
+                room_id,
+            );
+        }
+        Ok(())
+    }
+
+    /// 取房间当前的取流计划（探测 + 解析，不落库、不录制）。
+    ///
+    /// 与 `run_room` 的差别：不写运行态、不发事件、不检查并发上限。转推只是
+    /// 「另一条读同一路流的消费者」，它不该在面板上把房间标成「录制中」。
+    pub(crate) async fn plan_for(&self, room_id: &str) -> Result<StreamPlan, (String, String)> {
+        let cfg = self.store.load_full();
+        let room = self.room_cfg(&cfg, room_id).ok_or_else(|| {
+            (
+                "room_not_found".to_string(),
+                format!("房间不存在：{room_id}"),
+            )
+        })?;
+        let adapter = self.adapters.for_platform(&room.platform).ok_or_else(|| {
+            (
+                "unknown_platform".to_string(),
+                format!("未知平台：{}", room.platform),
+            )
+        })?;
+        let client = self.client_for(&room, &cfg);
+        let profile = self.profile_for(&room, &cfg);
+        let ctx = self.adapter_ctx(&cfg, &room, &profile, client);
+        let roomref = RoomRef {
+            platform: &room.platform,
+            url: &room.url,
+            name: &room.name,
+        };
+        let probe = adapter
+            .probe(&ctx, &roomref)
+            .await
+            .map_err(|e| ("probe_failed".to_string(), format!("探测失败：{e}")))?;
+        if !probe.live() {
+            return Err((
+                "room_offline".to_string(),
+                format!("房间未在播（{}）", probe.status.as_str()),
+            ));
+        }
+        adapter
+            .resolve(&ctx, &probe)
+            .await
+            .map_err(|e| (source_error_code(&e), format!("解析失败：{e}")))
+    }
+
+    // ---------------------------------------------------------- 探测
+
+    /// 单次探测：不落库、不录制，只回答「在播吗、标题是什么、走什么协议」。
+    pub(crate) async fn probe_room(&self, room_id: &str) -> Result<ProbeResult, ApiError> {
+        self.probe_room_inner(room_id, true).await
+    }
+
+    /// 轻量探测：只回答「在播吗」，**不解析流协议**。
+    ///
+    /// 前端点「录制」前的预检只需要 `live`：真正开录时 `run_room` 自己会
+    /// resolve。而 BIGO 的 resolve 要走 native pJoin/Hub，单次可达约 10 秒，
+    /// 预检再跑一遍等于让用户在「检查中…」白等一轮。
+    pub(crate) async fn probe_room_lite(&self, room_id: &str) -> Result<ProbeResult, ApiError> {
+        self.probe_room_inner(room_id, false).await
+    }
+
+    async fn probe_room_inner(
+        &self,
+        room_id: &str,
+        resolve: bool,
+    ) -> Result<ProbeResult, ApiError> {
+        let cfg = self.store.load_full();
+        let room = self
+            .room_cfg(&cfg, room_id)
+            .ok_or_else(|| ApiError::not_found(format!("房间不存在：{room_id}")))?;
+        let adapter = self.adapters.for_platform(&room.platform).ok_or_else(|| {
+            ApiError::bad_request(
+                "unknown_platform",
+                format!(
+                    "未知平台：{}（可用：{}）",
+                    room.platform,
+                    self.adapters.names().join("/")
+                ),
+            )
+        })?;
+        let client = self.client_for(&room, &cfg);
+        let profile = self.profile_for(&room, &cfg);
+        let ctx = self.adapter_ctx(&cfg, &room, &profile, client);
+        let roomref = RoomRef {
+            platform: &room.platform,
+            url: &room.url,
+            name: &room.name,
+        };
+        let started = Instant::now();
+        // 单次探测最多等 6 秒：wreq 客户端级超时是 30 秒，叠加 3 次重试会让
+        // 「检查中…」白等半分钟；这里整体截断，超时按不可达处理。
+        let probe =
+            match tokio::time::timeout(Duration::from_secs(6), adapter.probe(&ctx, &roomref)).await
+            {
+                Ok(Ok(probe)) => probe,
+                Ok(Err(e)) => {
+                    let msg = format!("探测失败：{e}");
+                    // 必须落 last_error：否则前端 live_status 仍为 unknown 且无错误，
+                    // 会一直停在「检测中…」。
+                    self.set_error_quiet(room_id, "probe_failed", &msg);
+                    return Err(ApiError::bad_request("probe_failed", msg));
+                }
+                Err(_) => {
+                    let msg = "探测超时（6s）：平台接口不可达".to_string();
+                    self.set_error_quiet(room_id, "probe_failed", &msg);
+                    return Err(ApiError::bad_request("probe_failed", msg));
+                }
+            };
+        self.metrics
+            .record_probe(u64::try_from(started.elapsed().as_millis()).unwrap_or(0));
+        self.set_live(room_id, probe.status);
+        self.clear_error(room_id);
+
+        // 探测阶段就把「能解析出什么协议」答出来：用户点「探测」是想知道
+        // 这个房间该走 HLS 还是 FLV，而不是只想知道在不在播。
+        // lite 模式跳过这一步：resolve 可能很慢（BIGO native pJoin/Hub），
+        // 而开录前预检只关心在不在播。
+        let plan_tag = if resolve {
+            match adapter.resolve(&ctx, &probe).await {
+                Ok(plan) => Some(plan_tag(&plan)),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            if !probe.streamer.is_empty() {
+                v.host_name = probe.streamer.clone();
+            }
+            if !probe.title.is_empty() {
+                v.room_name = probe.title.clone();
+            }
+            // 封面只在成功拿到非空 URL 时覆盖：平台偶尔一次返回空封面不该
+            // 抹掉上一次的好图。进程重启后运行态为空，必须靠这里回填，否则
+            // 离线房间会一直停在首字母占位（旧实现只在开录路径写 cover）。
+            if let Some(c) = probe.cover.as_deref().filter(|s| !s.trim().is_empty()) {
+                v.cover = Some(c.to_string());
+            }
+            // lite 模式没有 resolve 结果：不能拿 None 覆盖上一次的有效协议标签。
+            if resolve {
+                v.stream_plan = plan_tag.clone();
+            }
+        });
+        Ok(ProbeResult {
+            live: probe.live(),
+            live_status: probe.status.as_str().to_string(),
+            online: probe.status.online_kind().is_some(),
+            online_kind: probe
+                .status
+                .online_kind()
+                .map(|k| k.as_str().to_string())
+                .unwrap_or_default(),
+            host_name: non_empty(&probe.streamer),
+            room_name: non_empty(&probe.title),
+            cover: probe.cover.filter(|s| !s.trim().is_empty()),
+            stream_plan: plan_tag,
+            stream_error: None,
+        })
+    }
+
+    /// 用某平台的适配器试跑一条链接，不建房间、不落库、不改运行态。
+    ///
+    /// 与 [`Self::probe_room`] 的三处差别，都是为了「配置完当场验证」这个用途：
+    /// - 房间是临时拼的（只取 platform/url），所以平台还没建任何房间也能测；
+    /// - 不写 `RuntimeRegistry`：测一次不该在面板上留下「这个平台在播」的痕迹，
+    ///   也不该触发 `set_live` 让编排器以为可以开录；
+    /// - 不记 `record_probe` 指标：那是房间级探测量，混进平台自检会让
+    ///   `ProbeBudget` 的统计失真。
+    ///
+    /// `resolve` 失败不回错误而是折进 `stream_error`：探测通了但取不到流
+    /// （典型是 Cookie 过期导致 403）正是用户最需要看到的信息，直接报错会把
+    /// 「在播但取不到流」和「链接都不通」混成同一个失败。
+    /// 给「没有房间」的平台级调用（子平台列表、强制登录）组装适配器上下文。
+    ///
+    /// 与 `test_platform_url` 的差别只是没有房间 URL：鲍鱼的子平台列表与登录
+    /// 都不针对某个房间，凭据从 `platforms_cfg.baoyu` 取，出口按平台级
+    /// `use_proxy` 决定。用一个空 URL 的临时 `RoomConfig` 走同一套
+    /// `client_for` / `profile_for`，是为了让「平台级调用」和「房间级调用」
+    /// 拿到完全一致的出口与域策略——另写一套构造必然在两处漂移。
+    pub(super) fn platform_ctx(&self, platform: &str) -> Result<AdapterCtx, ApiError> {
+        let cfg = self.store.load_full();
+        let room = vigilrec_config::RoomConfig {
+            platform: platform.to_string(),
+            url: String::new(),
+            name: String::new(),
+            enabled: Some(true),
+            important: false,
+            profile: None,
+        };
+        let client = self.client_for(&room, &cfg);
+        let profile = self.profile_for(&room, &cfg);
+        Ok(self.adapter_ctx(&cfg, &room, &profile, client))
+    }
+
+    pub(crate) async fn test_platform_url(
+        &self,
+        platform: &str,
+        url: &str,
+    ) -> Result<ProbeResult, ApiError> {
+        let cfg = self.store.load_full();
+        let adapter = self.adapters.for_platform(platform).ok_or_else(|| {
+            ApiError::bad_request(
+                "unknown_platform",
+                format!(
+                    "未知平台：{platform}（可用：{}）",
+                    self.adapters.names().join("/")
+                ),
+            )
+        })?;
+        let room = vigilrec_config::RoomConfig {
+            platform: platform.to_string(),
+            url: url.to_string(),
+            name: String::new(),
+            enabled: Some(true),
+            important: false,
+            profile: None,
+        };
+        let client = self.client_for(&room, &cfg);
+        let profile = self.profile_for(&room, &cfg);
+        let ctx = self.adapter_ctx(&cfg, &room, &profile, client);
+        let roomref = RoomRef {
+            platform: &room.platform,
+            url: &room.url,
+            name: &room.name,
+        };
+        let probe = adapter
+            .probe(&ctx, &roomref)
+            .await
+            .map_err(|e| ApiError::bad_request("probe_failed", format!("探测失败：{e}")))?;
+        let (plan_tag, stream_error) = match adapter.resolve(&ctx, &probe).await {
+            Ok(plan) => (Some(plan_tag(&plan)), None),
+            Err(e) => (None, Some(format!("{e}"))),
+        };
+        Ok(ProbeResult {
+            live: probe.live(),
+            live_status: probe.status.as_str().to_string(),
+            online: probe.status.online_kind().is_some(),
+            online_kind: probe
+                .status
+                .online_kind()
+                .map(|k| k.as_str().to_string())
+                .unwrap_or_default(),
+            host_name: non_empty(&probe.streamer),
+            room_name: non_empty(&probe.title),
+            cover: probe.cover.filter(|s| !s.trim().is_empty()),
+            stream_plan: plan_tag,
+            stream_error,
+        })
+    }
+
+    /// 编排层用的轻量探测：只问「在播吗」，不解析取流地址。
+    /// 与 [`Self::probe_room`] 的差别是**不做 resolve**。resolve 要额外打一次上游
+    /// （拿播放列表/播放地址），而 reconcile 每轮对每个房间只关心「要不要开录」；
+    /// 真开录时 `run_room` 自己会 resolve。每轮多做一次 resolve 等于把探测请求量
+    /// 翻倍，正是 `ProbeBudget` 要压下去的那部分。
+    pub(crate) async fn probe_status(&self, room_id: &str) -> Result<LiveStatus, (String, String)> {
+        let cfg = self.store.load_full();
+        let room = self
+            .room_cfg(&cfg, room_id)
+            .ok_or_else(|| ("room_missing".to_string(), format!("房间不存在：{room_id}")))?;
+        let adapter = self.adapters.for_platform(&room.platform).ok_or_else(|| {
+            (
+                "unknown_platform".to_string(),
+                format!("未知平台：{}", room.platform),
+            )
+        })?;
+        let client = self.client_for(&room, &cfg);
+        let profile = self.profile_for(&room, &cfg);
+        let ctx = self.adapter_ctx(&cfg, &room, &profile, client);
+        let roomref = RoomRef {
+            platform: &room.platform,
+            url: &room.url,
+            name: &room.name,
+        };
+        let started = Instant::now();
+        // 房间探测给 20s 硬预算：底层 GET 单请求 30s、最多重试 3 次，直接放任
+        // 会占用探测许可 90s，拖死同平台其它房间的调度。20s 后取消并按传输
+        // 错误退避重试（阶段总上限 30s）。
+        let probe_result = match tokio::time::timeout(
+            std::time::Duration::from_millis(PROBE_ROOM_TIMEOUT_MS),
+            adapter.probe(&ctx, &roomref),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(SourceError::Network(vigilrec_net::NetError::Timeout(
+                format!("房间探测超过 {PROBE_ROOM_TIMEOUT_MS}ms"),
+            ))),
+        };
+        let probe = match probe_result {
+            Ok(p) => p,
+            // 区分「我们的网络坏了」与「这个房间/账号没了」：房间级接口传输失败
+            // （超时/连接重置/EOF）时再打一次平台根域；根域能拿到任意 HTTP 响应
+            // 就说明网络是通的，失败只可能是该房间不存在（删号后旧接口被
+            // CloudFront 直接断连是常见形态）。此时撤掉本次代理降级事件，
+            // 不把「房间没了」报成「网络不好」。
+            // 传输失败（超时/重置/EOF）**不等于**账号不存在：代理抖动、平台风控
+            // 挑战（403 挑战页）都只表现为「这一次请求没成」。`NotFound` 只由
+            // 适配器在拿到明确证据（HTTP 404/410 或错误体）时给出。
+            Err(e) => return Err((source_error_code(&e), format!("探测失败：{e}"))),
+        };
+        self.metrics
+            .record_probe(u64::try_from(started.elapsed().as_millis()).unwrap_or(0));
+        // 媒体层刚确认「频道里没人推流」，而平台列表往往滞后几分钟仍报在线。
+        // 覆盖窗口内以媒体事实为准显示离线，避免面板「在线却录不到」来回跳。
+        let status = if probe.live() && self.rooms.no_publisher_active(room_id) {
+            LiveStatus::Offline
+        } else {
+            probe.status
+        };
+        self.set_live(room_id, status);
+        // 探测成功说明上一轮的错误快照已经过期；不清掉会让「需登录/检测失败」
+        // 一直挂在房间上，即使主播已经恢复。
+        self.clear_error(room_id);
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            if !probe.streamer.is_empty() {
+                v.host_name = probe.streamer.clone();
+            }
+            if !probe.title.is_empty() {
+                v.room_name = probe.title.clone();
+            }
+            // 同上：周期探测是重启后封面回填的唯一入口（离线房间也一样）。
+            if let Some(c) = probe.cover.as_deref().filter(|s| !s.trim().is_empty()) {
+                v.cover = Some(c.to_string());
+            }
+        });
+        Ok(status)
+    }
+}
+
+/// 房间探测阶段硬预算（毫秒）。
+///
+/// 必须明显小于 [`crate::orchestrator::PROBE_STAGE_TIMEOUT_MS`]（30s），给退避
+/// 与同平台其它房间留出预算。
+const PROBE_ROOM_TIMEOUT_MS: u64 = 20_000;

@@ -23,7 +23,7 @@
 //!
 //! # 为什么不在这里停录制
 //!
-//! 停新录制由调度器在 `try_start` 里判 `any_stopped()` 完成；已在录的房间让它
+//! 停新录制由调度器判 `archive_stopped()`、开录侧按 `disk_low_at(root)` 完成；已在录的房间让它
 //! 自然收尾——中途掐断会丢掉正在写的分片，而水位告警本来就是「先别开新的」，
 //! 不是「把在跑的也砍了」。
 
@@ -100,14 +100,21 @@ pub async fn run(wired: Arc<Wired>, cancel: CancelFlag) {
             let mut guard = wired.state.lifecycle.lock();
             tick_once(&mut guard, sessions.as_deref(), now)
         };
-        // 桥接给录制主循环：**按域**置低水位。一个存储根满只停该域，
-        // 不会因为 A 域满把 B 域的在录房间也掐掉。
-        let stopped_domains: BTreeSet<String> = reports
-            .iter()
-            .filter(|r| r.level == vigilrec_state::disk::WaterLevel::Stop)
-            .map(|r| r.domain.clone())
-            .collect();
-        wired.engine.set_disk_low_domains(stopped_domains);
+        // 桥接给录制主循环：**按根**置低水位。一个存储根满只停落在这根上的
+        // 房间；archive 是单根、全机共享，满了才全局停。
+        let mut stopped_roots: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut archive_low = false;
+        for r in &reports {
+            if r.archive_level == vigilrec_state::disk::WaterLevel::Stop {
+                archive_low = true;
+            }
+            for root in &r.staging_roots {
+                if root.level == vigilrec_state::disk::WaterLevel::Stop {
+                    stopped_roots.insert(root.root.clone());
+                }
+            }
+        }
+        wired.engine.set_disk_low(stopped_roots, archive_low);
         for r in &reports {
             if let Some(j) = &r.janitor {
                 if j.touched_anything() {
@@ -145,13 +152,7 @@ pub async fn run(wired: Arc<Wired>, cancel: CancelFlag) {
 }
 
 fn now_ms() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0),
-    )
-    .unwrap_or(0)
+    vigilrec_config::clock::wall_ms()
 }
 
 #[cfg(test)]

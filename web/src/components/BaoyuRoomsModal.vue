@@ -12,10 +12,25 @@ import { coverUrl } from '../api/cover'
 import { describeError, ui } from '../stores/ui'
 import CheckBox from './CheckBox.vue'
 
-defineProps<{
-  /** 平台显示名（用于标题）。 */
-  platformLabel: string
-}>()
+const props = defineProps<{ platformLabel: string; platformId?: string }>()
+
+/** 按平台 id 选一整套端点（鲍鱼 / 多彩结构完全对称）。 */
+const ep =
+  props.platformId === 'duocai'
+    ? {
+        state: api.duocaiState,
+        platforms: api.duocaiPlatforms,
+        rooms: api.duocaiRooms,
+        login: api.duocaiLogin,
+        guest: api.duocaiGuestLogin,
+      }
+    : {
+        state: api.baoyuState,
+        platforms: api.baoyuPlatforms,
+        rooms: api.baoyuRooms,
+        login: api.baoyuLogin,
+        guest: api.baoyuGuestLogin,
+      }
 
 const emit = defineEmits<{
   close: []
@@ -52,7 +67,7 @@ function markRoomCoverBroken(id: number): void {
 
 function roomCover(r: BaoyuRoom): string | null {
   if (brokenRoomCovers.value.has(r.room_id)) return null
-  return coverUrl(r.cover)
+  return coverUrl(r.cover, 'baoyu')
 }
 
 function markCoverBroken(id: number): void {
@@ -111,7 +126,7 @@ function toggleAll(): void {
  */
 async function loadState(): Promise<void> {
   try {
-    tokenState.value = await api.baoyuState()
+    tokenState.value = await ep.state()
   } catch {
     // 登录态读不到不该挡住房间浏览，静默留空
     tokenState.value = null
@@ -122,7 +137,7 @@ async function loadPlatforms(): Promise<void> {
   busy.value = true
   error.value = ''
   try {
-    const r = await api.baoyuPlatforms()
+    const r = await ep.platforms()
     platforms.value = r.platforms
     member.value = r.member
   } catch (e) {
@@ -140,7 +155,7 @@ async function openPlat(p: BaoyuSubPlatform): Promise<void> {
   busy.value = true
   error.value = ''
   try {
-    const r = await api.baoyuRooms(p.id)
+    const r = await ep.rooms(p.id)
     rooms.value = r.rooms
   } catch (e) {
     error.value = describeError(e)
@@ -159,7 +174,7 @@ async function doLogin(kind: 'member' | 'guest'): Promise<void> {
   loginBusy.value = kind
   error.value = ''
   try {
-    const r = kind === 'member' ? await api.baoyuLogin() : await api.baoyuGuestLogin()
+    const r = kind === 'member' ? await ep.login() : await ep.guest()
     if (r.ok) {
       ui.ok(r.message)
       await loadState()
@@ -220,10 +235,10 @@ onMounted(() => {
             {{ stateBadge.text }}
           </span>
           <span
-            v-if="tokenState && tokenState.expires_at_ms > 0 && tokenState.active !== 'none'"
+            v-if="tokenState && tokenState.active !== 'none' && (platformId === 'duocai' || tokenState.expires_at_ms > 0)"
             class="text-[10px] text-slate-400 tabular-nums"
           >
-            {{ tokenState.active === 'guest' ? '30 分钟有效' : '6 小时有效' }}
+            {{ platformId === 'duocai' ? '持久有效（不失效）' : (tokenState.active === 'guest' ? '30 分钟有效' : '6 小时有效') }}
           </span>
           <!-- 两个按钮并排：会员走账号密码，游客不需要凭据。
                分开而不是一个「登录」加下拉：这两件事的失败原因完全不同
@@ -282,7 +297,7 @@ onMounted(() => {
             >
               <img
                 v-if="hasCover(p)"
-                :src="coverUrl(p.cover) ?? ''"
+                :src="coverUrl(p.cover, 'baoyu') ?? ''"
                 alt=""
                 class="w-9 h-9 rounded-lg object-cover bg-slate-100 shrink-0"
                 referrerpolicy="no-referrer"

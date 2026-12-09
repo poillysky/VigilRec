@@ -4,17 +4,20 @@
 //! 完全不同（房间是读改写配置，这里是只读查询 + 少量命令），混在一个文件里
 //! 会让「哪些端点会改配置」变得看不出来。
 
+use std::collections::HashSet;
+use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::app::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -30,6 +33,8 @@ pub fn router() -> Router<Arc<AppState>> {
             get(get_artifact).delete(delete_artifact),
         )
         .route("/api/artifacts/{id}/download", get(download_artifact))
+        .route("/api/artifacts/{id}/stream", get(stream_artifact))
+        .route("/api/artifacts/{id}/thumb", get(thumb_artifact))
         .route("/api/artifacts/{id}/post", post(run_artifact_post))
         .route("/api/artifacts/{id}/probe", get(probe_artifact))
         .route("/api/artifacts/delete", post(delete_artifacts))
@@ -39,6 +44,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/tasks/{id}/cancel", post(cancel_task))
         .route("/api/fs/list", get(fs_list))
         .route("/api/fs/stat", get(fs_stat))
+        .route("/api/fs/cleanup", post(fs_cleanup))
+        .route("/api/fs/purge-dir", post(fs_purge_dir))
+        .route("/api/fs/purge-archive", post(fs_purge_archive))
         .route("/api/fs/mkdir", post(fs_mkdir))
         .route("/api/fs/rename", post(fs_rename))
         .route("/api/fs/drives", get(fs_drives))
@@ -177,23 +185,15 @@ async fn delete_artifact(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let repo = st.repo()?;
-    let a = repo
-        .get_artifact(&id)?
-        .ok_or_else(|| ApiError::not_found(format!("成品不存在：{id}")))?;
-    let path = PathBuf::from(&a.path);
-    // 四权守卫：登记删除意图 → cancel 在跑的后处理 → 抢执行权 → 删载体/侧车/meta。
-    // 没接引擎时 trait 默认实现返 503，绝不退回本地直删。
-    st.post.delete_artifact(&path).await?;
-    let _ = vigilrec_state::suspect::clear(&path);
-    repo.delete_artifact(&id)?;
+    delete_one_artifact(&st, &id).await?;
     Ok(Json(json!({ "deleted": id })))
 }
 
-/// 单条成品删除的内核（四权守卫 + 侧车清理 + 记录删除），供批量/清空复用。
+/// 单条成品删除的内核（四权守卫 + 侧车清理 + 记录删除 + 目录收尾）。
 ///
-/// 与单删 handler 逐字一致；批量时逐条调用，任一条守卫失败即整批在那一刻中止、
-/// 返回已删计数与出错 id——不静默吞错（四权守卫返回 503/cancel 必须让调用者看见）。
+/// 单删、批量删除、按条件清空共用这一条路径；批量时逐条调用，任一条守卫
+/// 失败即整批在那一刻中止、返回已删计数与出错 id——不静默吞错（四权守卫
+/// 返回 503/cancel 必须让调用者看见）。
 async fn delete_one_artifact(st: &Arc<AppState>, id: &str) -> ApiResult<()> {
     let repo = st.repo()?;
     let a = repo
@@ -203,7 +203,33 @@ async fn delete_one_artifact(st: &Arc<AppState>, id: &str) -> ApiResult<()> {
     st.post.delete_artifact(&path).await?;
     let _ = vigilrec_state::suspect::clear(&path);
     repo.delete_artifact(id)?;
+    // 文件删掉后由后端统一收尾：先清同级 `.DS_Store` 等垃圾，再把变空的日期/房间/
+    // 平台目录自底向上删到归档根为止。失败不影响已完成的删除。
+    prune_after_artifact_delete(st, &path).await;
     Ok(())
+}
+
+/// 成品删除后的目录收尾，边界是 `output.archive` 根（根本身不删）。
+async fn prune_after_artifact_delete(st: &Arc<AppState>, path: &std::path::Path) {
+    let Some(parent) = path.parent().map(std::path::Path::to_path_buf) else {
+        return;
+    };
+    let archive = st.config.store().load_full().output.archive.clone();
+    if archive.trim().is_empty() {
+        return;
+    }
+    let join = tokio::task::spawn_blocking(move || {
+        vigilrec_capture::janitor::prune_empty_ancestors(&parent, std::path::Path::new(&archive))
+    })
+    .await;
+    if let Ok(report) = join {
+        tracing::debug!(
+            junk_files = report.junk_files,
+            removed_dirs = report.removed_dirs,
+            kept_files = report.kept_files,
+            "成品删除后目录收尾完成"
+        );
+    }
 }
 
 /// `POST /api/artifacts/delete`（对齐参考 `/records/delete`）
@@ -326,6 +352,224 @@ fn content_type_for(container: &str) -> &'static str {
     }
 }
 
+/// 缩略图生成并发上限：列表页一屏可能触发多张，不能无限拉 ffmpeg。
+static THUMB_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// `GET /api/artifacts/{id}/stream`
+///
+/// 与 `/download` 的区别：`inline` + 支持单段 `Range`，浏览器 `<video>` 可拖动进度条；
+/// `/download` 保持 `attachment` 全量下载语义不变。
+async fn stream_artifact(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let repo = st.repo()?;
+    let a = repo
+        .get_artifact(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("成品不存在：{id}")))?;
+    let path = PathBuf::from(&a.path);
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| ApiError::not_found(format!("文件已不在磁盘上：{}", a.path)))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| ApiError::internal(format!("读文件属性失败：{e}")))?;
+    let total = meta.len();
+
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| parse_byte_range(raw, total));
+    let (status, start, len) = match range {
+        None => (StatusCode::OK, 0, total),
+        Some(Some((s, e))) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1),
+        Some(None) => {
+            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            return Ok(resp);
+        }
+    };
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))
+            .await
+            .map_err(|e| ApiError::internal(format!("定位失败：{e}")))?;
+    }
+    let stream = tokio_util::io::ReaderStream::new(file.take(len));
+    let mut resp = Body::from_stream(stream).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type_for(&a.container)),
+    );
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+        h.insert(header::CONTENT_LENGTH, v);
+    }
+    if status == StatusCode::PARTIAL_CONTENT {
+        if let Ok(v) =
+            HeaderValue::from_str(&format!("bytes {start}-{}/{}", start + len - 1, total))
+        {
+            h.insert(header::CONTENT_RANGE, v);
+        }
+    }
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("{id}.{}", a.container));
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded = crate::fsguard::encode_path_param(&name);
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "inline; filename=\"{ascii}\"; filename*=UTF-8''{encoded}"
+    )) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    *resp.status_mut() = status;
+    Ok(resp)
+}
+
+/// 解析单段 `Range`（`bytes=a-b` / `bytes=a-` / `bytes=-n`）。
+///
+/// 返回 `None` 表示不满足（越界/多段/语法错误）——调用方回 416。
+fn parse_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    if total == 0 {
+        return None;
+    }
+    if a.is_empty() {
+        // 后缀范围：最后 n 字节。
+        let n: u64 = b.trim().parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(n);
+        return Some((start, total - 1));
+    }
+    let start: u64 = a.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if b.trim().is_empty() {
+        total - 1
+    } else {
+        b.trim().parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// `GET /api/artifacts/{id}/thumb`
+///
+/// 首帧缩略图：按 `id + mtime` 缓存到 `data/state/thumbs/`，只读已有文件，失败回 404。
+async fn thumb_artifact(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let repo = st.repo()?;
+    let a = repo
+        .get_artifact(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("成品不存在：{id}")))?;
+    let path = PathBuf::from(&a.path);
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|_| ApiError::not_found(format!("文件已不在磁盘上：{}", a.path)))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cache_path = st
+        .state_dir
+        .join("thumbs")
+        .join(format!("{id}-{mtime}.jpg"));
+    let bytes = match tokio::fs::read(&cache_path).await {
+        Ok(b) => b,
+        Err(_) => {
+            let _permit = THUMB_SEM
+                .acquire()
+                .await
+                .map_err(|e| ApiError::internal(format!("缩略图队列不可用：{e}")))?;
+            let ffmpeg = st.config.store().load_full().recorder.ffmpeg_path.clone();
+            let src = path.clone();
+            let dst = cache_path.clone();
+            tokio::task::spawn_blocking(move || make_thumb(&ffmpeg, &src, &dst))
+                .await
+                .map_err(|e| ApiError::internal(format!("缩略图任务失败：{e}")))?
+                .map_err(ApiError::internal)?
+        }
+    };
+    let mut resp = Body::from(bytes).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    Ok(resp)
+}
+
+/// 同步生成首帧缩略图（阻塞调用，放在 `spawn_blocking` 里）。
+fn make_thumb(
+    ffmpeg: &str,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    use vigilrec_media_ffmpeg::proc::{run_with_timeout, NoWindowExt};
+
+    if let Some(dir) = dst.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建缩略图目录失败：{e}"))?;
+    }
+    let tmp = dst.with_extension("jpg.tmp");
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-ss")
+        .arg("0")
+        .arg("-i")
+        .arg(src)
+        .arg("-frames:v")
+        .arg("1")
+        .arg("-vf")
+        .arg("scale=480:-2")
+        .arg("-q:v")
+        .arg("5")
+        .arg("-f")
+        .arg("mjpeg")
+        .arg("-y")
+        .arg(&tmp);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .no_window();
+    run_with_timeout(cmd, std::time::Duration::from_secs(15))
+        .map_err(|e| format!("ffmpeg 抽帧失败：{e}"))?;
+    std::fs::rename(&tmp, dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("缩略图落位失败：{e}")
+    })?;
+    std::fs::read(dst).map_err(|e| format!("读取缩略图失败：{e}"))
+}
+
 /// `POST /api/artifacts/{id}/post`：重跑后处理。
 async fn run_artifact_post(
     State(st): State<Arc<AppState>>,
@@ -412,6 +656,201 @@ async fn fs_list(
         "parent": listing.parent,
         "entries": listing.entries,
         "roots": st.fs.absolute_roots(),
+    })))
+}
+
+/// `POST /api/fs/cleanup` 请求体。
+#[derive(Debug, Deserialize)]
+struct CleanupBody {
+    /// 要清理的 staging 根（空 = `output.staging`）。
+    #[serde(default)]
+    root: String,
+}
+
+/// `POST /api/fs/cleanup`
+///
+/// 手动一键清理 staging：删无引用的临时文件、0 字节残骸、孤儿 `.idx`、
+/// 小于 `recorder.min_file_size_mb` 的碎片，最后自底向上删空目录。
+///
+/// **只接受配置里的 staging 根**：删的是无引用残骸，误对 archive 执行代价太大。
+/// 引用集合取**全部会话**（不限 Recording）——「不在录」不等于「可以删」：
+/// 待收尾、待合并的片同样必须保留。
+async fn fs_cleanup(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<CleanupBody>,
+) -> ApiResult<Json<Value>> {
+    let cfg = st.config.store().load_full();
+    let primary = cfg.output.staging.trim().to_string();
+    let mut allowed: Vec<PathBuf> = Vec::new();
+    if !primary.is_empty() {
+        allowed.push(PathBuf::from(&primary));
+    }
+    for r in &cfg.output.staging_roots {
+        if !r.trim().is_empty() {
+            allowed.push(PathBuf::from(r.trim()));
+        }
+    }
+    let wanted = if body.root.trim().is_empty() {
+        primary
+    } else {
+        body.root.clone()
+    };
+    let root = st.fs.resolve_existing(&wanted)?;
+    let canon = std::fs::canonicalize(&root).map_err(|e| {
+        ApiError::bad_request(
+            "fs.cleanup",
+            format!("无法解析目录 {}: {e}", root.display()),
+        )
+    })?;
+    let is_staging = allowed.iter().any(|p| {
+        std::fs::canonicalize(p)
+            .map(|c| c == canon)
+            .unwrap_or(false)
+    });
+    if !is_staging {
+        return Err(ApiError::bad_request(
+            "fs.cleanup_root",
+            "只能清理 staging 根（archive 不在手动清理范围内）",
+        ));
+    }
+
+    let repo = st.repo()?.clone();
+    let jcfg = vigilrec_capture::janitor::JanitorConfig {
+        grace_sec: vigilrec_capture::janitor::DEFAULT_GRACE_SEC,
+        min_archive_bytes: vigilrec_config::units::mb_to_bytes_i64(cfg.recorder.min_file_size_mb),
+        ..vigilrec_capture::janitor::JanitorConfig::default()
+    };
+    let scan_root = canon.clone();
+    let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let sessions = repo.list_sessions().map_err(|e| e.to_string())?;
+        let mut referenced = HashSet::new();
+        for s in &sessions {
+            for p in [&s.media_path, &s.index_path] {
+                if !p.trim().is_empty() {
+                    referenced.insert(vigilrec_capture::normalize(std::path::Path::new(p)));
+                }
+            }
+        }
+        Ok(vigilrec_capture::janitor::sweep_staging_junk(
+            &scan_root,
+            &referenced,
+            &jcfg,
+            vigilrec_capture::janitor::now_ms(),
+        ))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("清理任务失败：{e}")))?
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "root": canon,
+        "files": report.fragments,
+        "bytes": report.fragment_bytes,
+        "empty_dirs": report.empty_dirs,
+        "errors": report.errors,
+    })))
+}
+
+/// `POST /api/fs/purge-dir` 请求体。
+#[derive(Debug, Deserialize)]
+struct PurgeDirBody {
+    /// 归档根下的目标目录（绝对路径）。
+    path: String,
+}
+
+/// `POST /api/fs/purge-dir`
+///
+/// 前端「删除文件夹」删完索引内成品后的收尾：删掉目录里的 OS 元数据垃圾
+/// （`.DS_Store` 等）与空目录（含目标目录自身）。**不删非索引文件**——有未知
+/// 文件时保留目录并把数量回传给 UI。
+///
+/// 只接受 `output.archive` 下的**子目录**：归档根本身不可删，也杜绝借这个
+/// 接口清到 staging 或任意路径。目标已被删除接口顺手清掉时返回空报告（幂等），
+/// 方便删除后补刀。
+async fn fs_purge_dir(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<PurgeDirBody>,
+) -> ApiResult<Json<Value>> {
+    let cfg = st.config.store().load_full();
+    let archive = cfg.output.archive.trim();
+    if archive.is_empty() {
+        return Err(ApiError::bad_request("fs.purge_dir", "未配置归档根"));
+    }
+    let arch = std::fs::canonicalize(archive).map_err(|e| {
+        ApiError::bad_request("fs.purge_dir", format!("无法解析归档根 {archive}: {e}"))
+    })?;
+    let target = match st.fs.resolve_existing(&body.path) {
+        Ok(p) => p,
+        // 删除接口现在会在删完成品后顺手清空目录；目录已被清掉时，
+        // 前端再补一刀「清理目录」应当幂等成功，而不是报 404。
+        Err(crate::fsguard::FsError::NotFound { .. }) => {
+            return Ok(Json(json!({
+                "path": body.path,
+                "junk_files": 0,
+                "removed_dirs": 0,
+                "kept_files": 0,
+                "errors": Vec::<String>::new(),
+            })));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let canon = std::fs::canonicalize(&target).map_err(|e| {
+        ApiError::bad_request(
+            "fs.purge_dir",
+            format!("无法解析目录 {}: {e}", target.display()),
+        )
+    })?;
+    if canon == arch || !canon.starts_with(&arch) {
+        return Err(ApiError::bad_request(
+            "fs.purge_dir_scope",
+            "只能清理归档根下的子目录",
+        ));
+    }
+    if !canon.is_dir() {
+        return Err(ApiError::bad_request("fs.purge_dir", "目标不是目录"));
+    }
+    let scan = canon.clone();
+    let report = tokio::task::spawn_blocking(move || vigilrec_capture::janitor::purge_dir(&scan))
+        .await
+        .map_err(|e| ApiError::internal(format!("清理任务失败：{e}")))?;
+
+    Ok(Json(json!({
+        "path": canon,
+        "junk_files": report.junk_files,
+        "removed_dirs": report.removed_dirs,
+        "kept_files": report.kept_files,
+        "errors": report.errors,
+    })))
+}
+
+/// `POST /api/fs/purge-archive`
+///
+/// 「清理空壳」：整树清掉归档根下的 OS 元数据与空目录。只删垃圾和空目录，
+/// 任何非索引媒体都保留。存在这个接口的原因：`/api/fs/list` 默认过滤隐藏项，
+/// 只剩 `.DS_Store` 的目录在 UI 里看不见，用户点不到「删除文件夹」。
+async fn fs_purge_archive(State(st): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let cfg = st.config.store().load_full();
+    let archive = cfg.output.archive.trim();
+    if archive.is_empty() {
+        return Err(ApiError::bad_request("fs.purge_archive", "未配置归档根"));
+    }
+    let arch = std::fs::canonicalize(archive).map_err(|e| {
+        ApiError::bad_request("fs.purge_archive", format!("无法解析归档根 {archive}: {e}"))
+    })?;
+    if !arch.is_dir() {
+        return Err(ApiError::bad_request("fs.purge_archive", "归档根不是目录"));
+    }
+    let scan = arch.clone();
+    let report =
+        tokio::task::spawn_blocking(move || vigilrec_capture::janitor::purge_archive(&scan))
+            .await
+            .map_err(|e| ApiError::internal(format!("清理任务失败：{e}")))?;
+    Ok(Json(json!({
+        "root": arch,
+        "junk_files": report.junk_files,
+        "removed_dirs": report.removed_dirs,
+        "kept_files": report.kept_files,
+        "errors": report.errors,
     })))
 }
 
@@ -589,6 +1028,25 @@ mod tests {
         assert_eq!(content_type_for("flv"), "video/x-flv");
         assert_eq!(content_type_for("webp"), "image/webp");
         assert_eq!(content_type_for("weird"), "application/octet-stream");
+    }
+
+    #[test]
+    fn byte_range_parses_standard_forms() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=900-", 1000), Some((900, 999)));
+        assert_eq!(parse_byte_range("bytes=-100", 1000), Some((900, 999)));
+        // 结束越界自动收敛到文件尾。
+        assert_eq!(parse_byte_range("bytes=990-5000", 1000), Some((990, 999)));
+    }
+
+    #[test]
+    fn byte_range_rejects_invalid() {
+        assert_eq!(parse_byte_range("bytes=1000-", 1000), None, "起点越界");
+        assert_eq!(parse_byte_range("bytes=5-1", 1000), None, "结束小于起点");
+        assert_eq!(parse_byte_range("bytes=0-1,5-6", 1000), None, "多段不支持");
+        assert_eq!(parse_byte_range("bytes=-0", 1000), None, "零后缀");
+        assert_eq!(parse_byte_range("items=0-1", 1000), None, "单位错误");
+        assert_eq!(parse_byte_range("bytes=0-", 0), None, "空文件无范围");
     }
 
     #[test]

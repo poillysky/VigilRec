@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -28,7 +28,8 @@ use serde::Deserialize;
 use crate::adapter::{AdapterCtx, SourceAdapter};
 use crate::error::SourceError;
 use crate::types::{
-    HlsPlan, LiveStatus, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan, VariantPolicy, WebRtcPlan,
+    HlsKeys, HlsPlan, LiveStatus, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan, VariantPolicy,
+    WebRtcPlan,
 };
 
 use super::baoyu_crypto as bc;
@@ -121,44 +122,27 @@ impl RoomDetail {
 /// 取整数，兼容 `"4306222"` 与 `4306222` 两种形态。
 ///
 /// 鲍鱼接口同一字段在不同端点里类型不一致（子平台 `id` 是数字，房间 `id` 是字符串），
-/// 只认一种就会静默拿到 0。
+/// 只认一种就会静默拿到 0。实现收敛到共享件 [`crate::jsonx`]（C7）。
 fn int_of(v: Option<&serde_json::Value>) -> Option<i64> {
-    match v? {
-        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_u64().map(|u| u as i64)),
-        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
-        serde_json::Value::Bool(b) => Some(i64::from(*b)),
-        _ => None,
-    }
+    crate::jsonx::as_i64(v)
 }
 
 fn str_of(v: Option<&serde_json::Value>) -> String {
-    match v {
-        None | Some(serde_json::Value::Null) => String::new(),
-        Some(serde_json::Value::String(s)) => s.clone(),
-        Some(serde_json::Value::Number(n)) => {
-            if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else if let Some(u) = n.as_u64() {
-                u.to_string()
-            } else if let Some(f) = n.as_f64() {
-                if f == f.trunc() {
-                    (f as i64).to_string()
-                } else {
-                    f.to_string()
-                }
-            } else {
-                String::new()
-            }
-        }
-        Some(serde_json::Value::Bool(b)) => {
-            if *b {
-                "1".into()
-            } else {
-                "0".into()
-            }
-        }
-        _ => String::new(),
-    }
+    crate::jsonx::as_string(v)
+}
+
+/// 公开版房间详情（供 duocai 借鲍鱼网关游客取 real_room_id 用）。
+pub async fn room_detail_pub(
+    ctx: &AdapterCtx,
+    plat: i64,
+    room_id: &str,
+) -> Result<serde_json::Value, SourceError> {
+    room_detail(ctx, plat, room_id).await
+}
+
+/// 从 room detail JSON 里取 Agora channel（real_room_id，退 current_room_id）。
+pub fn real_room_id_of(data: &serde_json::Value) -> String {
+    RoomDetail::from_value(data).room_id()
 }
 
 // ===== 登录态（委托 vigilrec_net::TokenManager）=====
@@ -182,10 +166,7 @@ fn account_key(ctx: &AdapterCtx) -> String {
 }
 
 fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    vigilrec_net::now_ms()
 }
 
 fn norm_token(t: &str) -> String {
@@ -501,6 +482,13 @@ async fn room_detail(
         if room_gone(&r) {
             return Err(SourceError::Offline);
         }
+        // 未开播的房间：`room/detail` 稳定返回「获取数据失败:code != 200」。
+        // 实测 475 同子平台：能推流的房间正常返回 `encrypt_ext`，未推流的房间
+        // 持续该错误。这是「当前没有直播数据」，不是网络故障——按离线处理，
+        // 否则面板会一直显示在线，并每轮重复尝试取流、刷软失败日志。
+        if no_live_data(&r) {
+            return Err(SourceError::Offline);
+        }
         return Err(api_error(&r, rate_limit_backoff(ctx)));
     }
     let data = r.data.unwrap_or(serde_json::Value::Null);
@@ -565,6 +553,16 @@ fn room_gone(resp: &ByResp) -> bool {
         || msg.contains("not found")
         || msg.contains("not exist")
         || resp.msg.contains("不存在")
+}
+
+/// 平台明确表示「这个房间当前没有直播数据」。
+///
+/// `room/detail` 对未推流房间返回 `获取数据失败:code != 200`（实测 475：
+/// 能推流的房间正常返回 `encrypt_ext`，未推流的房间持续该错误）。它既不是
+/// 「房间不存在」（`room_gone`），也不是网络/5xx 故障，而是「当前无流」，
+/// 按离线处理并继续正常轮询。
+fn no_live_data(resp: &ByResp) -> bool {
+    resp.msg.contains("获取数据失败")
 }
 
 // ===== 383 getPrivateLimit → FLV 直链 =====
@@ -1172,41 +1170,18 @@ impl SourceAdapter for Baoyu {
 
     async fn probe(&self, ctx: &AdapterCtx, room: &RoomRef<'_>) -> Result<Probe, SourceError> {
         let (plat, rid) = parse_baoyu_url(room.url)?;
-        // 快路径：一个子平台的 `plat/detail` 一次返回整份 `room_list`（含 online），
-        // 30 秒缓存即可覆盖该平台下所有房间，避免逐个 `room/detail`。
-        match plat_room_cached(ctx, plat, &rid).await {
-            CachedRoom::Hit(it) => {
-                let name = if it.name.is_empty() {
-                    format!("鲍鱼{plat}-{rid}")
-                } else {
-                    it.name
-                };
-                let title = if it.title.is_empty() {
-                    name.clone()
-                } else {
-                    it.title
-                };
-                return Ok(Probe {
-                    live: it.online,
-                    status: if it.online {
-                        LiveStatus::Public
-                    } else {
-                        LiveStatus::Offline
-                    },
-                    title,
-                    streamer: name,
-                    cover: Some(it.cover).filter(|s| !s.trim().is_empty()),
-                    opaque: Some(ProbeData(serde_json::json!({
-                        "plat": plat, "rid": rid,
-                    }))),
-                });
-            }
-            // 列表完整但不含该房间 = 已下播：立即判离线，不再打一次慢速 detail。
-            // 这样同平台所有房间的在线状态在同一批列表里同时到达，不会分批显示。
+        // 列表只用来判「房间还在不在」：实测 `plat/detail` 的 `room_list[].online`
+        // 在 449/473/474/475 上**恒为 1**（甚至 110/110），不是直播状态，绝不能
+        // 拿它当 `Public`，否则所有房间都会显示在线、每轮都白试一次取流。
+        // 真正的直播状态以 `room/detail` 的 `play_url`/`encrypt_ext` 为准。
+        let cached_item = match plat_room_cached(ctx, plat, &rid).await {
+            CachedRoom::Hit(it) => Some(it),
+            // 列表完整但不含该房间 = 已删除/下架：判离线，不再打慢速 detail。
             CachedRoom::Absent => {
                 return Ok(Probe {
-                    live: false,
                     status: LiveStatus::Offline,
+                    raw_status: None,
+                    flags: crate::types::ProbeFlags::NONE,
                     title: String::new(),
                     streamer: String::new(),
                     cover: None,
@@ -1215,23 +1190,28 @@ impl SourceAdapter for Baoyu {
                     }))),
                 });
             }
-            CachedRoom::Unknown => {}
-        }
-        // 列表未覆盖（分页截断/已删除/接口失败）：退回单房间 detail，行为不变。
+            CachedRoom::Unknown => None,
+        };
+        // 列表未覆盖（分页截断/接口失败）：退回单房间 detail，行为不变。
         //
         // detail 明确说房间记录不存在时，`room_detail` 会返回 `Offline`：
         // 这就是「主播已下线、房间被平台回收」，不能再变成探测错误去刷 ERROR。
         let (d, live) = match self.probe_room(ctx, plat, &rid).await {
             Ok(v) => v,
             Err(SourceError::Offline) => {
-                // 房间记录已不存在：按离线返回。名字留空，让上层保留用户配置的
-                // 主播名（`probe_status` 只在 `streamer` 非空时覆盖面板字段）。
+                // 房间记录已不存在 / 当前没有直播数据：按离线返回。名字留空，
+                // 让上层保留用户配置的主播名（`probe_status` 只在 `streamer`
+                // 非空时覆盖面板字段）。
                 return Ok(Probe {
-                    live: false,
                     status: LiveStatus::Offline,
+                    raw_status: None,
+                    flags: crate::types::ProbeFlags::NONE,
                     title: String::new(),
                     streamer: String::new(),
-                    cover: None,
+                    cover: cached_item
+                        .as_ref()
+                        .map(|it| it.cover.clone())
+                        .filter(|s| !s.trim().is_empty()),
                     opaque: Some(ProbeData(serde_json::json!({
                         "plat": plat, "rid": rid,
                     }))),
@@ -1241,23 +1221,37 @@ impl SourceAdapter for Baoyu {
         };
         let mut name = d.name.clone();
         if name.is_empty() {
+            if let Some(it) = cached_item.as_ref().filter(|it| !it.name.is_empty()) {
+                name = it.name.clone();
+            }
+        }
+        if name.is_empty() {
             name = format!("鲍鱼{plat}-{rid}");
         }
         let title = if d.title.is_empty() {
-            name.clone()
+            cached_item
+                .as_ref()
+                .map(|it| it.title.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| name.clone())
         } else {
             d.title.clone()
         };
+        let cover = if d.cover.trim().is_empty() {
+            cached_item
+                .as_ref()
+                .map(|it| it.cover.clone())
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            Some(d.cover.clone())
+        };
         Ok(Probe {
-            live,
-            status: if live {
-                LiveStatus::Public
-            } else {
-                LiveStatus::Offline
-            },
+            status: crate::status::from_live(live),
+            raw_status: None,
+            flags: crate::types::ProbeFlags::NONE,
             title,
             streamer: name,
-            cover: Some(d.cover.clone()).filter(|s| !s.trim().is_empty()),
+            cover,
             opaque: Some(ProbeData(serde_json::json!({
                 "plat": plat, "rid": rid,
             }))),
@@ -1268,7 +1262,7 @@ impl SourceAdapter for Baoyu {
         // 不在入口按 `probe.live` 直接拒绝：手动开录要求「平台说离线也真的试一次」，
         // 由 Agora 的「无发布者/首帧超时」给出真实结论。下面各分支在拿不到可用
         // 流时，若探测本身就是离线，则统一按 `Offline` 返回（而不是上游错误）。
-        let was_live = probe.live;
+        let was_live = probe.live();
         let d = probe
             .opaque
             .as_ref()
@@ -1444,11 +1438,10 @@ impl SourceAdapter for Baoyu {
                 alternates: Vec::new(),
                 headers: vec![("user-agent".into(), BAOYU_UA_STREAM.into())],
                 proxy: sub_proxy_leg(ctx, plat),
-                mouflon: None,
-                variant: VariantPolicy::HighestBitrate,
                 // 鲍鱼把 16B 明文包在 33B 自定义密文里（desc_data 位移 + base64），
                 // 还原函数留在本适配器，下游 capture 不认识「鲍鱼」这个名字。
-                key_decoder: Some(crate::adapters::baoyu_crypto::decrypt_key_payload),
+                keys: HlsKeys::decoder(crate::adapters::baoyu_crypto::decrypt_key_payload),
+                variant: VariantPolicy::HighestBitrate,
             }));
         }
         // 473 Hot51：play_url 是 RTMP（`rtmp://pp1.cdnsi.com/live/...`）。
@@ -1468,16 +1461,7 @@ impl SourceAdapter for Baoyu {
 }
 
 fn urlencode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
+    vigilrec_net::percent_encode(s)
 }
 
 #[cfg(test)]
@@ -1652,6 +1636,12 @@ mod tests {
         assert!(room_gone(&resp(1002, "")));
         // 临时取数失败不是「房间没了」，仍按上游异常重试。
         assert!(!room_gone(&resp(500, "获取数据失败:code != 200")));
+    }
+
+    #[test]
+    fn no_live_data_is_offline_not_upstream() {
+        assert!(no_live_data(&resp(500, "获取数据失败:code != 200")));
+        assert!(!no_live_data(&resp(500, "record not found")));
     }
 
     #[test]

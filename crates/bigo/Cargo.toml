@@ -7,6 +7,10 @@ publish = false
 # BIGO 私有协议层：pJoinChannel 取原生连接参数、Linkd 握手、Native TCP 订阅。
 # 只做字节级协议编解码，不依赖 HTTP/适配器/落盘（由 sources / capture 组装）。
 [dependencies]
+vigilrec-contract = { path = "../contract" }
+vigilrec-config = { path = "../config" }
+vigilrec-state = { path = "../state" }
+vigilrec-media = { path = "../media" }
 thiserror = "1"
 async-trait = "0.1"
 tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt", "macros"] }
@@ -22,6 +26,7 @@ base64 = "0.22"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
+tempfile = "3"
 
 [lints]
 workspace = true

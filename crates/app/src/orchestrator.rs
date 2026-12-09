@@ -33,9 +33,10 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use vigilrec_capture::{
-    poll_interval_for, BackoffLadder, CancelFlag, ConcurrencyLimits, CoolDown, ProbeBudget,
-    ProbeClass, ProbeRequest, ScheduleMatrix, TickEngine, TimeSlot, SCHEDULE_MAX_SECS,
+    BackoffLadder, CancelFlag, ConcurrencyLimits, ProbeBudget, ProbeClass, ProbeRequest, TickEngine,
 };
+
+use crate::schedule::{poll_interval_for, CoolDown, ScheduleMatrix, TimeSlot, SCHEDULE_MAX_SECS};
 use vigilrec_config::profile::ResolvedProfile;
 use vigilrec_config::Config;
 use vigilrec_sources::LiveStatus;
@@ -58,7 +59,10 @@ pub const MAX_PROBE_WAIT_MS: u64 = 30_000;
 /// 持有 `ProbeBudget` 许可，最终把该平台并发名额耗尽——现象是「整个平台
 /// 不再探测」，而不是「一个房间超时」。超时折成稳定错误码 `stage_timeout`，
 /// 交给退避与平台熔断处理。
-pub const PROBE_STAGE_TIMEOUT_MS: u64 = 60_000;
+///
+/// 30s = 房间探测 20s + 根域探活 8s + 余量。必须大于两者之和，否则慢超时
+/// 场景下根域探活会被这层截断，退化成「一律报网络错误」。
+pub const PROBE_STAGE_TIMEOUT_MS: u64 = 30_000;
 
 /// 启动被并发上限挡下后的重试间隔（毫秒）。
 ///
@@ -71,6 +75,24 @@ pub const START_RETRY_MS: i64 = 3_000;
 /// 半糖这类平台的 `real_room_id` 是静态频道号，主播下线后探测仍会报在播；
 /// 不冷却就会每轮 reconcile 都开一次录制、15 秒后失败，日志被刷满。
 const OFFLINE_RETRY_MS: i64 = 5 * 60 * 1000;
+
+/// `not_found` 进入终态（摘队）前需要的连续命中次数。
+///
+/// 对齐 docs/04 §2.1：单次上游抽风不能把房间永久摘掉，且两次确认之间至少间隔
+/// `NotFound::backoff()`（300s），满足「≥10s」的硬口径。
+pub const NOT_FOUND_CONFIRMATIONS: u32 = 2;
+
+/// 终态房间的自动复探周期（毫秒）。
+///
+/// 摘队不能是永久黑名单：主播可能重建同名账号。24h 复探一次成本可忽略，
+/// 又能让「账号恢复」自愈；复探命中会重新走两次确认，不会一次抽风就再次摘队。
+pub const TERMINAL_RECHECK_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// 代理降级告警的聚合窗口（毫秒）：同腿同原因在窗口内只发一条。
+///
+/// 之前一次失败一条事件，坏代理会让前端每十几秒弹一次「代理质量下降」；
+/// 聚合后窗口内只保留第一条，其余计入日志的 `suppressed`。
+pub const PROXY_DEGRADE_DEDUPE_MS: i64 = 60_000;
 
 /// 上游解析连续失败后的退避：第 2 次 60s，之后翻倍，封顶 5 分钟。
 ///
@@ -470,6 +492,22 @@ pub fn decide_for(
     NextAction::Wait(interval_secs_for(status, cfg, cool, base_secs))
 }
 
+/// 带终态确认的决策：`not_found` 未达连续确认次数时只等待，不摘队。
+///
+/// 拆成纯函数是为了能单测「第一次 404 不摘、第二次才摘」，而不用拉起调度器。
+pub fn decide_with_confirmation(
+    status: LiveStatus,
+    cfg: &SchedulerConfig,
+    cool: &CoolDown,
+    base_secs: u64,
+    not_found_streak: u32,
+) -> NextAction {
+    if status.is_terminal() && not_found_streak < NOT_FOUND_CONFIRMATIONS {
+        return NextAction::Wait(interval_secs_for(status, cfg, cool, base_secs));
+    }
+    decide_for(status, cfg, cool, base_secs)
+}
+
 /// 非在播状态下，下一次探测要等多久（秒）。
 ///
 /// 三个约束取**最大**值：
@@ -598,6 +636,13 @@ struct RoomState {
     next_due_ms: i64,
     /// 冷却/失败计数。
     cool: CoolDown,
+    /// 连续 `not_found` 命中次数；其它状态立即清零（确认器状态）。
+    not_found_streak: u32,
+    /// 已确认「账号/房间不存在」并摘队的时刻（ms）。
+    ///
+    /// 非空即终态：保留在表中但不再探测，避免被 `collect_due` 的
+    /// `or_default()` 复活；满 [`TERMINAL_RECHECK_MS`] 自动解除一次。
+    terminated_at_ms: Option<i64>,
 }
 
 /// 一轮 reconcile 的统计。
@@ -635,6 +680,11 @@ pub struct Scheduler {
     /// 桶必须按平台分，只是参数可以相同，否则一个平台占满并发会饿死其他平台。
     budgets: Mutex<BTreeMap<String, ProbeBudget>>,
     rooms: Mutex<BTreeMap<String, RoomState>>,
+    /// 上一轮各房间的 `enabled` 快照：用于识别「新加 / 重新启用」。
+    ///
+    /// 新加或 false→true 时清掉终态与退避并立即探测，否则「删了重加同 URL /
+    /// 关闭再打开」会带着旧的 `terminal_at` 最长 24h 不探测。
+    seen_enabled: Mutex<BTreeMap<String, bool>>,
     tick: Mutex<TickEngine>,
     schedule: Option<ScheduleMatrix>,
     /// 域磁盘生命周期（12§9.1）：任一域 Stop 即停新录制。
@@ -654,8 +704,12 @@ pub struct Scheduler {
     start_retries: Mutex<StartRetryTracker>,
     /// 平台级熔断状态（按平台名惰性创建）。
     breakers: Mutex<BTreeMap<String, PlatformBreaker>>,
+    /// 代理降级告警去重表：`leg|reason` → 上次发布时刻（ms）。
+    proxy_dedupe: Mutex<BTreeMap<String, i64>>,
     /// 累计轮次。
     rounds: AtomicU64,
+    /// 存活心跳：主循环每轮打一次，卡死时 `/healthz` 自动转 503。
+    liveness: Arc<vigilrec_config::status::Liveness>,
 }
 
 impl Scheduler {
@@ -664,6 +718,7 @@ impl Scheduler {
         engine: Arc<Engine>,
         cfg: &Config,
         lifecycle: Arc<Mutex<vigilrec_capture::LifecycleSet>>,
+        liveness: Arc<vigilrec_config::status::Liveness>,
     ) -> Arc<Self> {
         let profile = cfg.resolve_profile(None);
         let now = Engine::ts_ms();
@@ -677,11 +732,45 @@ impl Scheduler {
         }
         let sched_cfg = SchedulerConfig::from_config(cfg, &profile);
         let limits = ConcurrencyLimits::new(sched_cfg.max_concurrent, sched_cfg.per_platform_max);
+        // 恢复持久化的终态（账号不存在已摘队）与武装状态（自动录制开关）：
+        // 重启后仍生效，见 docs/04 §2.1 与 docs/02 §3（武装跨重启）。
+        let list = match engine.repo.list_rooms() {
+            Ok(list) => list,
+            Err(e) => {
+                tracing::warn!(error = %e, "读取房间终态失败，按无终态启动");
+                Vec::new()
+            }
+        };
+        for rec in &list {
+            if rec.armed {
+                engine.set_armed(&rec.id, true);
+            }
+        }
+        let rooms = list
+            .into_iter()
+            .filter_map(|r| {
+                r.terminal_at.map(|at| {
+                    (
+                        r.id,
+                        RoomState {
+                            terminated_at_ms: Some(at),
+                            ..RoomState::default()
+                        },
+                    )
+                })
+            })
+            .collect();
+        let seen_enabled = cfg
+            .rooms
+            .iter()
+            .map(|r| (room_id_for(&r.url), r.is_enabled()))
+            .collect();
         Arc::new(Self {
             engine,
             cfg: sched_cfg,
             budgets: Mutex::new(budgets),
-            rooms: Mutex::new(BTreeMap::new()),
+            rooms: Mutex::new(rooms),
+            seen_enabled: Mutex::new(seen_enabled),
             tick: Mutex::new(TickEngine::with_default(now)),
             // 时段矩阵目前没有配置来源（`ScheduleMatrix` 靠外部刷新），
             // 传 `None` 时 `poll_interval_for` 直接返回 base，行为等同「不预测」。
@@ -692,7 +781,9 @@ impl Scheduler {
             last_start_ms: AtomicU64::new(now_u64),
             start_retries: Mutex::new(StartRetryTracker::default()),
             breakers: Mutex::new(BTreeMap::new()),
+            proxy_dedupe: Mutex::new(BTreeMap::new()),
             rounds: AtomicU64::new(0),
+            liveness,
         })
     }
 
@@ -803,6 +894,9 @@ impl Scheduler {
             if cancel.is_cancelled() {
                 break;
             }
+            // 先打心跳再干活：本轮 reconcile 若卡在 await 里，心跳停止，
+            // `/healthz` 到阈值后转 503，外部据此重启而不是被假活骗住。
+            self.liveness.beat();
             let now_ms = Engine::ts_ms();
             if now_ms >= next_train_ms {
                 self.train_predictor(now_ms).await;
@@ -931,13 +1025,44 @@ impl Scheduler {
         if events.is_empty() {
             return;
         }
-        let urgent = events
-            .iter()
-            .filter(|e| vigilrec_notify::is_urgent(e))
-            .count();
-        self.engine.publish_degrade_events(&events);
-        self.engine.alert_degrade(&events).await;
-        tracing::warn!(total = events.len(), urgent, "代理降级事件已入总线");
+        let now = Engine::ts_ms();
+        let mut kept = Vec::new();
+        let mut suppressed = 0usize;
+        {
+            let mut seen = self.proxy_dedupe.lock();
+            seen.retain(|_, at| now.saturating_sub(*at) < PROXY_DEGRADE_DEDUPE_MS);
+            for ev in events {
+                let key = format!("{}|{}", ev.leg.as_str(), ev.reason.as_str());
+                match seen.get(&key) {
+                    // 同腿同原因还在窗口内：只计数，不再刷事件。
+                    Some(_) => suppressed += 1,
+                    None => {
+                        seen.insert(key, now);
+                        kept.push(ev);
+                    }
+                }
+            }
+        }
+        if kept.is_empty() {
+            tracing::debug!(suppressed, "代理降级事件全部落在聚合窗口内");
+            return;
+        }
+        // 紧急（direct/give_up）走通知桥：它会把事件同时写流水与通知；
+        // 其余只写流水。两条通道必须二选一，否则同一事件会被写两次。
+        let (urgent, rest): (Vec<_>, Vec<_>) =
+            kept.into_iter().partition(vigilrec_notify::is_urgent);
+        if !rest.is_empty() {
+            self.engine.publish_degrade_events(&rest);
+        }
+        if !urgent.is_empty() {
+            self.engine.alert_degrade(&urgent).await;
+        }
+        tracing::warn!(
+            published = rest.len() + urgent.len(),
+            urgent = urgent.len(),
+            suppressed,
+            "代理降级事件已入总线"
+        );
     }
 
     async fn sync_mouflon(&self) {
@@ -1077,11 +1202,41 @@ impl Scheduler {
                     }
                     state.cool.on_success();
                     let base = room_base_secs(&cfg, &room_id);
-                    match decide_for(status, &self.cfg, &state.cool, base) {
+                    // 终态确认器：`not_found` 必须连续命中 `NOT_FOUND_CONFIRMATIONS`
+                    // 次才摘队，其它状态立即清零。间隔由 `interval_secs_for` 保证
+                    // （NotFound 退避 300s）。
+                    if status.is_terminal() {
+                        state.not_found_streak = state.not_found_streak.saturating_add(1);
+                    } else {
+                        state.not_found_streak = 0;
+                    }
+                    let action = decide_with_confirmation(
+                        status,
+                        &self.cfg,
+                        &state.cool,
+                        base,
+                        state.not_found_streak,
+                    );
+                    if matches!(action, NextAction::Wait(_)) && status.is_terminal() {
+                        tracing::warn!(
+                            room = %room_id,
+                            streak = state.not_found_streak,
+                            "探测到账号不存在，待连续确认后再摘队"
+                        );
+                    }
+                    match action {
                         NextAction::Drop => {
                             report.dropped += 1;
                             self.engine.set_armed(&room_id, false);
-                            self.rooms.lock().remove(&room_id);
+                            // 保留终态而不是删掉：删掉后下一轮 `collect_due` 会用
+                            // `or_default()` 重建（next_due=0）并立刻重探，形成
+                            // 「确认→摘队→复活」的无限循环。落库让重启也不重探。
+                            state.terminated_at_ms = Some(now);
+                            if let Err(e) = self.engine.repo.set_room_terminal(&room_id, Some(now))
+                            {
+                                tracing::warn!(room = %room_id, error = %e, "房间终态落库失败");
+                            }
+                            self.rooms.lock().insert(room_id.clone(), state);
                             self.engine.push_event(
                                 vigilrec_httpd::EventLevel::Warn,
                                 vigilrec_httpd::NotifyCategory::Platform,
@@ -1095,6 +1250,9 @@ impl Scheduler {
                             // 武装状态跨场次保留：用户要的是「这个主播开播就录」，
                             // 不是「只录这一场」。
                             if !self.engine.is_armed(&room_id) {
+                                // 未武装：只监控不录；顺手清掉上一场软失败留下的
+                                // 「重试中」，让面板回到「停止监控」口径。
+                                self.engine.clear_backoff(&room_id);
                                 state.next_due_ms = next_poll_due_at(now, base);
                                 self.rooms.lock().insert(room_id, state);
                                 continue;
@@ -1108,6 +1266,9 @@ impl Scheduler {
                             self.rooms.lock().insert(room_id, state);
                         }
                         NextAction::Wait(secs) => {
+                            // 探测已确认不在播：清掉上一场软失败留下的「重试中」，
+                            // 否则已下播的房间会一直显示在退避重试。
+                            self.engine.clear_backoff(&room_id);
                             // 已不在播：武装状态**保留**（用户要的是开播就录，
                             // 不是只录这一场），下播不清除。
                             // 开播规律预测（L2-15）：模型认为「这小时很可能开播」时
@@ -1160,6 +1321,50 @@ impl Scheduler {
     fn collect_due(&self, cfg: &Config, now: i64, report: &mut RoundReport) -> Vec<String> {
         let mut out = Vec::new();
         let mut rooms = self.rooms.lock();
+        // 0) 唤醒：「开始监控/开始录制」后不等退避窗口，也不被终态挡住。
+        //
+        // 没有这一步时，房间若刚被长退避（LongOffline 300s / Pause 5~10min）或
+        // 摘队（终态 24h），用户点「监控」后要等满窗口甚至 24h 才真正探测。
+        for id in self.engine.take_wakes() {
+            let st = rooms.entry(id.clone()).or_default();
+            st.terminated_at_ms = None;
+            st.not_found_streak = 0;
+            st.next_due_ms = now;
+            if let Err(e) = self.engine.repo.set_room_terminal(&id, None) {
+                tracing::warn!(room = %id, error = %e, "唤醒时清除终态失败");
+            }
+        }
+        // 0.1) 配置增删/启停对齐：新加或重新启用的房间清终态并立即探测；
+        // 已从配置移除的房间清掉内存状态（否则删了重加仍带旧终态）。
+        let current: BTreeMap<String, bool> = cfg
+            .rooms
+            .iter()
+            .map(|r| (room_id_for(&r.url), r.is_enabled()))
+            .collect();
+        {
+            let mut seen = self.seen_enabled.lock();
+            for (id, enabled) in &current {
+                if *enabled && seen.get(id).copied() != Some(true) {
+                    let st = rooms.entry(id.clone()).or_default();
+                    st.terminated_at_ms = None;
+                    st.not_found_streak = 0;
+                    st.next_due_ms = now;
+                    if let Err(e) = self.engine.repo.set_room_terminal(id, None) {
+                        tracing::warn!(room = %id, error = %e, "清除房间终态失败");
+                    }
+                }
+            }
+            let gone: Vec<String> = rooms
+                .keys()
+                .filter(|id| !current.contains_key(*id))
+                .cloned()
+                .collect();
+            for id in gone {
+                rooms.remove(&id);
+                let _ = self.engine.repo.set_room_terminal(&id, None);
+            }
+            *seen = current;
+        }
         for room in &cfg.rooms {
             if !room.is_enabled() {
                 continue;
@@ -1178,6 +1383,21 @@ impl Scheduler {
                 continue;
             }
             let state = rooms.entry(room_id.clone()).or_default();
+            // 终态（账号不存在已摘队）：不再探测，避免「Drop 后下一轮又被
+            // `or_default()` 复活」的每 5 分钟循环。满 24h 自动解除复探一次。
+            if let Some(at) = state.terminated_at_ms {
+                if now.saturating_sub(at) < TERMINAL_RECHECK_MS {
+                    continue;
+                }
+                state.terminated_at_ms = None;
+                state.not_found_streak = 0;
+                state.next_due_ms = now;
+                if let Err(e) = self.engine.repo.set_room_terminal(&room_id, None) {
+                    tracing::warn!(room = %room_id, error = %e, "解除房间终态失败");
+                } else {
+                    tracing::info!(room = %room_id, "终态房间到期复探，重新确认账号状态");
+                }
+            }
             if now < state.next_due_ms {
                 continue;
             }
@@ -1352,12 +1572,11 @@ impl Scheduler {
             report.throttled += 1;
             return Some(self.start_retries.lock().on_failure(room_id));
         }
-        // 域满盘闸门（12§9.1）：任一域水位到 Stop 就不开新录制。
-        //
-        // 判据用 `any_stopped()` 而不是「按房间所属域判」：放行时无法保证新任务
-        // 落在还有空间的域上（录制任务不按域排队），只停某域会让任务跑到满盘域
-        // 再失败。等生命周期 tick 把空间腾出来，下一轮自然放行。
-        if self.lifecycle.lock().any_stopped() {
+        // 满盘闸门（12§9.1 / docs/01 A2）：这里只判 **archive**（单根、全机共享）。
+        // staging 是多根：房间按 `<platform>/<host>` 稳定哈希落根，开录前由
+        // `Engine::start_room` 按 `disk_low_at(root)` 只拦落在满根上的会话，
+        // 其它根继续录。等生命周期 tick 把空间腾出来，下一轮自然放行。
+        if self.lifecycle.lock().archive_stopped() {
             self.pending.lock().remove(room_id);
             report.throttled += 1;
             return Some(self.start_retries.lock().on_failure(room_id));
@@ -1384,6 +1603,17 @@ impl Scheduler {
                     }
                     _ => {
                         report.failed += 1;
+                        // 凭据失效单独告警：用户需要在配置里更新 Cookie/Token，
+                        // 而不是把它当成普通「网络/上游」错误反复重试。
+                        if code == vigilrec_config::errcode::ErrCode::AuthExpired.as_str() {
+                            self.engine
+                                .alert(
+                                    vigilrec_notify::AlertKind::CookieInvalid,
+                                    room_id,
+                                    &format!("平台鉴权失效，请更新 Cookie/Token：{e}"),
+                                )
+                                .await;
+                        }
                         tracing::debug!(room_id, code, message = %e, "启动录制被拒");
                         // 持久化错误保留 base 下限，退避超过它后接管。
                         Some(self.start_retries.lock().on_failure(room_id).max(
@@ -1404,7 +1634,7 @@ impl Scheduler {
     fn learning_interval(&self, room_id: &str, now: i64, base: u64) -> Option<u64> {
         let learning = self.engine.schedule_learning()?;
         let prob = learning.predict_live_soon(room_id, now, LEARNING_LOOKAHEAD_HOURS)?;
-        Some(vigilrec_capture::schedule_poll_interval(
+        Some(crate::schedule::schedule_poll_interval(
             Some(prob),
             base,
             self.cfg.max_secs.max(base),
@@ -1480,6 +1710,27 @@ mod tests {
         let c = cfg(20);
         let cool = CoolDown::new();
         assert_eq!(decide(LiveStatus::NotFound, &c, &cool), NextAction::Drop);
+    }
+
+    /// 终态确认器：首次 `not_found` 只等待（不摘队），第二次才 Drop。
+    #[test]
+    fn not_found_needs_two_consecutive_hits_before_drop() {
+        let c = cfg(20);
+        let cool = CoolDown::new();
+        assert_eq!(NOT_FOUND_CONFIRMATIONS, 2);
+        match decide_with_confirmation(LiveStatus::NotFound, &c, &cool, 20, 1) {
+            NextAction::Wait(secs) => assert!(secs >= 300, "确认等待不得短于退避：{secs}"),
+            other => panic!("首次 not_found 应等待确认，得到 {other:?}"),
+        }
+        assert_eq!(
+            decide_with_confirmation(LiveStatus::NotFound, &c, &cool, 20, 2),
+            NextAction::Drop
+        );
+        // 非终态不受确认器影响。
+        assert_eq!(
+            decide_with_confirmation(LiveStatus::Public, &c, &cool, 20, 0),
+            NextAction::Start
+        );
     }
 
     #[test]

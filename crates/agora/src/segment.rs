@@ -92,7 +92,7 @@ impl SegmentLimits {
     pub fn defaults() -> Self {
         Self::new(
             DEFAULT_MAX_SEGMENT_SEC,
-            DEFAULT_MAX_SEGMENT_MB * 1024 * 1024,
+            vigilrec_config::units::mb_to_bytes(DEFAULT_MAX_SEGMENT_MB),
         )
     }
 

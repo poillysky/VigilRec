@@ -124,6 +124,36 @@ async function reload(): Promise<void> {
   await Promise.all([walk(), loadArtifacts()])
 }
 
+const cleaning = ref(false)
+
+/** 一键清理 staging：空目录 + 无引用残骸（后端按会话引用与宽限期保护）。 */
+async function cleanupStaging(): Promise<void> {
+  const base = rootPath()
+  if (!base) return
+  const ok = await ui.confirmModal({
+    title: '清理 staging 垃圾',
+    message:
+      '将删除未被任何会话引用的空目录、临时文件、0 字节残骸、孤儿索引与损坏碎片。正在录制或待合并的文件不会被动。',
+    confirmText: '开始清理',
+    danger: true,
+  })
+  if (!ok) return
+  cleaning.value = true
+  try {
+    const r = await api.fsCleanup(base)
+    ui.toast(
+      `已清理 ${r.files} 个文件 / ${r.empty_dirs} 个空目录，释放 ${fmtBytes(r.bytes)}`,
+      'ok',
+    )
+    if (r.errors.length) ui.warn(`有 ${r.errors.length} 项未能清理：${r.errors[0]}`)
+    await walk()
+  } catch (e) {
+    ui.err(describeError(e))
+  } finally {
+    cleaning.value = false
+  }
+}
+
 onMounted(async () => {
   await loadRoots()
   await reload()
@@ -154,6 +184,33 @@ function splitDir(d: string): { platform: string; room: string } {
   return {
     platform: parts[0] || '(未分平台)',
     room: parts[1] || '(未分房间)',
+  }
+}
+
+/** 归档根下的绝对路径。 */
+function absUnderRoot(rel: string): string {
+  return `${rootPath().replace(/\/+$/, '')}/${rel.replace(/^\/+/, '')}`
+}
+
+/**
+ * 删除后的目录收尾：清掉目标目录里的 OS 垃圾与空目录；目标本身也空了就再清一层父目录。
+ * 非索引文件会让目录保留，不误删。
+ */
+async function purgeEmptyShell(dirAbs: string): Promise<{ kept_files: number; removed_dirs: number } | null> {
+  try {
+    const p = await api.fsPurgeDir(dirAbs)
+    if (p.kept_files === 0 && p.removed_dirs > 0) {
+      const archiveRoot = rootPath().replace(/\/+$/, '')
+      const parent = dirAbs.replace(/\/+$/, '').replace(/\/[^/]+$/, '')
+      if (parent && parent !== archiveRoot && parent.startsWith(`${archiveRoot}/`)) {
+        // 房间删空后平台目录可能变空壳，顺手收掉；失败不影响主流程。
+        await api.fsPurgeDir(parent).catch(() => {})
+      }
+    }
+    return p
+  } catch (e) {
+    ui.warn(`目录清理失败：${describeError(e)}`)
+    return null
   }
 }
 
@@ -316,6 +373,7 @@ async function delFile(f: ScannedFile): Promise<void> {
   })
   if (!ok) return
   try {
+    // 后端删文件后会自己清同级垃圾并向上收空目录，前端不再补刀。
     await api.deleteArtifact(a.id)
     ui.ok('已删除')
     await reload()
@@ -327,8 +385,19 @@ async function delFile(f: ScannedFile): Promise<void> {
 async function delRoom(d: { dir: string; room: string; count: number }): Promise<void> {
   const targets = files.value.filter((f) => splitDir(f.dir).platform === openedPlatform.value && splitDir(f.dir).room === d.room)
   const deletable = targets.map(artifactOf).filter((a): a is ArtifactRecord => !!a)
+  const abs = absUnderRoot(d.dir)
   if (deletable.length === 0) {
-    ui.warn('该房间下的文件都不在成品索引中，只能到文件系统手动处理')
+    // 没有任何索引内成品：目录里可能只剩 .DS_Store 之类的空壳，仍然尝试清理，
+    // 否则会出现「删过一次后再点就只会提示手动处理」的死角。
+    const p = await purgeEmptyShell(abs)
+    if (!p) return
+    if (p.kept_files > 0) {
+      ui.warn(`目录里还有 ${p.kept_files} 个非索引文件，无法安全删除`)
+    } else {
+      ui.ok('文件夹已清理')
+      openedRoom.value = null
+      await reload()
+    }
     return
   }
   const ok = await ui.confirmModal({
@@ -340,7 +409,14 @@ async function delRoom(d: { dir: string; room: string; count: number }): Promise
   if (!ok) return
   try {
     for (const a of deletable) await api.deleteArtifact(a.id)
-    ui.ok(`已删除 ${deletable.length} 个文件`)
+    // 成品删完后清掉目录里的 .DS_Store 等元数据与空目录，否则空壳会一直留着。
+    // 非索引文件（未知媒体）不删，保留目录并提示。
+    const p = await purgeEmptyShell(abs)
+    if (p?.kept_files) {
+      ui.warn(`已删除 ${deletable.length} 个成品；目录内还有 ${p.kept_files} 个非索引文件，文件夹保留`)
+    } else if (p) {
+      ui.ok(`已删除 ${deletable.length} 个文件，文件夹已清理`)
+    }
     openedRoom.value = null
     await reload()
   } catch (e) {
@@ -348,11 +424,30 @@ async function delRoom(d: { dir: string; room: string; count: number }): Promise
   }
 }
 
+/**
+ * 删除平台：成品逐个删，再整棵平台目录收尾。
+ * 不按可见文件枚举空壳——UI 看不到 .DS_Store，整树清才不会有残留空目录。
+ */
 async function delPlatform(p: { platform: string; count: number; rooms: number }): Promise<void> {
   const targets = files.value.filter((f) => splitDir(f.dir).platform === p.platform)
   const deletable = targets.map(artifactOf).filter((a): a is ArtifactRecord => !!a)
+  const platformAbs = absUnderRoot(p.platform)
   if (deletable.length === 0) {
-    ui.warn('该平台下的文件都不在成品索引中，只能到文件系统手动处理')
+    const ok = await ui.confirmModal({
+      title: '清理平台空壳',
+      message:
+        '该平台下没有索引内成品。将清理平台目录里的系统垃圾（.DS_Store 等）与空目录，非索引文件会保留。',
+      confirmText: '清理',
+      danger: true,
+    })
+    if (!ok) return
+    const shell = await purgeEmptyShell(platformAbs)
+    if (shell?.kept_files) {
+      ui.warn(`该平台下还有 ${shell.kept_files} 个非索引文件，文件夹保留`)
+    } else if (shell) {
+      ui.ok('平台空壳已清理')
+    }
+    await reload()
     return
   }
   const ok = await ui.confirmModal({
@@ -364,7 +459,12 @@ async function delPlatform(p: { platform: string; count: number; rooms: number }
   if (!ok) return
   try {
     for (const a of deletable) await api.deleteArtifact(a.id)
-    ui.ok(`已删除 ${deletable.length} 个文件`)
+    const shell = await purgeEmptyShell(platformAbs)
+    if (shell?.kept_files) {
+      ui.warn(`已删除 ${deletable.length} 个成品；平台内还有 ${shell.kept_files} 个非索引文件，文件夹保留`)
+    } else if (shell) {
+      ui.ok(`已删除 ${deletable.length} 个文件，空目录已清理`)
+    }
     openedPlatform.value = null
     openedRoom.value = null
     await reload()
@@ -385,6 +485,38 @@ async function rerun(f: ScannedFile): Promise<void> {
   } catch (e) {
     ui.err(describeError(e))
   }
+}
+
+/** 浏览器原生能直接播的容器（ts/flv/mkv 多数浏览器不支持，只给下载）。 */
+function isPlayable(f: ScannedFile): boolean {
+  const ext = f.name.split('.').pop()?.toLowerCase() ?? ''
+  return ['mp4', 'm4v', 'webm', 'mov'].includes(ext)
+}
+
+const playing = ref<{ url: string; poster: string; title: string } | null>(null)
+
+function play(f: ScannedFile): void {
+  const a = artifactOf(f)
+  if (!a) {
+    ui.warn('该文件不在成品索引中，无法播放')
+    return
+  }
+  playing.value = {
+    url: api.artifactStreamUrl(a.id),
+    poster: api.artifactThumbUrl(a.id),
+    title: f.name,
+  }
+}
+
+function thumbOf(f: ScannedFile): string {
+  const a = artifactOf(f)
+  return a ? api.artifactThumbUrl(a.id) : ''
+}
+
+/** 抽帧失败/非视频时不展示裂图。 */
+function hideThumb(e: Event): void {
+  const el = e.target as HTMLImageElement
+  el.style.display = 'none'
 }
 </script>
 
@@ -445,6 +577,15 @@ async function rerun(f: ScannedFile): Promise<void> {
           @click="reload"
         >
           {{ loading ? '扫描中…' : '刷新' }}
+        </button>
+        <button
+          v-if="root === 'staging'"
+          type="button"
+          class="px-3 py-2 rounded-lg border border-rose-300 text-rose-600 text-sm hover:bg-rose-50 disabled:opacity-50"
+          :disabled="cleaning || loading"
+          @click="cleanupStaging"
+        >
+          {{ cleaning ? '清理中…' : '清理垃圾' }}
         </button>
       </div>
     </div>
@@ -560,7 +701,19 @@ async function rerun(f: ScannedFile): Promise<void> {
             :key="f.rel"
             class="border-t border-slate-100 hover:bg-slate-50/60"
           >
-            <td class="px-4 py-2 text-slate-700 font-mono text-xs break-all">{{ f.name }}</td>
+            <td class="px-4 py-2 text-slate-700 font-mono text-xs break-all">
+              <div class="flex items-center gap-2">
+                <img
+                  v-if="artifactOf(f)"
+                  :src="thumbOf(f)"
+                  alt=""
+                  loading="lazy"
+                  class="w-16 h-9 rounded border border-slate-200 object-cover shrink-0 bg-slate-100"
+                  @error="hideThumb"
+                />
+                <span>{{ f.name }}</span>
+              </div>
+            </td>
             <td class="px-3 py-2 text-center font-mono text-xs whitespace-nowrap">{{ fmtBytes(f.size) }}</td>
             <td class="px-3 py-2 text-center font-mono text-xs text-slate-600 whitespace-nowrap">{{ specText(f) }}</td>
             <td class="px-3 py-2 text-center text-xs whitespace-nowrap">
@@ -573,6 +726,14 @@ async function rerun(f: ScannedFile): Promise<void> {
               {{ fmtTime(f.mod) }}
             </td>
             <td class="px-3 py-2 text-center whitespace-nowrap">
+              <button
+                v-if="artifactOf(f) && isPlayable(f)"
+                type="button"
+                class="px-2 py-1 rounded-md text-xs border border-emerald-200 text-emerald-600 hover:bg-emerald-50 mr-1"
+                @click="play(f)"
+              >
+                播放
+              </button>
               <button
                 type="button"
                 class="px-2 py-1 rounded-md text-xs border border-blue-200 text-blue-600 hover:bg-blue-50 mr-1"
@@ -599,5 +760,33 @@ async function rerun(f: ScannedFile): Promise<void> {
     >
       该目录下暂无文件
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="playing"
+        class="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+        @click.self="playing = null"
+      >
+        <div class="bg-white rounded-xl overflow-hidden w-full max-w-4xl shadow-2xl">
+          <div class="flex items-center gap-3 px-4 py-2.5 border-b border-slate-200">
+            <span class="text-sm font-medium text-slate-800 truncate flex-1">{{ playing.title }}</span>
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-md text-xs border border-slate-300 text-slate-600 hover:bg-slate-100"
+              @click="playing = null"
+            >
+              关闭
+            </button>
+          </div>
+          <video
+            :src="playing.url"
+            :poster="playing.poster"
+            controls
+            autoplay
+            class="w-full max-h-[75vh] bg-black"
+          ></video>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>

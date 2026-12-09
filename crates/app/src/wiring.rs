@@ -172,20 +172,38 @@ pub fn build_with(
         source,
     })?;
     let repo = Arc::new(repo);
+    // 房间清单以 config.yml 为权威；启动时同步进 redb `rooms` 表（只更新配置
+    // 派生字段，主播名/标题/封面/上次状态等本地数据保留）。
+    if let Err(e) = repo.sync_rooms(&cfg_now.rooms, vigilrec_config::clock::wall_ms()) {
+        tracing::warn!(error = %e, "启动同步房间元数据表失败");
+    }
 
     // 文件浏览白名单：只放这几个根，前端 `..` 也跳不出去。`damaged` 与 staging
     // 同级、不再是 staging 的子目录，单独加一个根，否则异常产物在文件页不可见。
     // 再加 staging 的父目录（媒体根）：平台「存储根目录」下拉要列举真实文件夹，
     // 候选根必须能被 `/api/fs/list` 读到，否则前端只能让用户手填路径。
-    let mut fs_roots = vec![
-        layout.staging().to_path_buf(),
+    let mut fs_roots: Vec<std::path::PathBuf> = Vec::new();
+    // 多 staging 根：每个根、它的父目录（媒体根）、它的 damaged 同级目录都要放行。
+    for root in layout.staging_roots() {
+        for p in [
+            root.clone(),
+            layout.damaged_of(root),
+            root.parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default(),
+        ] {
+            if !p.as_os_str().is_empty() && !fs_roots.contains(&p) {
+                fs_roots.push(p);
+            }
+        }
+    }
+    for p in [
         layout.archive().to_path_buf(),
         layout.damaged().to_path_buf(),
         layout.data_dir().to_path_buf(),
-    ];
-    if let Some(media) = layout.staging().parent() {
-        if !fs_roots.iter().any(|r| r == media) {
-            fs_roots.push(media.to_path_buf());
+    ] {
+        if !fs_roots.contains(&p) {
+            fs_roots.push(p);
         }
     }
     let fs = PathGuard::new(fs_roots);
@@ -239,6 +257,7 @@ pub fn build_with(
         &layout.secrets_dir(),
         store.clone(),
         vigilrec_notify::Client::new(state.legs.client(vigilrec_net::ProxyLeg::Api)),
+        vigilrec_notify::Client::new(state.legs.client(vigilrec_net::ProxyLeg::Upload)),
     ));
     // MOUFLON 密钥表：内置 4 条打底，Worker 同步补缺（`Engine::sync_mouflon_keys`）。
     // 由装配层建一次并共享给引擎——每次 `record_hls` 现建一张只会得到内置 4 条。
@@ -307,8 +326,12 @@ pub fn build_with(
             ),
     );
     // 编排器只依赖引擎（探测/开录/取消）与配置（房间清单），不碰 HTTP 层。
-    let scheduler =
-        crate::orchestrator::Scheduler::new(engine.clone(), &cfg_now, lifecycle.clone());
+    let scheduler = crate::orchestrator::Scheduler::new(
+        engine.clone(),
+        &cfg_now,
+        lifecycle.clone(),
+        state.liveness.clone(),
+    );
     // 转推服务：取流计划复用引擎的探测+解析（同一条路，避免「转推能播、
     // 录制录不到」这种两边判定不一致）；ffmpeg 路径跟录制共用同一个配置。
     let relay = crate::relay::RelayService::new(
@@ -378,6 +401,7 @@ fn build_post(
     secrets_dir: &std::path::Path,
     store: Arc<ConfigStore>,
     client: vigilrec_notify::Client,
+    upload_client: vigilrec_notify::Client,
 ) -> PostService {
     let modules_dir = std::env::current_exe()
         .ok()
@@ -403,6 +427,7 @@ fn build_post(
             store,
             secrets_dir.to_path_buf(),
             client,
+            upload_client,
         ));
     }
     PostService::new(env)

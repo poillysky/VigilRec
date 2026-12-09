@@ -5,7 +5,7 @@
 - 依赖 / 下载一律走国内镜像。
 - 本仓库是唯一实现目标：**纯 Rust 单二进制 `vigilrecd`**，不保留 Go。
 - `refs/` 第三方项目只读参考，不进构建、不抄代码；`refs/girlcams`（旧 Go）除 agora 外不看。
-- 唯一配置文件：仓库根 `config.yml`，字段与 `refs/girlcams/app/config.yml` 1:1，不改名不改语义。
+- 唯一配置文件：仓库根 `config.yml`，字段与语义以 [docs/02-数据模型与配置契约.md](docs/02-数据模型与配置契约.md) 为准；新增/改名/改语义必须先改文档，并同步解析、校验、迁移与测试。
 - 默认零转码、零 remux；禁浏览器 / CDP / Chromium / WebView / cgo。
 - 前端禁原生表单控件，统一自绘：`SelDropdown`、`SwToggle`、`ui.confirmModal()`、`ui.toast()`、`PlatformConfigModal`。
 - 凭据只放本地 `config.yml` / `data/`，禁止进日志、事件、文档、git。
@@ -16,6 +16,7 @@
 - 汇报简短：结论 + 证据（文件/行号）+ 下一步，不贴大段代码。
 - 启动程序必须脱离会话：`setsid nohup ... > logs/xxx.log 2>&1 &`，拿 PID；禁止前台占命令框、禁止随终端退出。
 - 启动后带日志定时巡检（如每 30s 看日志 + `/healthz`、`/readyz`）；异常立即定位，不假设「没输出就是正常」。
+- **开发阶段前后端都不出 release**：后端固定 `cargo build -p vigilrecd`（debug 增量）后跑 `./target/debug/vigilrecd`；前端固定用 Vite dev（5173）热更新，不跑 `npm run build`、不重编二进制。只有明确要求交付/性能验证时才 `--release`。
 
 ## 参考实现（最高优先级）
 1. 每处实现都对照 `refs/` 第三方项目（M3U8Quicker / N_m3u8DL-CLI / StreaMonitor / StripchatRecorder / XhRec / bigo-live-recorder / bililive-go / screc / streamget）与文档，adapter 参数、签名、接口、档位、加密逐字节对齐。

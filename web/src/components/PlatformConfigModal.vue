@@ -67,7 +67,8 @@ watch(
  * 以及「没动过这个字段」与「值恰好是 ***」在草稿里长得一样。
  */
 function isMasked(v: unknown): boolean {
-  return typeof v === 'string' && v.includes('***')
+  // `***`：整段掩码（密码等）；`⋯`：平台 Cookie 的中间打码块。
+  return typeof v === 'string' && (v.includes('***') || v.includes('⋯'))
 }
 
 const revealed = ref<Set<string>>(new Set())
@@ -133,6 +134,17 @@ function secretField(key: string): string | null {
   return null
 }
 
+/**
+ * Cookie 文本域当前该显示什么。
+ *
+ * 遮住时显示后端下发的「中间打码」串（首尾可读、中间 `⋯⋯`），点眼睛后
+ * 显示 `POST /api/secret` 回读的完整值；用户在明文状态下改写则直接走草稿。
+ */
+function secretTextValue(key: string): string {
+  if (revealed.value.has(key) && peeked.value[key] !== undefined) return peeked.value[key]
+  return str(draft.value[key] ?? '')
+}
+
 /** 密码框当前该显示什么。 */
 function passwordValue(key: string): string {
   if (peeked.value[key] !== undefined) return peeked.value[key]
@@ -175,6 +187,7 @@ const PLATFORM_LABELS: Record<string, string> = {
   generic: '通用直链',
   agora: 'Agora 实时流',
   baoyu: '鲍鱼盒子',
+  duocai: '多彩',
   douyin: '抖音',
   stripchat: 'Stripchat',
 }
@@ -209,6 +222,14 @@ const OPTION_LABELS: Record<string, string> = {
   hd: '高清',
   sd: '标清',
   ld: '流畅（最低）',
+  // FC2 档位（fc2-live-dl-go 的 mode → 码率映射）。
+  '': '自动（最高可用）',
+  '150Kbps': '150K',
+  '400Kbps': '400K',
+  '1.2Mbps': '1.2M',
+  '2Mbps': '2M',
+  '3Mbps': '3M（最高）',
+  sound: '纯音频',
   h264: 'H.264（兼容最好）',
   h265: 'H.265（更省带宽）',
   auto: '自动（服务端选最优）',
@@ -311,7 +332,27 @@ function onMouflonSelected(v: string): void {
  * 判据是 `platform.id === 'baoyu'` 而不是「有没有 username 字段」：后者会让
  * 任何将来带账号的平台都长出这个按钮，而两级房间只有鲍鱼一家有。
  */
-const isBaoyu = computed(() => props.platform?.id === 'baoyu')
+/** 能力位由后端 `/api/platforms` 下发；组件不再判 `id === 'baoyu'`。 */
+const caps = computed(() => props.platform?.capabilities)
+/**
+ * 聚合平台（鲍鱼/多彩）端点选择器：多彩=鲍鱼 449 同一后端，接口形态对称，
+ * 只是前缀不同。其它平台用不到这些接口，回退到鲍鱼也无妨。
+ */
+const aggEp = computed(() =>
+  props.platform?.id === 'duocai'
+    ? {
+        state: api.duocaiState,
+        platforms: api.duocaiPlatforms,
+        login: api.duocaiLogin,
+        guest: api.duocaiGuestLogin,
+      }
+    : {
+        state: api.baoyuState,
+        platforms: api.baoyuPlatforms,
+        login: api.baoyuLogin,
+        guest: api.baoyuGuestLogin,
+      },
+)
 const baoyuOpen = ref(false)
 /** 二级「子平台代理」：三态覆盖，缺省继承平台开关。 */
 const subProxyOpen = ref(false)
@@ -321,7 +362,7 @@ const subProxyMap = computed<Record<string, boolean>>(
 )
 
 /**
- * 鲍鱼登录态。
+ * 聚合平台登录态（鲍鱼 / 多彩，二者同后端，端点见 `aggEp`）。
  *
  * 放在**平台配置弹窗**里而不是只在房间浏览弹窗里：登录是「配这个平台」的
  * 一步，用户填完账号密码就想立刻验证，不该先点「浏览房间」再找登录按钮。
@@ -333,9 +374,9 @@ const baoyuState = ref<BaoyuTokenState | null>(null)
 const baoyuBusy = ref<'member' | 'guest' | null>(null)
 
 async function loadBaoyuState(): Promise<void> {
-  if (!isBaoyu.value) return
+  if (!caps.value?.login) return
   try {
-    baoyuState.value = await api.baoyuState()
+    baoyuState.value = await aggEp.value.state()
   } catch {
     // 登录态读不到不该挡住配置本身，静默留空（按钮仍可点）
     baoyuState.value = null
@@ -352,9 +393,9 @@ async function loadBaoyuState(): Promise<void> {
 const baoyuSubs = ref<BaoyuSubPlatform[]>([])
 
 async function loadBaoyuSubs(): Promise<void> {
-  if (!isBaoyu.value) return
+  if (!caps.value?.login) return
   try {
-    baoyuSubs.value = (await api.baoyuPlatforms()).platforms
+    baoyuSubs.value = (await aggEp.value.platforms()).platforms
   } catch {
     baoyuSubs.value = []
   }
@@ -369,7 +410,7 @@ async function loadBaoyuSubs(): Promise<void> {
 async function baoyuLogin(kind: 'member' | 'guest'): Promise<void> {
   baoyuBusy.value = kind
   try {
-    const r = kind === 'member' ? await api.baoyuLogin() : await api.baoyuGuestLogin()
+    const r = kind === 'member' ? await aggEp.value.login() : await aggEp.value.guest()
     if (r.ok) ui.ok(r.message)
     else ui.err(r.message)
     await loadBaoyuState()
@@ -424,6 +465,7 @@ watch(
     <BaoyuRoomsModal
       v-if="baoyuOpen"
       :platform-label="platformLabel(platform)"
+      :platform-id="platform?.id"
       @close="baoyuOpen = false"
       @pick="onBaoyuPick"
     />
@@ -507,25 +549,63 @@ watch(
                 class="flex flex-col gap-1"
                 :class="f.type === 'textarea' ? 'col-span-2' : ''"
               >
-                <span class="text-xs font-medium text-slate-500">{{ fieldLabel(f) }}</span>
+                <!-- Cookie 的眼睛放在标签行右侧，输入区保持干净可读。 -->
+                <div v-if="f.key === 'cookie'" class="flex items-center justify-between gap-2 h-6">
+                  <span class="text-xs font-medium text-slate-500">{{ fieldLabel(f) }}</span>
+                  <button
+                    type="button"
+                    class="w-7 h-7 flex items-center justify-center rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                    :disabled="peekBusy === f.key"
+                    :title="revealed.has(f.key) ? '隐藏' : '显示'"
+                    @click="toggleReveal(f.key)"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      class="w-4 h-4"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.7"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z" />
+                      <circle cx="12" cy="12" r="2.6" />
+                      <path v-if="revealed.has(f.key)" d="M4 20 20 4" />
+                    </svg>
+                  </button>
+                </div>
+                <span v-else class="text-xs font-medium text-slate-500">{{ fieldLabel(f) }}</span>
                 <SelDropdown
                   v-if="f.type === 'select'"
                   :model-value="selectValue(f)"
                   :options="options(f)"
                   @update:model-value="(v) => setField(f.key, v)"
                 />
-                <textarea
-                  v-else-if="f.type === 'textarea'"
-                  rows="3"
-                  class="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono resize-none focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
-                  :value="str(draft[f.key] ?? f.default)"
-                  :placeholder="
-                    f.key === 'cookie'
-                      ? '从浏览器开发者工具复制整段 Cookie'
-                      : '请输入' + fieldLabel(f)
-                  "
-                  @input="setField(f.key, ($event.target as HTMLTextAreaElement).value)"
-                />
+                <div v-else-if="f.type === 'textarea'">
+                  <textarea
+                    :rows="f.key === 'cookie' ? 5 : 3"
+                    class="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono resize-none focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
+                    :readonly="f.key === 'cookie' && isMasked(draft[f.key]) && !revealed.has(f.key)"
+                    :value="
+                      f.key === 'cookie' ? secretTextValue(f.key) : str(draft[f.key] ?? f.default)
+                    "
+                    :placeholder="
+                      f.key === 'cookie'
+                        ? '从浏览器开发者工具复制整段 Cookie'
+                        : '请输入' + fieldLabel(f)
+                    "
+                    @input="
+                      f.key === 'cookie'
+                        ? onPasswordInput(f.key, ($event.target as HTMLTextAreaElement).value)
+                        : setField(f.key, ($event.target as HTMLTextAreaElement).value)
+                    "
+                    @click="
+                      f.key === 'cookie' && isMasked(draft[f.key]) && !revealed.has(f.key)
+                        ? toggleReveal(f.key)
+                        : undefined
+                    "
+                  />
+                </div>
                 <div v-else class="relative">
                   <input
                     class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
@@ -601,12 +681,12 @@ watch(
 
             <!-- 聚合平台：先登录，再按「子平台 → 房间」两级挑房间 -->
             <section
-              v-if="isBaoyu"
+              v-if="caps?.login"
               class="rounded-xl border border-slate-200/80 overflow-hidden"
             >
               <div class="px-4 py-2.5 bg-slate-50/70 border-b border-slate-200/70 flex items-center gap-2">
                 <span class="w-1 h-3.5 rounded-full bg-emerald-500"></span>
-                <span class="text-xs font-semibold text-slate-700">鲍鱼登录</span>
+                <span class="text-xs font-semibold text-slate-700">{{ platformLabel(platform) }}登录</span>
                 <span
                   class="text-[11px] px-1.5 py-0.5 rounded"
                   :class="baoyuBadge.cls"
@@ -651,7 +731,7 @@ watch(
                 平台连通性
               </button>
               <button
-                v-if="isBaoyu"
+                v-if="caps?.extra_modal"
                 type="button"
                 class="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-xs font-medium text-slate-600 hover:border-violet-300 hover:text-violet-700 hover:bg-violet-50/40 transition-colors"
                 @click="subProxyOpen = true"

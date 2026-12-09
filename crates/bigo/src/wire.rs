@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(w.as_slice(), want.as_slice());
         assert_eq!(w.len(), want.len());
         assert!(!w.is_empty());
-        assert_eq!(WireWriter::with_capacity(32).as_slice(), &[]);
+        assert!(WireWriter::with_capacity(32).as_slice().is_empty());
     }
 
     #[test]

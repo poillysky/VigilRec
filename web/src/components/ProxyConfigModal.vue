@@ -22,14 +22,15 @@ const emit = defineEmits<{ close: [] }>()
 
 const store = useAppStore()
 
-/** 三条腿。顺序即界面顺序：接口 → 数据面 → 浏览（与流量重要性一致）。 */
-const LEGS = ['api', 'cdn', 'browse'] as const
+/** 四条腿。顺序即界面顺序：接口 → 数据面 → 浏览 → 上传。 */
+const LEGS = ['api', 'cdn', 'browse', 'upload'] as const
 type Leg = (typeof LEGS)[number]
 
 const LEG_META: Record<Leg, { label: string; hint: string }> = {
   api: { label: '接口', hint: '平台接口 / 鉴权 / 签名请求' },
   cdn: { label: '数据面', hint: '清单与分片下载，流量最大' },
   browse: { label: '浏览', hint: '页面与反爬探测' },
+  upload: { label: '上传', hint: '封面抓取与成品上传（Bot API / webhook 附件）' },
 }
 
 // ---------------------------------------------------------------- 读配置

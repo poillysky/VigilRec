@@ -15,12 +15,19 @@
 import { getToken } from './client'
 
 /** 包装成带缓存的封面地址；`raw` 为空时返回 `null`（调用方据此走占位块）。 */
-export function coverUrl(raw: string | null | undefined): string | null {
+export function coverUrl(
+  raw: string | null | undefined,
+  platform?: string | null,
+): string | null {
   const u = (raw ?? '').trim()
   if (!u) return null
   // 已经是我们自己的地址就不重复包装（后端返回的就是 `/api/cover?...` 时）。
   if (u.startsWith('/api/cover')) return u
-  const q = `/api/cover?u=${encodeURIComponent(u)}`
+  let q = `/api/cover?u=${encodeURIComponent(u)}`
   const token = getToken()
-  return token ? `${q}&token=${encodeURIComponent(token)}` : q
+  if (token) q += `&token=${encodeURIComponent(token)}`
+  // 带上平台：后端按 `platforms.<p>.use_proxy` 决定这张封面走不走代理。
+  const p = (platform ?? '').trim()
+  if (p) q += `&p=${encodeURIComponent(p)}`
+  return q
 }

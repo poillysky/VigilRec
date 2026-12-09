@@ -63,7 +63,7 @@ pub struct RpcConfig {
 impl Default for RpcConfig {
     fn default() -> Self {
         Self {
-            bind: ":8080".into(),
+            bind: ":18080".into(),
         }
     }
 }
@@ -117,6 +117,9 @@ pub struct ProxyConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
     pub staging: String,
+    /// 多 staging 根（可选）。非空时优先于 `staging`：按 `<platform>/<host>` 稳定
+    /// 哈希把会话粘到某个根，单根满只影响落在那根上的域/房间。空 = 单根。
+    pub staging_roots: Vec<String>,
     pub archive: String,
     pub container: String,
     pub keep_source: bool,
@@ -145,6 +148,7 @@ impl Default for OutputConfig {
     fn default() -> Self {
         Self {
             staging: "./media/staging".into(),
+            staging_roots: Vec::new(),
             archive: "./media/archive".into(),
             container: "mp4".into(),
             keep_source: false,
@@ -226,9 +230,7 @@ impl TieringConfig {
 
     /// 冷区最低剩余字节数。
     pub fn min_free_bytes(&self) -> u64 {
-        u64::try_from(self.min_free_gb.max(0))
-            .unwrap_or(0)
-            .saturating_mul(1024 * 1024 * 1024)
+        crate::units::gb_to_bytes(u64::try_from(self.min_free_gb.max(0)).unwrap_or(0))
     }
 }
 
@@ -352,6 +354,8 @@ pub struct ProxiesConfig {
     pub api: String,
     pub cdn: String,
     pub browse: String,
+    /// 封面抓取 / 成品上传腿（Bot API、webhook 附件）。
+    pub upload: String,
     /// 期望出口地区（ISO 3166-1 alpha-2，如 `US`）；空 = 不校验。
     /// 用于 `cdn-cgi/trace` 的 `loc=` 比对，漂移记 `proxy_exit_mismatch`（22§4.2）。
     pub expected_exit_loc: String,
@@ -368,6 +372,7 @@ pub struct ProxyAuthConfig {
     pub api: ProxyCredential,
     pub cdn: ProxyCredential,
     pub browse: ProxyCredential,
+    pub upload: ProxyCredential,
 }
 
 impl ProxyAuthConfig {

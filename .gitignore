@@ -30,5 +30,6 @@ web/*.tsbuildinfo
 **/.DS_Store
 *.swp
 *~
+*.bak
 .idea/
 .vscode/

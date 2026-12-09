@@ -18,6 +18,15 @@ url = "2"
 # 出错面比收益大。roxmltree 只依赖 memchr，零 unsafe，纯只读 DOM。
 roxmltree = { version = "0.21", default-features = false }
 tracing = "0.1"
+# 单写线程落盘（`writer`）与可取消标志（`cancel`）：异步侧只 `try_send`，
+# 需要 mpsc 与 `Notify`；`parking_lot` 给索引表加锁；`serde` 落 `.idx`。
+tokio = { version = "1", features = ["sync"] }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

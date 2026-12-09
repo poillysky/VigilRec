@@ -199,14 +199,41 @@ pub struct RoomRecord {
     pub profile: Option<String>,
     /// 是否参与定时探测。
     pub enabled: bool,
+    /// 是否开启自动录制（武装状态）。
+    ///
+    /// 持久化后进程重启仍生效：否则 24h 监控会在每次重启后退化成「只探测不录」。
+    /// 新增房间默认 `false`（加房不等于开录），只有显式 `start`/`arm` 才置真。
+    #[serde(default)]
+    pub armed: bool,
+    /// 用户备注名（`config.yml` 的 `rooms[].name`）。
+    #[serde(default)]
+    pub name: String,
     /// 主播名（最近一次探测结果）。
     pub host_name: String,
+    /// 历次用过的旧主播名（不含当前名，最近使用的在末尾）。
+    #[serde(default)]
+    pub host_aliases: Vec<String>,
     /// 房间标题（最近一次探测结果）。
     pub room_name: String,
+    /// 封面原 URL（各平台外站地址，展示时仍走 `/api/cover`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    /// 上次已知直播状态（`LiveStatus::as_str()` 线上值）。
+    #[serde(default)]
+    pub last_live_status: String,
+    /// 账号/房间不存在（`not_found`）已确认摘队的时刻（ms）。
+    ///
+    /// 非空即「终态」：调度器跳过该房间不再探测，重启后仍生效；满 24h 由
+    /// 调度器自动解除一次（见 docs/04 §2.1）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_at: Option<i64>,
     /// 首次入库时间（ms）。
     pub created_at: i64,
     /// 最近一次探测时间（ms）。
     pub probed_at: i64,
+    /// 最近一次元数据更新时间（ms）。
+    #[serde(default)]
+    pub updated_at: i64,
     /// 累计录制会话数。
     pub session_count: u64,
     /// 最近一次错误摘要。
@@ -514,6 +541,33 @@ fn is_tracking_param(key: &str) -> bool {
             | "_t"
             | "is_retry"
     )
+}
+
+/// 历史主播名上限（防止异常平台反复改名把表撑大）。
+pub const MAX_HOST_ALIASES: usize = 50;
+
+/// 记录一次主播名变更：旧名进历史（去重、最近使用在末尾），当前名更新。
+///
+/// 空名不算变更（离线探测拿不到名字时不能把当前名抹掉）；改名后若新名恰好
+/// 是某个旧名，则从历史里移除，保证「历史 = 曾经用过且当前没用」。
+pub fn record_host_name(current: &mut String, aliases: &mut Vec<String>, new_name: &str) -> bool {
+    let new_name = new_name.trim();
+    if new_name.is_empty() || current == new_name {
+        return false;
+    }
+    if !current.is_empty() {
+        if let Some(pos) = aliases.iter().position(|a| a == current) {
+            aliases.remove(pos);
+        }
+        aliases.push(current.clone());
+    }
+    aliases.retain(|a| a != new_name);
+    if aliases.len() > MAX_HOST_ALIASES {
+        let overflow = aliases.len() - MAX_HOST_ALIASES;
+        aliases.drain(..overflow);
+    }
+    new_name.clone_into(current);
+    true
 }
 
 /// 房间稳定 id：`hex(blake3(归一化 url))` 前 32 个 hex 字符（16 字节）。

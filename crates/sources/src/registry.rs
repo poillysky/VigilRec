@@ -18,12 +18,19 @@ impl AdapterRegistry {
         Self { adapters }
     }
 
-    /// 内置注册表：douyin / baoyu / stripchat / bigo / fc2 / agora / generic（generic 最后）。
+    /// 内置注册表：douyin / baoyu / duocai / stripchat / chaturbate / cam4 /
+    /// camsoda / amateurtv / pandatv / bigo / fc2 / agora / generic（generic 最后）。
     pub fn builtin() -> Self {
         Self::new(vec![
             Arc::new(crate::adapters::douyin::Douyin),
             Arc::new(crate::adapters::baoyu::Baoyu),
+            Arc::new(crate::adapters::duocai::DuoCai),
             Arc::new(crate::adapters::stripchat::Stripchat),
+            Arc::new(crate::adapters::chaturbate::Chaturbate),
+            Arc::new(crate::adapters::cam4::Cam4),
+            Arc::new(crate::adapters::camsoda::CamSoda),
+            Arc::new(crate::adapters::amateurtv::AmateurTv),
+            Arc::new(crate::adapters::pandatv::PandaTv),
             Arc::new(crate::adapters::bigo::Bigo),
             Arc::new(crate::adapters::fc2::Fc2),
             Arc::new(crate::adapters::agora::Agora),
@@ -62,13 +69,19 @@ mod tests {
         let reg = AdapterRegistry::builtin();
         let names = reg.names();
         assert_eq!(*names.last().unwrap(), "generic");
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 13);
         assert_eq!(
             names,
             vec![
                 "douyin",
                 "baoyu",
+                "duocai",
                 "stripchat",
+                "chaturbate",
+                "cam4",
+                "camsoda",
+                "amateurtv",
+                "pandatv",
                 "bigo",
                 "fc2",
                 "agora",

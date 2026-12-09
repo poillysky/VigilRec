@@ -4,12 +4,57 @@
 //! 提供两类能力：
 //! - `mask_secret(s)`：单值脱敏，非空一律整段 `***`（不做部分脱敏）。
 //! - `Config::masked()`：返回一份脱敏后的克隆，安全用于 `/api/config` 等响应。
+//!
+//! 唯一例外是平台 **Cookie**：它太长，整段 `***` 会让界面看不出有没有配对、
+//! 是哪个账号，所以走 [`mask_cookie_partial`]——中间整段打成 `⋯` 掩码块，
+//! 只留首尾各一小段；完整值仍只能通过 `POST /api/secret` 显式回读。
 
 use crate::model::{Config, PlatformConfig};
 use serde::Serialize;
 
 /// 掩码常量。
 pub const MASK: &str = "***";
+
+/// 长文本凭据（平台 Cookie）的部分掩码标记。
+///
+/// 真实 Cookie 是 ASCII，不会出现 `⋯`，所以「含该标记」可以无歧义地判定为
+/// 掩码产物，回写时静默忽略。
+pub const PARTIAL_MASK: &str = "⋯";
+
+/// 掩码块的长度：在界面上占满一段，而不是只露两个点。
+const PARTIAL_MASK_RUN: usize = 24;
+
+/// 掩码时首尾各保留的最大字符数（够看清账号/域名，又不至于把整串露出去）。
+const PARTIAL_KEEP_MAX: usize = 72;
+/// 首尾各自最少保留的字符数。
+const PARTIAL_KEEP_MIN: usize = 12;
+
+/// 平台 Cookie 的部分掩码：**藏掉中间绝大部分**，只保留首尾各一小段。
+///
+/// 与 [`mask_secret`] 的整段 `***` 不同，这里保留首尾是为了让用户能认出
+/// 「这是哪个账号、哪个站点」；中间（通常是大部分凭据内容）整体打成
+/// `⋯⋯`，避免整串 Cookie 在截图/共享屏幕时被完整抄走。完整值仍只能通过
+/// `POST /api/secret` 显式回读。
+pub fn mask_cookie_partial(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    // 首尾保留量按总长收缩：长 Cookie 最多各留 72 字符，短的就少留。
+    let keep = (chars.len() / 8).clamp(PARTIAL_KEEP_MIN, PARTIAL_KEEP_MAX);
+    // 太短的值露首尾等于直接露全文，退回整段遮。
+    if chars.len() <= keep * 2 + 8 {
+        return MASK.into();
+    }
+    let head: String = chars[..keep].iter().collect();
+    let tail: String = chars[chars.len() - keep..].iter().collect();
+    format!("{head}{}{tail}", PARTIAL_MASK.repeat(PARTIAL_MASK_RUN))
+}
+
+/// 该值是否是部分掩码产物（含 `⋯⋯` 标记）。
+pub fn is_partial_mask(s: &str) -> bool {
+    s.contains(PARTIAL_MASK)
+}
 
 /// 该值是否**是**脱敏产物（而不是恰好含 `***` 的真实值）。
 ///
@@ -112,7 +157,9 @@ fn mask_opt(s: &str) -> String {
 
 fn mask_platform(p: &mut PlatformConfig) {
     p.password = mask_opt(&p.password);
-    p.cookie = mask_opt(&p.cookie);
+    // Cookie 是长串，整段 `***` 会让界面完全看不出「有没有配对/是哪个账号」；
+    // 改为中间只打 8 个码，完整值仍走 `/api/secret` 显式回读。
+    p.cookie = mask_cookie_partial(&p.cookie);
     // `extra` 按 key 判定，而不是整段打码。
     //
     // 整段打码的代价是**所有平台私有参数都读不回来**：`douyin.quality` 是
@@ -202,6 +249,25 @@ mod tests {
         assert!(is_masked("ab***yz"));
         assert!(is_masked("***"));
         assert!(!is_masked("p***w0rd!"));
+    }
+
+    /// 平台 Cookie 走部分掩码：只留首尾各一小段，中间整段打码，可被回写拦截识别。
+    #[test]
+    fn cookie_partial_mask_keeps_ends_and_marks_middle() {
+        let cookie = "PHPSESSID=utlisjk4mdhmj3jmuqid8f5421; path=/; domain=live.fc2.com; Secure";
+        let masked = mask_cookie_partial(cookie);
+        assert!(is_partial_mask(&masked));
+        assert!(!is_partial_mask(cookie));
+        // 首尾保留，便于确认「这是哪条 Cookie」
+        assert!(masked.starts_with("PHPSESSID="));
+        assert!(masked.ends_with("Secure"));
+        // 中间大部分被打码：掩码后长度明显小于原文
+        assert!(masked.chars().count() < cookie.chars().count());
+        // 掩码块足够长（≥24 个 ⋯），不是只露两个点
+        assert!(masked.matches(PARTIAL_MASK).count() >= 24);
+        // 太短的值露首尾等于露全文，退回整段掩码
+        assert_eq!(mask_cookie_partial("session=abc"), MASK);
+        assert_eq!(mask_cookie_partial(""), "");
     }
 
     #[test]

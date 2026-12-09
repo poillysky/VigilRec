@@ -5,11 +5,15 @@
 
 mod bootstrap;
 mod crypto;
+pub(crate) mod duocai_login;
 mod pb;
 mod rabbit;
 mod signer;
 mod ws;
 
+pub use duocai_login::{
+    guest_login as duocai_guest_login, DuocaiIdentity, APNS_CONST, DEVICE_UUID, DUOCAI_DEFAULT_UID,
+};
 pub use signer::{identity_path, load_identity, sign_cached, Cred, Identity, Signer, APP_ID};
 
 /// kiwi 链路错误。

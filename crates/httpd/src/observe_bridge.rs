@@ -74,7 +74,12 @@ pub fn build_snapshot(st: &AppState) -> Snapshot {
         let guard = st.lifecycle.lock();
         for d in guard.domains() {
             let watermark = d.watermark();
-            for (role, path) in [("staging", d.staging()), ("archive", d.archive())] {
+            let disk_paths = d
+                .staging_roots()
+                .iter()
+                .map(|p| ("staging", p.as_path()))
+                .chain(std::iter::once(("archive", d.archive())));
+            for (role, path) in disk_paths {
                 let raw = path.display().to_string();
                 if raw.trim().is_empty() || !seen.insert(raw.clone()) {
                     continue;

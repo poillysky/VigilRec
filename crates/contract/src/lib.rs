@@ -8,6 +8,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub mod streams;
+
+pub use streams::{CdnCandidateFn, KeyDecoder, RoundOutcome};
+
 /// 切分动因（L2 产生，L3/L4 消费）。
 ///
 /// 三种切分里只有 [`SplitReason::Discontinuity`] 必须切断合并组：阈值切分的

@@ -11,6 +11,7 @@
 //! 平台层看不到也不该看到这些细节。
 
 pub mod cdn;
+pub mod cookie;
 pub mod doh_resolver;
 pub mod ech;
 pub mod gbdt;
@@ -20,9 +21,13 @@ pub mod predict;
 pub mod profile;
 pub mod proxy;
 pub mod proxy_probe;
+pub mod retry;
 pub mod selector;
+pub mod time;
 pub mod token;
 pub mod trust;
+pub mod urlx;
+pub mod warmup;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,6 +74,7 @@ pub use proxy::{
 pub use proxy_probe::{
     exit_matches, mask_proxy, parse_trace, probe_proxy, ProxyFailure, ProxyProbe, TraceInfo,
 };
+pub use retry::retry_after;
 pub use selector::{
     hour_and_dow, CdnSelector, EstimateSource, HostSnapshot, HostStat, ANOMALY_COOLDOWN_MS,
     ANOMALY_FACTOR, ANOMALY_MIN_SAMPLES, BASE_COOLDOWN_MS, CONSECUTIVE_ANOMALY_THRESHOLD,
@@ -76,7 +82,10 @@ pub use selector::{
     MIN_SAMPLES_FOR_CONFIDENCE, PROBE_BLEND, PROBE_MIN_SAMPLES, RECENT_CAP, SPREAD_ABS_MS,
     SPREAD_TOLERANCE,
 };
+pub use time::now_ms;
 pub use token::{RefreshFn, TokenError, TokenManager, TokenRecord};
+pub use urlx::{form_encode, percent_encode, split_url};
+pub use warmup::WarmupCredential;
 
 /// 网络层错误（L1 `SourceError::Network` 的来源）。
 ///

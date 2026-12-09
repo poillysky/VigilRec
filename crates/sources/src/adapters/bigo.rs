@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::{AdapterCtx, SourceAdapter};
 use crate::error::SourceError;
 use crate::types::{
-    HlsPlan, LiveStatus, NativePlan, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan, VariantPolicy,
+    HlsKeys, HlsPlan, LiveStatus, NativePlan, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan,
+    VariantPolicy,
 };
 use vigilrec_bigo::{
     BigoError, Hub, PJoinChannelRes, ProxyDialer, RoomKind, Session as LinkdSession, SessionSource,
@@ -353,11 +354,9 @@ async fn penalize(delay: Duration) {
 }
 
 /// 解析 `Retry-After`（仅数字秒；HTTP 日期格式保守回落 30 秒）。
+/// 共享件见 [`vigilrec_net::retry_after`]（C9）。
 fn retry_after(resp: &vigilrec_net::HttpResponse) -> Duration {
-    resp.header("retry-after")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(30))
+    vigilrec_net::retry_after(resp, Duration::from_secs(30))
 }
 
 /// bigo 适配器。
@@ -367,15 +366,9 @@ pub struct Bigo;
 // URL / 房间号
 // ---------------------------------------------------------------------------
 
-/// 取 URL 的 host（忽略 scheme、userinfo、端口）。
-fn host_of(url: &str) -> Option<&str> {
-    let s = url.trim();
-    let after_scheme = s.split_once("://").map(|(_, r)| r).unwrap_or(s);
-    let authority = after_scheme.split(['/', '?', '#']).next()?;
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    let host = hostport.split(':').next().unwrap_or(hostport);
-    (!host.is_empty()).then_some(host)
-}
+/// 取 URL 的 host（忽略 scheme、userinfo、端口）；共享件见
+/// [`vigilrec_net::urlx::host_of`]（C5）。
+use vigilrec_net::urlx::host_of;
 
 /// 是否为 bigo.tv（含子域）链接。
 fn is_bigo_host(host: &str) -> bool {
@@ -458,44 +451,12 @@ fn parse_site_id(raw: &str) -> Result<String, SourceError> {
 
 /// 把平台配置里的 Cookie 规范成请求头值。
 ///
-/// 支持三种输入（对齐参考实现 `ParseCookie` 的可接受形态）：
-/// - 裸 `uniqid` → 补成 `uniqid=<值>`；
-/// - 已经带 `=` 的 Cookie 头 → 原样使用；
-/// - `Cookie:` 前缀或带 `uniqid` 字段的 JSON → 取其 `uniqid`。
+/// 只取 `uniqid`，绝不把 `_ga`/`tid`/`deviceId` 等无关 Cookie 带到 API 或
+/// HLS CDN（对齐参考实现 `ParseCookie`）。取值形态收敛到
+/// [`vigilrec_net::cookie::field`]（C10），这里只保留 bigo 自己的合法性校验。
 fn cookie_header(raw: &str) -> Option<String> {
-    let mut v = raw.trim();
-    if v.is_empty() {
-        return None;
-    }
-    if let Some(rest) = v
-        .strip_prefix("Cookie:")
-        .or_else(|| v.strip_prefix("cookie:"))
-    {
-        v = rest.trim();
-    }
-    if v.is_empty() {
-        return None;
-    }
-    if v.starts_with('{') {
-        let json: serde_json::Value = serde_json::from_str(v).ok()?;
-        let uniqid = json.get("uniqid").and_then(|x| x.as_str())?.trim();
-        return valid_uniqid(uniqid).then(|| format!("uniqid={uniqid}"));
-    }
-    // 用户可能粘贴整段 Cookie 头。只提取 uniqid，绝不把 _ga/tid/deviceId
-    // 等无关 Cookie 带到 API 或 HLS CDN（对齐参考实现 ParseCookie）。
-    if v.contains('=') {
-        for part in v.split(';') {
-            let Some((k, val)) = part.trim().split_once('=') else {
-                continue;
-            };
-            if k.trim() == "uniqid" {
-                let val = val.trim();
-                return valid_uniqid(val).then(|| format!("uniqid={val}"));
-            }
-        }
-        return None;
-    }
-    valid_uniqid(v).then(|| format!("uniqid={v}"))
+    let v = vigilrec_net::cookie::field(raw, "uniqid")?;
+    valid_uniqid(&v).then(|| format!("uniqid={v}"))
 }
 
 fn valid_uniqid(v: &str) -> bool {
@@ -572,16 +533,7 @@ fn list_headers(pc: Option<&vigilrec_config::PlatformConfig>) -> Vec<(String, St
 }
 
 fn urlencode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    vigilrec_net::percent_encode(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -685,19 +637,146 @@ impl StudioData {
 // 官网在线房间列表
 // ---------------------------------------------------------------------------
 
-/// 官网 `/OInterface/getRegionList` 返回的完整地区分类（`tabType`）。
+/// 官网 `/OInterface/getRegionList` 返回的完整地区分类（`tabType`），
+/// 按「大洲 → 国家/地区」两级组织。
 ///
 /// 首页只展示 9 个热门地区，但接口本身接受全部大洲下的国家/地区代码；
 /// 这里按官网当前返回的 91 个国家/地区 + `ALL` 做白名单，香港/台湾/越南
-/// 等都在内。上游新增地区时需要同步这份表。
-pub const BIGO_ROOM_TABS: &[&str] = &[
-    "ALL", "IN", "ID", "VN", "TH", "SA", "MY", "PH", "PK", "IQ", "KH", "BD", "CN", "TW", "KW",
-    "KR", "KZ", "NP", "AE", "TR", "JP", "SG", "HK", "QA", "LA", "JO", "OM", "KG", "BN", "LB", "BH",
-    "IR", "PS", "AZ", "IL", "CY", "AM", "AF", "MO", "GE", "LK", "YE", "UZ", "TJ", "MV", "MM", "US",
-    "BR", "MX", "CA", "AR", "CO", "PE", "EC", "CL", "BO", "NI", "DO", "GT", "CR", "PA", "PR", "VE",
-    "RU", "DE", "GB", "FR", "RO", "BY", "UA", "SE", "IT", "ES", "PT", "NL", "GR", "CH", "AT", "NO",
-    "BE", "IE", "FI", "BG", "EG", "MA", "DZ", "LY", "TN", "SD", "CI", "AU", "NZ",
+/// 等都在内。上游新增地区时只需改这一份表：能力矩阵经
+/// [`crate::capability::RoomTabGroup`] 直接引用它，请求校验也从
+/// [`bigo_room_tab_codes`] 派生，不会再出现第二份白名单。
+///
+/// 第一级（大洲代码）只用于前端联动分组，**不能**作为 `tab` 请求上游。
+pub type BigoRegionGroup = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+pub const BIGO_REGION_GROUPS: &[BigoRegionGroup] = &[
+    ("ALL", "全部地区", &[("ALL", "全部")]),
+    (
+        "AS",
+        "亚洲",
+        &[
+            ("IN", "印度"),
+            ("ID", "印尼"),
+            ("VN", "越南"),
+            ("TH", "泰国"),
+            ("SA", "沙特"),
+            ("MY", "马来西亚"),
+            ("PH", "菲律宾"),
+            ("PK", "巴基斯坦"),
+            ("IQ", "伊拉克"),
+            ("KH", "柬埔寨"),
+            ("BD", "孟加拉"),
+            ("CN", "中国"),
+            ("TW", "台湾"),
+            ("KW", "科威特"),
+            ("KR", "韩国"),
+            ("KZ", "哈萨克斯坦"),
+            ("NP", "尼泊尔"),
+            ("AE", "阿联酋"),
+            ("TR", "土耳其"),
+            ("JP", "日本"),
+            ("SG", "新加坡"),
+            ("HK", "香港"),
+            ("QA", "卡塔尔"),
+            ("LA", "老挝"),
+            ("JO", "约旦"),
+            ("OM", "阿曼"),
+            ("KG", "吉尔吉斯斯坦"),
+            ("BN", "文莱"),
+            ("LB", "黎巴嫩"),
+            ("BH", "巴林"),
+            ("IR", "伊朗"),
+            ("PS", "巴勒斯坦"),
+            ("AZ", "阿塞拜疆"),
+            ("IL", "以色列"),
+            ("CY", "塞浦路斯"),
+            ("AM", "亚美尼亚"),
+            ("AF", "阿富汗"),
+            ("MO", "澳门"),
+            ("GE", "格鲁吉亚"),
+            ("LK", "斯里兰卡"),
+            ("YE", "也门"),
+            ("UZ", "乌兹别克斯坦"),
+            ("TJ", "塔吉克斯坦"),
+            ("MV", "马尔代夫"),
+            ("MM", "缅甸"),
+        ],
+    ),
+    (
+        "AM",
+        "美洲",
+        &[
+            ("US", "美国"),
+            ("BR", "巴西"),
+            ("MX", "墨西哥"),
+            ("CA", "加拿大"),
+            ("AR", "阿根廷"),
+            ("CO", "哥伦比亚"),
+            ("PE", "秘鲁"),
+            ("EC", "厄瓜多尔"),
+            ("CL", "智利"),
+            ("BO", "玻利维亚"),
+            ("NI", "尼加拉瓜"),
+            ("DO", "多米尼加"),
+            ("GT", "危地马拉"),
+            ("CR", "哥斯达黎加"),
+            ("PA", "巴拿马"),
+            ("PR", "波多黎各"),
+            ("VE", "委内瑞拉"),
+        ],
+    ),
+    (
+        "EU",
+        "欧洲",
+        &[
+            ("RU", "俄罗斯"),
+            ("DE", "德国"),
+            ("GB", "英国"),
+            ("FR", "法国"),
+            ("RO", "罗马尼亚"),
+            ("BY", "白俄罗斯"),
+            ("UA", "乌克兰"),
+            ("SE", "瑞典"),
+            ("IT", "意大利"),
+            ("ES", "西班牙"),
+            ("PT", "葡萄牙"),
+            ("NL", "荷兰"),
+            ("GR", "希腊"),
+            ("CH", "瑞士"),
+            ("AT", "奥地利"),
+            ("NO", "挪威"),
+            ("BE", "比利时"),
+            ("IE", "爱尔兰"),
+            ("FI", "芬兰"),
+            ("BG", "保加利亚"),
+        ],
+    ),
+    (
+        "AF",
+        "非洲",
+        &[
+            ("EG", "埃及"),
+            ("MA", "摩洛哥"),
+            ("DZ", "阿尔及利亚"),
+            ("LY", "利比亚"),
+            ("TN", "突尼斯"),
+            ("SD", "苏丹"),
+            ("CI", "科特迪瓦"),
+        ],
+    ),
+    ("OC", "大洋洲", &[("AU", "澳大利亚"), ("NZ", "新西兰")]),
 ];
+
+/// 全部合法地区代码（含 `ALL`），从 [`BIGO_REGION_GROUPS`] 派生，禁止再维护第二份白名单。
+pub fn bigo_room_tab_codes() -> impl Iterator<Item = &'static str> {
+    BIGO_REGION_GROUPS
+        .iter()
+        .flat_map(|(_, _, tabs)| tabs.iter().map(|(code, _)| *code))
+}
 
 /// 官网列表只给一页，实测 `fetchNum` 约 50~58 条封顶，没有 page/offset/cursor。
 /// 用 100 让上游尽量给满，同时保留上限，避免上游改动后把整包数据塞进响应。
@@ -812,7 +891,7 @@ impl Bigo {
     /// 用，不参与取流；所以只要求 `code=0` 且 `data.resCode="0"`，不判活。
     pub async fn list_rooms(ctx: &AdapterCtx, tab: &str) -> Result<Vec<BigoRoom>, SourceError> {
         let tab = tab.trim();
-        if !BIGO_ROOM_TABS.contains(&tab) {
+        if !bigo_room_tab_codes().any(|code| code == tab) {
             return Err(SourceError::Unsupported(format!(
                 "未知 BIGO 地区: {tab}（可用分类以官网地区列表为准）"
             )));
@@ -1096,6 +1175,11 @@ impl SourceAdapter for Bigo {
                     retry_after: Some(delay),
                 });
             }
+            // 404 **不判删号**（docs/04 §4 bigo 行）：BIGO 没有权威的「房间不存在」
+            // 字段，落 unknown 保留上次状态，避免一次上游抽风把房间永久摘掉或误判离线。
+            if resp.status == 404 {
+                return Ok(Probe::offline(site_id.clone(), LiveStatus::Unknown));
+            }
             return Err(SourceError::Upstream(format!(
                 "BIGO API 返回 HTTP {}",
                 resp.status
@@ -1197,8 +1281,9 @@ impl SourceAdapter for Bigo {
         // 列表不会退化成纯房间号。
         if data.alive != 1 {
             return Ok(Probe {
-                live: false,
                 status: LiveStatus::Offline,
+                raw_status: Some(format!("alive={}", data.alive)),
+                flags: crate::types::ProbeFlags::NONE,
                 title: data.room_topic.trim().to_string(),
                 streamer,
                 cover,
@@ -1227,8 +1312,9 @@ impl SourceAdapter for Bigo {
         }
 
         Ok(Probe {
-            live: true,
             status: LiveStatus::Public,
+            raw_status: Some(format!("alive={}", data.alive)),
+            flags: crate::types::ProbeFlags::NONE,
             title: data.room_topic,
             streamer,
             cover,
@@ -1243,7 +1329,7 @@ impl SourceAdapter for Bigo {
     }
 
     async fn resolve(&self, ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
-        if !probe.live {
+        if !probe.live() {
             return Err(SourceError::Offline);
         }
         let data = probe
@@ -1366,9 +1452,8 @@ impl SourceAdapter for Bigo {
                 alternates,
                 headers: media_headers(site_id, ctx.platform_cfg()),
                 proxy: ProxyLeg::Cdn,
-                mouflon: None,
+                keys: HlsKeys::PLAIN,
                 variant: VariantPolicy::HighestBitrate,
-                key_decoder: None,
             }));
         }
         if let Some(plan) = native_candidate {
@@ -1386,9 +1471,8 @@ impl SourceAdapter for Bigo {
             alternates,
             headers: media_headers(site_id, ctx.platform_cfg()),
             proxy: ProxyLeg::Cdn,
-            mouflon: None,
+            keys: HlsKeys::PLAIN,
             variant: VariantPolicy::HighestBitrate,
-            key_decoder: None,
         }))
     }
 }
@@ -1582,6 +1666,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_404_is_unknown_not_offline_or_gone() {
+        // docs/04 §4：BIGO 的 404 没有权威「房间不存在」语义，必须落 unknown，
+        // 不能误判离线、也不能判删号（否则一次抽风就永久摘房）。
+        let client = std::sync::Arc::new(FakeBigo::new(404, ""));
+        let ctx = ctx_with(client, "");
+        let p = Bigo
+            .probe(&ctx, &room("https://www.bigo.tv/12345"))
+            .await
+            .unwrap();
+        assert_eq!(p.status, LiveStatus::Unknown);
+        assert!(!p.live());
+    }
+
+    #[tokio::test]
     async fn probe_live_parses_fields_and_sends_reference_form() {
         let client = std::sync::Arc::new(FakeBigo::new(200, LIVE));
         let ctx = ctx_with(client.clone(), "");
@@ -1589,7 +1687,7 @@ mod tests {
             .probe(&ctx, &room("https://www.bigo.tv/12345"))
             .await
             .unwrap();
-        assert!(p.live);
+        assert!(p.live());
         assert_eq!(p.status, LiveStatus::Public);
         assert_eq!(p.streamer, "Alice");
         assert_eq!(p.title, "Hello");
@@ -1633,7 +1731,7 @@ mod tests {
             .probe(&ctx, &room("https://www.bigo.tv/1"))
             .await
             .unwrap();
-        assert!(!p.live);
+        assert!(!p.live());
         assert_eq!(p.status, LiveStatus::Offline);
         assert_eq!(p.streamer, "Bob");
     }
@@ -1660,7 +1758,7 @@ mod tests {
             .probe(&ctx, &room("https://www.bigo.tv/1"))
             .await
             .unwrap();
-        assert!(!p.live);
+        assert!(!p.live());
         assert_eq!(p.status, LiveStatus::Offline);
     }
 
@@ -1674,7 +1772,7 @@ mod tests {
             .probe(&ctx, &room("https://www.bigo.tv/1"))
             .await
             .unwrap();
-        assert!(p.live);
+        assert!(p.live());
         assert_eq!(p.streamer, "PresenceName");
         assert_eq!(p.title, "晚安");
         assert_eq!(p.cover.as_deref(), Some("https://img/p.jpg"));
@@ -1698,7 +1796,7 @@ mod tests {
             .probe(&ctx, &room("https://www.bigo.tv/1137664074"))
             .await
             .unwrap();
-        assert!(p.live, "降级 cookie 下应判在线");
+        assert!(p.live(), "降级 cookie 下应判在线");
         assert_eq!(p.status, LiveStatus::Public);
         assert_eq!(p.streamer, "仙仙古筝");
         assert_eq!(p.title, "静心");
@@ -1741,7 +1839,7 @@ mod tests {
             .probe(&ctx, &room("https://www.bigo.tv/1120573490"))
             .await
             .unwrap();
-        assert!(!p.live);
+        assert!(!p.live());
         assert_eq!(p.status, LiveStatus::Offline);
         assert_eq!(p.streamer, "雪夜 ❄️");
         assert_eq!(p.title, "晚安");
@@ -1780,8 +1878,8 @@ mod tests {
         );
         assert_eq!(h.proxy, ProxyLeg::Cdn);
         assert_eq!(h.variant, VariantPolicy::HighestBitrate);
-        assert!(h.mouflon.is_none());
-        assert!(h.key_decoder.is_none());
+        assert!(h.keys.mouflon.is_none());
+        assert!(h.keys.decoder.is_none());
         assert!(h
             .headers
             .iter()
@@ -1963,7 +2061,7 @@ mod tests {
     #[test]
     fn room_tabs_include_hk_tw_vn() {
         for code in ["HK", "TW", "VN"] {
-            assert!(BIGO_ROOM_TABS.contains(&code), "缺少地区 {code}");
+            assert!(bigo_room_tab_codes().any(|c| c == code), "缺少地区 {code}");
         }
     }
 

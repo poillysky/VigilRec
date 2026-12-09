@@ -60,12 +60,17 @@ pub struct ProfileProxyGroup {
     pub cdn: String,
     /// 页面/反爬腿，空=直连。
     pub browse: String,
+    /// 封面抓取 / 成品上传腿，空=直连（或沿用 `net.proxies.upload`）。
+    pub upload: String,
 }
 
 impl ProfileProxyGroup {
-    /// 是否三腿全空（= 该平台完全沿用全局 `net.proxies`）。
+    /// 是否全腿为空（= 该平台完全沿用全局 `net.proxies`）。
     pub fn is_empty(&self) -> bool {
-        self.api.is_empty() && self.cdn.is_empty() && self.browse.is_empty()
+        self.api.is_empty()
+            && self.cdn.is_empty()
+            && self.browse.is_empty()
+            && self.upload.is_empty()
     }
 
     /// 按用途取该腿 URL；空串表示「未覆盖，交给全局」。
@@ -74,16 +79,51 @@ impl ProfileProxyGroup {
             ProfileLeg::Api => &self.api,
             ProfileLeg::Cdn => &self.cdn,
             ProfileLeg::Browse => &self.browse,
+            ProfileLeg::Upload => &self.upload,
         }
     }
 }
 
-/// 代理腿用途（与 `vigilrec_sources::types::ProxyLeg` 一一对应）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// 代理腿用途（全项目唯一腿定义，C12）。
+///
+/// `net::ProxyLeg` 是本文类型的 re-export；`sources::types::ProxyLeg` 只额外
+/// 保留 `Direct`（计划级「不走代理」），映射唯一入口是
+/// `sources::ProxyLeg::profile_leg()`。三腿口径与 22§2.2 一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProfileLeg {
     Api,
     Cdn,
     Browse,
+    /// 封面抓取 / 成品上传（Bot API、webhook 附件）。
+    ///
+    /// 单独成腿：上传上行慢、体积大，走 api/cdn 任一条都会把主链路拖住。
+    Upload,
+}
+
+impl ProfileLeg {
+    /// 全部腿（固定顺序，供日志/遍历/校验使用）。
+    pub const ALL: [Self; 4] = [Self::Api, Self::Cdn, Self::Browse, Self::Upload];
+
+    /// 配置口径名（`api` / `cdn` / `browse` / `upload`）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Cdn => "cdn",
+            Self::Browse => "browse",
+            Self::Upload => "upload",
+        }
+    }
+
+    /// 从配置串解析（大小写不敏感）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "api" => Some(Self::Api),
+            "cdn" => Some(Self::Cdn),
+            "browse" => Some(Self::Browse),
+            "upload" => Some(Self::Upload),
+            _ => None,
+        }
+    }
 }
 
 /// 每域探测预算（15§11.1 `ProbeBudget`）：令牌桶 + 公平队列 + 错峰 ±25%。
@@ -99,7 +139,11 @@ pub struct ProbeBudgetConfig {
 }
 
 /// 默认每域探测并发上限（07§4.1、15§11.1）。
-pub const DEFAULT_MAX_INFLIGHT: i64 = 4;
+///
+/// **默认 1 = 同一平台严格串行**：一个平台同一时刻只允许一个探测在飞，
+/// 不同平台各占一个桶、互不影响（跨平台仍并行）。同一平台多房间并行探测是
+/// 最容易被风控盯上的形态，需要提速时可用 `probe_budget.max_inflight` 显式放大。
+pub const DEFAULT_MAX_INFLIGHT: i64 = 1;
 /// 默认每域最小探测间隔（毫秒）。
 pub const DEFAULT_MIN_INTERVAL_MS: i64 = 250;
 
@@ -148,7 +192,7 @@ impl Default for DiskWatermarkConfig {
         Self {
             warn_pct: 15,
             stop_pct: 5,
-            reserve_bytes: 5 * 1024 * 1024 * 1024,
+            reserve_bytes: crate::units::gb_to_bytes(5) as i64,
         }
     }
 }
@@ -273,6 +317,8 @@ pub struct ResolvedProfile {
     pub proxy_cdn: String,
     /// 页面/反爬腿。
     pub proxy_browse: String,
+    /// 封面/上传腿。
+    pub proxy_upload: String,
     /// 平台级逐腿覆盖（键 = 平台名，值 = 该平台的三腿覆盖，空串 = 该腿不覆盖）。
     ///
     /// **不展开进上面三个字段**：一个 profile 可以同时覆盖多个平台，展开成单值
@@ -284,8 +330,16 @@ pub struct ResolvedProfile {
     pub probe_max_inflight: i64,
     /// 最小探测间隔毫秒（已展开默认值）。
     pub probe_min_interval_ms: i64,
-    /// staging 根目录（域隔离后）。
+    /// staging 根目录（域隔离后；多根时为第一根）。
     pub staging_root: String,
+    /// 该域可用的全部 staging 根（非空，首项即 `staging_root`）。
+    pub staging_roots: Vec<String>,
+    /// 是否由 profile 显式声明了 `storage_root`。
+    ///
+    /// false 表示沿用全局 `output.*`（可能含 `output.staging_roots`），此时
+    /// [`Self::storage_roots_for`] 返回空串让调用方保留全局布局，不能把多根
+    /// 收窄成单根。
+    pub explicit_storage_root: bool,
     /// archive 根目录（域隔离后）。
     pub archive_root: String,
     /// 滚动清理策略。
@@ -326,6 +380,7 @@ impl ResolvedProfile {
             ProfileLeg::Api => &self.proxy_api,
             ProfileLeg::Cdn => &self.proxy_cdn,
             ProfileLeg::Browse => &self.proxy_browse,
+            ProfileLeg::Upload => &self.proxy_upload,
         };
         global.trim().to_string()
     }
@@ -343,22 +398,26 @@ impl ResolvedProfile {
             .unwrap_or(self.poll_base_sec)
     }
 
-    /// 某平台实际使用的存储根 `(staging, archive)`：平台覆盖 → 通用。
+    /// 某平台实际使用的存储根 `(staging, archive)`：平台覆盖 → 域 `storage_root`。
     ///
     /// 与 [`Self::proxy_for`] 同一套语义。空串表示「沿用调用方原有的根」
-    /// （`Layout::with_roots` 收到空串不覆盖），所以平台没配时直接回退通用值，
-    /// 通用也没配时回空串让 `with_roots` 保持全局 `output.*`。
+    /// （`Layout::with_roots` 收到空串不覆盖）。域也没显式配 `storage_root` 时
+    /// 必须回空串：全局 `output.staging_roots` 可能有多根，拿
+    /// [`Self::staging_root`] 回填会把布局收窄成单根。
     pub fn storage_roots_for(&self, platform: &str) -> (String, String) {
         let own = self
             .platform_overrides
             .get(platform)
             .map(|o| o.storage_root.trim())
             .unwrap_or("");
-        if own.is_empty() {
+        if !own.is_empty() {
+            let root = own.trim_end_matches('/');
+            return (format!("{root}/staging"), format!("{root}/archive"));
+        }
+        if self.explicit_storage_root {
             return (self.staging_root.clone(), self.archive_root.clone());
         }
-        let root = own.trim_end_matches('/');
-        (format!("{root}/staging"), format!("{root}/archive"))
+        (String::new(), String::new())
     }
 
     /// 某平台实际使用的探测预算 `(max_inflight, min_interval_ms)`：平台覆盖 → 通用。
@@ -464,18 +523,26 @@ impl Config {
             ProfileLeg::Api => &self.net.proxies.api,
             ProfileLeg::Cdn => &self.net.proxies.cdn,
             ProfileLeg::Browse => &self.net.proxies.browse,
+            ProfileLeg::Upload => &self.net.proxies.upload,
         };
         direct.clone()
     }
 
     /// 把 profile 配置与全局段合并成 effective profile。
     fn build_resolved(&self, id: &str, p: &ProfileConfig) -> ResolvedProfile {
-        // 存储根：profile 指定则域隔离到 `<root>/staging`、`<root>/archive`。
-        let (staging_root, archive_root) = if p.storage_root.trim().is_empty() {
-            (self.output.staging.clone(), self.output.archive.clone())
-        } else {
+        // 存储根：profile 指定则域隔离到 `<root>/staging`、`<root>/archive`；
+        // 未指定则继承全局多根（`output.staging_roots` 非空时优先）。
+        let explicit_storage_root = !p.storage_root.trim().is_empty();
+        let (staging_root, staging_roots, archive_root) = if explicit_storage_root {
             let root = p.storage_root.trim().trim_end_matches('/').to_string();
-            (format!("{root}/staging"), format!("{root}/archive"))
+            let staging = format!("{root}/staging");
+            (staging.clone(), vec![staging], format!("{root}/archive"))
+        } else {
+            let mut roots = self.output.staging_roots.clone();
+            if roots.is_empty() {
+                roots.push(self.output.staging.clone());
+            }
+            (roots[0].clone(), roots, self.output.archive.clone())
         };
 
         // 探测预算：0 展开为默认。
@@ -514,11 +581,14 @@ impl Config {
             proxy_api: self.global_leg(ProfileLeg::Api),
             proxy_cdn: self.global_leg(ProfileLeg::Cdn),
             proxy_browse: self.global_leg(ProfileLeg::Browse),
+            proxy_upload: self.global_leg(ProfileLeg::Upload),
             platform_proxies: p.platform_proxies.clone(),
             platform_overrides: p.platform_overrides.clone(),
             probe_max_inflight,
             probe_min_interval_ms,
             staging_root,
+            staging_roots,
+            explicit_storage_root,
             archive_root,
             retention: p.retention.clone(),
             // 磁盘水位是**全机标准**，不分平台：统一取 `default` profile 的值，

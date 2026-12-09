@@ -28,7 +28,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -42,13 +41,8 @@ pub const DEFAULT_MIN_REFRESH_MS: i64 = 60_000;
 /// 默认刷新失败退避：120s。
 pub const DEFAULT_FAIL_BACKOFF_MS: i64 = 120_000;
 
-/// 当前 Unix 毫秒。
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+/// 当前 Unix 毫秒（共享件 [`crate::time::now_ms`]，C11）。
+pub use crate::time::now_ms;
 
 /// 一份登录态。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

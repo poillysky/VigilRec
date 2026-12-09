@@ -46,24 +46,32 @@ pub struct LegEndpoints {
     api: Arc<dyn vigilrec_net::HttpClient>,
     cdn: Arc<dyn vigilrec_net::HttpClient>,
     browse: Arc<dyn vigilrec_net::HttpClient>,
+    upload: Arc<dyn vigilrec_net::HttpClient>,
 }
 
 impl LegEndpoints {
-    /// 三腿齐全。
+    /// 四腿齐全。
     pub fn new(
         api: Arc<dyn vigilrec_net::HttpClient>,
         cdn: Arc<dyn vigilrec_net::HttpClient>,
         browse: Arc<dyn vigilrec_net::HttpClient>,
+        upload: Arc<dyn vigilrec_net::HttpClient>,
     ) -> Self {
-        Self { api, cdn, browse }
+        Self {
+            api,
+            cdn,
+            browse,
+            upload,
+        }
     }
 
-    /// 三腿共用同一个客户端（测试/直连场景）。
+    /// 四腿共用同一个客户端（测试/直连场景）。
     pub fn uniform(client: Arc<dyn vigilrec_net::HttpClient>) -> Self {
         Self {
             api: client.clone(),
             cdn: client.clone(),
-            browse: client,
+            browse: client.clone(),
+            upload: client,
         }
     }
 
@@ -73,6 +81,7 @@ impl LegEndpoints {
             vigilrec_config::ProfileLeg::Api => &self.api,
             vigilrec_config::ProfileLeg::Cdn => &self.cdn,
             vigilrec_config::ProfileLeg::Browse => &self.browse,
+            vigilrec_config::ProfileLeg::Upload => &self.upload,
         }
     }
 }
@@ -259,10 +268,12 @@ pub(crate) mod tests {
         let (api, api_hits) = Tagged::new("api");
         let (cdn, cdn_hits) = Tagged::new("cdn");
         let (browse, browse_hits) = Tagged::new("browse");
+        let (upload, _upload_hits) = Tagged::new("upload");
         let ctx = AdapterCtx::bare(api.clone(), cfg(), "x").with_endpoints(LegEndpoints::new(
             api.clone(),
             cdn.clone(),
             browse.clone(),
+            upload,
         ));
 
         let r = ctx

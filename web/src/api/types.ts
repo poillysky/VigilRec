@@ -15,6 +15,10 @@ export interface ApiErrorBody {
 export interface RoomRuntime {
   state: string
   live_status: string
+  /** 是否有主播在线（公开/私秀/P2P/群秀都为 true；旧后端可能不带）。 */
+  online?: boolean
+  /** 在线二级形态：lobby/private/ticket/p2p/group_show；非在线为空串。 */
+  online_kind?: string
   host_name: string
   room_name: string
   /** 封面图原始外站 URL（可能为 null）。展示时用 `coverUrl()` 包装。 */
@@ -23,6 +27,8 @@ export interface RoomRuntime {
   current_session: number | null
   last_error: ErrorBrief | null
   notify_enabled: boolean
+  /** 是否已开启监控（武装）：开播即录，相当于「监控」开关。 */
+  armed?: boolean
   /** 录制中实时进度（未录制时不出现）。 */
   recorder?: RecorderProgress
 }
@@ -90,6 +96,15 @@ export interface PlatformField {
 }
 
 /** `GET /api/platforms` 的一项：能力矩阵 + 本机配置态。 */
+/** `GET /api/meta/live-statuses` 的一项（后端是词表唯一来源）。 */
+export interface LiveStatusMeta {
+  value: string
+  group: 'online' | 'offline' | 'pending' | 'blocked' | 'terminal'
+  online_kind: string | null
+  label: string
+  color: string
+}
+
 export interface Platform {
   id: string
   name: string
@@ -113,6 +128,24 @@ export interface Platform {
   is_hls?: boolean
   /** 接入前置条件（如「找到密钥变换规律」），后端按形态下发。 */
   prerequisites?: string[]
+  /** 平台专属能力：前端据此决定入口，不再按平台名分支。 */
+  capabilities?: {
+    room_list: boolean
+    candidate_search: boolean
+    extra_modal: boolean
+    login: boolean
+  }
+  /** 在线列表分类（后端下发；空/缺省表示无分类筛选）。 */
+  room_tabs?: Array<{ value: string; label: string }>
+  /**
+   * 两级分类（如 BIGO 大洲 → 国家/地区）。非空时前端渲染两个联动下拉，
+   * 第一级只做分组、不参与请求；此时 `room_tabs` 为空。
+   */
+  room_tab_groups?: Array<{
+    value: string
+    label: string
+    tabs: Array<{ value: string; label: string }>
+  }>
   protocols: string[]
   needs_credential: boolean
   priority: string
@@ -695,6 +728,28 @@ export interface Fc2RoomsReply {
   /** 上游全量房间数（后端本地分页），用于「加载更多」。 */
   total: number
   rooms: Fc2Room[]
+}
+
+/** 通用在线房间（Chaturbate / Cam4 等有列表接口的平台）。 */
+export interface NsfwRoom {
+  /** 平台内稳定 id（主播名）。 */
+  id: string
+  name: string
+  title: string
+  /** 封面原图；上游未提供时为空。 */
+  cover: string | null
+  /** 可直接用于建房间的规范 URL。 */
+  url: string
+  viewers: number
+  /** 平台原始状态（public / private / …）。 */
+  status: string
+}
+
+export interface NsfwRoomsReply {
+  platform: string
+  offset: number
+  total: number
+  rooms: NsfwRoom[]
 }
 
 export interface BaoyuLoginReply {

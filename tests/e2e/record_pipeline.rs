@@ -32,6 +32,8 @@ async fn fmp4_playlist_records_to_playable_mp4() {
 
     let source = MockPlaylist::endless(&fmp4_dir());
     let fetcher = MockFetcher::new(&fmp4_dir());
+    // 本用例验证的是「同一条已开录流」的完整写入/归档链路（续写路径），
+    // 不做首轮回看窗口跳边缘——那条规则由 `session` 单测单独覆盖。
     let mut runner = SessionRunner::new(
         cfg,
         source,
@@ -39,7 +41,8 @@ async fn fmp4_playlist_records_to_playable_mp4() {
         writer,
         &work,
         now_ms().max(0) as u64,
-    );
+    )
+    .resume_from(None, 0.0);
 
     let outcome = runner.run(now_ms()).await;
     let summary = runner.finish();
@@ -136,8 +139,10 @@ async fn growing_live_playlist_records_until_cancelled() {
     // 追加两片（共 4 片）；其中 grow1/grow2 磁盘上没有 → 走「永久失效 → GAP」路径。
     let source = MockPlaylist::growing(&fmp4_dir(), 2);
     let fetcher = MockFetcher::new(&fmp4_dir());
+    // 同上：这里验证已开录流的追写，不重复首轮回看窗口跳边缘。
     let mut runner =
-        SessionRunner::new(cfg, source, fetcher, writer, &work, now_ms().max(0) as u64);
+        SessionRunner::new(cfg, source, fetcher, writer, &work, now_ms().max(0) as u64)
+            .resume_from(None, 0.0);
 
     // 150ms 后取消：主循环第一轮会先把两个真实分片写完，再进 sleep 等下一轮。
     let cancel = runner.cancel_flag();

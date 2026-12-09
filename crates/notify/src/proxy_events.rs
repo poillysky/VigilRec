@@ -221,6 +221,7 @@ mod tests {
             api: "socks5://h:1".into(),
             cdn: String::new(),
             browse: String::new(),
+            upload: String::new(),
         };
         assert_eq!(leg_label(ProxyLeg::Api, &legs), "api 腿");
         assert_eq!(leg_label(ProxyLeg::Cdn, &legs), "cdn 腿（直连）");

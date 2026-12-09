@@ -14,13 +14,26 @@ import ProxyConfigModal from '../components/ProxyConfigModal.vue'
 import CacheModal from '../components/CacheModal.vue'
 import { describeError, ui } from '../stores/ui'
 import { resetAuthCache } from '../router'
+import {
+  PLATFORM_CATEGORY_ORDER,
+  platformCategoryOf,
+  type PlatformCategoryKey,
+} from '../platformCategory'
 import douyinIcon from '../assets/douyin.png'
 import stripchatIcon from '../assets/stripchat.svg'
 import baoyuIcon from '../assets/baoyu.png'
+import duocaiIcon from '../assets/duocai.png'
 import bigoIcon from '../assets/bigo.png'
+import fc2Icon from '../assets/fc2.png'
+import chaturbateIcon from '../assets/chaturbate.png'
+import cam4Icon from '../assets/cam4.png'
+import camsodaIcon from '../assets/camsoda.png'
+import amateurtvIcon from '../assets/amateurtv.png'
+import pandatvIcon from '../assets/pandatv.png'
 import type {
   AlertStatus,
   AlertTestResult,
+  BaoyuTokenState,
   CacheStatus,
   CoverStat,
   DiskEntry,
@@ -151,61 +164,141 @@ const deleteSource = computed({
 // ---------------------------------------------------------------- 平台管理
 
 /** 平台分类：对齐旧版 SystemView 的 PLATFORM_CATEGORIES（国内 / 海外 / 私密 / 直连）。
-    分类不来自后端——能力矩阵只登记协议形态（form），不登记地域与商业属性，
-    所以按平台 id 硬编码，未知 id 再退回按 form 猜。 */
+    分类映射与「监控 - 添加房间」共用 `platformCategory.ts`，这里只维护标题与配色。 */
 interface PlatformCategory {
-  key: string
+  key: PlatformCategoryKey
   title: string
   dot: string
   grad: string
   items: Platform[]
 }
-const PLATFORM_CATEGORIES: Array<{ key: string; title: string; dot: string; grad: string }> = [
-  { key: 'domestic', title: '国内平台', dot: 'bg-rose-400', grad: 'from-rose-500 to-orange-500' },
-  { key: 'overseas', title: '海外平台', dot: 'bg-blue-400', grad: 'from-blue-500 to-cyan-500' },
-  { key: 'private', title: '私密平台', dot: 'bg-violet-400', grad: 'from-violet-500 to-fuchsia-500' },
-  { key: 'direct', title: '直连 / 通用', dot: 'bg-slate-400', grad: 'from-slate-500 to-slate-700' },
-]
-/** id → 分类。显式表优先，保证「抖音进国内、Stripchat 进海外」这类判断稳定。 */
-const PLATFORM_CATEGORY_BY_ID: Record<string, string> = {
-  douyin: 'domestic',
-  stripchat: 'overseas',
-  bigo: 'overseas',
-  baoyu: 'private',
-  generic: 'direct',
+const PLATFORM_CATEGORY_TITLES: Record<PlatformCategoryKey, string> = {
+  domestic: '国内平台',
+  overseas: '海外平台',
+  private: '私密平台',
+  direct: '直连 / 通用',
 }
+const PLATFORM_CATEGORY_STYLE: Record<PlatformCategoryKey, { dot: string; grad: string }> = {
+  domestic: { dot: 'bg-rose-400', grad: 'from-rose-500 to-orange-500' },
+  overseas: { dot: 'bg-blue-400', grad: 'from-blue-500 to-cyan-500' },
+  private: { dot: 'bg-violet-400', grad: 'from-violet-500 to-fuchsia-500' },
+  direct: { dot: 'bg-slate-400', grad: 'from-slate-500 to-slate-700' },
+}
+const PLATFORM_CATEGORIES: Array<{
+  key: PlatformCategoryKey
+  title: string
+  dot: string
+  grad: string
+}> = PLATFORM_CATEGORY_ORDER.map((key) => ({
+  key,
+  title: PLATFORM_CATEGORY_TITLES[key],
+  ...PLATFORM_CATEGORY_STYLE[key],
+}))
 /** 平台真实品牌图标；没收录的返回空串，模板回退到首字头像。 */
 const PLATFORM_ICONS: Record<string, string> = {
   douyin: douyinIcon,
   stripchat: stripchatIcon,
   baoyu: baoyuIcon,
+  duocai: duocaiIcon,
   bigo: bigoIcon,
+  fc2: fc2Icon,
+  chaturbate: chaturbateIcon,
+  cam4: cam4Icon,
+  camsoda: camsodaIcon,
+  amateurtv: amateurtvIcon,
+  pandatv: pandatvIcon,
 }
 /** 自带底色的整图图标（App 图标），铺满容器而不是白底留白。 */
-const FULL_BLEED_ICONS = new Set(['baoyu'])
+const FULL_BLEED_ICONS = new Set(['baoyu', 'duocai'])
+/** 横幅型品牌图（宽高比 > 2）：方形容器里会被压成一条，需要放宽容器。 */
+const WIDE_ICONS = new Set(['fc2'])
 function isFullBleed(id: string): boolean {
   return FULL_BLEED_ICONS.has(id)
+}
+function iconWidth(id: string, square: string): string {
+  return WIDE_ICONS.has(id) ? 'w-14' : square
 }
 function platformIcon(id: string): string {
   return PLATFORM_ICONS[id] ?? ''
 }
-function categoryOf(p: Platform): string {
-  const byId = PLATFORM_CATEGORY_BY_ID[p.id]
-  if (byId) return byId
-  // 未知平台按协议形态兜底：直链归直连，WebRTC/私有加密归私密。
-  const protos = p.protocols || []
-  if (protos.includes('direct')) return 'direct'
-  if (protos.includes('webrtc')) return 'private'
-  return 'overseas'
+
+/**
+ * 会员登录型平台的实时登录态（member / guest / none）。
+ * 卡片凭据徽章据此区分「会员登录 / 游客登录 / 未登录」三态，
+ * 而不是只看「有没有填账号密码」。
+ */
+const loginStateMap = ref<Record<string, 'member' | 'guest' | 'none'>>({})
+
+/** 拉取所有会员登录平台的实时登录态（鲍鱼 / 多彩各自有 /state 端点）。 */
+async function loadLoginStates(): Promise<void> {
+  const loaders: Record<string, () => Promise<BaoyuTokenState>> = {
+    baoyu: api.baoyuState,
+    duocai: api.duocaiState,
+  }
+  const ids = (store.platforms || [])
+    .filter((p) => p.capabilities?.login && loaders[p.id])
+    .map((p) => p.id)
+  await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const st = await loaders[id]()
+        loginStateMap.value = { ...loginStateMap.value, [id]: st.active }
+      } catch {
+        // 读不到就保持原值（不把「读失败」误显示成未登录）。
+      }
+    }),
+  )
 }
+
+/**
+ * 平台卡片「凭据状态」徽章。三种口径：
+ * - 会员登录平台（`capabilities.login`，如鲍鱼/多彩）：读实时登录态，区分
+ *   「会员登录 / 游客登录 / 未登录」；
+ * - Cookie 型平台（字段里有 `cookie`，如 BIGO/FC2）：区分「Cookie 已填 / 缺 Cookie /
+ *   免凭据」——填了就该显示已填，不能因为「不强制凭据」就一律说免凭据；
+ * - 其余：真·免凭据。
+ */
+function credBadge(p: Platform): { text: string; cls: string } {
+  const hasCookieField = (p.fields || []).some((f) => f.key === 'cookie')
+  if (p.capabilities?.login) {
+    const active = loginStateMap.value[p.id]
+    if (active === 'member') return { text: '会员登录', cls: 'bg-emerald-50 text-emerald-600' }
+    if (active === 'guest') return { text: '游客登录', cls: 'bg-sky-50 text-sky-600' }
+    if (active === 'none') return { text: '未登录', cls: 'bg-amber-50 text-amber-600' }
+    // 登录态还没拉到：退回到「是否填了凭据」的近似。
+    return p.has_credential
+      ? { text: '会员登录', cls: 'bg-emerald-50 text-emerald-600' }
+      : { text: '未登录', cls: 'bg-amber-50 text-amber-600' }
+  }
+  if (hasCookieField) {
+    if (p.has_credential) return { text: 'Cookie 已填', cls: 'bg-emerald-50 text-emerald-600' }
+    return p.needs_credential
+      ? { text: '缺 Cookie', cls: 'bg-amber-50 text-amber-600' }
+      : { text: '免凭据', cls: 'bg-slate-100 text-slate-500' }
+  }
+  if (!p.needs_credential) return { text: '免凭据', cls: 'bg-slate-100 text-slate-500' }
+  return p.has_credential
+    ? { text: '凭据已填', cls: 'bg-emerald-50 text-emerald-600' }
+    : { text: '缺凭据', cls: 'bg-amber-50 text-amber-600' }
+}
+
 /** 真正的直播平台（有房间号）。`kind: 'transport'` 的是收流通道，见「取流协议」。 */
 const platformList = computed(() => store.platforms.filter((p) => (p.kind ?? 'platform') === 'platform'))
 /** 收流通道（目前只有 Agora）。没有房间号概念，靠链接自带 app_id/channel/token。 */
 const transportList = computed(() => store.platforms.filter((p) => p.kind === 'transport'))
+/** 平台卡片自定义顺序：命中列表的按此先后，未命中的排后面（保持后端原序）。 */
+const PLATFORM_ORDER = ['stripchat', 'fc2', 'pandatv', 'bigo']
+function orderRank(id: string): number {
+  const i = PLATFORM_ORDER.indexOf(id)
+  return i === -1 ? PLATFORM_ORDER.length : i
+}
 const platformGroups = computed<PlatformCategory[]>(() =>
   PLATFORM_CATEGORIES.map((c) => ({
     ...c,
-    items: platformList.value.filter((p) => categoryOf(p) === c.key),
+    items: platformList.value
+      .filter((p) => platformCategoryOf(p) === c.key)
+      .slice()
+      .sort((a, b) => orderRank(a.id) - orderRank(b.id)),
   })),
 )
 /** 直播平台解密：沿用平台管理的分类分组，但不放「通用直链」（它不是平台）。 */
@@ -396,11 +489,13 @@ function openPlatform(p: Platform): void {
  * 逐个建而不是并发：`createRoom` 会推进配置版本号，并发必有一半撞 409。
  */
 async function addBaoyuRooms(items: Array<{ url: string; name: string }>): Promise<void> {
+  // 平台 id 从当前编辑中的平台取：鲍鱼=baoyu，多彩=duocai（二者选房弹窗共用）。
+  const platform = editingPlatform.value?.id === 'duocai' ? 'duocai' : 'baoyu'
   let ok = 0
   let fail = 0
   for (const it of items) {
     try {
-      await store.createRoom({ url: it.url, platform: 'baoyu', name: it.name })
+      await store.createRoom({ url: it.url, platform, name: it.name })
       ok += 1
     } catch {
       fail += 1
@@ -765,9 +860,9 @@ async function saveAlertForm(): Promise<void> {
 
 // ---------------------------------------------------------------- 代理三腿
 //
-// 三条腿（api / cdn / browse）走不同出口：cdn 是录制数据面，挂了表现是
-// 「所有房间同时断流」，但房间列表上看不出原因。概览页要能一眼看到
-// 哪条腿在降级，并能当场点一次真实探测。
+// 四条腿（api / cdn / browse / upload）走不同出口：cdn 是录制数据面，挂了
+// 表现是「所有房间同时断流」，但房间列表上看不出原因；upload 只管封面与
+// 成品上传。概览页要能一眼看到哪条腿在降级，并能当场点一次真实探测。
 const proxy = ref<ProxyStatus | null>(null)
 const proxyBusy = ref('')
 const proxyTested = ref<Record<string, ProxyProbeReply>>({})
@@ -775,6 +870,7 @@ const LEG_LABELS: Record<string, string> = {
   api: '接口',
   cdn: '数据面',
   browse: '浏览',
+  upload: '上传',
 }
 async function loadProxy(): Promise<void> {
   try {
@@ -928,6 +1024,8 @@ onMounted(async () => {
     store.refreshPlatforms().catch(() => {}),
     store.refreshSystem().catch(() => {}),
   ])
+  // 平台列表到手后再拉会员登录平台的实时登录态（三态徽章）。
+  void loadLoginStates()
   sysTimer = setInterval(() => {
     void store.refreshSystem().catch(() => {})
   }, 5000)
@@ -1311,7 +1409,7 @@ function setStageStr(i: number, key: string, ev: Event): void {
   setStageOption(i, key, raw)
 }
 
-const proxyLegs = ['api', 'cdn', 'browse'] as const
+const proxyLegs = ['api', 'cdn', 'browse', 'upload'] as const
 
 function proxyOf(key: string): string {
   const p = section('net').proxies
@@ -1784,8 +1882,9 @@ async function setSharedProxy(v: string): Promise<void> {
                   <!-- 平台头 -->
                   <div class="px-3.5 py-2.5 flex items-center gap-2 flex-wrap border-b border-slate-100">
                     <div
-                      class="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ring-1 ring-white/40"
+                      class="h-7 rounded-lg flex items-center justify-center shrink-0 ring-1 ring-white/40"
                       :class="[
+                        iconWidth(p.id, 'w-7'),
                         isFullBleed(p.id)
                           ? 'overflow-hidden'
                           : platformIcon(p.id)
@@ -2148,22 +2247,22 @@ async function setSharedProxy(v: string): Promise<void> {
                   @click="openPlatform(p)"
                 >
                   <div
-                    class="w-8 h-8 rounded-[9px] flex items-center justify-center shrink-0 ring-1 ring-white/40"
+                    class="h-8 rounded-[9px] flex items-center justify-center shrink-0"
                     :class="[
+                      iconWidth(p.id, 'w-8'),
                       isFullBleed(p.id)
                         ? 'overflow-hidden'
                         : platformIcon(p.id)
-                          ? 'bg-white p-0.5'
-                          : 'text-white text-xs font-bold bg-gradient-to-br shadow-[0_2px_6px_-2px_rgba(15,23,42,0.3)]',
+                          ? ''
+                          : 'ring-1 ring-white/40 text-white text-xs font-bold bg-gradient-to-br shadow-[0_2px_6px_-2px_rgba(15,23,42,0.3)]',
                       platformIcon(p.id) ? '' : grp.grad,
-                      p.enabled ? '' : 'opacity-55 saturate-[0.65]',
                     ]"
                   >
                     <img
                       v-if="platformIcon(p.id)"
                       :src="platformIcon(p.id)"
                       alt=""
-                      class="w-full h-full"
+                      class="w-full h-full rounded-[9px]"
                       :class="isFullBleed(p.id) ? 'object-cover' : 'object-contain'"
                     />
                     <template v-else>{{ (p.name || p.id).slice(0, 1) }}</template>
@@ -2175,20 +2274,20 @@ async function setSharedProxy(v: string): Promise<void> {
                         :class="p.enabled ? 'bg-emerald-500 shadow-[0_0_0_2.5px_rgba(16,185,129,0.16)]' : 'bg-slate-300'"
                       ></span>
                       <span class="text-[13px] font-semibold text-slate-800 truncate">{{ p.name || p.id }}</span>
-                      <span class="text-[10px] text-slate-400 truncate shrink-0">{{ (p.protocols || []).join(' · ') }}</span>
+                    </div>
+                    <div class="mt-0.5 flex items-center gap-1 flex-wrap">
+                      <span
+                        v-for="proto in (p.protocols || [])"
+                        :key="proto"
+                        class="text-[9px] leading-none px-1.5 py-[2px] rounded bg-slate-100 text-slate-500 font-medium tracking-wide uppercase"
+                      >{{ proto }}</span>
                     </div>
                     <div class="mt-1 flex items-center gap-1.5 flex-wrap">
                       <span
                         class="text-[10px] px-1.5 py-[1px] rounded-full font-medium"
-                        :class="
-                          !p.needs_credential
-                            ? 'bg-slate-100 text-slate-500'
-                            : p.has_credential
-                              ? 'bg-emerald-50 text-emerald-600'
-                              : 'bg-amber-50 text-amber-600'
-                        "
+                        :class="credBadge(p).cls"
                       >
-                        {{ !p.needs_credential ? '免凭据' : p.has_credential ? '凭据已填' : '缺凭据' }}
+                        {{ credBadge(p).text }}
                       </span>
                       <span class="text-[10px] px-1.5 py-[1px] rounded-full bg-slate-100 text-slate-500 font-medium">
                         {{ p.use_proxy ? '走代理' : '直连' }}

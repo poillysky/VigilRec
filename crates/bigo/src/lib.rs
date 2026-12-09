@@ -14,6 +14,7 @@
 //! - [`hub`]：单账号常驻连接 Hub。
 //! - [`native`]：Native TCP 媒体协议（登录/订阅/解包/分片重组）。
 //! - [`ts`]：Native 媒体 → MPEG-TS 封装（P1-4a）。
+//! - [`native_driver`]：Native 录制驱动（分片/重连/写线程），B3 从 `capture` 下沉。
 //! - [`error`]：协议错误。
 
 pub mod crypto;
@@ -21,6 +22,7 @@ pub mod error;
 pub mod hub;
 pub mod linkd;
 pub mod native;
+pub mod native_driver;
 pub mod pjoin;
 pub mod proxy_dial;
 pub mod room;

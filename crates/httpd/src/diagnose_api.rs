@@ -32,7 +32,12 @@ fn disk_view(st: &AppState) -> (bool, Value) {
     let guard = st.lifecycle.lock();
     for d in guard.domains() {
         let watermark = d.watermark();
-        for (role, path) in [("staging", d.staging()), ("archive", d.archive())] {
+        let disk_paths = d
+            .staging_roots()
+            .iter()
+            .map(|p| ("staging", p.as_path()))
+            .chain(std::iter::once(("archive", d.archive())));
+        for (role, path) in disk_paths {
             if path.display().to_string().trim().is_empty() {
                 continue;
             }

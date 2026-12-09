@@ -15,13 +15,12 @@ pub mod params;
 pub mod rtp;
 pub mod sdp;
 pub mod segment;
+pub mod session;
 pub mod signal;
 
 pub use finalize::{
-    check_streams, concat_list_content, needs_tail_pad, segment_fps, should_seal_tail,
-    single_output_name, AudioMode, FinalizePlan, FinalizeStep, FrameRateMode, MuxInput,
-    StreamCheck, AAC_BITRATE, DRAIN_TIMEOUT_SECS, MIN_WALL_SPAN_SEC, MUX_TIMEOUT_SECS,
-    RTP_VIDEO_CLOCK, TAIL_PAD_THRESHOLD_SEC,
+    check_streams, segment_fps, single_output_name, AudioMode, StreamCheck, AAC_BITRATE,
+    DRAIN_TIMEOUT_SECS, MIN_WALL_SPAN_SEC, MUX_TIMEOUT_SECS, RTP_VIDEO_CLOCK,
 };
 
 pub use ortc::{attributes_json, local_ortc, recv_video_codec_count};

@@ -524,11 +524,7 @@ pub fn random_session_id() -> i64 {
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
+    vigilrec_net::now_ms()
 }
 
 #[cfg(test)]

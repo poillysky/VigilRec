@@ -203,22 +203,19 @@ pub fn local_offset_secs() -> i32 {
 
 // ============================ 时钟 ============================
 
-/// 墙钟当前时间。
+/// 墙钟当前时间（委托 [`crate::clock::wall`]）。
 pub fn now_wall() -> SystemTime {
-    SystemTime::now()
+    crate::clock::wall()
 }
 
-/// 墙钟 epoch 毫秒（用于文件名/展示）。
+/// 墙钟 epoch 毫秒（用于文件名/展示；委托 [`crate::clock::wall_ms`]）。
 pub fn now_wall_ms() -> u64 {
-    now_wall()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    u64::try_from(crate::clock::wall_ms()).unwrap_or(0)
 }
 
-/// 单调时钟：用于计时、超时判断（不受系统时间调整影响）。
+/// 单调时钟：用于计时、超时判断（委托 [`crate::clock::mono`]）。
 pub fn now_mono() -> Instant {
-    Instant::now()
+    crate::clock::mono()
 }
 
 /// 给一个基础间隔加上 ±ratio 的随机抖动（默认 ±20%），避免请求尖峰。

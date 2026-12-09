@@ -406,6 +406,11 @@ export const useAppStore = defineStore('app', () => {
     await refreshRooms()
   }
 
+  async function armRoom(id: string): Promise<void> {
+    await api.armRoom(id)
+    await refreshRooms()
+  }
+
   async function probeRoom(
     id: string,
     lite = false,
@@ -498,6 +503,7 @@ export const useAppStore = defineStore('app', () => {
     deleteRoom,
     startRoom,
     stopRoom,
+    armRoom,
     probeRoom,
     updateField,
     runtimeOf,

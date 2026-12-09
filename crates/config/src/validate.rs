@@ -172,6 +172,14 @@ impl Config {
                 "staging / archive 目录不得为空",
             ));
         }
+        for (i, root) in self.output.staging_roots.iter().enumerate() {
+            if std::path::Path::new(root).parent().is_none() {
+                return Err(ValidateError::new(
+                    format!("output.staging_roots[{i}]"),
+                    "不能指向文件系统根目录",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -538,6 +546,7 @@ pub fn structural_fingerprint(cfg: &Config) -> u64 {
     cfg.record.poll_interval_ms.hash(&mut h);
     cfg.record.empty_round_limit.hash(&mut h);
     cfg.output.staging.hash(&mut h);
+    cfg.output.staging_roots.hash(&mut h);
     cfg.output.archive.hash(&mut h);
     cfg.output.archive_merge_enabled.hash(&mut h);
     cfg.net.browser_profile.hash(&mut h);
@@ -599,6 +608,14 @@ mod tests {
         let mut c = from_str("output:\n  container: mkv\n").unwrap();
         c.normalize();
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_staging_root_at_filesystem_root() {
+        let mut c = from_str("output:\n  staging_roots:\n    - \"/\"\n").unwrap();
+        c.normalize();
+        let e = c.validate().unwrap_err();
+        assert!(format!("{e}").contains("staging_roots"), "{e}");
     }
 
     #[test]

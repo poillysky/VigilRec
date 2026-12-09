@@ -119,8 +119,9 @@ impl SourceAdapter for Agora {
             return Err(SourceError::Auth("agora 缺少 channel/token".into()));
         }
         Ok(Probe {
-            live: true,
             status: LiveStatus::Public,
+            raw_status: None,
+            flags: crate::types::ProbeFlags::NONE,
             title: "agora".into(),
             streamer: plan.channel.clone(),
             cover: None,
@@ -162,8 +163,9 @@ mod tests {
         // 直接构造 Probe（probe 需要 AdapterCtx，此处只验 resolve 分支）
         let url = "agora://chan9?app_id=A1&token=T1&uid=7";
         let probe = Probe {
-            live: true,
             status: LiveStatus::Public,
+            raw_status: None,
+            flags: crate::types::ProbeFlags::NONE,
             title: "agora".into(),
             streamer: "chan9".into(),
             cover: None,

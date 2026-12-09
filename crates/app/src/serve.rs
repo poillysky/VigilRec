@@ -89,6 +89,103 @@ pub fn normalize_bind(bind: &str) -> Result<String, ServeError> {
     Ok(b.to_string())
 }
 
+/// 启动 staging 恢复（多根逐根）。
+///
+/// `recover()` 只碰文件系统并返回动作；这里负责把动作写回会话表。任何一步失败
+/// 都只告警、不阻断启动——恢复是兜底，不是启动前置条件。
+fn recover_staging(wired: &Wired) {
+    let sessions = match wired.repo.list_sessions() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "启动恢复读会话表失败，跳过 staging 恢复");
+            return;
+        }
+    };
+    let known: Vec<vigilrec_capture::KnownSession> = sessions
+        .iter()
+        .map(|s| vigilrec_capture::KnownSession {
+            session_id: s.id,
+            media_path: PathBuf::from(&s.media_path),
+            index_path: PathBuf::from(&s.index_path),
+            room: format!("{}/{}", s.platform, s.host_name),
+            state: match s.status {
+                vigilrec_state::models::SessionStatus::Recording => {
+                    vigilrec_capture::SessionState::Recording
+                }
+                vigilrec_state::models::SessionStatus::Completed => {
+                    vigilrec_capture::SessionState::Finalized
+                }
+                vigilrec_state::models::SessionStatus::Failed => {
+                    vigilrec_capture::SessionState::Failed
+                }
+                // Interrupted / Paused：文件仍在，但不该再被判「正在写」。
+                _ => vigilrec_capture::SessionState::Interrupted,
+            },
+        })
+        .collect();
+
+    for root in wired.layout.staging_roots() {
+        let damaged = wired.layout.damaged_of(root);
+        let (actions, report) = match vigilrec_capture::recover(root, &damaged, &known) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(root = %root.display(), error = %e, "启动 staging 恢复失败");
+                continue;
+            }
+        };
+        for action in actions {
+            match action {
+                vigilrec_capture::RecoveryAction::Updated {
+                    session_id,
+                    bytes,
+                    fragments,
+                    mark_interrupted,
+                } => {
+                    let r = wired.repo.update_session(session_id, |s| {
+                        s.total_bytes = bytes;
+                        s.segment_count = u64::try_from(fragments).unwrap_or(u64::MAX);
+                        if mark_interrupted {
+                            s.status = vigilrec_state::models::SessionStatus::Interrupted;
+                        }
+                    });
+                    if let Err(e) = r {
+                        tracing::warn!(session_id, error = %e, "启动恢复写会话失败");
+                    }
+                }
+                vigilrec_capture::RecoveryAction::Missing { session_id, .. } => {
+                    if let Err(e) = wired.repo.set_session_status(
+                        session_id,
+                        vigilrec_state::models::SessionStatus::Failed,
+                    ) {
+                        tracing::warn!(session_id, error = %e, "启动恢复标记缺失会话失败");
+                    }
+                }
+                // 空片/孤儿已由 `recover` 搬进 damaged，这里没有库内动作。
+                vigilrec_capture::RecoveryAction::Empty { .. }
+                | vigilrec_capture::RecoveryAction::Orphaned { .. } => {}
+            }
+        }
+        match vigilrec_capture::prune_staging(root) {
+            Ok(n) if n > 0 => {
+                tracing::debug!(root = %root.display(), removed = n, "启动恢复清空目录")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(root = %root.display(), error = %e, "启动恢复清空目录失败"),
+        }
+        if report.scanned > 0 || !report.errors.is_empty() {
+            tracing::info!(
+                root = %root.display(),
+                scanned = report.scanned,
+                interrupted = report.interrupted,
+                orphans = report.orphans,
+                missing = report.missing,
+                errors = report.errors.len(),
+                "启动 staging 恢复完成"
+            );
+        }
+    }
+}
+
 /// 跑起来，直到收到关闭信号。
 pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     let cfg = wired.store.load_full();
@@ -110,6 +207,10 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
         rooms = cfg.rooms.len(),
         "vigilrecd 已启动"
     );
+
+    // 启动 staging 恢复：截断尾部半包、按索引修统计、把孤儿/空片搬 damaged、
+    // 清空目录。必须在 finalize/录制之前跑完（docs/03 §5.1）。
+    recover_staging(&wired);
 
     // 重启收尾：上次进程遗留的 Recording/Interrupted 会话先走完归档。
     // running_ids 里的房间正由本进程录制（或已在启动早期拉起），一律跳过。
@@ -305,6 +406,41 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
         }
     });
 
+    // PX-6 周期代理探测：低频探测三腿 → 出口漂移告警 + `/api/proxy/status` 缓存。
+    //
+    // 只探「配置了代理」的腿：直连腿没有「出口被换掉」的风险，探它纯属对外
+    // 多发请求。首轮 `interval` 立即触发，重启后状态页马上就有最近一次结果。
+    // 跟调度一起停：它只读配置、发诊断请求，没有要 flush 的本地状态。
+    let mut proxy_probe_task = tokio::spawn({
+        let st = wired.state.clone();
+        let cancel = scheduler_cancel.clone();
+        async move {
+            let mut tick =
+                tokio::time::interval(vigilrec_httpd::proxy_api::periodic_probe_interval());
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tick.tick() => {
+                        for leg in vigilrec_net::ProxyLeg::ALL {
+                            if st.legs.configured(leg).is_direct() {
+                                continue;
+                            }
+                            let out = vigilrec_httpd::proxy_api::probe_leg(&st, leg, false, None).await;
+                            if !out.ok {
+                                tracing::warn!(
+                                    leg = leg.as_str(),
+                                    failure = %out.failure,
+                                    "周期代理探测失败"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     let mut app = build_router(wired.state.clone());
     // 转推端点（L7-9）：只在 `relay.enabled` 时挂上，且**必须在鉴权层外**——
     // 播放器 `<video src>` 与 ffplay 不能带自定义头。安全性由「只绑回环/内网」
@@ -380,6 +516,14 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     {
         tracing::warn!("后处理自适应并发循环未在超时内退出");
         aimd_task.abort();
+    }
+    // 周期代理探测同在 `scheduler_cancel` 上，回收句柄即可。
+    if tokio::time::timeout(DRAIN_TIMEOUT, &mut proxy_probe_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("周期代理探测未在超时内退出");
+        proxy_probe_task.abort();
     }
     let stopped = wired.engine.stop_all();
     if stopped > 0 {

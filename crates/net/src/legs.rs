@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::limit::HostLimiter;
 use crate::profile::{ClientProfile, EchTarget};
@@ -22,6 +22,7 @@ use crate::proxy::{
     next_step, AttemptFailure, NextStep, ProxyAuth, ProxyConfig, ProxyDegradeStats, ProxyFallback,
     ProxyLeg, ProxyLegs,
 };
+use crate::time::now_ms;
 use crate::NetClient;
 use crate::NetError;
 
@@ -327,6 +328,11 @@ impl LegRegistry {
         &self.degrade
     }
 
+    /// 撤回尚未被 drain 的该腿降级事件（主域探活成功时调用）。
+    pub fn forgive_degrade(&self, leg: ProxyLeg) {
+        self.degrade.forgive(leg);
+    }
+
     /// 三腿配置摘要（日志/接口用，**不含凭据**）。
     pub fn leg_summary(&self) -> Vec<(String, String)> {
         ProxyLeg::ALL
@@ -376,11 +382,13 @@ impl LegRegistry {
         if chain.is_empty() {
             return None;
         }
+        let breakers = Arc::new(BreakerSet::new(chain.len()));
         Some(Arc::new(FallbackClient {
             leg,
             chain,
             fallback,
             stats: self.degrade.clone(),
+            breakers,
             platform: None,
         }))
     }
@@ -563,6 +571,99 @@ impl ChainEntry {
     }
 }
 
+// ───────────────────────── 降级链熔断（P4） ─────────────────────────
+
+/// 同一候选连续失败多少次后进入冷却。
+pub const BREAKER_FAILURE_THRESHOLD: u32 = 3;
+/// 冷却时长（毫秒）。冷却结束后放行一次试探：成功即恢复，失败立即重新冷却。
+pub const BREAKER_COOLDOWN_MS: i64 = 30_000;
+
+/// 单个候选的熔断状态。
+#[derive(Debug, Default, Clone, Copy)]
+struct BreakerState {
+    /// 连续失败次数（成功即清零）。
+    failures: u32,
+    /// 冷却截止墙钟毫秒（0 = 未熔断）。
+    open_until_ms: i64,
+}
+
+impl BreakerState {
+    /// 在 `now` 时刻是否仍处于冷却期。
+    fn is_open(&self, now: i64) -> bool {
+        self.open_until_ms > now
+    }
+
+    /// 记一次成功：清零。
+    fn reset(&mut self) {
+        self.failures = 0;
+        self.open_until_ms = 0;
+    }
+
+    /// 记一次失败：达到阈值就开冷却。
+    fn record_failure(&mut self, now: i64) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= BREAKER_FAILURE_THRESHOLD {
+            self.open_until_ms = now.saturating_add(BREAKER_COOLDOWN_MS);
+        }
+    }
+}
+
+/// 一条降级链的熔断表（按候选下标）。
+///
+/// `proxy_fallback`/`proxy_backups` 只保证「能换」，不保证「换得快」：主代理
+/// 挂掉后若每个请求仍从它开始，单次要先白等一个 connect 超时（默认 10s），
+/// 探测与每个 HLS 段都被拖住。熔断把「每次重试」变成「冷却期内直接跳过」。
+///
+/// 按**下标**而不是 URL 计数：链在配置变更时整体重建，旧代理的历史不该污染
+/// 新链。状态用 `Arc` 在同腿的平台钉扎副本间共享，否则每个平台各记一份，
+/// 熔断会退化成「N 个平台各白等 3 次」。
+#[derive(Debug)]
+struct BreakerSet {
+    states: Mutex<Vec<BreakerState>>,
+}
+
+impl BreakerSet {
+    fn new(len: usize) -> Self {
+        Self {
+            states: Mutex::new(vec![BreakerState::default(); len]),
+        }
+    }
+
+    /// 本次请求要尝试的候选顺序。
+    ///
+    /// - 有未熔断候选：只返回它们，保持原顺序；
+    /// - 全部在冷却：按「最早恢复」排序全部返回（半开探测，不能直接判死）。
+    fn order_at(&self, now: i64) -> Vec<usize> {
+        let states = self.states.lock();
+        let closed: Vec<usize> = (0..states.len())
+            .filter(|i| !states[*i].is_open(now))
+            .collect();
+        if !closed.is_empty() {
+            return closed;
+        }
+        let mut all: Vec<usize> = (0..states.len()).collect();
+        all.sort_by_key(|i| states[*i].open_until_ms);
+        all
+    }
+
+    fn note_success(&self, idx: usize) {
+        if let Some(s) = self.states.lock().get_mut(idx) {
+            s.reset();
+        }
+    }
+
+    fn note_failure(&self, idx: usize, failure: AttemptFailure, now: i64) {
+        // 只有链路层失败才熔断：`Dns` 换代理无用；`Config`/`Auth` 是配置或凭据
+        // 问题，跳过去会把「密码填错」掩盖成「静默直连」（与 `next_step` 同口径）。
+        if !matches!(failure, AttemptFailure::Connect | AttemptFailure::Timeout) {
+            return;
+        }
+        if let Some(s) = self.states.lock().get_mut(idx) {
+            s.record_failure(now);
+        }
+    }
+}
+
 /// 带降级链的 HTTP 客户端装饰器。
 ///
 /// 为什么要有它：`run_chain` 早就写好了（PX-3），但生产路径上**没有任何地方
@@ -574,9 +675,10 @@ impl ChainEntry {
 ///
 /// - `get` / `post` / `head`：逐个候选重试。请求体是内存里的 `Vec<u8>`，
 ///   换代理重发不丢数据。
-/// - `get_stream`：**只走主候选**。它把响应边收边喂给 `sink`，失败时 sink
-///   里已经写进半截分片；换代理重发会让同一段字节被写两次或留下撕裂的
-///   文件。流式失败交给上层重试整段（`crates/capture` 的段级重试）。
+/// - `get_stream`：单次请求只用一个候选。它把响应边收边喂给 `sink`，失败时
+///   sink 里已经写进半截分片；换代理重发会让同一段字节被写两次或留下撕裂的
+///   文件。流式失败交给上层重试整段（`crates/capture` 的段级重试）。**起点**
+///   仍按熔断表选：主代理已知死亡时直接走备份。
 ///
 /// 分类语义完全沿用 [`next_step`]：`Config` / `Auth` 不降级（直连会掩盖
 /// 凭据错），只有 `Connect` / `Timeout` 才往下走。
@@ -597,6 +699,8 @@ pub struct FallbackClient {
     fallback: ProxyFallback,
     /// 降级计数。
     stats: Arc<ProxyDegradeStats>,
+    /// 候选熔断表（按 `chain` 下标），钉平台时共享同一份。
+    breakers: Arc<BreakerSet>,
     /// 该实例服务的平台（限流分组键）。
     platform: Option<String>,
 }
@@ -612,9 +716,9 @@ impl std::fmt::Debug for FallbackClient {
 }
 
 impl FallbackClient {
-    /// 候选数量。
-    fn len(&self) -> usize {
-        self.chain.len()
+    /// 本次请求要尝试的候选顺序（已按熔断表过滤）。
+    fn attempt_order(&self) -> Vec<usize> {
+        self.breakers.order_at(now_ms())
     }
 
     /// 把本实例钉到某个平台（限流分组键）。返回新实例。
@@ -627,6 +731,7 @@ impl FallbackClient {
             chain: self.chain.clone(),
             fallback: self.fallback,
             stats: self.stats.clone(),
+            breakers: self.breakers.clone(),
             platform: Some(platform.to_string()),
         })
     }
@@ -651,17 +756,11 @@ impl FallbackClient {
         if failure.failure != AttemptFailure::Dns {
             self.stats
                 .record(self.leg, failure.failure, &step, now_ms());
+            // 熔断按候选下标计数：`Dns` 已在 `note_failure` 内部排除。
+            self.breakers.note_failure(idx, failure.failure, now_ms());
         }
         (step, failure)
     }
-}
-
-/// 当前毫秒时间戳（降级事件用）。
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 #[async_trait::async_trait]
@@ -672,9 +771,12 @@ impl crate::HttpClient for FallbackClient {
         headers: &crate::Headers,
     ) -> Result<crate::HttpResponse, crate::NetError> {
         let mut last: Option<crate::NetError> = None;
-        for idx in 0..self.len() {
+        for idx in self.attempt_order() {
             match self.client_at(idx).get(url, headers).await {
-                Ok(r) => return Ok(r),
+                Ok(r) => {
+                    self.breakers.note_success(idx);
+                    return Ok(r);
+                }
                 Err(e) => {
                     let (step, _) = self.step(idx, &e);
                     if step == NextStep::GiveUp {
@@ -694,9 +796,12 @@ impl crate::HttpClient for FallbackClient {
         body: Vec<u8>,
     ) -> Result<crate::HttpResponse, crate::NetError> {
         let mut last: Option<crate::NetError> = None;
-        for idx in 0..self.len() {
+        for idx in self.attempt_order() {
             match self.client_at(idx).post(url, headers, body.clone()).await {
-                Ok(r) => return Ok(r),
+                Ok(r) => {
+                    self.breakers.note_success(idx);
+                    return Ok(r);
+                }
                 Err(e) => {
                     let (step, _) = self.step(idx, &e);
                     if step == NextStep::GiveUp {
@@ -711,9 +816,12 @@ impl crate::HttpClient for FallbackClient {
 
     async fn head(&self, url: &str, headers: &crate::Headers) -> Result<u16, crate::NetError> {
         let mut last: Option<crate::NetError> = None;
-        for idx in 0..self.len() {
+        for idx in self.attempt_order() {
             match self.client_at(idx).head(url, headers).await {
-                Ok(s) => return Ok(s),
+                Ok(s) => {
+                    self.breakers.note_success(idx);
+                    return Ok(s);
+                }
                 Err(e) => {
                     let (step, _) = self.step(idx, &e);
                     if step == NextStep::GiveUp {
@@ -734,9 +842,12 @@ impl crate::HttpClient for FallbackClient {
         // 升级成功前可以换代理重试：失败时还没有帧被消费，重连不会丢数据。
         // 一旦返回 `Ok`，连接就归调用方所有，本装饰器不再介入。
         let mut last: Option<crate::NetError> = None;
-        for idx in 0..self.len() {
+        for idx in self.attempt_order() {
             match self.client_at(idx).websocket(url, headers).await {
-                Ok(ws) => return Ok(ws),
+                Ok(ws) => {
+                    self.breakers.note_success(idx);
+                    return Ok(ws);
+                }
                 Err(e) => {
                     let (step, _) = self.step(idx, &e);
                     if step == NextStep::GiveUp {
@@ -755,11 +866,17 @@ impl crate::HttpClient for FallbackClient {
         headers: &crate::Headers,
         sink: &mut (dyn crate::ChunkSink + Send),
     ) -> Result<crate::StreamHead, crate::NetError> {
-        // 只走主候选：sink 可能已写入半截分片，换代理重发会造成重复/撕裂。
-        let r = self.client_at(0).get_stream(url, headers, sink).await;
-        if let Err(e) = &r {
+        // 单次请求只用一个候选：sink 可能已写入半截分片，换代理重发会造成
+        // 重复/撕裂。但**起点**按熔断表选——主代理已知死亡时直接走备份，
+        // 不在每次重连时白等一次 connect 超时。
+        let idx = self.attempt_order()[0];
+        let r = self.client_at(idx).get_stream(url, headers, sink).await;
+        match &r {
+            Ok(_) => self.breakers.note_success(idx),
             // 仍然记一次降级（监控需要看到「这条腿在失败」），但不重试。
-            let _ = self.step(0, e);
+            Err(e) => {
+                let _ = self.step(idx, e);
+            }
         }
         r
     }
@@ -871,12 +988,13 @@ mod tests {
             api: "socks5://127.0.0.1:1080".into(),
             cdn: String::new(),
             browse: "http://127.0.0.1:8080".into(),
+            upload: String::new(),
         };
         let report = reg
             .apply(&legs, &BTreeMap::new(), ProxyFallback::Direct, &[])
             .unwrap();
         assert_eq!(report.changed.len(), 2, "cdn 本来就是直连，不算变化");
-        assert_eq!(report.direct, vec![ProxyLeg::Cdn]);
+        assert_eq!(report.direct, vec![ProxyLeg::Cdn, ProxyLeg::Upload]);
         assert_eq!(reg.generation(), 1);
         assert!(!reg.is_direct(ProxyLeg::Api));
         assert!(reg.is_direct(ProxyLeg::Cdn));
@@ -895,6 +1013,7 @@ mod tests {
             api: "socks5://127.0.0.1:1080".into(),
             cdn: "socks5://127.0.0.1:1081".into(),
             browse: String::new(),
+            upload: String::new(),
         };
         reg.apply(&legs, &BTreeMap::new(), ProxyFallback::Direct, &[])
             .unwrap();
@@ -917,6 +1036,7 @@ mod tests {
             api: "socks5://127.0.0.1:1080".into(),
             cdn: "socks5://127.0.0.1:1081".into(),
             browse: String::new(),
+            upload: String::new(),
         };
         reg.apply(&legs1, &BTreeMap::new(), ProxyFallback::Direct, &[])
             .unwrap();
@@ -926,6 +1046,7 @@ mod tests {
             api: "socks5://127.0.0.1:1080".into(),
             cdn: "socks5://127.0.0.1:9999".into(),
             browse: String::new(),
+            upload: String::new(),
         };
         let report = reg
             .apply(&legs2, &BTreeMap::new(), ProxyFallback::Direct, &[])
@@ -949,6 +1070,7 @@ mod tests {
             api: "socks5://127.0.0.1:1080".into(),
             cdn: String::new(),
             browse: String::new(),
+            upload: String::new(),
         };
         reg.apply(&good, &BTreeMap::new(), ProxyFallback::Direct, &[])
             .unwrap();
@@ -957,6 +1079,7 @@ mod tests {
             api: "socks5://127.0.0.1:1080".into(),
             cdn: "ftp://127.0.0.1:21".into(),
             browse: String::new(),
+            upload: String::new(),
         };
         let err = reg
             .apply(&bad, &BTreeMap::new(), ProxyFallback::Direct, &[])
@@ -978,6 +1101,7 @@ mod tests {
             api: String::new(),
             cdn: "socks5://proxy.local:1080".into(),
             browse: String::new(),
+            upload: String::new(),
         };
         let mut auth = BTreeMap::new();
         auth.insert(ProxyLeg::Cdn, ProxyAuth::new("alice", "s3cr3t"));
@@ -1000,6 +1124,7 @@ mod tests {
             api: "socks5://proxy.local:1080".into(),
             cdn: String::new(),
             browse: String::new(),
+            upload: String::new(),
         };
         let mut auth = BTreeMap::new();
         auth.insert(ProxyLeg::Api, ProxyAuth::new("alice", ""));
@@ -1045,6 +1170,7 @@ mod tests {
                 api: "socks5://p:1".into(),
                 cdn: String::new(),
                 browse: String::new(),
+                upload: String::new(),
             },
             &BTreeMap::new(),
             ProxyFallback::Direct,
@@ -1052,7 +1178,7 @@ mod tests {
         )
         .expect("apply");
         let client = reg.fallback_client(ProxyLeg::Api).expect("应当装饰");
-        assert_eq!(client.len(), 4, "主 + 2 备份 + 兜底直连");
+        assert_eq!(client.chain.len(), 4, "主 + 2 备份 + 兜底直连");
         assert_eq!(
             client.chain[0].cfg.as_ref().expect("主").url_only(),
             "socks5://p:1"
@@ -1078,6 +1204,7 @@ mod tests {
                 api: "socks5://p:1".into(),
                 cdn: String::new(),
                 browse: String::new(),
+                upload: String::new(),
             },
             &BTreeMap::new(),
             ProxyFallback::Fail,
@@ -1085,7 +1212,7 @@ mod tests {
         )
         .expect("apply");
         let client = reg.fallback_client(ProxyLeg::Api).expect("应当装饰");
-        assert_eq!(client.len(), 2, "主 + 1 备份，无直连兜底");
+        assert_eq!(client.chain.len(), 2, "主 + 1 备份，无直连兜底");
         assert!(client.chain.iter().all(|e| e.cfg.is_some()));
     }
 
@@ -1212,6 +1339,7 @@ mod tests {
             ],
             fallback: ProxyFallback::Direct,
             stats: Arc::new(ProxyDegradeStats::new()),
+            breakers: Arc::new(BreakerSet::new(2)),
             platform: None,
         };
         let resp = client
@@ -1226,6 +1354,186 @@ mod tests {
         let recs = client.stats.drain();
         assert_eq!(recs.len(), 1, "应当恰好降级一次");
         assert_eq!(recs[0].leg, ProxyLeg::Api);
+    }
+
+    /// 熔断：同一候选连续失败达到阈值后，后续请求**不再尝试它**。
+    ///
+    /// 用计数器证明「真的少走了一次失败尝试」，而不是靠耗时断言——
+    /// 否则在有缓存/快失败的环境里，测试会假绿。
+    #[tokio::test]
+    async fn breaker_skips_dead_candidate_after_threshold() {
+        use crate::{HttpClient, NetError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingDead(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl HttpClient for CountingDead {
+            async fn get(
+                &self,
+                _: &str,
+                _: &crate::Headers,
+            ) -> Result<crate::HttpResponse, NetError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(NetError::Request("connection refused".into()))
+            }
+            async fn post(
+                &self,
+                url: &str,
+                headers: &crate::Headers,
+                _: Vec<u8>,
+            ) -> Result<crate::HttpResponse, NetError> {
+                self.get(url, headers).await
+            }
+            async fn head(&self, _: &str, _: &crate::Headers) -> Result<u16, NetError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(NetError::Request("connection refused".into()))
+            }
+            async fn get_stream(
+                &self,
+                _: &str,
+                _: &crate::Headers,
+                _: &mut (dyn crate::ChunkSink + Send),
+            ) -> Result<crate::StreamHead, NetError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(NetError::Request("connection refused".into()))
+            }
+        }
+
+        struct CountingAlive(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl HttpClient for CountingAlive {
+            async fn get(
+                &self,
+                url: &str,
+                _: &crate::Headers,
+            ) -> Result<crate::HttpResponse, NetError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::HttpResponse {
+                    status: 200,
+                    body: url.as_bytes().to_vec(),
+                    headers: vec![],
+                })
+            }
+            async fn post(
+                &self,
+                url: &str,
+                headers: &crate::Headers,
+                _: Vec<u8>,
+            ) -> Result<crate::HttpResponse, NetError> {
+                self.get(url, headers).await
+            }
+            async fn head(&self, _: &str, _: &crate::Headers) -> Result<u16, NetError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(200)
+            }
+            async fn get_stream(
+                &self,
+                _: &str,
+                _: &crate::Headers,
+                _: &mut (dyn crate::ChunkSink + Send),
+            ) -> Result<crate::StreamHead, NetError> {
+                unreachable!("本测试只走 get")
+            }
+        }
+
+        let dead_calls = Arc::new(AtomicUsize::new(0));
+        let alive_calls = Arc::new(AtomicUsize::new(0));
+        let client = FallbackClient {
+            leg: ProxyLeg::Api,
+            chain: vec![
+                ChainEntry {
+                    cfg: Some(ProxyConfig::new("socks5://dead:1")),
+                    client: Arc::new(CountingDead(dead_calls.clone())),
+                    net: None,
+                },
+                ChainEntry {
+                    cfg: Some(ProxyConfig::new("socks5://alive:2")),
+                    client: Arc::new(CountingAlive(alive_calls.clone())),
+                    net: None,
+                },
+            ],
+            fallback: ProxyFallback::Fail,
+            stats: Arc::new(ProxyDegradeStats::new()),
+            breakers: Arc::new(BreakerSet::new(2)),
+            platform: None,
+        };
+
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            client
+                .get("http://example.com/x", &Vec::new())
+                .await
+                .expect("备份应成功");
+        }
+        assert_eq!(
+            dead_calls.load(Ordering::SeqCst),
+            BREAKER_FAILURE_THRESHOLD as usize,
+            "每次请求都先撞一次死代理"
+        );
+
+        client
+            .get("http://example.com/x", &Vec::new())
+            .await
+            .expect("备份应成功");
+        assert_eq!(
+            dead_calls.load(Ordering::SeqCst),
+            BREAKER_FAILURE_THRESHOLD as usize,
+            "熔断后不该再碰已挂候选"
+        );
+        assert_eq!(alive_calls.load(Ordering::SeqCst), 4);
+    }
+
+    /// 全部候选都在冷却时不能直接判死：按「最早恢复」放行（半开探测）。
+    #[test]
+    fn breaker_order_falls_back_to_earliest_recovery_when_all_open() {
+        let now = 1_000_000;
+        let set = BreakerSet::new(3);
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            set.note_failure(0, AttemptFailure::Connect, now);
+            set.note_failure(2, AttemptFailure::Connect, now);
+        }
+        assert_eq!(
+            set.order_at(now),
+            vec![1],
+            "未熔断候选优先，且跳过已开冷却的"
+        );
+
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            set.note_failure(1, AttemptFailure::Connect, now);
+        }
+        assert_eq!(
+            set.order_at(now).len(),
+            3,
+            "全开时仍要放行尝试，不能直接判死"
+        );
+        assert_eq!(
+            set.order_at(now + BREAKER_COOLDOWN_MS),
+            vec![0, 1, 2],
+            "冷却到期后恢复原顺序"
+        );
+    }
+
+    /// 成功清零：冷却前的一次成功要能把失败计数归零，避免「历史失败」累积误熔断。
+    #[test]
+    fn breaker_success_resets_failure_count() {
+        let now = 1_000;
+        let set = BreakerSet::new(1);
+        set.note_failure(0, AttemptFailure::Connect, now);
+        set.note_failure(0, AttemptFailure::Connect, now);
+        set.note_success(0);
+        set.note_failure(0, AttemptFailure::Connect, now);
+        assert_eq!(set.order_at(now), vec![0], "清零后单次失败不该熔断");
+    }
+
+    /// 非链路层失败不熔断：DNS 换代理无用，Auth/Config 跳过去会掩盖配置错误。
+    #[test]
+    fn breaker_ignores_dns_and_auth_failures() {
+        let set = BreakerSet::new(1);
+        for _ in 0..BREAKER_FAILURE_THRESHOLD * 2 {
+            set.note_failure(0, AttemptFailure::Dns, 0);
+            set.note_failure(0, AttemptFailure::Auth, 0);
+            set.note_failure(0, AttemptFailure::Config, 0);
+        }
+        assert_eq!(set.order_at(0), vec![0]);
     }
 
     /// 配置错误类失败**不降级**：直连会掩盖凭据错，
@@ -1321,6 +1629,7 @@ mod tests {
             ],
             fallback: ProxyFallback::Direct,
             stats: Arc::new(ProxyDegradeStats::new()),
+            breakers: Arc::new(BreakerSet::new(2)),
             platform: None,
         };
         let err = client
@@ -1501,6 +1810,7 @@ mod tests {
                 password: String::new(),
             },
             browse: vigilrec_config::model::ProxyCredential::default(),
+            upload: vigilrec_config::model::ProxyCredential::default(),
         };
         let m = auth_from_config(&cfg);
         assert_eq!(m.len(), 1);

@@ -11,12 +11,19 @@ import { coverUrl } from '../api/cover'
 import SelDropdown from '../components/SelDropdown.vue'
 import SwToggle from '../components/SwToggle.vue'
 import { describeError, ui } from '../stores/ui'
-import type { Room } from '../api/types'
+import {
+  PLATFORM_CATEGORY_LABELS,
+  PLATFORM_CATEGORY_ORDER,
+  platformCategoryOf,
+  type PlatformCategoryKey,
+} from '../platformCategory'
+import type { LiveStatusMeta, NsfwRoom, Room } from '../api/types'
 
 const store = useAppStore()
 
 const newUrl = ref('')
 const newPlatform = ref('')
+const newCategory = ref<PlatformCategoryKey>('domestic')
 const newName = ref('')
 const creating = ref(false)
 const refreshing = ref(false)
@@ -78,11 +85,40 @@ function reconcileOverride(roomId: string): void {
 
 /**
  * 添加房间时可选平台：只列真正的直播平台，顺序固定为
- * 抖音 → Stripchat → 鲍鱼盒子 → BIGO → 通用直链（通用必须永远在最后）。
+ * 抖音 → 鲍鱼盒子 → 多彩 → Stripchat → FC2 → Pandatv → BIGO → 其他 → 通用直链（通用永远最后）。
  * 收流通道（`kind: 'transport'`，目前是 Agora）没有房间号，选它没意义——
  * 贴一条 `agora://` 链接，`detect_platform` 会自动识别。
  */
-const PLATFORM_ORDER = ['douyin', 'stripchat', 'fc2', 'baoyu', 'bigo', 'generic']
+const PLATFORM_ORDER = [
+  'douyin',
+  'baoyu',
+  'duocai',
+  'stripchat',
+  'fc2',
+  'pandatv',
+  'bigo',
+  'chaturbate',
+  'cam4',
+  'camsoda',
+  'amateurtv',
+  'generic',
+]
+
+/**
+ * live_status 词表：label/color 只从后端 `/api/meta/live-statuses` 取，
+ * 前端不再维护第二份 if-chain（后端加状态时这里不会静默落到「离线」）。
+ */
+const liveMeta = ref<Record<string, LiveStatusMeta>>({})
+const LIVE_COLOR_CLASS: Record<string, string> = {
+  green: 'text-green-600',
+  fuchsia: 'text-fuchsia-600',
+  orange: 'text-orange-600',
+  indigo: 'text-indigo-600',
+  cyan: 'text-cyan-600',
+  slate: 'text-slate-400',
+  amber: 'text-amber-600',
+  red: 'text-red-600',
+}
 function orderByPlatform<T extends { id: string }>(arr: T[]): T[] {
   const rank = (id: string) => {
     const i = PLATFORM_ORDER.indexOf(id)
@@ -90,11 +126,45 @@ function orderByPlatform<T extends { id: string }>(arr: T[]): T[] {
   }
   return arr.slice().sort((a, b) => rank(a.id) - rank(b.id))
 }
+/** 真正的直播平台（排除 Agora 这类收流通道）。 */
+const platformList = computed(() =>
+  store.platforms.filter((p) => (p.kind ?? 'platform') === 'platform'),
+)
+/** 平台维度：只列当前有平台的分类，避免出现空分类。 */
+const categoryOptions = computed(() => {
+  const present = new Set(platformList.value.map((p) => platformCategoryOf(p)))
+  return PLATFORM_CATEGORY_ORDER.filter((k) => present.has(k)).map((k) => ({
+    value: k,
+    label: PLATFORM_CATEGORY_LABELS[k],
+  }))
+})
 const platformOptions = computed(() =>
-  orderByPlatform(store.platforms.filter((p) => (p.kind ?? 'platform') === 'platform')).map((p) => ({
-    value: p.id,
-    label: p.name || p.id,
-  })),
+  orderByPlatform(platformList.value.filter((p) => platformCategoryOf(p) === newCategory.value)).map(
+    (p) => ({ value: p.id, label: p.name || p.id }),
+  ),
+)
+// 维度定平台：切维度后若当前平台不属于该维度，自动落到该维度第一个平台。
+watch(
+  platformOptions,
+  (opts) => {
+    if (!opts.length) {
+      newPlatform.value = ''
+      return
+    }
+    if (!opts.some((o) => o.value === newPlatform.value)) newPlatform.value = opts[0].value
+  },
+  { immediate: true },
+)
+// 平台列表晚于首屏，或某分类下暂时没有平台：把维度收敛到第一个有平台的分类。
+watch(
+  categoryOptions,
+  (opts) => {
+    if (!opts.length) return
+    if (!opts.some((o) => o.value === newCategory.value)) {
+      newCategory.value = opts[0].value as PlatformCategoryKey
+    }
+  },
+  { immediate: true },
 )
 const filterOptions = computed(() =>
   [{ value: '', label: '全部平台' }].concat(
@@ -113,7 +183,29 @@ const platformName = computed(() => {
 // 鲍鱼是聚合平台，平台列要显示「鲍鱼盒子-半糖」这种「父平台-子平台」结构。
 // 房间 URL 里只有 `子平台ID/房间ID`，子平台名只能从 `/api/platforms/baoyu/platforms`
 // 取；列表返回后缓存到内存，失败就退回父平台名，不阻塞列表渲染。
-const baoyuPlatNames = ref<Map<number, string>>(new Map())
+//
+// 子平台名同时落到 localStorage：刷新页面时先同步读缓存，首屏直接就是
+// 「鲍鱼盒子-杏仁直播」，不会先闪一下「鲍鱼盒子」再跳成二级名；随后接口回来
+// 再用最新名称覆盖缓存。缓存只做首屏加速，损坏/不可用直接忽略。
+const BAOYU_NAMES_KEY = 'vigilrec.baoyu.platNames'
+function loadBaoyuNames(): Map<number, string> {
+  try {
+    const raw = localStorage.getItem(BAOYU_NAMES_KEY)
+    if (!raw) return new Map()
+    const rows = JSON.parse(raw) as unknown
+    if (!Array.isArray(rows)) return new Map()
+    const m = new Map<number, string>()
+    for (const row of rows) {
+      if (Array.isArray(row) && typeof row[0] === 'number' && typeof row[1] === 'string') {
+        m.set(row[0], row[1])
+      }
+    }
+    return m
+  } catch {
+    return new Map()
+  }
+}
+const baoyuPlatNames = ref<Map<number, string>>(loadBaoyuNames())
 let baoyuNamesLoading = false
 let baoyuNamesTried = false
 async function ensureBaoyuPlatNames(): Promise<void> {
@@ -126,6 +218,11 @@ async function ensureBaoyuPlatNames(): Promise<void> {
     const m = new Map<number, string>()
     for (const p of d.platforms ?? []) m.set(p.id, p.name)
     baoyuPlatNames.value = m
+    try {
+      localStorage.setItem(BAOYU_NAMES_KEY, JSON.stringify([...m]))
+    } catch {
+      // 隐私模式/配额满：缓存写不进去只影响下次首屏速度，不影响显示。
+    }
   } catch {
     // 平台名只是展示增强：拿不到就保持「鲍鱼盒子」，不重试避免每轮刷新都打上游。
   } finally {
@@ -160,15 +257,24 @@ function roomPlatformLabel(room: Room): string {
 // 鲍鱼是聚合站：选区平台后还要再选「子平台」，房间号是「子平台ID/房间ID」。
 // 其它平台无房间列表接口，点添加时按输入行并发探测当候选确认。
 const isBaoyu = computed(() => newPlatform.value === 'baoyu')
+/** 多彩：与鲍鱼 449 同一后端，房间列表/选房接口形态一致，也走「子平台 → 房间」两级。 */
+const isDuocai = computed(() => newPlatform.value === 'duocai')
+/** 聚合平台（鲍鱼 / 多彩）共用「子平台二级下拉 + 房间候选弹窗」这套交互。 */
+const isAggregator = computed(() => isBaoyu.value || isDuocai.value)
 const byPlats = ref<{ id: number; name: string; channel: string; room_count: number }[]>([])
+/** byPlats 是为哪个聚合平台加载的；切换平台时据此重拉，避免鲍鱼/多彩子平台串台。 */
+const byPlatsFor = ref<string>('')
 const byPlat = ref<string>('')
 const byPlatOptions = computed(() =>
   byPlats.value.map((p) => ({ value: String(p.id), label: `${p.name}（${p.room_count}）` })),
 )
 async function loadByPlats(): Promise<void> {
-  if (byPlats.value.length) return
+  const forPlat = newPlatform.value
+  if (byPlats.value.length && byPlatsFor.value === forPlat) return
+  byPlats.value = []
+  byPlatsFor.value = forPlat
   try {
-    const d = await api.baoyuPlatforms()
+    const d = forPlat === 'duocai' ? await api.duocaiPlatforms() : await api.baoyuPlatforms()
     byPlats.value = (d.platforms ?? []).map((p) => ({
       id: p.id,
       name: p.name,
@@ -180,167 +286,32 @@ async function loadByPlats(): Promise<void> {
   }
 }
 watch(newPlatform, (v) => {
-  if (v === 'baoyu') void loadByPlats()
+  if (v === 'baoyu' || v === 'duocai') void loadByPlats()
   else byPlat.value = ''
+  // 切平台时子平台选择清空（避免上一平台的子平台 id 带到新平台）。
+  if (byPlatsFor.value !== v) byPlat.value = ''
+  // 多彩只有半糖(449)一个来源，直接固定，不显示子平台下拉。
+  if (v === 'duocai') byPlat.value = '449'
+  // 分类下拉（放在添加栏）：切平台时回到该平台第一项；
+  // 两级分类（BIGO）先落第一组，再取该组第一个地区。
+  const groups = newPlatformTabGroups.value
+  newTabGroup.value = groups[0]?.value ?? ''
+  newTab.value = groups[0]?.tabs[0]?.value || newPlatformTabs.value[0]?.value || 'all'
 })
 
-// ------------------------------------------------- BIGO 地区分类 + 在线房间弹窗
+// ------------------------------------------------- 平台专属在线房间弹窗
 // BIGO 房间号全局唯一，不需要子平台；但官网列表按地区分 tab，选错地区会
-// 看到「在线房间很少」，所以把 tab 放在输入框前，只在平台选 BIGO 时显示。
+// 看到「在线房间很少」。分类下拉由能力矩阵下发（BIGO 为两级：大洲 → 地区）。
 const isBigo = computed(() => newPlatform.value === 'bigo')
 const isStripchat = computed(() => newPlatform.value === 'stripchat')
 const isFc2 = computed(() => newPlatform.value === 'fc2')
 
-// Stripchat 首页四分区（对齐平台 `/api/front/models` 的 primaryTag）。
-const STRIPCHAT_TABS = [
-  { value: 'girls', label: '女生' },
-  { value: 'couples', label: '情侣' },
-  { value: 'trans', label: '跨性别' },
-  { value: 'guys', label: '男生' },
-]
-
-// FC2 两个列表接口：成人区（`/adult/contents/allchannellist.php`）与全站普通区。
-const FC2_TABS = [
-  { value: 'adult', label: '成人区' },
-  { value: 'all', label: '普通区' },
-]
-
-// BIGO 官网 `/OInterface/getRegionList` 的完整地区分类：按大洲分组，再选国家/地区。
-// 首页只展示 9 个热门地区，但接口支持全部 90+ 个（香港/台湾/越南都在内）。
-const BIGO_REGIONS: Record<string, { label: string; regions: { value: string; label: string }[] }> = {
-  ALL: { label: '全部地区', regions: [{ value: 'ALL', label: '全部' }] },
-  AS: {
-    label: '亚洲',
-    regions: [
-      { value: 'IN', label: '印度' },
-      { value: 'ID', label: '印尼' },
-      { value: 'VN', label: '越南' },
-      { value: 'TH', label: '泰国' },
-      { value: 'SA', label: '沙特' },
-      { value: 'MY', label: '马来西亚' },
-      { value: 'PH', label: '菲律宾' },
-      { value: 'PK', label: '巴基斯坦' },
-      { value: 'IQ', label: '伊拉克' },
-      { value: 'KH', label: '柬埔寨' },
-      { value: 'BD', label: '孟加拉' },
-      { value: 'CN', label: '中国' },
-      { value: 'TW', label: '台湾' },
-      { value: 'KW', label: '科威特' },
-      { value: 'KR', label: '韩国' },
-      { value: 'KZ', label: '哈萨克斯坦' },
-      { value: 'NP', label: '尼泊尔' },
-      { value: 'AE', label: '阿联酋' },
-      { value: 'TR', label: '土耳其' },
-      { value: 'JP', label: '日本' },
-      { value: 'SG', label: '新加坡' },
-      { value: 'HK', label: '香港' },
-      { value: 'QA', label: '卡塔尔' },
-      { value: 'LA', label: '老挝' },
-      { value: 'JO', label: '约旦' },
-      { value: 'OM', label: '阿曼' },
-      { value: 'KG', label: '吉尔吉斯斯坦' },
-      { value: 'BN', label: '文莱' },
-      { value: 'LB', label: '黎巴嫩' },
-      { value: 'BH', label: '巴林' },
-      { value: 'IR', label: '伊朗' },
-      { value: 'PS', label: '巴勒斯坦' },
-      { value: 'AZ', label: '阿塞拜疆' },
-      { value: 'IL', label: '以色列' },
-      { value: 'CY', label: '塞浦路斯' },
-      { value: 'AM', label: '亚美尼亚' },
-      { value: 'AF', label: '阿富汗' },
-      { value: 'MO', label: '澳门' },
-      { value: 'GE', label: '格鲁吉亚' },
-      { value: 'LK', label: '斯里兰卡' },
-      { value: 'YE', label: '也门' },
-      { value: 'UZ', label: '乌兹别克斯坦' },
-      { value: 'TJ', label: '塔吉克斯坦' },
-      { value: 'MV', label: '马尔代夫' },
-      { value: 'MM', label: '缅甸' },
-    ],
-  },
-  AM: {
-    label: '美洲',
-    regions: [
-      { value: 'US', label: '美国' },
-      { value: 'BR', label: '巴西' },
-      { value: 'MX', label: '墨西哥' },
-      { value: 'CA', label: '加拿大' },
-      { value: 'AR', label: '阿根廷' },
-      { value: 'CO', label: '哥伦比亚' },
-      { value: 'PE', label: '秘鲁' },
-      { value: 'EC', label: '厄瓜多尔' },
-      { value: 'CL', label: '智利' },
-      { value: 'BO', label: '玻利维亚' },
-      { value: 'NI', label: '尼加拉瓜' },
-      { value: 'DO', label: '多米尼加' },
-      { value: 'GT', label: '危地马拉' },
-      { value: 'CR', label: '哥斯达黎加' },
-      { value: 'PA', label: '巴拿马' },
-      { value: 'PR', label: '波多黎各' },
-      { value: 'VE', label: '委内瑞拉' },
-    ],
-  },
-  EU: {
-    label: '欧洲',
-    regions: [
-      { value: 'RU', label: '俄罗斯' },
-      { value: 'DE', label: '德国' },
-      { value: 'GB', label: '英国' },
-      { value: 'FR', label: '法国' },
-      { value: 'RO', label: '罗马尼亚' },
-      { value: 'BY', label: '白俄罗斯' },
-      { value: 'UA', label: '乌克兰' },
-      { value: 'SE', label: '瑞典' },
-      { value: 'IT', label: '意大利' },
-      { value: 'ES', label: '西班牙' },
-      { value: 'PT', label: '葡萄牙' },
-      { value: 'NL', label: '荷兰' },
-      { value: 'GR', label: '希腊' },
-      { value: 'CH', label: '瑞士' },
-      { value: 'AT', label: '奥地利' },
-      { value: 'NO', label: '挪威' },
-      { value: 'BE', label: '比利时' },
-      { value: 'IE', label: '爱尔兰' },
-      { value: 'FI', label: '芬兰' },
-      { value: 'BG', label: '保加利亚' },
-    ],
-  },
-  AF: {
-    label: '非洲',
-    regions: [
-      { value: 'EG', label: '埃及' },
-      { value: 'MA', label: '摩洛哥' },
-      { value: 'DZ', label: '阿尔及利亚' },
-      { value: 'LY', label: '利比亚' },
-      { value: 'TN', label: '突尼斯' },
-      { value: 'SD', label: '苏丹' },
-      { value: 'CI', label: '科特迪瓦' },
-    ],
-  },
-  OC: {
-    label: '大洋洲',
-    regions: [
-      { value: 'AU', label: '澳大利亚' },
-      { value: 'NZ', label: '新西兰' },
-    ],
-  },
-}
-
-const bigoContinent = ref('ALL')
-const bigoContinentOptions = Object.entries(BIGO_REGIONS).map(([value, g]) => ({
-  value,
-  label: g.label,
-}))
-const bigoTab = ref('ALL')
-const bigoTabOptions = computed(() => BIGO_REGIONS[bigoContinent.value]?.regions ?? [])
-watch(bigoContinent, () => {
-  const first = bigoTabOptions.value[0]?.value
-  if (first) bigoTab.value = first
-})
+// 在线列表分类（Stripchat / FC2 单级、BIGO 大洲 → 地区两级）全部由后端
+// 能力矩阵下发：单级读 `room_tabs`，两级读 `room_tab_groups`，前端不再维护
+// 平台专属常量。选项定义见 `crates/sources/src/capability.rs`。
 
 interface CandRoom {
-  room_id: number
+  room_id: string | number
   name: string
   title: string
   cover: string
@@ -356,9 +327,13 @@ const showByRooms = ref(false)
 const byRooms = ref<CandRoom[]>([])
 const byRoomsLoading = ref(false)
 const bySearch = ref('')
-const bySelected = ref<Set<number>>(new Set())
-const candidateMode = ref<'baoyu' | 'bigo' | 'stripchat' | 'fc2' | 'raw'>('baoyu')
+const bySelected = ref<Set<string | number>>(new Set())
+const candidateMode = ref<'baoyu' | 'duocai' | 'bigo' | 'stripchat' | 'fc2' | 'nsfw' | 'raw'>('baoyu')
 const candidateRooms = ref<CandRoom[]>([])
+/** 封面代理用的平台：nsfw 模式下要落到真实平台（chaturbate/cam4），而不是模式名。 */
+const candidatePlatform = computed(() =>
+  candidateMode.value === 'nsfw' ? nsfwPlatform.value : candidateMode.value,
+)
 let bySearchTimer: ReturnType<typeof setTimeout> | null = null
 
 async function loadByRooms(): Promise<void> {
@@ -374,13 +349,24 @@ async function loadByRooms(): Promise<void> {
     await loadFc2Rooms()
     return
   }
-  if (!byPlat.value) {
-    ui.warn('请先选择子平台')
+  if (candidateMode.value === 'nsfw') {
+    await loadNsfwRooms()
     return
+  }
+  if (!byPlat.value) {
+    if (candidateMode.value === 'duocai') byPlat.value = '449'
+    else {
+      ui.warn('请先选择子平台')
+      return
+    }
   }
   byRoomsLoading.value = true
   try {
-    const d = await api.baoyuRooms(Number(byPlat.value), bySearch.value)
+    const plat = Number(byPlat.value)
+    const d =
+      candidateMode.value === 'duocai'
+        ? await api.duocaiRooms(plat, bySearch.value)
+        : await api.baoyuRooms(plat, bySearch.value)
     byRooms.value = (d.rooms ?? []) as CandRoom[]
   } catch (e) {
     ui.err(describeError(e))
@@ -393,7 +379,7 @@ async function loadByRooms(): Promise<void> {
 async function loadBigoRooms(): Promise<void> {
   byRoomsLoading.value = true
   try {
-    const d = await api.bigoRooms(bigoTab.value, bySearch.value)
+    const d = await api.bigoRooms(newTab.value, bySearch.value)
     byRooms.value = (d.rooms ?? []) as CandRoom[]
   } catch (e) {
     ui.err(describeError(e))
@@ -414,17 +400,7 @@ watch(byPlat, () => {
   byRooms.value = []
   void loadByRooms()
 })
-// BIGO 切换地区（弹窗打开时）同样要重拉：不同 tab 的房间集合完全不同，
-// 不重载会让用户以为「切了地区列表没变」。
-watch(bigoTab, () => {
-  if (!showByRooms.value || candidateMode.value !== 'bigo') return
-  bySearch.value = ''
-  bySelected.value = new Set()
-  byRooms.value = []
-  void loadBigoRooms()
-})
 // ------------------------------------------------- Stripchat 分区 + 在线房间
-const stripTab = ref('girls')
 /** 上游报告的总条数，用于「加载更多」。 */
 const stripTotal = ref(0)
 
@@ -453,7 +429,7 @@ async function loadStripchatRooms(append = false): Promise<void> {
   byRoomsLoading.value = true
   try {
     const offset = append ? byRooms.value.length : 0
-    const d = await api.stripchatRooms(stripTab.value, bySearch.value, 99, offset)
+    const d = await api.stripchatRooms(newTab.value, bySearch.value, 99, offset)
     stripTotal.value = d.total ?? 0
     const mapped = (d.rooms ?? []).map(stripToCand)
     byRooms.value = append ? [...byRooms.value, ...mapped] : mapped
@@ -463,15 +439,6 @@ async function loadStripchatRooms(append = false): Promise<void> {
     byRoomsLoading.value = false
   }
 }
-
-// 切分区（弹窗打开时）重拉：四个分区房间集合完全不同。
-watch(stripTab, () => {
-  if (!showByRooms.value || candidateMode.value !== 'stripchat') return
-  bySearch.value = ''
-  bySelected.value = new Set()
-  byRooms.value = []
-  void loadStripchatRooms()
-})
 
 /** 打开 Stripchat 在线房间弹窗。 */
 async function openStripchatRooms(): Promise<void> {
@@ -516,7 +483,6 @@ async function addStripchatRoomIds(rooms: CandRoom[]): Promise<void> {
 }
 
 // ------------------------------------------------- FC2 分区 + 在线房间
-const fc2Tab = ref('adult')
 const fc2Total = ref(0)
 
 /** FC2 条目 → 通用候选结构（room_id 用数字频道号，raw 用直播间地址）。 */
@@ -546,7 +512,7 @@ async function loadFc2Rooms(append = false): Promise<void> {
   byRoomsLoading.value = true
   try {
     const offset = append ? byRooms.value.length : 0
-    const d = await api.fc2Rooms(fc2Tab.value, bySearch.value, 120, offset)
+    const d = await api.fc2Rooms(newTab.value, bySearch.value, 120, offset)
     fc2Total.value = d.total ?? 0
     const mapped = (d.rooms ?? []).map(fc2ToCand)
     byRooms.value = append ? [...byRooms.value, ...mapped] : mapped
@@ -556,15 +522,6 @@ async function loadFc2Rooms(append = false): Promise<void> {
     byRoomsLoading.value = false
   }
 }
-
-// 切分区（弹窗打开时）重拉：成人区与普通区是两套完全不同的上游接口。
-watch(fc2Tab, () => {
-  if (!showByRooms.value || candidateMode.value !== 'fc2') return
-  bySearch.value = ''
-  bySelected.value = new Set()
-  byRooms.value = []
-  void loadFc2Rooms()
-})
 
 /** 打开 FC2 在线房间弹窗。 */
 async function openFc2Rooms(): Promise<void> {
@@ -608,7 +565,138 @@ async function addFc2RoomIds(rooms: CandRoom[]): Promise<void> {
   await store.refreshRooms()
 }
 
-function toggleBySel(id: number): void {  const s = new Set(bySelected.value)
+// ------------------------------------------------- 通用在线房间（Chaturbate / Cam4）
+const nsfwPlatform = ref('')
+/** 当前分类；能力矩阵 `room_tabs` 下发，平台切换时重置为第一项。 */
+const nsfwTab = ref('all')
+const nsfwTabs = computed(
+  () => store.platforms.find((p) => p.id === nsfwPlatform.value)?.room_tabs ?? [],
+)
+const nsfwTotal = ref(0)
+const nsfwPlatformName = computed(
+  () => store.platforms.find((p) => p.id === nsfwPlatform.value)?.name || nsfwPlatform.value,
+)
+/** 当前平台是否声明了后端代取列表能力（能力矩阵下发，不在前端写平台名）。 */
+const newPlatformListable = computed(
+  () => !!store.platforms.find((p) => p.id === newPlatform.value)?.capabilities?.room_list,
+)
+/** 两级分类分组（当前只有 BIGO）：大洲 → 地区，后端 `room_tab_groups` 下发。 */
+const newPlatformTabGroups = computed(
+  () => store.platforms.find((p) => p.id === newPlatform.value)?.room_tab_groups ?? [],
+)
+/** 当前选中的第一级分组（单级分类时为空）。 */
+const newTabGroup = ref('')
+const newTabGroupOptions = computed(() =>
+  newPlatformTabGroups.value.map((g) => ({ value: g.value, label: g.label })),
+)
+/** 添加栏里当前平台的分类标签：单级取 `room_tabs`，两级取当前分组下的地区。 */
+const newPlatformTabs = computed(() => {
+  const groups = newPlatformTabGroups.value
+  if (groups.length) {
+    const g = groups.find((x) => x.value === newTabGroup.value) ?? groups[0]
+    return g?.tabs ?? []
+  }
+  return store.platforms.find((p) => p.id === newPlatform.value)?.room_tabs ?? []
+})
+const newTab = ref('all')
+// 两级分类：切第一级（大洲）后落到该组第一个地区。
+watch(newTabGroup, () => {
+  const first = newPlatformTabs.value[0]?.value
+  if (first) newTab.value = first
+})
+// 弹窗打开时切分类立即重拉：不同分类的房间集合完全不同。
+watch(newTab, () => {
+  if (!showByRooms.value) return
+  bySearch.value = ''
+  bySelected.value = new Set()
+  byRooms.value = []
+  if (candidateMode.value === 'bigo') void loadBigoRooms()
+  else if (candidateMode.value === 'stripchat') void loadStripchatRooms()
+  else if (candidateMode.value === 'fc2') void loadFc2Rooms()
+})
+
+function nsfwToCand(r: NsfwRoom): CandRoom {
+  return {
+    room_id: r.id,
+    name: r.name || r.id,
+    title: r.title,
+    cover: r.cover ?? '',
+    online: r.status === 'public',
+    viewers: r.viewers,
+    raw: r.url,
+  }
+}
+
+async function loadNsfwRooms(append = false): Promise<void> {
+  if (!nsfwPlatform.value) return
+  byRoomsLoading.value = true
+  try {
+    const offset = append ? byRooms.value.length : 0
+    const d = await api.nsfwRooms(nsfwPlatform.value, nsfwTab.value, bySearch.value, 60, offset)
+    nsfwTotal.value = d.total ?? 0
+    const mapped = (d.rooms ?? []).map(nsfwToCand)
+    byRooms.value = append ? [...byRooms.value, ...mapped] : mapped
+  } catch (e) {
+    ui.err(describeError(e))
+  } finally {
+    byRoomsLoading.value = false
+  }
+}
+
+async function openNsfwRooms(platform: string): Promise<void> {
+  candidateMode.value = 'nsfw'
+  nsfwPlatform.value = platform
+  // 分类在添加栏里选（BIGO 地区下拉同款），打开列表时带过去。
+  nsfwTab.value = newTab.value || nsfwTabs.value[0]?.value || 'all'
+  bySearch.value = ''
+  bySelected.value = new Set()
+  byRooms.value = []
+  nsfwTotal.value = 0
+  showByRooms.value = true
+  await loadNsfwRooms()
+}
+
+// 弹窗打开时切换平台要重拉：不同平台的房间集合完全不同。
+watch(nsfwPlatform, () => {
+  if (!showByRooms.value || candidateMode.value !== 'nsfw') return
+  bySearch.value = ''
+  bySelected.value = new Set()
+  byRooms.value = []
+  void loadNsfwRooms()
+})
+
+async function addNsfwRoomIds(rooms: CandRoom[]): Promise<void> {
+  if (!rooms.length) return
+  creating.value = true
+  let ok = 0
+  let fail = 0
+  for (const r of rooms) {
+    try {
+      await store.createRoom({
+        platform: nsfwPlatform.value,
+        url: r.raw!,
+        name: rooms.length === 1 ? newName.value.trim() || undefined : undefined,
+        cover: r.cover || undefined,
+        host_name: r.name || undefined,
+        room_name: r.title || undefined,
+        live_status: r.online ? 'live' : 'offline',
+      })
+      ok += 1
+    } catch {
+      fail += 1
+    }
+  }
+  creating.value = false
+  showByRooms.value = false
+  newUrl.value = ''
+  newName.value = ''
+  if (ok && !fail) ui.ok(`已添加 ${ok} 个房间`)
+  else if (ok && fail) ui.warn(`成功 ${ok} 个，失败 ${fail} 个`)
+  else ui.err('添加失败')
+  await store.refreshRooms()
+}
+
+function toggleBySel(id: string | number): void {  const s = new Set(bySelected.value)
   if (s.has(id)) s.delete(id)
   else s.add(id)
   bySelected.value = s
@@ -620,7 +708,7 @@ function toggleBySelAll(): void {
 
 /** 点「添加」统一先弹候选确认：鲍鱼拉子平台房间，其它平台并发探测输入行。 */
 async function openCandidateList(mode: 'all' | 'match'): Promise<void> {
-  if (!isBaoyu.value) {
+  if (!isAggregator.value) {
     const lines = [...new Set(newUrl.value.split(/[\n,]/).map((l) => l.trim()).filter(Boolean))]
     candidateRooms.value = lines.map((l, i) => ({
       room_id: -(i + 1),
@@ -658,21 +746,27 @@ async function openCandidateList(mode: 'all' | 'match'): Promise<void> {
     )
     return
   }
-  // 鲍鱼：拉取子平台房间做候选
+  // 聚合平台（鲍鱼 / 多彩）：拉取子平台房间做候选
   if (!byPlat.value) {
-    ui.warn('请先选择子平台')
-    return
+    if (isDuocai.value) byPlat.value = '449'
+    else {
+      ui.warn('请先选择子平台')
+      return
+    }
   }
-  candidateMode.value = 'baoyu'
+  const aggMode = isDuocai.value ? 'duocai' : 'baoyu'
+  candidateMode.value = aggMode
   bySearch.value = ''
   byRoomsLoading.value = true
   showByRooms.value = true
   try {
-    const d = await api.baoyuRooms(Number(byPlat.value), '')
+    const plat = Number(byPlat.value)
+    const d =
+      aggMode === 'duocai' ? await api.duocaiRooms(plat, '') : await api.baoyuRooms(plat, '')
     let rooms = (d.rooms ?? []) as CandRoom[]
     if (mode === 'match') {
       const lines = [...new Set(newUrl.value.split(/[\n,]/).map((l) => l.trim()).filter(Boolean))]
-      const matched = new Map<number, CandRoom>()
+      const matched = new Map<string | number, CandRoom>()
       for (const key of lines) {
         const asId = Number(key)
         let hit = rooms.find((r) => String(r.room_id) === key || Number(r.room_id) === asId)
@@ -700,7 +794,7 @@ async function openCandidateList(mode: 'all' | 'match'): Promise<void> {
   }
 }
 
-async function addBaoyuRoomIds(rooms: CandRoom[]): Promise<void> {
+async function addBaoyuRoomIds(rooms: CandRoom[], platform: 'baoyu' | 'duocai' = 'baoyu'): Promise<void> {
   if (!rooms.length) return
   creating.value = true
   let ok = 0
@@ -708,7 +802,7 @@ async function addBaoyuRoomIds(rooms: CandRoom[]): Promise<void> {
   for (const r of rooms) {
     try {
       await store.createRoom({
-        platform: 'baoyu',
+        platform,
         url: `${Number(byPlat.value)}/${r.room_id}`,
         name: newName.value.trim() || undefined,
         cover: r.cover || undefined,
@@ -830,7 +924,11 @@ async function addSelected(): Promise<void> {
     await addFc2RoomIds(picked)
     return
   }
-  await addBaoyuRoomIds(picked)
+  if (candidateMode.value === 'nsfw') {
+    await addNsfwRoomIds(picked)
+    return
+  }
+  await addBaoyuRoomIds(picked, candidateMode.value === 'duocai' ? 'duocai' : 'baoyu')
 }
 /**
  * 封面加载失败过的「房间 + URL」及其重试时间。
@@ -842,11 +940,11 @@ async function addSelected(): Promise<void> {
  */
 const brokenCovers = ref<Map<string, number>>(new Map())
 
-function coverKey(id: string, raw: string | null | undefined): string {
+function coverKey(id: string | number, raw: string | null | undefined): string {
   return `${id}|${(raw ?? '').trim()}`
 }
 
-function markCoverBroken(id: string, raw: string | null | undefined): void {
+function markCoverBroken(id: string | number, raw: string | null | undefined): void {
   const next = new Map(brokenCovers.value)
   next.set(coverKey(id, raw), Date.now() + 60_000)
   brokenCovers.value = next
@@ -854,11 +952,45 @@ function markCoverBroken(id: string, raw: string | null | undefined): void {
 
 /** 该房间可展示的封面地址（无封面或冷却中为 `null`）。 */
 function coverOf(room: Room): string | null {
-  const url = coverUrl(room.runtime.cover)
+  const url = coverUrl(room.runtime.cover, room.platform)
   if (!url) return null
   const until = brokenCovers.value.get(coverKey(room.id, room.runtime.cover))
   if (until && Date.now() < until) return null
   return url
+}
+
+/// 浏览候选封面的失败重试次数（`coverKey → 次数`）。
+///
+/// 候选栅格的 `<img>` 原先没有 `@error`：一次半截图/解码失败就会永久停留在
+/// 碎图状态。这里最多重试 3 次，每次给 URL 加 `_r=N` 绕过浏览器缓存（封面响应
+/// 是长效缓存，坏响应不换 URL 永远拿不回来），仍失败则冷却 60s 后再试。
+const browseCoverRetry = ref<Map<string, number>>(new Map())
+
+function browseCover(
+  id: string | number,
+  raw: string | null | undefined,
+  platform?: string | null,
+): string | null {
+  const base = coverUrl(raw, platform)
+  if (!base) return null
+  const key = coverKey(id, raw)
+  const until = brokenCovers.value.get(key)
+  if (until && Date.now() < until) return null
+  const n = browseCoverRetry.value.get(key) ?? 0
+  return n ? `${base}${base.includes('?') ? '&' : '?'}_r=${n}` : base
+}
+
+function onBrowseCoverError(id: string | number, raw: string | null | undefined): void {
+  const key = coverKey(id, raw)
+  const n = (browseCoverRetry.value.get(key) ?? 0) + 1
+  const next = new Map(browseCoverRetry.value)
+  if (n >= 3) {
+    next.delete(key)
+    markCoverBroken(id, raw)
+  } else {
+    next.set(key, n)
+  }
+  browseCoverRetry.value = next
 }
 
 const filteredRooms = computed(() => {
@@ -899,11 +1031,11 @@ function fmtDur(ms: number): string {
   return h > 0 ? `${h}:${p(m)}:${p(ss)}` : `${m}:${p(ss)}`
 }
 
-/** 正在录制：本次会话已写字节（与参考实现 `正在录制 {bytes}` 同格式）。 */
+/** 正在录制：本次会话已写字节（只显示字节数，状态已由上方「正在录制」表达）。 */
 function statusLine2(room: Room): string {
   const rt = store.runtimeOf(room.id)
   if (rt.state !== 'Recording' || !rt.recorder) return ''
-  return '正在录制 ' + fmtBytes(rt.recorder.bytes || 0)
+  return fmtBytes(rt.recorder.bytes || 0)
 }
 /** 已录制：本次会话录制时长（与参考实现 `已录制 {duration}` 同格式）。 */
 function statusLine3(room: Room): string {
@@ -962,10 +1094,13 @@ async function refreshAll(): Promise<void> {
 
 async function create(): Promise<void> {
   // 统一流程：点「添加」一律先弹候选确认弹窗，不直接落库。
-  if (isBaoyu.value) {
+  if (isAggregator.value) {
     if (!byPlat.value) {
-      ui.warn('请先选择子平台')
-      return
+      if (isDuocai.value) byPlat.value = '449'
+      else {
+        ui.warn('请先选择子平台')
+        return
+      }
     }
     // 空输入 → 弹该子平台完整房间列表；有输入 → 按输入匹配候选
     await openCandidateList(newUrl.value.trim() ? 'match' : 'all')
@@ -999,6 +1134,12 @@ async function create(): Promise<void> {
     await openCandidateList('match')
     return
   }
+  // 能力矩阵声明有 room_list 的平台（Chaturbate / Cam4 / CamSoda / Amateur.tv / Pandatv）：
+  // 空输入直接拉在线列表。
+  if (newPlatformListable.value && !newUrl.value.trim()) {
+    await openNsfwRooms(newPlatform.value)
+    return
+  }
   if (!newUrl.value.trim()) {
     ui.warn('请输入主播或者ID')
     return
@@ -1017,54 +1158,6 @@ async function toggleImportant(room: Room): Promise<void> {
   try {
     await store.patchRoom(room.id, { important: !room.important })
   } catch (e) {
-    ui.err(describeError(e))
-  }
-}
-async function start(room: Room): Promise<void> {
-  // 先即时探测一次：列表里的在线状态来自编排器周期探测，主播刚下播时
-  // 最长会滞后一个周期。直接开录只会「闪一下退回绿色」，用户不知道原因。
-  // 用 lite 模式：预检只需要「在不在播」，解析流协议留到真正开录时做
-  // （BIGO 的 resolve 要走 native 握手，可能让「检查中…」白等约 10 秒）。
-  setOverride(room.id, 'checking')
-  try {
-    const p = await store.probeRoom(room.id, true)
-    if (!p.live) {
-      delete overrides[room.id]
-      ui.err('未开始录制：房间当前离线')
-      return
-    }
-  } catch (e) {
-    delete overrides[room.id]
-    ui.err(`状态检测失败，未开始录制：${describeError(e)}`)
-    return
-  }
-  try {
-    // 乐观态：点下去立即显示「连接中…」，避免等 SSE 的空白闪回。
-    setOverride(room.id, 'starting')
-    await store.startRoom(room.id)
-    ui.ok(`已请求开始录制：${room.name || room.live_url}`)
-    // 后端是异步启动：若 15 秒内没进入任何「连接/录制/退避」态，说明探测/解析
-    // 失败后静默回到 Idle，这里必须给一条明确提示，而不是让按钮默默变回绿色。
-    window.setTimeout(() => {
-      if (!overrides[room.id]) return
-      const rt = store.runtimeOf(room.id)
-      if (
-        rt.state === 'Recording' ||
-        rt.state === 'Starting' ||
-        rt.state === 'Resolving' ||
-        rt.state === 'Backoff'
-      ) {
-        return
-      }
-      delete overrides[room.id]
-      ui.err(
-        rt.last_error
-          ? `未开始录制：${rt.last_error}`
-          : '未开始录制：房间可能已离线，请点「刷新状态」后重试',
-      )
-    }, 15000)
-  } catch (e) {
-    delete overrides[room.id]
     ui.err(describeError(e))
   }
 }
@@ -1105,61 +1198,59 @@ function isStopping(room: Room): boolean {
   if (overrideOf(room.id) === 'stopping') return true
   return store.runtimeOf(room.id).state === 'Finalizing'
 }
-/** 参考实现的口径：只有 Resolving/Starting 算「连接中」，Probing 归在线/离线。 */
-function isConnecting(room: Room): boolean {
-  // 本地乐观态优先：点下「开始录制」到后端真正进入 Starting/Resolving 之间
-  // 有一段（探测走代理时尤其长），按钮必须立刻转圈，否则看起来像没点上。
-  reconcileOverride(room.id)
-  if (overrideOf(room.id) === 'starting' || overrideOf(room.id) === 'checking') return true
-  const s = store.runtimeOf(room.id).state
-  return s === 'Starting' || s === 'Resolving'
-}
 function isLive(room: Room): boolean {
-  return store.runtimeOf(room.id).live_status === 'live'
+  // 只有公开大厅算「在播」；私秀/门票/P2P/群秀走各自的二级样式。
+  return showKind(room) === 'lobby'
 }
-/** 非公开在秀类型（私密秀/P2P/群组秀），空串表示不是。 */
-type ShowKind = 'private' | 'p2p' | 'group_show' | ''
+/** 在线二级形态；优先读后端 `online_kind`，旧后端回落到 `live_status`。 */
+type ShowKind = 'lobby' | 'private' | 'ticket' | 'p2p' | 'group_show' | ''
 function showKind(room: Room): ShowKind {
-  const s = store.runtimeOf(room.id).live_status
+  const rt = store.runtimeOf(room.id)
+  const k = String(rt.online_kind ?? '')
+  if (
+    k === 'lobby' ||
+    k === 'private' ||
+    k === 'ticket' ||
+    k === 'p2p' ||
+    k === 'group_show'
+  )
+    return k
+  const s = rt.live_status
   if (s === 'private') return 'private'
+  if (s === 'ticket') return 'ticket'
   if (s === 'p2p') return 'p2p'
   if (s === 'group_show') return 'group_show'
+  if (s === 'live') return 'lobby'
   return ''
 }
 function showLabel(room: Room): string {
   const k = showKind(room)
-  if (k === 'private') return '私密秀'
-  if (k === 'p2p') return 'P2P 秀'
+  if (k === 'private') return '私秀'
+  if (k === 'ticket') return '门票'
+  if (k === 'p2p') return 'P2P'
   if (k === 'group_show') {
     const t = store.runtimeOf(room.id).room_name || ''
-    if (t.includes('票务') || /ticket/i.test(t)) return '群组秀·门票'
-    if (t.includes('计时') || /perminute/i.test(t)) return '群组秀·计时'
-    return '群组秀'
+    if (t.includes('票务') || /ticket/i.test(t)) return '群秀·门票'
+    if (t.includes('计时') || /perminute/i.test(t)) return '群秀·计时'
+    return '群秀'
   }
   return ''
 }
 function statusDotClass(room: Room): string {
   const k = showKind(room)
   if (k === 'private') return 'bg-fuchsia-500'
+  if (k === 'ticket') return 'bg-orange-500'
   if (k === 'p2p') return 'bg-indigo-500'
   if (k === 'group_show') return 'bg-cyan-500'
   return ''
 }
+/** 房间状态：只描述上游直播事实（在线/私秀/离线/需登录…），不掺录制与监控。 */
 function statusText(room: Room): string {
   const rt = store.runtimeOf(room.id)
   // 先对账本地乐观态（后端状态已到位就自动清掉），再读 override。
   reconcileOverride(room.id)
   const ov = overrideOf(room.id)
-  if (!room.enabled) return '未监控'
   if (ov === 'checking') return '检查中…'
-  if (ov === 'stopping') return '封装转移中…'
-  if (rt.state === 'Recording') return '录制中'
-  if (rt.state === 'Finalizing') return '封装转移中…'
-  if (ov === 'starting') return '连接中…'
-  if (rt.state === 'Backoff') return '已暂停（等待重试）'
-  if (rt.state === 'Paused') return '已暂停'
-  if (isConnecting(room)) return '连接中…'
-  if (rt.state === 'Failed') return '异常'
   // 鉴权错误优先于已播种的 offline：添加房间时若探测失败会被播种成离线，
   // 后续后台探测报 needLogin/AUTH 时不能继续显示「离线」，否则用户会误以为
   // 主播没开播，而实际是 BIGO Cookie 失效、拿不到播放地址。
@@ -1183,23 +1274,19 @@ function statusText(room: Room): string {
     if (err) return '检测失败'
     return '检测中…'
   }
-  if (rt.live_status === 'live') return room.platform === 'stripchat' ? '大厅' : '在线'
-  // 账号不存在/已删号是终态（后端已停止轮询），不是上游故障，也不该显示成普通离线。
-  if (rt.live_status === 'not_found') return '账号不存在'
+  // 在线二级状态：大厅 / 私秀 / P2P / 群秀，统一「在线·X」口径。
+  const kind = showKind(room)
+  if (kind === 'lobby') return room.platform === 'stripchat' ? '在线·大厅' : '在线'
   const label = showLabel(room)
-  if (label) return label
+  if (label) return `在线·${label}`
+  // 非在线状态统一用后端词表（账号不存在是终态，不该显示成普通离线）。
+  const meta = liveMeta.value[rt.live_status ?? '']
+  if (meta) return meta.label
   return '离线'
 }
 function statusClass(room: Room): string {
   const rt = store.runtimeOf(room.id)
-  if (!room.enabled) return 'text-slate-400'
-  const ov = overrideOf(room.id)
-  if (ov === 'stopping' || rt.state === 'Finalizing') return 'text-orange-500'
-  if (rt.state === 'Recording') return 'text-red-600'
-  if (ov === 'starting' || ov === 'checking') return 'text-amber-500'
-  if (rt.state === 'Backoff' || rt.state === 'Paused') return 'text-orange-600'
-  if (isConnecting(room)) return 'text-amber-500'
-  if (rt.state === 'Failed') return 'text-amber-600'
+  if (overrideOf(room.id) === 'checking') return 'text-amber-500'
   if (rt.last_error) {
     const code = String(rt.last_error.code ?? '').toUpperCase()
     if (code.includes('AUTH') || String(rt.last_error.message ?? '').includes('needLogin'))
@@ -1208,13 +1295,102 @@ function statusClass(room: Room): string {
   }
   if (!rt.live_status || rt.live_status === 'unknown')
     return rt.last_error ? 'text-amber-600' : 'text-amber-500'
-  if (rt.live_status === 'not_found') return 'text-slate-400'
-  if (rt.live_status === 'live') return 'text-green-600'
   const k = showKind(room)
   if (k === 'private') return 'text-fuchsia-600'
+  if (k === 'ticket') return 'text-orange-600'
   if (k === 'group_show') return 'text-cyan-600'
   if (k === 'p2p') return 'text-indigo-600'
+  if (rt.live_status === 'live') return 'text-green-600'
+  const meta = liveMeta.value[rt.live_status ?? '']
+  if (meta) return LIVE_COLOR_CLASS[meta.color] ?? 'text-slate-400'
   return 'text-slate-400'
+}
+
+// ------------------------------------------------------- 监控状态
+
+/** 是否已开启监控（武装）。旧后端没有 `armed` 字段时按「有录制/连接态」推断。 */
+function isMonitored(room: Room): boolean {
+  const rt = store.runtimeOf(room.id)
+  if (typeof rt.armed === 'boolean') return rt.armed
+  const s = rt.state
+  return (
+    s === 'Recording' ||
+    s === 'Starting' ||
+    s === 'Resolving' ||
+    s === 'Backoff' ||
+    s === 'Finalizing'
+  )
+}
+/** 监控状态：正在录制 / 重试中 / 等待开播 / 停止监控 …（与房间状态分开列）。 */
+function monitorText(room: Room): string {
+  if (!room.enabled) return '未启用'
+  reconcileOverride(room.id)
+  if (overrideOf(room.id) === 'stopping') return '停止中…'
+  const rt = store.runtimeOf(room.id)
+  if (rt.state === 'Recording') return '正在录制'
+  if (rt.state === 'Finalizing') return '封装中…'
+  if (rt.state === 'Starting' || rt.state === 'Resolving') return '连接中…'
+  if (rt.state === 'Backoff') return '重试中…'
+  if (rt.state === 'Paused') return '已暂停'
+  if (rt.state === 'Failed') return '异常'
+  if (isMonitored(room)) return '等待开播'
+  return '停止监控'
+}
+function monitorClass(room: Room): string {
+  const t = monitorText(room)
+  if (!room.enabled) return 'text-slate-400'
+  if (t === '正在录制') return 'text-red-600'
+  if (t === '重试中…' || t === '封装中…' || t === '停止中…') return 'text-orange-500'
+  if (t === '连接中…') return 'text-amber-500'
+  if (t === '异常') return 'text-amber-600'
+  if (t === '等待开播') return 'text-blue-600'
+  return 'text-slate-400'
+}
+/** `last_error.code` → 易懂中文（原始 code 保留在 title 里便于排查）。 */
+const ERR_LABELS: Record<string, string> = {
+  offline: '当前离线',
+  probe_failed: '探测失败',
+  stage_timeout: '探测超时',
+  network: '网络异常',
+  upstream: '平台接口异常',
+  rate_limited: '被平台限流',
+  auth_expired: '登录已失效',
+  unsupported: '不支持的流格式',
+  decrypt_failed: '解密失败',
+  download_failed: '下载失败',
+  store_failed: '写盘失败',
+  not_found: '房间不存在',
+  unknown: '未知错误',
+}
+function errLabel(room: Room): string {
+  const e = store.runtimeOf(room.id).last_error
+  if (!e) return ''
+  const code = String(e.code ?? '').toLowerCase()
+  if (ERR_LABELS[code]) return ERR_LABELS[code]
+  if (code.startsWith('agora')) return '收流服务异常'
+  if (code.startsWith('bigo')) return 'BIGO 接口异常'
+  if (String(e.message ?? '').includes('needLogin')) return '需要登录'
+  return '探测异常'
+}
+/** 操作列按钮 = 监控开关：开着就立即停录，关着就立即尝试开录（离线则等开播自动录）。 */
+async function toggleMonitor(room: Room): Promise<void> {
+  if (isMonitored(room)) {
+    await stop(room)
+    return
+  }
+  try {
+    // `start` 而不是 `arm`：用户点「监控」的意图是立刻开录，不能等下一轮探测。
+    // 后端会武装 + 立即探测/解析/进房；离线时保留武装，开播后自动录。
+    await store.startRoom(room.id)
+    const live = showKind(room) !== ''
+    ui.ok(
+      live
+        ? `已开始监控：${room.name || room.live_url}`
+        : `已开启监控：等待「${room.name || room.live_url}」开播`,
+    )
+  } catch (e) {
+    ui.err(describeError(e))
+  }
 }
 
 // ------------------------------------------------------- 定时兜底刷新
@@ -1222,6 +1398,14 @@ function statusClass(room: Room): string {
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 onMounted(async () => {
+  api
+    .liveStatuses()
+    .then((r) => {
+      liveMeta.value = Object.fromEntries(r.items.map((i) => [i.value, i]))
+    })
+    .catch(() => {
+      // 词表拿不到就退回「离线」兜底，不阻塞主流程。
+    })
   // 直接落在本页时首屏 refreshAll 可能还没回来；平台/房间没拉到，下拉就是
   // 「无可选项」。这里兜底补一次，再选默认平台。
   if (!store.platforms.length) await store.refreshPlatforms().catch(() => {})
@@ -1247,11 +1431,23 @@ onBeforeUnmount(() => {
     <!-- 添加表单 -->
     <form class="bg-white border border-slate-200 rounded-xl p-4 mb-4 shadow-sm" @submit.prevent="create">
       <div class="flex gap-3 items-center flex-wrap">
+        <SelDropdown v-model="newCategory" :options="categoryOptions" class="w-24 shrink-0" />
         <SelDropdown v-model="newPlatform" :options="platformOptions" class="w-40 shrink-0" />
 
-        <!-- 鲍鱼：子平台二级下拉 + 输入框 + 备注 + 添加 -->
-        <template v-if="isBaoyu">
-          <SelDropdown v-model="byPlat" :options="byPlatOptions" placeholder="选择子平台" class="w-48 shrink-0" />
+        <!-- 聚合平台（鲍鱼 / 多彩）：子平台二级下拉 + 输入框 + 备注 + 添加 -->
+        <template v-if="isAggregator">
+          <!-- 多彩固定半糖(449)，不显示子平台下拉；鲍鱼才是手动多选子平台。 -->
+          <SelDropdown
+            v-if="isBaoyu"
+            v-model="byPlat"
+            :options="byPlatOptions"
+            placeholder="选择子平台"
+            class="w-48 shrink-0"
+          />
+          <span
+            v-else
+            class="px-3 py-2 rounded-lg bg-slate-100 text-slate-500 text-sm font-medium shrink-0"
+          >半糖直播</span>
           <input
             v-model="newUrl"
             type="text"
@@ -1273,85 +1469,31 @@ onBeforeUnmount(() => {
           </button>
         </template>
 
-        <!-- BIGO：地区分类下拉 + 输入框 + 备注 + 添加 -->
-        <template v-else-if="isBigo">
-          <SelDropdown v-model="bigoContinent" :options="bigoContinentOptions" class="w-28 shrink-0" />
-          <SelDropdown v-model="bigoTab" :options="bigoTabOptions" class="w-32 shrink-0" />
-          <input
-            v-model="newUrl"
-            type="text"
-            placeholder="输入主播ID或直播间链接，每行一个，支持批量；留空点添加则弹 BIGO 在线房间列表"
-            class="flex-1 min-w-[240px] px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
-          />
-          <input
-            v-model="newName"
-            type="text"
-            placeholder="备注名（可选）"
-            class="w-36 px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
-          />
-          <button
-            type="submit"
-            :disabled="creating"
-            class="px-5 py-2 rounded-lg bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-50 shrink-0"
-          >
-            {{ creating ? '添加中…' : '添加' }}
-          </button>
-        </template>
-
-        <!-- Stripchat：分区下拉 + 输入框 + 备注 + 添加 -->
-        <template v-else-if="isStripchat">
-          <SelDropdown v-model="stripTab" :options="STRIPCHAT_TABS" class="w-28 shrink-0" />
-          <input
-            v-model="newUrl"
-            type="text"
-            placeholder="输入主播名或直播间链接，每行一个，支持批量；留空点添加则弹 Stripchat 在线房间列表"
-            class="flex-1 min-w-[240px] px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
-          />
-          <input
-            v-model="newName"
-            type="text"
-            placeholder="备注名（可选）"
-            class="w-36 px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
-          />
-          <button
-            type="submit"
-            :disabled="creating"
-            class="px-5 py-2 rounded-lg bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-50 shrink-0"
-          >
-            {{ creating ? '添加中…' : '添加' }}
-          </button>
-        </template>
-
-        <!-- FC2：分区下拉（成人区/普通区）+ 输入框 + 备注 + 添加 -->
-        <template v-else-if="isFc2">
-          <SelDropdown v-model="fc2Tab" :options="FC2_TABS" class="w-28 shrink-0" />
-          <input
-            v-model="newUrl"
-            type="text"
-            placeholder="输入 FC2 频道号或直播间链接，每行一个，支持批量；留空点添加则弹 FC2 在线房间列表"
-            class="flex-1 min-w-[240px] px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
-          />
-          <input
-            v-model="newName"
-            type="text"
-            placeholder="备注名（可选）"
-            class="w-36 px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
-          />
-          <button
-            type="submit"
-            :disabled="creating"
-            class="px-5 py-2 rounded-lg bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-50 shrink-0"
-          >
-            {{ creating ? '添加中…' : '添加' }}
-          </button>
-        </template>
-
-        <!-- 其它平台：输入框 + 备注 + 添加 -->
+        <!-- 其它平台：分类下拉（后端 room_tabs / room_tab_groups 下发）+ 输入框 + 备注 + 添加 -->
         <template v-else>
+          <!-- 两级分类（BIGO）：先选大洲，再选国家/地区。 -->
+          <SelDropdown
+            v-if="newPlatformTabGroups.length"
+            v-model="newTabGroup"
+            :options="newTabGroupOptions"
+            class="w-28 shrink-0"
+          />
+          <SelDropdown
+            v-if="newPlatformTabs.length > 1"
+            v-model="newTab"
+            :options="newPlatformTabs"
+            class="w-28 shrink-0"
+          />
           <input
             v-model="newUrl"
             type="text"
-            placeholder="输入主播ID或直播间链接，每行一个，支持批量（如抖音房间号 60829777）"
+            :placeholder="
+              newPlatformListable
+                ? '输入主播ID或直播间链接，每行一个，支持批量；留空点添加则弹 ' +
+                  platformName(newPlatform) +
+                  ' 在线房间列表'
+                : '输入主播ID或直播间链接，每行一个，支持批量（如抖音房间号 60829777）'
+            "
             class="flex-1 min-w-[240px] px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
           />
           <input
@@ -1398,8 +1540,8 @@ onBeforeUnmount(() => {
             <th class="px-4 py-2.5 font-medium text-left">主播</th>
             <th class="px-4 py-2.5 font-medium text-left">直播间</th>
             <th class="px-4 py-2.5 font-medium text-center">平台</th>
-            <th class="px-4 py-2.5 font-medium text-center">状态</th>
-            <th class="px-4 py-2.5 font-medium text-center">正在录制</th>
+            <th class="px-4 py-2.5 font-medium text-center">房间状态</th>
+            <th class="px-4 py-2.5 font-medium text-center">监控状态</th>
             <th class="px-4 py-2.5 font-medium text-center">已录制</th>
             <th class="px-4 py-2.5 font-medium text-center">操作</th>
           </tr>
@@ -1440,13 +1582,14 @@ onBeforeUnmount(() => {
                 >
                   {{ room.name || room.runtime.host_name || room.id.slice(0, 8) }}
                 </a>
-              </div>
-              <div
-                v-if="room.runtime.last_error"
-                class="text-[11px] text-red-500 font-mono truncate max-w-[200px]"
-                :title="room.runtime.last_error.message"
-              >
-                {{ room.runtime.last_error.code }}
+                <!-- 最近一次探测失败的易懂提示（原始 code 放 title，便于排查） -->
+                <span
+                  v-if="errLabel(room)"
+                  class="text-[11px] text-red-500 shrink-0"
+                  :title="`${room.runtime.last_error?.code ?? ''} ${room.runtime.last_error?.message ?? ''}`"
+                >
+                  {{ errLabel(room) }}
+                </span>
               </div>
             </td>
             <!-- 直播间标题 -->
@@ -1459,26 +1602,34 @@ onBeforeUnmount(() => {
                 {{ roomPlatformLabel(room) }}
               </span>
             </td>
-            <!-- 状态 -->
+            <!-- 房间状态：上游直播事实（在线/私秀/离线/需登录…） -->
             <td class="px-4 py-2.5 text-center align-middle whitespace-nowrap">
               <span class="text-xs font-medium inline-flex items-center gap-1.5" :class="statusClass(room)">
-                <span v-if="isRec(room)" class="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse"></span>
-                <span v-else-if="isLive(room)" class="w-1.5 h-1.5 rounded-full bg-green-500"></span>
+                <span v-if="isLive(room)" class="w-1.5 h-1.5 rounded-full bg-green-500"></span>
                 <span v-else-if="showKind(room)" class="w-1.5 h-1.5 rounded-full" :class="statusDotClass(room)"></span>
                 {{ statusText(room) }}
+              </span>
+            </td>
+            <!-- 监控状态：正在录制 / 重试中 / 等待开播 / 停止监控（录制字节挂在下面）。
+                 两行内容用 py-1 + leading-4/leading-3 压到与单行单元格同高（36px），
+                 避免出现字节那行时把整行表格撑高。 -->
+            <td class="px-4 py-1 text-center align-middle whitespace-nowrap">
+              <div class="inline-flex items-center gap-1.5 leading-4">
+                <span class="text-xs font-medium" :class="monitorClass(room)">{{ monitorText(room) }}</span>
                 <span
                   v-if="isRec(room) && gapsOf(room) > 0"
-                  class="text-amber-500 font-mono"
+                  class="text-[11px] text-amber-500 font-mono"
                   :title="`已丢 ${gapsOf(room)} 片（CDN 跳号）`"
                 >
                   ⚠{{ gapsOf(room) }}片
                 </span>
-              </span>
-            </td>
-            <!-- 正在录制：本次会话已写字节 -->
-            <td class="px-4 py-2.5 text-center align-middle whitespace-nowrap">
-              <span v-if="statusLine2(room)" class="text-xs font-mono text-red-400/80">{{ statusLine2(room) }}</span>
-              <span v-else class="text-xs text-slate-300">-</span>
+              </div>
+              <div
+                v-if="isRec(room) && statusLine2(room)"
+                class="text-[11px] font-mono leading-3 text-red-400/80"
+              >
+                {{ statusLine2(room) }}
+              </div>
             </td>
             <!-- 已录制：本次会话录制时长 -->
             <td class="px-4 py-2.5 text-center align-middle whitespace-nowrap">
@@ -1512,34 +1663,32 @@ onBeforeUnmount(() => {
                 </svg>
               </button>
               <button
-                v-else-if="isRec(room)"
-                title="停止录制"
-                class="inline-flex items-center justify-center w-7 h-7 rounded-md text-red-600 hover:bg-red-50 align-middle"
-                @click="stop(room)"
-              >
-                <svg viewBox="0 0 24 24" class="w-4 h-4" fill="currentColor">
-                  <rect x="6" y="6" width="12" height="12" rx="1.5" />
-                </svg>
-              </button>
-              <button
-                v-else-if="isConnecting(room)"
-                title="连接中，点击取消"
-                class="inline-flex items-center justify-center w-7 h-7 rounded-md text-amber-500 hover:bg-amber-50 align-middle"
-                @click="stop(room)"
-              >
-                <svg viewBox="0 0 24 24" class="w-4 h-4 animate-spin" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
-                  <path d="M21 12a9 9 0 1 1-6.2-8.56" />
-                </svg>
-              </button>
-              <button
                 v-else
                 :disabled="!room.enabled"
-                :title="!room.enabled ? '请先开启「启用」监控' : '开始录制'"
+                :title="
+                  !room.enabled
+                    ? '请先开启「启用」'
+                    : isMonitored(room)
+                      ? '停止监控：立即结束当前录制'
+                      : '开启监控：立即尝试录制，之后开播自动录'
+                "
                 class="inline-flex items-center justify-center w-7 h-7 rounded-md align-middle transition-colors"
-                :class="!room.enabled ? 'text-slate-300 cursor-not-allowed' : 'text-blue-600 hover:bg-blue-50'"
-                @click="start(room)"
+                :class="
+                  !room.enabled
+                    ? 'text-slate-300 cursor-not-allowed'
+                    : isMonitored(room)
+                      ? 'text-red-600 bg-red-50 hover:bg-red-100'
+                      : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                "
+                @click="toggleMonitor(room)"
               >
-                <svg viewBox="0 0 24 24" class="w-4 h-4" fill="currentColor"><path d="M8 5v14l11-7z" /></svg>
+                <!-- 监控开关：图形随状态切换（■ 停止 / ▶ 监控），点击即有明确形态变化 -->
+                <svg v-if="isMonitored(room)" viewBox="0 0 24 24" class="w-4 h-4" fill="currentColor">
+                  <rect x="6" y="6" width="12" height="12" rx="1.5" />
+                </svg>
+                <svg v-else viewBox="0 0 24 24" class="w-4 h-4" fill="currentColor">
+                  <path d="M8 5.4v13.2a1 1 0 0 0 1.53.85l10.2-6.6a1 1 0 0 0 0-1.7L9.53 4.55A1 1 0 0 0 8 5.4z" />
+                </svg>
               </button>
               <button
                 title="删除"
@@ -1580,7 +1729,9 @@ onBeforeUnmount(() => {
                       ? 'Stripchat 在线房间 · 已加载 ' + byRooms.length + ' / ' + stripTotal + ' 个'
                       : candidateMode === 'fc2'
                         ? 'FC2 在线房间 · 已加载 ' + byRooms.length + ' / ' + fc2Total + ' 个'
-                        : '子平台房间 · 共 ' + byRooms.length + ' 个'
+                        : candidateMode === 'nsfw'
+                          ? nsfwPlatformName + ' 在线房间 · 已加载 ' + byRooms.length + ' / ' + nsfwTotal + ' 个'
+                          : '子平台房间 · 共 ' + byRooms.length + ' 个'
               }}
             </span>
             <button
@@ -1618,10 +1769,11 @@ onBeforeUnmount(() => {
                 >
                   <div class="w-9 h-9 rounded overflow-hidden bg-slate-100 shrink-0">
                     <img
-                      v-if="coverUrl(r.cover)"
-                      :src="coverUrl(r.cover) ?? ''"
+                      v-if="browseCover(r.room_id, r.cover, candidatePlatform)"
+                      :src="browseCover(r.room_id, r.cover, candidatePlatform) ?? ''"
                       class="w-full h-full object-cover"
                       loading="lazy"
+                      @error="onBrowseCoverError(r.room_id, r.cover)"
                     />
                     <div v-else class="w-full h-full flex items-center justify-center text-slate-300 text-xs">👤</div>
                   </div>
@@ -1652,10 +1804,11 @@ onBeforeUnmount(() => {
                 >
                   <div class="aspect-[4/5] bg-slate-100 overflow-hidden">
                     <img
-                      v-if="coverUrl(r.cover)"
-                      :src="coverUrl(r.cover) ?? ''"
+                      v-if="browseCover(r.room_id, r.cover, candidatePlatform)"
+                      :src="browseCover(r.room_id, r.cover, candidatePlatform) ?? ''"
                       class="w-full h-full object-cover"
                       loading="lazy"
+                      @error="onBrowseCoverError(r.room_id, r.cover)"
                     />
                     <div v-else class="w-full h-full flex items-center justify-center text-slate-300 text-xl">👤</div>
                   </div>
@@ -1697,6 +1850,18 @@ onBeforeUnmount(() => {
                 @click="loadFc2Rooms(true)"
               >
                 {{ byRoomsLoading ? '加载中…' : `加载更多（${byRooms.length}/${fc2Total}）` }}
+              </button>
+            </div>
+            <div
+              v-if="candidateMode === 'nsfw' && byRooms.length < nsfwTotal"
+              class="pt-3 flex justify-center"
+            >
+              <button
+                :disabled="byRoomsLoading"
+                class="px-4 py-1.5 rounded-lg border border-slate-300 text-sm text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                @click="loadNsfwRooms(true)"
+              >
+                {{ byRoomsLoading ? '加载中…' : `加载更多（${byRooms.length}/${nsfwTotal}）` }}
               </button>
             </div>
           </div>

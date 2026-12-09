@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
 use crate::error::{ApiError, ApiResult};
-use vigilrec_sources::adapters::bigo::{BigoRoom, BIGO_ROOM_TABS};
+use vigilrec_sources::adapters::bigo::{bigo_room_tab_codes, BigoRoom};
 
 /// 房间列表查询参数。
 #[derive(Debug, Deserialize)]
@@ -48,7 +48,7 @@ async fn list_rooms(
 ) -> ApiResult<Json<RoomsReply>> {
     let tab = q.tab.unwrap_or_else(|| "ALL".to_string());
     let tab = tab.trim().to_ascii_uppercase();
-    if !BIGO_ROOM_TABS.contains(&tab.as_str()) {
+    if !bigo_room_tab_codes().any(|code| code == tab) {
         return Err(ApiError::bad_request(
             "bigo.bad_tab",
             format!("未知 BIGO 地区：{tab}（可用分类以官网地区列表为准）"),

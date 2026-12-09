@@ -123,6 +123,32 @@ impl PlatformField {
 }
 
 /// 平台能力对象（对应 `/api/platforms` 的一项）。
+/// 在线房间列表的分类标签（后端下发，前端据此渲染下拉，不硬编码平台名）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RoomTab {
+    pub value: String,
+    pub label: String,
+}
+
+/// 两级分类分组（如 BIGO 大洲 → 国家/地区）。
+///
+/// 第一级 `value` 只用于前端联动分组，**不是**合法的列表请求 `tab`；
+/// 实际请求用 `tabs[].value`。单级平台继续用 [`RoomTab`]，不要用这个字段。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RoomTabGroup {
+    pub value: String,
+    pub label: String,
+    pub tabs: Vec<RoomTab>,
+}
+
+/// [`PlatformCapability::with_room_tab_groups`] 的入参：
+/// `(分组值, 分组名, [(tab 值, tab 名)])`。第一级只分组，第二级进请求。
+pub type RoomTabGroupSpec = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PlatformCapability {
     /// 稳定 id（与配置 `platform`、`name()` 三处一致）。
@@ -141,6 +167,27 @@ pub struct PlatformCapability {
     pub priority: Priority,
     /// 字段 schema。
     pub fields: Vec<PlatformField>,
+    /// 平台专属能力（前端据此决定入口，不再按平台名分支）。
+    pub capabilities: PlatformCapabilities,
+    /// 在线列表分类（空 = 该平台没有分类筛选）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_tabs: Vec<RoomTab>,
+    /// 两级分类（大洲 → 地区）。非空时前端渲染两个联动下拉，`room_tabs` 留空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_tab_groups: Vec<RoomTabGroup>,
+}
+
+/// 平台专属能力开关。默认全关，只有确实实现的平台才置 true。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct PlatformCapabilities {
+    /// 后端可代取房间列表（子平台 + 房间）。
+    pub room_list: bool,
+    /// 支持按关键词搜候选房间。
+    pub candidate_search: bool,
+    /// 配置弹窗需要额外的平台专属子弹窗。
+    pub extra_modal: bool,
+    /// 支持后端代登录 / 游客态查询。
+    pub login: bool,
 }
 
 impl PlatformCapability {
@@ -173,6 +220,43 @@ impl PlatformCapability {
     pub fn is_platform(&self) -> bool {
         self.kind.is_platform()
     }
+
+    /// 覆盖能力位（构造矩阵时链式调用）。
+    pub fn with_capabilities(mut self, caps: PlatformCapabilities) -> Self {
+        self.capabilities = caps;
+        self
+    }
+
+    /// 声明在线列表分类（按顺序渲染）。
+    pub fn with_room_tabs(mut self, tabs: &[(&str, &str)]) -> Self {
+        self.room_tabs = tabs
+            .iter()
+            .map(|(value, label)| RoomTab {
+                value: (*value).into(),
+                label: (*label).into(),
+            })
+            .collect();
+        self
+    }
+
+    /// 声明两级分类（第一级只分组，第二级进请求）。
+    pub fn with_room_tab_groups(mut self, groups: &[RoomTabGroupSpec]) -> Self {
+        self.room_tab_groups = groups
+            .iter()
+            .map(|(value, label, tabs)| RoomTabGroup {
+                value: (*value).into(),
+                label: (*label).into(),
+                tabs: tabs
+                    .iter()
+                    .map(|(v, l)| RoomTab {
+                        value: (*v).into(),
+                        label: (*l).into(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        self
+    }
 }
 
 /// 构造辅助（矩阵表用它把 6 个字段压成一行，避免 5 个平台各写 20 行）。
@@ -196,6 +280,9 @@ fn cap(
         needs_credential,
         priority,
         fields,
+        capabilities: PlatformCapabilities::default(),
+        room_tabs: Vec::new(),
+        room_tab_groups: Vec::new(),
     }
 }
 
@@ -264,7 +351,39 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                 // 聚合平台的接口地址是 IP:端口，换 IP 时不能靠改代码。
                 PlatformField::text_with_default("host", "https://103.44.236.131:8001"),
             ],
-        ),
+        )
+        // 鲍鱼有后端代取房间列表、代登录与专属子弹窗（docs/02、06§B7）。
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: true,
+            login: true,
+        }),
+        // 多彩：与鲍鱼 pid=449「半糖直播」同一后端、同一 libkiwi SDK、同一 Agora
+        // AppId。底层登录/房间列表/Agora 007e 签发全同源，`adapters/duocai.rs`
+        // 直接委托鲍鱼适配器执行，故能力矩阵与鲍鱼完全一致（含专属选房弹窗）。
+        // 注意：多彩拉流**只有 Agora RTC（WebRTC）一路**，没有 HLS/FLV，
+        // 因此 protocols 只声明 webrtc，别照抄鲍鱼的三协议。
+        cap(
+            "duocai",
+            "多彩",
+            PlatformForm::WebRtc,
+            &["webrtc"],
+            true,
+            Priority::P1,
+            vec![
+                PlatformField::text("username"),
+                PlatformField::password("password"),
+                // 与鲍鱼共用同一聚合网关，换 IP 时改这里即可。
+                PlatformField::text_with_default("host", "https://103.44.236.131:8001"),
+            ],
+        )
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: true,
+            login: true,
+        }),
         // Stripchat：多 TLD + ECH + MOUFLON 私有加密，`23§2` 明列为私有加密代表。
         cap(
             "stripchat",
@@ -302,7 +421,212 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                 // 原样附加到该平台所有请求（`stripchat.rs:83`）。
                 PlatformField::textarea("cookie"),
             ],
-        ),
+        )
+        // 上游 `/api/front/models?primaryTag=`：首页四分区，前端只渲染下拉。
+        .with_room_tabs(&[
+            ("girls", "女生"),
+            ("couples", "情侣"),
+            ("trans", "跨性别"),
+            ("guys", "男生"),
+        ])
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: false,
+            login: false,
+        }),
+        // Chaturbate：标准 HLS（get_edge_hls_url_ajax 直接给 master），
+        // 私密/隐藏房拿不到流，`public` 但无地址判 restricted。
+        cap(
+            "chaturbate",
+            "Chaturbate",
+            PlatformForm::StandardHls,
+            &["hls"],
+            false,
+            Priority::P2,
+            vec![
+                PlatformField::text_with_default("host", "https://chaturbate.com"),
+                // 分辨率上限：0 = 最高档；非 0 取最接近该短边的变体。
+                PlatformField::select(
+                    "preferred_resolution",
+                    &[
+                        "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
+                    ],
+                    "0",
+                ),
+                // 登录态能提升私密房/年龄验证的成功率，公开房不填也能取流。
+                PlatformField::textarea("cookie"),
+            ],
+        )
+        // 有联盟在线列表接口（`affiliates/api/onlinerooms`），支持后端代取。
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: false,
+            login: false,
+        })
+        // 上游 `gender`：f 女 / m 男 / c 情侣 / s 跨性别；`is_new`/`is_hd`
+        // 本地细分（联盟接口一次返回全量，筛选不影响分页）。
+        .with_room_tabs(&[
+            ("all", "全部"),
+            ("f", "女"),
+            ("m", "男"),
+            ("c", "情侣"),
+            ("s", "跨性别"),
+            ("new", "新人"),
+            ("hd", "HD"),
+        ]),
+        // Cam4：标准 HLS（streamInfo 的 cdnURL），私密状态走 requestAccess。
+        cap(
+            "cam4",
+            "Cam4",
+            PlatformForm::StandardHls,
+            &["hls"],
+            false,
+            Priority::P2,
+            vec![
+                // 参考实现用的欧洲入口；换区时改配置即可。
+                PlatformField::text_with_default("host", "https://hu.cam4.com"),
+                PlatformField::select(
+                    "preferred_resolution",
+                    &[
+                        "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
+                    ],
+                    "0",
+                ),
+                PlatformField::textarea("cookie"),
+            ],
+        )
+        // 有 `directoryCams` 在线目录接口（60 条/页），支持后端代取。
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: false,
+            login: false,
+        })
+        // `directoryCams` 支持 `gender=female|male|shemale` 与
+        // `newPerformer=true`（服务端过滤）。
+        .with_room_tabs(&[
+            ("all", "全部"),
+            ("female", "女"),
+            ("male", "男"),
+            ("shemale", "跨性别"),
+            ("new", "新人"),
+        ]),
+        // CamSoda：标准 HLS（edge_servers + stream_name + token 拼地址）。
+        cap(
+            "camsoda",
+            "CamSoda",
+            PlatformForm::StandardHls,
+            &["hls"],
+            false,
+            Priority::P2,
+            vec![
+                PlatformField::text_with_default("host", "https://www.camsoda.com"),
+                PlatformField::select(
+                    "preferred_resolution",
+                    &[
+                        "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
+                    ],
+                    "0",
+                ),
+                PlatformField::textarea("cookie"),
+            ],
+        )
+        // 有 `browse/react` 在线目录接口（`userList` 分页），支持后端代取。
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: false,
+            login: false,
+        })
+        // 上游 `gender-hide`：female 隐藏 c,t,m；couple 隐藏 f,t,m；male 隐藏 c,t,f；
+        // trans 隐藏 c,f,m。
+        .with_room_tabs(&[
+            ("all", "全部"),
+            ("female", "女"),
+            ("couple", "情侣"),
+            ("male", "男"),
+            ("trans", "跨性别"),
+        ]),
+        // Amateur.tv：标准 HLS（fmp4 按 variant 取档）。
+        cap(
+            "amateurtv",
+            "Amateur.tv",
+            PlatformForm::StandardHls,
+            &["hls"],
+            false,
+            Priority::P2,
+            vec![
+                PlatformField::text_with_default("host", "https://www.amateur.tv"),
+                PlatformField::select(
+                    "preferred_resolution",
+                    &[
+                        "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
+                    ],
+                    "0",
+                ),
+                PlatformField::textarea("cookie"),
+            ],
+        )
+        // 有 `filteredcams` 在线目录接口（按 w/c/m/t 分类，150 条/页），支持后端代取。
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: false,
+            login: false,
+        })
+        // 上游 `genre` 缩写：w 女 / c 情侣 / m 男 / t 跨性别。
+        .with_room_tabs(&[
+            ("all", "全部"),
+            ("w", "女"),
+            ("c", "情侣"),
+            ("m", "男"),
+            ("t", "跨性别"),
+        ]),
+        // Pandatv（原 WinkTV，2025-06-02 合并）：标准 HLS
+        // （live/play 的 PlayList.hls[0].url），成人房需登录 Cookie。
+        cap(
+            "pandatv",
+            "Pandatv",
+            PlatformForm::StandardHls,
+            &["hls"],
+            false,
+            Priority::P2,
+            vec![
+                PlatformField::text_with_default("host", "https://www.pandalive.co.kr"),
+                PlatformField::select(
+                    "preferred_resolution",
+                    &[
+                        "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
+                    ],
+                    "0",
+                ),
+                // needAdult / needLogin 需要登录态；公开房不填也能取流。
+                PlatformField::textarea("cookie"),
+            ],
+        )
+        // 有 `/v1/live` 在线列表（offset/limit 分页，含 adt 成人分类）。
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: false,
+            login: false,
+        })
+        // 列表项自带 `category`（all/ind/music/talk/game/shop/sports/adt/etc），
+        // 上游不接受 category 查询参数，按全量本地筛选；new = newBjYN=Y。
+        .with_room_tabs(&[
+            ("all", "全部"),
+            ("adt", "成人"),
+            ("ind", "个人"),
+            ("music", "音乐"),
+            ("talk", "聊天"),
+            ("game", "游戏"),
+            ("shop", "购物"),
+            ("sports", "体育"),
+            ("etc", "其他"),
+            ("new", "新人"),
+        ]),
         // BIGO LIVE：播放地址来自 `getInternalStudioInfo` 的
         // `hls_src`。部分分片带 `#EXT-X-BIGO-WEB-PROTECTION`（前两个 TS 包
         // 前 16 字节 xorshift 掩码），因此形态归 `PrivateHls`，不能当标准 HLS。
@@ -321,7 +645,16 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                 // 普通公开房间不填也能取流。
                 PlatformField::textarea("cookie"),
             ],
-        ),
+        )
+        // 官网 `/OInterface/getRegionList`：大洲 → 国家/地区两级分类，地区表与
+        // 适配器白名单共用 `BIGO_REGION_GROUPS`，避免 UI 与请求校验漂移。
+        .with_room_tab_groups(crate::adapters::bigo::BIGO_REGION_GROUPS)
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: false,
+            login: false,
+        }),
         // FC2 Live：WebSocket 取清单（`get_hls_information`），清单本身是标准
         // HLS（每个 mode 一条媒体清单），归 `StandardHls`。成人页与普通页
         // 共用同一套接口；`cookie` 只影响登录态（成人/付费房）。
@@ -333,11 +666,28 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             false,
             Priority::P2,
             vec![
+                // 目标画质（对齐 fc2-live-dl-go `--quality`）：空=当前最高可用档。
+                // 排在 Cookie 之前：画质是常用项，Cookie 是长文本、填完很少再动。
+                PlatformField::select(
+                    "quality",
+                    &[
+                        "", "150Kbps", "400Kbps", "1.2Mbps", "2Mbps", "3Mbps", "sound",
+                    ],
+                    "",
+                ),
                 // 登录态 / 成人内容年龄验证：`l_ortkn` 用于 getControlServer 的
                 // `orz` 参数，整条 Cookie 也会随请求发送（`fc2.rs` 的 `fc2_headers`）。
                 PlatformField::textarea("cookie"),
             ],
-        ),
+        )
+        // 两套 `allchannellist.php`：成人区 / 普通区。
+        .with_room_tabs(&[("adult", "成人区"), ("all", "普通区")])
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: false,
+            login: false,
+        }),
         // Agora：**收流通道，不是直播平台**。
         //
         // 声网是实时音视频 SDK，被一批平台当底层传输用（1v1 私聊、秀场连麦、
@@ -379,6 +729,27 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
 }
 
 /// 按 id 取能力条目。
+/// 平台根域（探活用的入口 URL，**不含房间路径**）。
+///
+/// 只收录 URL 可能是裸房间名、无法从 URL 反推域名的平台；返回 `None` 时由
+/// 调用方按房间 URL 的 origin 探活。数值必须与 [`builtin_matrix`] 里 `host`
+/// 字段的默认值一致（有单测对齐），否则「整站可达」判断会打到一个错误的域。
+pub fn platform_home(id: &str) -> Option<&'static str> {
+    match id {
+        "douyin" => Some("https://live.douyin.com"),
+        "stripchat" => Some("https://stripchat.com"),
+        "baoyu" => Some("https://103.44.236.131:8001"),
+        "duocai" => Some("https://103.44.236.131:8001"),
+        "bigo" => Some("https://www.bigo.tv"),
+        "chaturbate" => Some("https://chaturbate.com"),
+        "cam4" => Some("https://hu.cam4.com"),
+        "camsoda" => Some("https://www.camsoda.com"),
+        "amateurtv" => Some("https://www.amateur.tv"),
+        "pandatv" => Some("https://www.pandalive.co.kr"),
+        _ => None,
+    }
+}
+
 pub fn find(id: &str) -> Option<PlatformCapability> {
     builtin_matrix().into_iter().find(|c| c.id == id)
 }
@@ -453,16 +824,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matrix_covers_seven_platforms() {
+    fn matrix_covers_all_platforms() {
         let m = builtin_matrix();
-        assert_eq!(m.len(), 7);
+        assert_eq!(m.len(), 13);
         let ids: Vec<_> = m.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(
             ids,
             vec![
                 "douyin",
                 "baoyu",
+                "duocai",
                 "stripchat",
+                "chaturbate",
+                "cam4",
+                "camsoda",
+                "amateurtv",
+                "pandatv",
                 "bigo",
                 "fc2",
                 "agora",
@@ -471,12 +848,99 @@ mod tests {
         );
     }
 
+    /// 根域探活表必须与各平台 `host` 字段默认值一致，否则会打到错误域名。
+    #[test]
+    fn platform_home_matches_host_default() {
+        for id in [
+            "douyin",
+            "stripchat",
+            "baoyu",
+            "bigo",
+            "chaturbate",
+            "cam4",
+            "camsoda",
+            "amateurtv",
+            "pandatv",
+        ] {
+            let cap = find(id).unwrap();
+            let host = cap
+                .fields
+                .iter()
+                .find(|f| f.key == "host")
+                .map(|f| f.default.as_str());
+            assert_eq!(
+                platform_home(id),
+                host,
+                "平台 {id} 的根域与 host 默认值不一致"
+            );
+        }
+        assert_eq!(platform_home("fc2"), None);
+    }
+
     #[test]
     fn douyin_needs_no_credential() {
         let m = builtin_matrix();
         let dy = m.iter().find(|p| p.id == "douyin").unwrap();
         assert!(!dy.needs_credential);
         assert!(dy.protocols.contains(&"flv".to_string()));
+    }
+
+    #[test]
+    fn room_list_platforms_declare_tabs() {
+        let m = builtin_matrix();
+        for id in ["chaturbate", "cam4", "camsoda", "amateurtv", "pandatv"] {
+            let p = m.iter().find(|p| p.id == id).unwrap();
+            assert!(p.capabilities.room_list, "{id} 应声明 room_list");
+            assert!(p.room_tabs.len() > 1, "{id} 应声明分类");
+            assert_eq!(
+                p.room_tabs.first().map(|t| t.value.as_str()),
+                Some("all"),
+                "{id} 的第一个分类必须是 all"
+            );
+        }
+    }
+
+    /// 走平台专属端点（`/api/platforms/{id}/rooms`）的三个平台也要把分类声明进矩阵：
+    /// 前端只渲染后端下发的值，不能再维护 `STRIPCHAT_TABS`/`FC2_TABS`/`BIGO_REGIONS`。
+    #[test]
+    fn dedicated_room_list_platforms_declare_tabs() {
+        let m = builtin_matrix();
+        let sc = m.iter().find(|p| p.id == "stripchat").unwrap();
+        assert!(sc.capabilities.room_list);
+        assert_eq!(
+            sc.room_tabs
+                .iter()
+                .map(|t| t.value.as_str())
+                .collect::<Vec<_>>(),
+            crate::adapters::stripchat::STRIPCHAT_ROOM_TABS,
+            "stripchat 分类值必须与适配器白名单一致"
+        );
+
+        let fc = m.iter().find(|p| p.id == "fc2").unwrap();
+        assert!(fc.capabilities.room_list);
+        assert_eq!(
+            fc.room_tabs
+                .iter()
+                .map(|t| t.value.as_str())
+                .collect::<Vec<_>>(),
+            crate::adapters::fc2::FC2_ROOM_TABS,
+            "fc2 分类值必须与适配器白名单一致"
+        );
+
+        let bg = m.iter().find(|p| p.id == "bigo").unwrap();
+        assert!(bg.capabilities.room_list);
+        assert!(
+            bg.room_tabs.is_empty(),
+            "bigo 用两级分类，room_tabs 必须留空"
+        );
+        assert_eq!(
+            bg.room_tab_groups.len(),
+            crate::adapters::bigo::BIGO_REGION_GROUPS.len()
+        );
+        assert_eq!(
+            bg.room_tab_groups.first().map(|g| g.value.as_str()),
+            Some("ALL")
+        );
     }
 
     #[test]
@@ -543,14 +1007,15 @@ mod tests {
     }
 
     #[test]
-    fn only_agora_uses_webrtc_stack() {
+    fn webrtc_platforms_are_duocai_and_agora() {
         let m = builtin_matrix();
         let wr: Vec<_> = m
             .iter()
             .filter(|c| c.needs_webrtc())
             .map(|c| c.id.as_str())
             .collect();
-        assert_eq!(wr, vec!["agora"]);
+        // 多彩只有 Agora RTC 一路；Agora 本身是收流通道。
+        assert_eq!(wr, vec!["duocai", "agora"]);
     }
 
     /// HLS 家族 = 实际产出 `StreamPlan::Hls` 的平台。
@@ -568,8 +1033,23 @@ mod tests {
             .filter(|c| c.is_hls())
             .map(|c| c.id.as_str())
             .collect();
-        // douyin/baoyu/stripchat/bigo/fc2 都产出 HLS；agora 是 WebRTC，generic 是 Direct。
-        assert_eq!(ids, vec!["douyin", "baoyu", "stripchat", "bigo", "fc2"]);
+        // douyin/baoyu/stripchat/chaturbate/cam4/camsoda/amateurtv/pandatv/bigo/fc2
+        // 都产出 HLS；duocai 是 WebRTC，agora 是 WebRTC，generic 是 Direct。
+        assert_eq!(
+            ids,
+            vec![
+                "douyin",
+                "baoyu",
+                "stripchat",
+                "chaturbate",
+                "cam4",
+                "camsoda",
+                "amateurtv",
+                "pandatv",
+                "bigo",
+                "fc2"
+            ]
+        );
     }
 
     #[test]
@@ -593,7 +1073,7 @@ mod tests {
             .collect();
         // 只有 Agora：声网是实时音视频 SDK，被别的平台当传输用，没有房间号。
         assert_eq!(transports, vec!["agora"]);
-        // 其余五条必须仍是平台，否则「平台管理」列表会漏条目。
+        // 其余条目必须仍是平台，否则「平台管理」列表会漏条目。
         let platforms: Vec<&str> = m
             .iter()
             .filter(|c| c.is_platform())
@@ -601,7 +1081,20 @@ mod tests {
             .collect();
         assert_eq!(
             platforms,
-            vec!["douyin", "baoyu", "stripchat", "bigo", "fc2", "generic"]
+            vec![
+                "douyin",
+                "baoyu",
+                "duocai",
+                "stripchat",
+                "chaturbate",
+                "cam4",
+                "camsoda",
+                "amateurtv",
+                "pandatv",
+                "bigo",
+                "fc2",
+                "generic"
+            ]
         );
     }
 
@@ -652,7 +1145,7 @@ mod tests {
             .collect();
         assert_eq!(
             imm,
-            vec!["douyin", "baoyu", "stripchat", "agora", "generic"]
+            vec!["douyin", "baoyu", "duocai", "stripchat", "agora", "generic"]
         );
     }
 }

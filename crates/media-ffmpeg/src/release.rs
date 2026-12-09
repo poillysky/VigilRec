@@ -60,7 +60,7 @@ pub const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 pub const PARALLEL_PARTS: u64 = 8;
 
 /// 小于这个大小不分段（分段的固定开销比收益大）。
-pub const PARALLEL_MIN_BYTES: u64 = 4 * 1024 * 1024;
+pub const PARALLEL_MIN_BYTES: u64 = 4 * vigilrec_config::units::MB;
 
 /// 安装后冒烟检查超时。
 pub const SMOKE_TIMEOUT: Duration = Duration::from_secs(20);

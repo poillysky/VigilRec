@@ -25,6 +25,7 @@ const state = uiState
         <p class="px-5 py-4 text-sm text-slate-600 leading-relaxed whitespace-pre-wrap">{{ state.confirm.message }}</p>
         <div class="px-5 py-3 border-t border-slate-100 bg-slate-50/40 flex justify-end gap-2">
           <button
+            v-if="!state.confirm.hideCancel"
             type="button"
             class="px-4 py-2 rounded-lg border border-slate-200 bg-white text-slate-600 text-sm hover:bg-slate-50"
             @click="ui.resolveConfirm(false)"

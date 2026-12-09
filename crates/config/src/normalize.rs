@@ -149,7 +149,7 @@ impl Config {
 
     fn rpc_normalize(&mut self) {
         if self.rpc.bind.is_empty() {
-            self.rpc.bind = ":8080".into();
+            self.rpc.bind = ":18080".into();
         }
     }
 
@@ -166,6 +166,16 @@ impl Config {
         if self.output.staging.is_empty() {
             self.output.staging = "./media/staging".into();
         }
+        // 多根：去空白、丢空串、按出现顺序去重（重复根会让哈希把房间集中到同一块盘）。
+        let mut roots: Vec<String> = Vec::with_capacity(self.output.staging_roots.len());
+        for root in &self.output.staging_roots {
+            let t = root.trim();
+            if t.is_empty() || roots.iter().any(|r| r == t) {
+                continue;
+            }
+            roots.push(t.to_string());
+        }
+        self.output.staging_roots = roots;
         if self.output.archive.is_empty() {
             self.output.archive = "./media/archive".into();
         }
@@ -380,6 +390,26 @@ impl Config {
     }
 }
 
+/// `recorder.flv.reconnect_delay_max = 0` 时的内置退避上限（秒）。
+pub const DEFAULT_RECONNECT_DELAY_MAX_SEC: u64 = 5;
+/// 退避上限收敛区间（秒），见 11-媒体面 §6.3。
+const RECONNECT_DELAY_MAX_RANGE: (u64, u64) = (1, 30);
+
+/// 配置值 → 重连退避上限（毫秒）。`0`/负数取 5s，收敛到 1–30s。
+///
+/// 放在 `config` 而非某个驱动里：FLV 与 BIGO 原生 TS 两条链共用同一口径，
+/// 各写一份迟早漂移。
+#[must_use]
+pub fn effective_reconnect_delay_max_ms(cfg: i64) -> u64 {
+    let sec = if cfg > 0 {
+        cfg as u64
+    } else {
+        DEFAULT_RECONNECT_DELAY_MAX_SEC
+    };
+    let (lo, hi) = RECONNECT_DELAY_MAX_RANGE;
+    sec.clamp(lo, hi).saturating_mul(1000)
+}
+
 /// 两个路径是否指向同一位置（只做字面比较 + 去尾斜杠，不做 canonicalize）。
 ///
 /// 冷热分层用它判断「冷区根是不是就是热区」——这个场景下两个值都来自
@@ -394,6 +424,23 @@ pub fn same_path(a: &str, b: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_roots_trimmed_and_deduped_in_order() {
+        let mut c = Config::default();
+        c.output.staging_roots = vec![
+            "  /mnt/a  ".into(),
+            "".into(),
+            "/mnt/a".into(),
+            "/mnt/b".into(),
+            "   ".into(),
+        ];
+        c.normalize();
+        assert_eq!(
+            c.output.staging_roots,
+            vec!["/mnt/a".to_string(), "/mnt/b".to_string()]
+        );
+    }
 
     #[test]
     fn flv_buf_and_reconnect_clamped() {
@@ -462,7 +509,7 @@ mod tests {
 
         c.normalize();
 
-        assert_eq!(c.rpc.bind, ":8080");
+        assert_eq!(c.rpc.bind, ":18080");
         assert_eq!(c.recorder.interval, 20);
         assert_eq!(c.recorder.max_concurrent, 4);
         assert_eq!(c.recorder.stall_err_divisor, 3);

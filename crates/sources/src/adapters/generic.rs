@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use crate::adapter::{AdapterCtx, SourceAdapter};
 use crate::error::SourceError;
 use crate::types::{
-    Container, DashPlan, DirectPlan, FlvPlan, HlsPlan, LiveStatus, Probe, ProxyLeg, RoomRef,
-    RtmpPlan, StreamPlan, VariantPolicy,
+    Container, DashPlan, DirectPlan, FlvPlan, HlsKeys, HlsPlan, LiveStatus, Probe, ProxyLeg,
+    RoomRef, RtmpPlan, StreamPlan, VariantPolicy,
 };
 
 /// 通用直链适配器。
@@ -65,8 +65,13 @@ impl SourceAdapter for Generic {
         // 由录制器用 ffmpeg/ffprobe 判定连接与在播。
         if lower.starts_with("rtmp://") || lower.starts_with("rtsp://") {
             return Ok(Probe {
-                live: true,
                 status: LiveStatus::Public,
+                raw_status: Some(if lower.starts_with("rtmp://") {
+                    "rtmp".into()
+                } else {
+                    "rtsp".into()
+                }),
+                flags: crate::types::ProbeFlags::NONE,
                 title: "stream".into(),
                 streamer: "stream".into(),
                 cover: None,
@@ -81,17 +86,24 @@ impl SourceAdapter for Generic {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
+        let http_status: u16;
         if path.ends_with(".m3u8") {
             let resp = cdn
                 .get(room.url, &Vec::new())
                 .await
                 .map_err(SourceError::from)?;
             if !resp.is_success() {
+                // 401/403/429 是平台明确拒绝，不是「链接不通」：带状态返回，
+                // 面板显示需登录/受限/限流并按状态退避（docs/04 §4 generic 行）。
+                if let Some(status) = LiveStatus::from_http_status(resp.status) {
+                    return Ok(Probe::offline("stream", status));
+                }
                 return Err(SourceError::Upstream(format!(
                     "generic HLS 探测失败 status={}: {}",
                     resp.status, room.url
                 )));
             }
+            http_status = resp.status;
             let text = String::from_utf8_lossy(&resp.body);
             if !text
                 .trim_start_matches('\u{feff}')
@@ -109,17 +121,22 @@ impl SourceAdapter for Generic {
                 .await
                 .map_err(SourceError::from)?;
             if !(200..300).contains(&status) {
+                if let Some(state) = LiveStatus::from_http_status(status) {
+                    return Ok(Probe::offline("stream", state));
+                }
                 return Err(SourceError::Upstream(format!(
                     "generic 直链探测失败 status={status}: {}",
                     room.url
                 )));
             }
+            http_status = status;
         }
         // 直链流无法探测「是否在播」，交给录制器用 ffprobe 判定；这里已确认可播，按可录处理。
         // 关键：把原始 url 存进 opaque，供 resolve 复用（trait 的 resolve 拿不到 RoomRef）。
         Ok(Probe {
-            live: true,
             status: LiveStatus::Public,
+            raw_status: Some(format!("http={http_status}")),
+            flags: crate::types::ProbeFlags::NONE,
             title: "stream".into(),
             streamer: "stream".into(),
             cover: None,
@@ -160,9 +177,8 @@ pub fn plan_for_url(url: String) -> StreamPlan {
             alternates: Vec::new(),
             headers: vec![],
             proxy: ProxyLeg::Direct,
-            mouflon: None,
+            keys: HlsKeys::PLAIN,
             variant: VariantPolicy::HighestBitrate,
-            key_decoder: None,
         })
     } else if low.ends_with(".mpd") {
         StreamPlan::Dash(DashPlan {
@@ -275,7 +291,7 @@ mod tests {
             name: "r",
         };
         let p = g.probe(&ctx(), &room).await.unwrap();
-        assert!(p.live);
+        assert!(p.live());
     }
 
     #[test]
@@ -355,7 +371,7 @@ mod tests {
             status: 200,
             body: b"\xef\xbb\xbf#EXTM3U\n",
         });
-        assert!(g.probe(&ctx, &room).await.unwrap().live);
+        assert!(g.probe(&ctx, &room).await.unwrap().live());
     }
 
     #[tokio::test]
@@ -376,6 +392,6 @@ mod tests {
             status: 200,
             body: b"",
         });
-        assert!(g.probe(&ok, &room).await.unwrap().live);
+        assert!(g.probe(&ok, &room).await.unwrap().live());
     }
 }

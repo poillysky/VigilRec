@@ -17,41 +17,12 @@ use parking_lot::Mutex;
 
 use crate::NetError;
 
-/// 代理腿用途。与 `vigilrec_config::profile::ProfileLeg`、
-/// `vigilrec_sources::types::ProxyLeg` 一一对应。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ProxyLeg {
-    /// API / 页面接口（状态轮询、登录）。
-    Api,
-    /// CDN 分片与清单（录制数据面）。
-    Cdn,
-    /// 浏览页 / 反爬最重的入口（可选）。
-    Browse,
-}
-
-impl ProxyLeg {
-    /// 配置口径名（`api` / `cdn` / `browse`）。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Api => "api",
-            Self::Cdn => "cdn",
-            Self::Browse => "browse",
-        }
-    }
-
-    /// 全部腿（固定顺序，便于日志与遍历）。
-    pub const ALL: [ProxyLeg; 3] = [Self::Api, Self::Cdn, Self::Browse];
-
-    /// 从配置名解析。
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "api" => Some(Self::Api),
-            "cdn" => Some(Self::Cdn),
-            "browse" => Some(Self::Browse),
-            _ => None,
-        }
-    }
-}
+/// 代理腿用途：唯一类型定义在 [`vigilrec_config::profile::ProfileLeg`]（C12）。
+///
+/// 早先本 crate 与 `config` / `sources` 各有一份同名枚举，靠 `app` 里两段
+/// 手工 match 对齐；现在腿定义只保留一份，`net::ProxyLeg` 只是它的别名，
+/// 三腿的 `ALL` / `as_str` / `parse` 也由 `config` 提供。
+pub use vigilrec_config::ProfileLeg as ProxyLeg;
 
 /// 独立认证信息（URL 未内嵌 `user:pass@` 时使用，见 22§2.1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +176,8 @@ pub struct ProxyLegs {
     pub cdn: String,
     /// 浏览腿代理。
     pub browse: String,
+    /// 封面/上传腿代理。
+    pub upload: String,
 }
 
 impl ProxyLegs {
@@ -217,6 +190,7 @@ impl ProxyLegs {
             ProxyLeg::Api => &self.api,
             ProxyLeg::Cdn => &self.cdn,
             ProxyLeg::Browse => &self.browse,
+            ProxyLeg::Upload => &self.upload,
         };
         let trimmed = raw.trim();
         (!trimmed.is_empty()).then_some(trimmed)
@@ -263,6 +237,7 @@ impl From<&vigilrec_config::model::ProxiesConfig> for ProxyLegs {
             api: c.api.clone(),
             cdn: c.cdn.clone(),
             browse: c.browse.clone(),
+            upload: c.upload.clone(),
         }
     }
 }
@@ -273,6 +248,7 @@ impl From<&vigilrec_config::profile::ProfileProxyGroup> for ProxyLegs {
             api: g.api.clone(),
             cdn: g.cdn.clone(),
             browse: g.browse.clone(),
+            upload: g.upload.clone(),
         }
     }
 }
@@ -565,7 +541,7 @@ pub struct ProxyDegradeEvent {
 /// 丢掉原因、让「只看事件的人」丢掉趋势。
 #[derive(Debug, Default)]
 pub struct ProxyDegradeStats {
-    per_leg: [AtomicU64; 3],
+    per_leg: [AtomicU64; ProxyLeg::ALL.len()],
     total: AtomicU64,
     pending: Mutex<Vec<ProxyDegradeEvent>>,
 }
@@ -609,6 +585,15 @@ impl ProxyDegradeStats {
         std::mem::take(&mut *self.pending.lock())
     }
 
+    /// 撤回仍在队列里、尚未被 drain 的某腿降级事件。
+    ///
+    /// 用于「平台根域探活成功」：那次失败是房间级接口（账号已删）而不是网络
+    /// 故障，不能让它在 UI 上变成「代理质量下降」。只撤事件、**不回退**
+    /// `per_leg/total` 计数器——那是累加指标，回退会让曲线出现负增长。
+    pub fn forgive(&self, leg: ProxyLeg) {
+        self.pending.lock().retain(|e| e.leg != leg);
+    }
+
     /// 是否超过告警阈值（`threshold` 次）。
     pub fn should_alert(&self, threshold: u64) -> bool {
         threshold > 0 && self.total() >= threshold
@@ -635,6 +620,7 @@ fn leg_index(leg: ProxyLeg) -> usize {
         ProxyLeg::Api => 0,
         ProxyLeg::Cdn => 1,
         ProxyLeg::Browse => 2,
+        ProxyLeg::Upload => 3,
     }
 }
 
@@ -769,6 +755,7 @@ mod tests {
             api: "   ".into(),
             cdn: "\t\n".into(),
             browse: String::new(),
+            upload: String::new(),
         };
         assert!(legs.all_direct());
         assert!(legs.validated().is_ok());
@@ -780,6 +767,7 @@ mod tests {
             api: "socks5://127.0.0.1:1080".into(),
             cdn: String::new(),
             browse: "http://user:pass@proxy.local:8080".into(),
+            upload: String::new(),
         };
         assert_eq!(legs.get(ProxyLeg::Api), Some("socks5://127.0.0.1:1080"));
         assert_eq!(legs.get(ProxyLeg::Cdn), None);
@@ -822,6 +810,7 @@ mod tests {
             api: String::new(),
             cdn: "bogus".into(),
             browse: String::new(),
+            upload: String::new(),
         };
         let err = legs.validated().unwrap_err().to_string();
         assert!(err.contains("cdn 腿"), "错误必须指明是哪条腿: {err}");
@@ -833,6 +822,7 @@ mod tests {
             api: "socks5://a:1".into(),
             cdn: "socks5://b:2".into(),
             browse: String::new(),
+            upload: "socks5://c:3".into(),
             expected_exit_loc: String::new(),
         };
         let legs = ProxyLegs::from(&c);
@@ -902,6 +892,7 @@ mod tests {
             api: String::new(),
             cdn: "socks5://h:1080".into(),
             browse: "http://b:8080".into(),
+            upload: String::new(),
         };
         let mut auth = BTreeMap::new();
         auth.insert(ProxyLeg::Cdn, ProxyAuth::new("u", "p"));

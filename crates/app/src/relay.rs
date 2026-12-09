@@ -350,7 +350,7 @@ pub async fn run(manager: Arc<RelayManager>, job: RelayJob, cancel: CancelFlag) 
     } = job;
 
     let (url, headers, variant, key_decoder) = match &plan {
-        StreamPlan::Hls(h) => (h.url.clone(), h.headers.clone(), h.variant, h.key_decoder),
+        StreamPlan::Hls(h) => (h.url.clone(), h.headers.clone(), h.variant, h.keys.decoder),
         StreamPlan::Dash(d) => (d.url.clone(), d.headers.clone(), d.variant, None),
         _ => {
             manager.set_state(

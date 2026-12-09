@@ -5,6 +5,7 @@
 
 pub mod aes;
 pub mod boxed;
+pub mod cancel;
 pub mod chunk;
 pub mod dash;
 pub mod flv;
@@ -16,6 +17,7 @@ pub mod policy;
 pub mod sink;
 pub mod sniff;
 pub mod ts;
+pub mod writer;
 
 pub use aes::{
     decrypt_cbc, decrypt_segment, iv_from_hex, iv_from_sequence, resolve_iv, DecryptError,
@@ -25,6 +27,7 @@ pub use boxed::{
     scan_children, scan_top_level, trim_incomplete_tail, BoxRef, TailCheck, BOX_HEADER_LARGE,
     BOX_HEADER_MIN,
 };
+pub use cancel::CancelFlag;
 pub use chunk::{Artifact, Chunk, CountingSink, MediaSink, Packet, SinkError, Track};
 pub use dash::{
     expand_template, parse_duration_ms, parse_mpd, select_best, stream_summary, DashError,

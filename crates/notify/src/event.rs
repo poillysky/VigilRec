@@ -246,11 +246,14 @@ pub struct Event {
 impl Event {
     /// 构造事件（自动填 `i18n_key`）。
     pub fn new(kind: AlertKind, detail: impl Into<String>, ts: i64) -> Self {
+        // 统一在这里脱敏（`password=` / `token=` / URL userinfo），不依赖各调用方
+        // 记得先处理；`looks_leaky` 只作发出去前的最后一道兜底。
+        let detail = vigilrec_config::security::redact_text(&detail.into());
         Self {
             kind,
             level: kind.level(),
             room: None,
-            detail: detail.into(),
+            detail,
             i18n_key: kind.i18n_key(),
             ts,
         }
@@ -297,8 +300,8 @@ impl Event {
 
     /// 启发式判断 `detail` 是否疑似含凭据。
     ///
-    /// 只做「明显形态」检测（Bearer/长 base64/`token=xxx`），不做完整脱敏——
-    /// 真正的脱敏在构造前就该做完（[`vigilrec_config::security::redact_line`]）。
+    /// 只做「明显形态」检测（Bearer/长 base64/`token=xxx`）；[`Self::new`] 已
+    /// 统一过 [`vigilrec_config::security::redact_text`]。
     /// 这里的作用是**兜底报警**：`Dispatcher` 见到 true 会把 detail 整体替换成
     /// `***` 并记一条 warn，宁可丢掉一条告警文案，也不把 token 推到 Discord。
     pub fn looks_leaky(&self) -> bool {
@@ -415,6 +418,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn constructor_redacts_secrets() {
+        let ev = Event::new(
+            AlertKind::DiskLow,
+            "token=abcdef1234567890 password=hunter2 https://u:p@host/x",
+            0,
+        );
+        assert!(!ev.detail.contains("hunter2"));
+        assert!(!ev.detail.contains("abcdef1234567890"));
+        assert!(!ev.detail.contains("u:p@"));
+        assert!(!ev.looks_leaky());
+    }
+
+    #[test]
     fn kinds_match_alert_keys() {
         // 每个 kind 的线上字面量必须唯一，且与 errcode 的告警键集合对齐。
         let mut seen = std::collections::BTreeSet::new();
@@ -491,21 +507,18 @@ mod tests {
         let ok = Event::new(AlertKind::DiskLow, "剩余 3.2GB，低于 15GB 水位", 1);
         assert!(!ok.looks_leaky());
 
-        let bearer = Event::new(AlertKind::CookieInvalid, "Authorization: Bearer abc", 1);
+        // 构造器会脱敏，所以这里直接改 `detail` 模拟「绕过构造器」的漏网文案，
+        // 验证 Dispatcher 的最后一道兜底仍能识别。
+        let mut bearer = Event::new(AlertKind::CookieInvalid, "x", 1);
+        bearer.detail = "Authorization: Bearer abc".into();
         assert!(bearer.looks_leaky());
 
-        let kv = Event::new(
-            AlertKind::PermanentError,
-            "token=abcdefghijklmnopqrstuvwxyz012345",
-            1,
-        );
+        let mut kv = Event::new(AlertKind::PermanentError, "x", 1);
+        kv.detail = "token=abcdefghijklmnopqrstuvwxyz012345".into();
         assert!(kv.looks_leaky());
 
-        let long = Event::new(
-            AlertKind::PermanentError,
-            "x 1H8f3kQ2mN9pR4sT7uV0wX5yZ8aB1cD6eF3gH",
-            1,
-        );
+        let mut long = Event::new(AlertKind::PermanentError, "x", 1);
+        long.detail = "x 1H8f3kQ2mN9pR4sT7uV0wX5yZ8aB1cD6eF3gH".into();
         assert!(long.looks_leaky());
     }
 

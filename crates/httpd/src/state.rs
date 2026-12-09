@@ -620,6 +620,34 @@ pub fn apply_update(
         let old = std::mem::replace(&mut p.preferred_codec, want);
         return Ok(old != p.preferred_codec);
     }
+    // 聚合平台子平台代理覆盖：`platforms_cfg.<id>.sub_proxies`。
+    //
+    // 它不是能力矩阵里的普通字段（值是 `{子平台号: true/false}` 而不是字符串，
+    // 前端由「子平台代理」二级弹窗整体提交），所以必须单独做类型化解析；
+    // 否则会掉进下面的 `extra` 分支，被当成未声明 key 拒绝，表现为「弹窗怎么都
+    // 保存不了」。
+    if let Some(key) = path.matches_platform("sub_proxies") {
+        let map: std::collections::BTreeMap<String, bool> = serde_json::from_value(value.clone())
+            .map_err(|e| UpdateError::BadValue {
+            field: field.clone(),
+            msg: format!("子平台代理需要 `{{\"子平台号\": true/false}}` 形式：{e}"),
+        })?;
+        // 键是鲍鱼子平台编号（纯数字）。收紧形态，避免这个口子被用来往配置里
+        // 塞任意 key。
+        if let Some(bad) = map
+            .keys()
+            .find(|k| k.is_empty() || !k.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Err(UpdateError::BadValue {
+                field: field.clone(),
+                msg: format!("非法子平台编号 `{bad}`"),
+            });
+        }
+        let p = platform_mut(cfg, &key, &field)?;
+        let old = std::mem::replace(&mut p.sub_proxies, map);
+        return Ok(old != p.sub_proxies);
+    }
+
     // 平台字符串字段（含凭据）：`username`/`password`/`cookie`/`language`。
     //
     // 这几项在能力矩阵里是**普通文本字段**（`PlatformField::text`），前端按
@@ -637,6 +665,11 @@ pub fn apply_update(
             // 判据用 `is_masked` 而不是 `== MASK_TOKEN`，因为密码框预填的
             // 是带首尾的形态。
             if vigilrec_config::mask::is_masked(&want) {
+                return Ok(false);
+            }
+            // 平台 Cookie 的部分掩码（含 `⋯`）回写同样是**静默无操作**：
+            // 前端展示的就是中间打码后的串，原样提交回来不能把真值覆盖成掩码。
+            if slot == "cookie" && vigilrec_config::mask::is_partial_mask(&want) {
                 return Ok(false);
             }
             let p = platform_mut(cfg, &key, &field)?;
@@ -2111,6 +2144,31 @@ mod tests {
             assert_eq!(err.code(), "config.not_writable", "{field} 必须被拒");
             assert_eq!(err.status(), 403);
         }
+    }
+
+    /// 聚合平台子平台代理覆盖：`{子平台号: bool}` 必须可写（前端「子平台代理」
+    /// 弹窗整体提交），键与值都要校验。
+    #[test]
+    fn sub_proxies_is_writable_and_validated() {
+        let mut cfg = cfg_with_rooms();
+        let p = FieldPath::parse("platforms_cfg.baoyu.sub_proxies").unwrap();
+        assert!(apply_update(&mut cfg, &p, &json!({ "383": true })).unwrap());
+        assert_eq!(
+            cfg.platforms_cfg["baoyu"].sub_proxies.get("383"),
+            Some(&true)
+        );
+        // 同值不取版本号
+        assert!(!apply_update(&mut cfg, &p, &json!({ "383": true })).unwrap());
+        // 值必须是布尔
+        assert!(apply_update(&mut cfg, &p, &json!({ "383": "yes" })).is_err());
+        // 键必须是子平台编号（纯数字）
+        let err = apply_update(&mut cfg, &p, &json!({ "not-a-plat": true })).unwrap_err();
+        assert_eq!(err.code(), "config.bad_value");
+        // 非法提交不得改动原值
+        assert_eq!(
+            cfg.platforms_cfg["baoyu"].sub_proxies.get("383"),
+            Some(&true)
+        );
     }
 
     #[test]

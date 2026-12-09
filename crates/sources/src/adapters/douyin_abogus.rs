@@ -252,10 +252,7 @@ fn generate_rc4_bb_str(
     let ua_b64 = result_encrypt(&ua_rc4, "s3");
     let ua = sm3_sum(&ua_b64);
 
-    let start_time: u32 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u32)
-        .unwrap_or(0);
+    let start_time: u32 = vigilrec_config::clock::wall_ms() as u32;
     let end_time = start_time + 100;
 
     let mut b: [u32; 73] = [0; 73];

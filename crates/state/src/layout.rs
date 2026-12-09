@@ -37,6 +37,9 @@ use std::path::{Component, Path, PathBuf};
 
 use vigilrec_config::{Config, OutputConfig};
 
+/// 索引路径派生（唯一实现在 `config::paths`，这里再导出给录制侧使用）。
+pub use vigilrec_config::paths::index_path;
+
 /// 默认数据目录（相对进程工作目录，与 `config.yml` 同级）。
 pub const DEFAULT_DATA_DIR: &str = "./data";
 
@@ -64,7 +67,11 @@ impl SessionPaths {
 /// 落盘布局。
 #[derive(Debug, Clone)]
 pub struct Layout {
+    /// 第一 staging 根（兼容单根调用方；多根时等于 `staging_roots[0]`）。
     staging: PathBuf,
+    /// 全部 staging 根（非空）。会话按 `<platform>/<host>` 稳定哈希选根，
+    /// 同一房间在整个 run 期间粘在同一根上。
+    staging_roots: Vec<PathBuf>,
     archive: PathBuf,
     damaged: PathBuf,
     data_dir: PathBuf,
@@ -87,6 +94,16 @@ fn damaged_for(staging: &Path) -> PathBuf {
         .parent()
         .map(|p| p.join("damaged"))
         .unwrap_or_else(|| staging.join("damaged"))
+}
+
+/// FNV-1a 64：跨进程稳定的哈希（`DefaultHasher` 不保证跨版本/跨进程一致）。
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 impl Layout {
@@ -133,6 +150,9 @@ impl Layout {
         let s = staging.trim();
         if !s.is_empty() {
             self.staging = PathBuf::from(s);
+            // 域/平台覆盖是单根语义：显式给了根就重置多根列表，避免哈希仍把
+            // 房间分流到全局的其它根上。
+            self.staging_roots = vec![self.staging.clone()];
             self.damaged = damaged_for(&self.staging);
         }
         let a = archive.trim();
@@ -144,11 +164,31 @@ impl Layout {
 
     /// 直接构造。
     pub fn new(out: &OutputConfig, file_template: &str, data_dir: &str) -> Self {
-        let staging = if out.staging.trim().is_empty() {
-            PathBuf::from("./media/staging")
+        // 多根：非空时优先；空/全空白则回落到 `staging`（含默认值）。
+        let mut roots: Vec<PathBuf> = Vec::with_capacity(out.staging_roots.len());
+        for root in &out.staging_roots {
+            let t = root.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(t);
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+        let staging = if roots.is_empty() {
+            if out.staging.trim().is_empty() {
+                PathBuf::from("./media/staging")
+            } else {
+                PathBuf::from(out.staging.trim())
+            }
         } else {
-            PathBuf::from(out.staging.trim())
+            roots[0].clone()
         };
+        if roots.is_empty() {
+            roots.push(staging.clone());
+        }
+        let staging_roots = roots;
         let archive = if out.archive.trim().is_empty() {
             PathBuf::from("./media/archive")
         } else {
@@ -166,6 +206,7 @@ impl Layout {
         };
         Self {
             staging,
+            staging_roots,
             archive,
             damaged,
             data_dir,
@@ -175,9 +216,44 @@ impl Layout {
         }
     }
 
-    /// staging 根。
+    /// 第一 staging 根（兼容单根调用方）。
     pub fn staging(&self) -> &Path {
         &self.staging
+    }
+
+    /// 全部 staging 根（非空）。
+    pub fn staging_roots(&self) -> &[PathBuf] {
+        &self.staging_roots
+    }
+
+    /// staging 根的选择：`FNV-1a(<platform>/<host>) % 根数`。
+    ///
+    /// 用稳定哈希而不是 `DefaultHasher`/随机数：同一房间跨进程重启、跨 run
+    /// 必须落在同一个根上，否则 `recover`/`janitor` 的「路径是否被引用」会错位。
+    pub fn root_for(&self, platform: &str, host: &str) -> &Path {
+        let mut key = String::with_capacity(platform.len() + host.len() + 1);
+        key.push_str(platform);
+        key.push('/');
+        key.push_str(host);
+        let idx = (fnv1a(key.as_bytes()) % self.staging_roots.len() as u64) as usize;
+        &self.staging_roots[idx]
+    }
+
+    /// 某个 staging 路径所属的根（找不到前缀时退回第一根）。
+    ///
+    /// 收空目录必须停在**该会话所在的根**：多根下用全局第一根当边界，会把
+    /// 第二根的 `platform/host` 目录当成「根下多余层级」一路删空。
+    pub fn staging_root_of<'a>(&'a self, path: &'a Path) -> &'a Path {
+        self.staging_roots
+            .iter()
+            .find(|r| path.starts_with(r))
+            .map(PathBuf::as_path)
+            .unwrap_or(&self.staging)
+    }
+
+    /// 某个 staging 路径对应的 `damaged/` 目录（与它所在根同级）。
+    pub fn damaged_of(&self, path: &Path) -> PathBuf {
+        damaged_for(self.staging_root_of(path))
     }
 
     /// archive 根。
@@ -227,7 +303,7 @@ impl Layout {
     /// `platform` 与 `host` 会先 [`sanitize_component`]：它们来自 URL 与配置，
     /// 带 `../` 就能写到 staging 外面去。
     pub fn session_dir(&self, platform: &str, host: &str, started_ms: i64) -> PathBuf {
-        self.staging
+        self.root_for(platform, host)
             .join(sanitize_component(platform))
             .join(sanitize_component(host))
             .join(date_dir(started_ms))
@@ -262,7 +338,7 @@ impl Layout {
         let dir = self.session_dir(platform, host, started_ms);
         let stem = session_stem(host, started_ms, part);
         let media = dir.join(format!("{stem}.{}", normalize_container(container)));
-        let index = dir.join(format!("{stem}.idx"));
+        let index = vigilrec_config::paths::index_path(&media);
         SessionPaths { dir, media, index }
     }
 
@@ -295,7 +371,7 @@ impl Layout {
         // 目录 = stem 的父级、文件名 = stem 末段；渲染后只保留 `Component::Normal`
         // 段（防 `../` 越界），拼到 staging 根下。
         let stem_path = Path::new(&stem);
-        let mut dir = self.staging.clone();
+        let mut dir = self.root_for(platform, host).to_path_buf();
         if let Some(parent) = stem_path.parent() {
             for comp in parent.components() {
                 if let Component::Normal(part) = comp {
@@ -309,7 +385,7 @@ impl Layout {
             .map(|s| s.to_string())
             .unwrap_or_else(|| stem.clone());
         let media = dir.join(format!("{base}.{}", normalize_container(container)));
-        let index = dir.join(format!("{base}.idx"));
+        let index = vigilrec_config::paths::index_path(&media);
         SessionPaths { dir, media, index }
     }
 
@@ -545,6 +621,39 @@ pub fn restamp_stem(base: &str, started_ms: i64) -> Option<String> {
         timestamp(started_ms),
         &base[end..]
     ))
+}
+
+/// 剥掉 stem 末尾的 `-P<digits>`；不是分片后缀则原样返回。
+pub fn strip_part_suffix(stem: &str) -> &str {
+    if let Some((head, tail)) = stem.rsplit_once('-') {
+        let mut chars = tail.chars();
+        if chars.next() == Some('P')
+            && !chars.as_str().is_empty()
+            && chars.as_str().chars().all(|c| c.is_ascii_digit())
+        {
+            return head;
+        }
+    }
+    stem
+}
+
+/// 由当前 part 的媒体路径推出下一个 part 的媒体路径（`-P<nn>` 递增 + 重打时间戳）。
+///
+/// 自定义模板里没有 `YYYYMMDD_HHMMSS` 时，[`restamp_stem`] 返回 `None`，退回基名。
+#[must_use]
+pub fn next_part_media_path(current: &Path, started_ms: i64, part_no: u32) -> PathBuf {
+    let dir = current.parent().unwrap_or_else(|| Path::new(""));
+    let raw = current
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("part");
+    let base = strip_part_suffix(raw);
+    let stem = restamp_stem(base, started_ms).unwrap_or_else(|| base.to_string());
+    let ext = current
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin");
+    dir.join(format!("{stem}-P{:02}.{ext}", part_no.saturating_add(1)))
 }
 
 /// 归一容器名（小写，只认 `mp4` / `flv` / `ts`，其它回落 `mp4`）。
@@ -1059,6 +1168,62 @@ mod tests {
         let l = Layout::new(&out, "{platform}/{host}", "./data").with_roots("/mnt/s2", "");
         assert_eq!(l.staging, PathBuf::from("/mnt/s2"));
         assert_eq!(l.archive, PathBuf::from("./a"));
+    }
+
+    #[test]
+    fn multi_staging_roots_hash_is_sticky_and_spreads() {
+        let out = OutputConfig {
+            staging: "/ignored".into(),
+            staging_roots: vec!["/mnt/d1".into(), "/mnt/d2".into(), "/mnt/d3".into()],
+            archive: "/a".into(),
+            ..Default::default()
+        };
+        let l = Layout::new(&out, "{platform}/{host}", "./data");
+        assert_eq!(l.staging_roots().len(), 3);
+        assert_eq!(l.staging(), Path::new("/mnt/d1"), "首根即兼容入口");
+
+        // 同一房间跨调用必须落在同一根（recover/janitor 的引用判断依赖它）。
+        let a = l.session_single("stripchat", "alice", 1_790_000_000_000, 0);
+        let b = l.session_single("stripchat", "alice", 5_000_000_000_000, 0);
+        assert_eq!(
+            l.staging_root_of(&a.media),
+            l.staging_root_of(&b.media),
+            "同一房间必须粘在同一根"
+        );
+
+        // 多房间应分散到多个根，不能全挤在首根。
+        let mut used = std::collections::BTreeSet::new();
+        for host in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            let p = l.session_single("stripchat", host, 0, 0);
+            used.insert(l.staging_root_of(&p.media).to_path_buf());
+        }
+        assert!(used.len() >= 2, "哈希分流失效：{used:?}");
+    }
+
+    #[test]
+    fn with_roots_collapses_multi_root_layout() {
+        // 域/平台显式给根时是单根语义，不能再被全局多根哈希分流。
+        let out = OutputConfig {
+            staging_roots: vec!["/d1".into(), "/d2".into()],
+            ..Default::default()
+        };
+        let l = Layout::new(&out, "{platform}/{host}", "./data").with_roots("/nsfw/staging", "");
+        assert_eq!(l.staging_roots().len(), 1);
+        assert_eq!(l.staging_roots()[0], PathBuf::from("/nsfw/staging"));
+        assert!(l.session_dir("p", "h", 0).starts_with("/nsfw/staging"));
+    }
+
+    #[test]
+    fn damaged_of_follows_root_of_path() {
+        let out = OutputConfig {
+            staging_roots: vec!["/mnt/d1/staging".into(), "/mnt/d2/staging".into()],
+            ..Default::default()
+        };
+        let l = Layout::new(&out, "{platform}/{host}", "./data");
+        assert_eq!(
+            l.damaged_of(Path::new("/mnt/d2/staging/p/h/20260101/x.mp4")),
+            PathBuf::from("/mnt/d2/damaged")
+        );
     }
 
     #[test]

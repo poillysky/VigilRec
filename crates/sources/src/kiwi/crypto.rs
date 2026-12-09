@@ -3,8 +3,6 @@
 //! 全部常量与流程逐字节对齐 `refs/girlcams/app/internal/kiwi/{crypto.go,util.go}`：
 //! Rabbit 密钥派生、AES-128-CFB 外层、路径混淆、protobuf 最小编解码、CRC32。
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes128;
@@ -47,10 +45,7 @@ pub(crate) fn fixed_key_bytes() -> Vec<u8> {
 ///
 /// 小时参与派生，客户端与服务端必须在同一小时内，跨小时会解不出。
 pub(crate) fn rabbit_key(jwt: &str) -> [u8; 16] {
-    let hour = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() / 3600)
-        .unwrap_or(0);
+    let hour = vigilrec_config::clock::wall_secs() / 3600;
     let mut h = Md5::new();
     h.update(fixed_key_bytes());
     h.update(hour.to_string().as_bytes());

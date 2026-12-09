@@ -4,7 +4,7 @@
 //! umid 格式为 `701#数字#7#hex`，服务端不校验；唯一动态的是节点 IP/端口与随机 session。
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::crypto::{base64_decode, decode_hex, hex_encode, rand_bytes, xor_byte};
 use super::KiwiError;
@@ -119,10 +119,7 @@ fn build_bootstrap_packet(umid: &str, android_id: &str) -> Vec<u8> {
 
 /// 复刻参考实现的设备描述（紧凑 JSON，键按字典序，与 Go map 序列化一致）。
 fn build_device_json(umid: &str, android_id: &str) -> String {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let now_ms = vigilrec_config::clock::wall_ms();
     let dev = serde_json::json!({
         "appid": 53,
         "umid": umid,
