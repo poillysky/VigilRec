@@ -540,38 +540,81 @@ mod quota_tests {
     #[test]
     fn new_platform_can_start_within_share() {
         let map = per(&[("a", 2), ("b", 2)]);
-        assert_eq!(quota_allows(8, &map, "c"), (true, 3));
+        assert_eq!(quota_allows(8, 3, &map, "c"), (true, 3));
     }
 
     #[test]
     fn platform_below_share_can_grow() {
         let map = per(&[("a", 3), ("b", 2)]);
-        assert_eq!(quota_allows(8, &map, "a"), (true, 4));
+        assert_eq!(quota_allows(8, 4, &map, "a"), (true, 4));
     }
 
     #[test]
     fn platform_over_share_cannot_borrow_while_other_has_unmet_share() {
-        // a=4 已超份额 4；b=1 还差 3 个名额，a 不能再借。
+        // a=4 已到份额 4，不能再进。
         let map = per(&[("a", 4), ("b", 1)]);
-        assert_eq!(quota_allows(8, &map, "a"), (false, 4));
+        assert_eq!(quota_allows(8, 4, &map, "a"), (false, 4));
     }
 
     #[test]
     fn single_platform_can_use_all_idle_slots() {
         let map = per(&[("a", 5)]);
-        assert_eq!(quota_allows(8, &map, "a"), (true, 8));
+        assert_eq!(quota_allows(8, 8, &map, "a"), (true, 8));
     }
 
     #[test]
     fn idle_global_capacity_does_not_override_platform_share_for_newcomer() {
         // b 是新平台，份额 4，起一个没问题。
         let map = per(&[("a", 7)]);
-        assert_eq!(quota_allows(8, &map, "b"), (true, 4));
+        assert_eq!(quota_allows(8, 4, &map, "b"), (true, 4));
     }
 
     #[test]
     fn global_cap_still_wins() {
         let map = per(&[("a", 1), ("b", 1)]);
-        assert_eq!(quota_allows(2, &map, "a"), (false, 1));
+        assert_eq!(quota_allows(2, 1, &map, "a"), (false, 1));
+    }
+
+    #[test]
+    fn one_plus_nineteen_matches_room_counts() {
+        // 全局 20；A 1 间、B 19 间 → B 份额 19，可继续进。
+        let map = per(&[("A", 1), ("B", 18)]);
+        assert_eq!(quota_allows(20, 19, &map, "B"), (true, 19));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod platform_quota_tests {
+    use super::platform_quota;
+    use vigilrec_config::{Config, RoomConfig};
+
+    fn room(platform: &str, i: usize) -> RoomConfig {
+        RoomConfig {
+            platform: platform.to_string(),
+            url: format!("https://example.com/{i}"),
+            name: format!("r{i}"),
+            enabled: Some(true),
+            important: false,
+            profile: None,
+        }
+    }
+
+    #[test]
+    fn quota_follows_enabled_room_counts() {
+        let mut cfg = Config {
+            rooms: vec![room("A", 0)],
+            ..Default::default()
+        };
+        cfg.rooms.extend((1..20).map(|i| room("B", i)));
+
+        // 20 并发、A 1 间、B 19 间：A 只占 1，B 可占 19，合计正好 20。
+        assert_eq!(platform_quota(&cfg, "A", 20), 1);
+        assert_eq!(platform_quota(&cfg, "B", 20), 19);
+        assert_eq!(platform_quota(&cfg, "C", 20), 1, "未知平台最低 1 路");
+
+        // A 的房间禁用后份额回收给 B。
+        cfg.rooms[0].enabled = Some(false);
+        assert_eq!(platform_quota(&cfg, "B", 20), 20);
     }
 }

@@ -51,6 +51,26 @@ pub(crate) const SESSION_END_COOLDOWN_MS: i64 = 30_000;
 /// 卡住，不能让整个平台的启动队列陪等，超时后强制放行下一场。
 pub(crate) const START_HANDOFF_TIMEOUT_MS: u64 = 60_000;
 
+/// 按平台**启用的房间数**分配全局并发份额。
+///
+/// 例：`max=20`，平台 A 有 1 个启用房间、平台 B 有 19 个 → A 份额 1、B 份额
+/// 19，合计正好 20。份额是「长期配额」而不是「活跃平台均分」，这样房间多的
+/// 平台不会被房间少的平台永久挤占；某平台房间全部禁用/删除后份额自动回收。
+pub(crate) fn platform_quota(cfg: &vigilrec_config::Config, platform: &str, max: usize) -> usize {
+    let max = max.max(1);
+    let total = cfg.rooms.iter().filter(|r| r.is_enabled()).count().max(1);
+    let mine = cfg
+        .rooms
+        .iter()
+        .filter(|r| r.is_enabled() && r.platform.as_str() == platform)
+        .count();
+    if mine == 0 {
+        // 配置里已没有该平台的房间（例如刚被删除）或临时平台：只给最低 1 路。
+        return 1;
+    }
+    max.saturating_mul(mine).div_ceil(total).clamp(1, max)
+}
+
 pub(super) use vigilrec_capture::dash::HttpDashSource;
 pub(super) use vigilrec_capture::hls::{HttpPlaylistSource, HttpSegmentFetcher};
 pub(super) use vigilrec_capture::{

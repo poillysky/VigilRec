@@ -33,28 +33,20 @@ pub(super) struct MergeWorkerState {
     pub(super) pending: Option<MergeJob>,
 }
 
-/// 平台公平配额判定：返回 `(是否允许, 该平台份额)`。
+/// 平台配额判定：返回 `(是否允许, 该平台份额)`。
 ///
-/// 规则：活跃平台均分全局名额；某平台已占满份额时，只有在其它平台**未用份额
-/// 也预留够**的前提下才允许借用空闲名额，避免一个平台吃光全局、新平台饿死。
+/// 份额由 [`crate::engine::platform_quota`] 按**各平台启用房间数**算好传入，
+/// 不再在这里按活跃平台均分。这样「A 1 个房间、B 19 个房间」时 B 能真正用满
+/// 19 路，而不会被均分成 10 路、白空 9 个槽位。
 pub(super) fn quota_allows(
     max: usize,
+    share: usize,
     per: &BTreeMap<&str, usize>,
     platform: &str,
 ) -> (bool, usize) {
-    let new_platform = !per.contains_key(platform);
-    let distinct = per.len() + usize::from(new_platform);
-    let share = max
-        .div_ceil(distinct.max(1))
-        .clamp(1, crate::PLATFORM_QUOTA);
     let mine = per.get(platform).copied().unwrap_or(0);
     let total: usize = per.values().sum();
-    let unmet_others: usize = per
-        .iter()
-        .filter(|(p, _)| **p != platform)
-        .map(|(_, c)| share.saturating_sub(*c))
-        .sum();
-    (mine < share || total + 1 + unmet_others <= max, share)
+    (mine < share && total < max, share)
 }
 
 /// 磁盘水位看门狗：drop 时 abort，避免 run 结束后残留轮询任务。

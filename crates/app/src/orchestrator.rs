@@ -451,16 +451,9 @@ fn limits_for(
             usage.push(platform.clone());
         }
     }
-    // 份额按**当前活跃平台**均分（含本次候选平台），不再按配置里出现过的
-    // 全部平台静态切分：空平台不占份额，热门平台可以借用空闲槽位，避免
-    // 「9 个平台配置、实际只在一个平台播，却只开 3 路」。
-    let mut distinct = usage.iter().cloned().collect::<BTreeSet<_>>();
-    distinct.insert(platform.to_string());
-    let per = sched
-        .max_concurrent
-        .div_ceil(distinct.len().max(1))
-        .max(1)
-        .min(sched.max_concurrent);
+    // 份额按**各平台启用房间数**分配：A 1 个房间、B 19 个 → A 1 路、B 19 路，
+    // 不会被均分成每平台 10 路而白空 9 个槽位。配置变化后下一轮自动生效。
+    let per = crate::engine::platform_quota(cfg, platform, sched.max_concurrent);
     ConcurrencyLimits::from_running(sched.max_concurrent, per, usage)
 }
 

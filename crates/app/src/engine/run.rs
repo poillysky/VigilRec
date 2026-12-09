@@ -66,7 +66,12 @@ impl Engine {
             for job in jobs.values() {
                 *per.entry(job.platform.as_str()).or_default() += 1;
             }
-            let (allowed, share) = quota_allows(max, &per, room.platform.as_str());
+            let (allowed, share) = quota_allows(
+                max,
+                platform_quota(&cfg, &room.platform, max),
+                &per,
+                room.platform.as_str(),
+            );
             if !allowed {
                 return Err(ApiError::conflict(
                     "platform_quota",
