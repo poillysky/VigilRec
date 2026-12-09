@@ -45,6 +45,12 @@ pub(crate) const NO_PUBLISHER_RETRY_MS: i64 = 90_000;
 /// 只约束自动路径：手动「开始录制」直接 `start_room`，不受此限。
 pub(crate) const SESSION_END_COOLDOWN_MS: i64 = 30_000;
 
+/// 同平台启动许可的兜底持有上限（毫秒）。
+///
+/// 正常情况下许可在房间进入 `Recording` 时立刻释放；若探测/解析/首帧异常
+/// 卡住，不能让整个平台的启动队列陪等，超时后强制放行下一场。
+pub(crate) const START_HANDOFF_TIMEOUT_MS: u64 = 60_000;
+
 pub(super) use vigilrec_capture::dash::HttpDashSource;
 pub(super) use vigilrec_capture::hls::{HttpPlaylistSource, HttpSegmentFetcher};
 pub(super) use vigilrec_capture::{
@@ -339,6 +345,11 @@ impl Engine {
             &format!("room.{}", state.to_ascii_lowercase()),
             room_id,
         );
+        // 真正进入录制 → 释放同平台启动许可，允许该平台的下一场开始。
+        // 失败/取消路径由任务收尾与超时看门狗释放。
+        if state == "Recording" {
+            self.rooms.release_start(room_id);
+        }
     }
 
     pub(crate) fn set_live(&self, room_id: &str, status: LiveStatus) {
@@ -858,9 +869,6 @@ impl Engine {
                     v.state = "Idle".to_string();
                 }
             });
-    }
-    pub(crate) fn is_split_continue(&self, room_id: &str) -> bool {
-        self.rooms.is_split_continue(room_id)
     }
     pub(crate) fn set_disk_low(&self, roots: BTreeSet<PathBuf>, archive_low: bool) {
         self.rooms.set_disk_low(roots, archive_low)

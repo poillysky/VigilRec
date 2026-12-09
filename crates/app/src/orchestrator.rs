@@ -439,6 +439,7 @@ fn limits_for(
     cfg: &Config,
     running: &[String],
     pending: &BTreeMap<String, String>,
+    platform: &str,
 ) -> ConcurrencyLimits {
     let running_ids = running.iter().map(String::as_str).collect::<BTreeSet<_>>();
     let mut usage = Vec::with_capacity(running.len() + pending.len());
@@ -450,7 +451,17 @@ fn limits_for(
             usage.push(platform.clone());
         }
     }
-    ConcurrencyLimits::from_running(sched.max_concurrent, sched.per_platform_max, usage)
+    // 份额按**当前活跃平台**均分（含本次候选平台），不再按配置里出现过的
+    // 全部平台静态切分：空平台不占份额，热门平台可以借用空闲槽位，避免
+    // 「9 个平台配置、实际只在一个平台播，却只开 3 路」。
+    let mut distinct = usage.iter().cloned().collect::<BTreeSet<_>>();
+    distinct.insert(platform.to_string());
+    let per = sched
+        .max_concurrent
+        .div_ceil(distinct.len().max(1))
+        .max(1)
+        .min(sched.max_concurrent);
+    ConcurrencyLimits::from_running(sched.max_concurrent, per, usage)
 }
 
 /// 一次探测之后该做什么。
@@ -669,7 +680,8 @@ pub struct RoundReport {
 /// reconcile 调度器。
 pub struct Scheduler {
     engine: Arc<Engine>,
-    cfg: SchedulerConfig,
+    /// 调度参数（每轮按最新配置刷新，支持热重载）。
+    cfg: parking_lot::RwLock<SchedulerConfig>,
     /// 每平台一个探测预算桶（07§4.2「平台独立配置」）。
     ///
     /// 为什么按平台分桶而不是共用一份：并发上限与最小间隔是**风控参数**，
@@ -698,8 +710,6 @@ pub struct Scheduler {
     ///
     /// 没有它时，两个并发 reconcile 都可能在任务落地前看到同一份在录集合而双放行。
     pending: Mutex<BTreeMap<String, String>>,
-    /// 上一次启动录制的时刻（串行闸门用）。
-    last_start_ms: AtomicU64,
     /// 每房间连续启动失败计数（指数退避用）：失败 +1，成功清零。
     start_retries: Mutex<StartRetryTracker>,
     /// 平台级熔断状态（按平台名惰性创建）。
@@ -722,7 +732,6 @@ impl Scheduler {
     ) -> Arc<Self> {
         let profile = cfg.resolve_profile(None);
         let now = Engine::ts_ms();
-        let now_u64 = u64::try_from(now).unwrap_or(0);
         // 预建所有已知平台的桶：配置里出现过的平台 + 房间实际用到的平台。
         // 懒建也能跑，但预建能让 `/api/scheduler` 这类诊断接口一启动就有完整快照。
         let mut budgets = BTreeMap::new();
@@ -767,7 +776,7 @@ impl Scheduler {
             .collect();
         Arc::new(Self {
             engine,
-            cfg: sched_cfg,
+            cfg: parking_lot::RwLock::new(sched_cfg),
             budgets: Mutex::new(budgets),
             rooms: Mutex::new(rooms),
             seen_enabled: Mutex::new(seen_enabled),
@@ -778,7 +787,6 @@ impl Scheduler {
             lifecycle,
             limits: Mutex::new(limits),
             pending: Mutex::new(BTreeMap::new()),
-            last_start_ms: AtomicU64::new(now_u64),
             start_retries: Mutex::new(StartRetryTracker::default()),
             breakers: Mutex::new(BTreeMap::new()),
             proxy_dedupe: Mutex::new(BTreeMap::new()),
@@ -789,7 +797,7 @@ impl Scheduler {
 
     /// 参数（诊断用）。
     pub fn config(&self) -> SchedulerConfig {
-        self.cfg
+        *self.cfg.read()
     }
 
     /// 当前并发闸快照（诊断用）。
@@ -872,11 +880,12 @@ impl Scheduler {
     /// 主循环。取消后立即返回。
     pub async fn run(self: Arc<Self>, cancel: CancelFlag) {
         let wake = std::time::Duration::from_millis(SCHEDULER_WAKE_MS);
+        let sc = self.sched();
         tracing::info!(
-            base_secs = self.cfg.base_secs,
-            max_secs = self.cfg.max_secs,
-            max_concurrent = self.cfg.max_concurrent,
-            gate_ms = self.cfg.gate_ms,
+            base_secs = sc.base_secs,
+            max_secs = sc.max_secs,
+            max_concurrent = sc.max_concurrent,
+            gate_ms = sc.gate_ms,
             "编排循环已启动"
         );
         // MOUFLON 密钥同步：启动即跑一次（否则首启要等到下一个间隔才有新密钥，
@@ -1074,10 +1083,19 @@ impl Scheduler {
         }
     }
 
+    /// 当前调度参数快照（`SchedulerConfig` 是 Copy，读锁只持一瞬）。
+    fn sched(&self) -> SchedulerConfig {
+        *self.cfg.read()
+    }
+
     /// 跑一轮 reconcile。
     pub async fn reconcile_once(&self) -> RoundReport {
         let mut report = RoundReport::default();
         let cfg = self.engine.store.load_full();
+        // 每轮按最新配置刷新调度参数：`max_concurrent` / 轮询基数 / 启动
+        // 间隔改完立即生效，不再要求重启进程。
+        let profile = cfg.resolve_profile(None);
+        *self.cfg.write() = SchedulerConfig::from_config(&cfg, &profile);
         let now = Engine::ts_ms();
         self.reap_orphans(&cfg, &mut report);
         let now_u64 = u64::try_from(now).unwrap_or(0);
@@ -1212,7 +1230,7 @@ impl Scheduler {
                     }
                     let action = decide_with_confirmation(
                         status,
-                        &self.cfg,
+                        &self.sched(),
                         &state.cool,
                         base,
                         state.not_found_streak,
@@ -1544,32 +1562,18 @@ impl Scheduler {
                 return Some(crate::engine::SESSION_END_COOLDOWN_MS - waited);
             }
         }
-        // 串行启动闸门：同一秒里几十个房间同时开播会瞬间打满下载并发与磁盘写。
-        //
-        // **切分续录免闸门（对齐 girlscam `split_continue`）**：阈值切分后紧接的
-        // 续录 part 不该再等这道串行闸门，否则每切一段就空等 `start_gate_seconds`
-        // 秒，接缝处丢内容。房间处于续录态时直接放行。
-        let gate = self.cfg.gate_ms;
-        let split_continue = self.engine.is_split_continue(room_id);
-        if gate > 0 && !split_continue {
-            let last = i64::try_from(self.last_start_ms.load(Ordering::Relaxed)).unwrap_or(0);
-            if now.saturating_sub(last) < gate {
-                // 闸门是短等待，退避仍不超过它；失败次数照记，避免长期踩闸门。
-                return Some(self.start_retries.lock().on_failure(room_id).min(gate));
-            }
-        }
-        // 双层并发闸（O-9）：先按平台份额、再按全局上限准入。
-        // 每轮重建占用 = 引擎在录 + 尚未落地的挂起，既覆盖自然结束，也避免
-        // 两个并发 reconcile 在任务插入前同时放行同一平台。
+        // 同平台的启动串行与最小间隔在引擎 `run_room` 里执行（自动/手动
+        // 共用同一把平台锁），这里只做并发准入，避免两处重复计时。
         let cfg_snapshot = self.engine.store.load_full();
         let platform = platform_of(&cfg_snapshot, room_id)
             .unwrap_or(UNKNOWN_PLATFORM)
             .to_string();
         let running = self.engine.running_ids();
+        let sc = self.sched();
         let admitted = {
             let mut pending = self.pending.lock();
             let mut limits = self.limits.lock();
-            *limits = limits_for(&self.cfg, &cfg_snapshot, &running, &pending);
+            *limits = limits_for(&sc, &cfg_snapshot, &running, &pending, &platform);
             if limits.try_acquire(&platform) {
                 pending.insert(room_id.to_string(), platform);
                 true
@@ -1597,8 +1601,6 @@ impl Scheduler {
             Ok(()) => {
                 report.started += 1;
                 self.start_retries.lock().on_success(room_id);
-                self.last_start_ms
-                    .store(u64::try_from(now).unwrap_or(0), Ordering::Relaxed);
                 None
             }
             Err(e) => {
@@ -1643,22 +1645,19 @@ impl Scheduler {
     fn learning_interval(&self, room_id: &str, now: i64, base: u64) -> Option<u64> {
         let learning = self.engine.schedule_learning()?;
         let prob = learning.predict_live_soon(room_id, now, LEARNING_LOOKAHEAD_HOURS)?;
+        let sc = self.sched();
         Some(crate::schedule::schedule_poll_interval(
             Some(prob),
             base,
-            self.cfg.max_secs.max(base),
+            sc.max_secs.max(base),
         ))
     }
 
     /// 时段活跃度（供 `poll_interval_for` 用；矩阵未接时返回 `None`）。
     pub fn slot_interval(&self, now_ms: i64, tz_offset_secs: i32) -> u64 {
         let slot = TimeSlot::from_epoch_ms(now_ms, tz_offset_secs);
-        poll_interval_for(
-            self.schedule.as_ref(),
-            slot,
-            self.cfg.base_secs,
-            self.cfg.max_secs,
-        )
+        let sc = self.sched();
+        poll_interval_for(self.schedule.as_ref(), slot, sc.base_secs, sc.max_secs)
     }
 }
 
@@ -1862,19 +1861,22 @@ mod tests {
             ..cfg(20)
         };
         let twitch_id = room_id_for(twitch_url);
+        let twitch2_id = room_id_for("https://www.twitch.tv/two");
         let strip_id = room_id_for(strip_url);
         let mut pending = BTreeMap::new();
-        // 已在录的 twitch 与挂起中的同一房间不能双算；stripchat 是另一路挂起。
+        // 已在录的 twitch 与挂起中的同一房间不能双算；再挂起一个 twitch 和
+        // 一个 stripchat，用于验证动态份额（2 个活跃平台 / 4 路 = 每平台 2 路）。
         pending.insert(twitch_id.clone(), "twitch".to_string());
+        pending.insert(twitch2_id, "twitch".to_string());
         pending.insert(strip_id, "stripchat".to_string());
 
-        let mut limits = limits_for(&sched, &c, &[twitch_id], &pending);
-        assert_eq!(limits.global_used(), 2);
-        assert_eq!(limits.platform_used("twitch"), 1);
+        let mut limits = limits_for(&sched, &c, &[twitch_id], &pending, "twitch");
+        assert_eq!(limits.global_used(), 3);
+        assert_eq!(limits.platform_used("twitch"), 2);
         assert_eq!(limits.platform_used("stripchat"), 1);
         assert!(!limits.try_acquire("twitch"), "平台份额已满必须挡住");
         assert!(limits.try_acquire("third"), "全局还有余量时新平台可进");
-        assert_eq!(limits.global_used(), 3);
+        assert_eq!(limits.global_used(), 4);
     }
 
     #[test]

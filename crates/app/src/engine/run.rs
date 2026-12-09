@@ -1,6 +1,22 @@
 use super::helpers::*;
 use super::*;
 
+/// 给单文件切分阈值加 ±10% 的稳定抖动（按房间 id）。
+///
+/// `max_duration` 对所有房间相同，若不动，同平台多房间会在同一秒一起切分/
+/// 重解析，形成一次集中请求；按房间散开可削平这个尖峰。同一房间的各个 part
+/// 用同一个值，不会在接缝处放大差异。
+fn jittered_split_secs(base: i64, room_id: &str) -> i64 {
+    if base <= 0 {
+        return base;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    room_id.hash(&mut h);
+    let pct = (h.finish() % 21) as i64 - 10;
+    (base + base.saturating_mul(pct) / 100).max(1)
+}
+
 impl Engine {
     // ---------------------------------------------------------- 录制主链
 
@@ -74,7 +90,10 @@ impl Engine {
         let id = room_id.to_string();
         tokio::spawn(async move {
             let stop_check = cancel.clone();
-            let result = engine.clone().run_room(&id, cancel, force).await;
+            let result = engine.clone().run_room(&id, cancel, force, token).await;
+            // 无论成功/失败/取消，都要释放同平台启动许可（正常路径已在
+            // 进入 Recording 时提前释放；按 token 只释放本场的，幂等兜底）。
+            engine.rooms.release_start_if(&id, token);
             // 记录本场结束时刻：平台下播状态常滞后数十秒，若不冷却，调度会
             // 把同一场直播反复重开成一堆碎文件。用户主动 stop 不算。
             if !stop_check.is_cancelled() {
@@ -177,6 +196,7 @@ impl Engine {
         room_id: &str,
         cancel: CancelFlag,
         force: bool,
+        token: u64,
     ) -> Result<(), (String, String)> {
         let cfg = self.store.load_full();
         let room = self
@@ -188,6 +208,48 @@ impl Engine {
                 format!("未知平台：{}", room.platform),
             )
         })?;
+        // 同平台启动串行：每平台一把容量 1 的许可，不同平台天然并行。
+        // 许可在本场进入 `Recording` 时释放（见 `set_state`），因此下一场一定
+        // 等上一场真正开始录制；失败/取消/超时由收尾与看门狗释放，避免卡死。
+        let platform = room.platform.clone();
+        self.set_state(room_id, "Starting");
+        let sem = self.rooms.platform_start_sem(&platform);
+        let permit = tokio::select! {
+            p = sem.acquire_owned() => p.map_err(|e| {
+                ("start_queue_closed".to_string(), format!("启动队列已关闭：{e}"))
+            })?,
+            _ = cancel.cancelled() => return Ok(()),
+        };
+        // 同平台最小间隔（`recorder.start_gate_seconds`）：上一场进入录制后
+        // 至少隔这么久再开下一场。不同平台各自计时，互不影响。
+        if !self.rooms.is_split_continue(room_id) {
+            let gate_ms = cfg.recorder.start_gate_seconds.max(0).saturating_mul(1_000);
+            loop {
+                let waited =
+                    Self::ts_ms().saturating_sub(self.rooms.last_platform_release(&platform));
+                let wait = gate_ms.saturating_sub(waited);
+                if wait <= 0 {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(
+                        u64::try_from(wait).unwrap_or(0),
+                    )) => {}
+                    _ = cancel.cancelled() => return Ok(()),
+                }
+            }
+        }
+        self.rooms
+            .stash_start_permit(room_id, &platform, permit, token);
+        {
+            // 兜底：启动阶段异常卡住时强制放行同平台下一场。
+            let eng = self.clone();
+            let id = room_id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(START_HANDOFF_TIMEOUT_MS)).await;
+                eng.rooms.release_start_if(&id, token);
+            });
+        }
         let client = self.client_for(&room, &cfg);
         let profile = self.profile_for(&room, &cfg);
         let ctx = self.adapter_ctx(&cfg, &room, &profile, client.clone());
@@ -1513,7 +1575,7 @@ impl Engine {
         // 两项都为 0 时 `SplitLimits::unlimited()` 为真，tracker 永不封口，
         // 行为与旧版单文件完全一致——切分是「按配置开启」而非默认改变。
         let limits = vigilrec_capture::SplitLimits::from_config(
-            cfg.recorder.max_duration,
+            jittered_split_secs(cfg.recorder.max_duration, room_id),
             cfg.recorder.max_size_mb,
         );
 
@@ -2520,5 +2582,26 @@ impl vigilrec_capture::hls::PlaylistResolver for AdapterPlaylistResolver {
             }
             Err(e) => vigilrec_capture::PlaylistRefresh::Failed(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod split_jitter_tests {
+    use super::jittered_split_secs;
+
+    #[test]
+    fn jitter_is_stable_per_room_and_within_ten_percent() {
+        let base = 600;
+        for room in ["a", "b", "c", "room-123"] {
+            let v = jittered_split_secs(base, room);
+            assert!((540..=660).contains(&v), "{room} 抖动越界：{v}");
+            assert_eq!(v, jittered_split_secs(base, room), "同房间必须稳定");
+        }
+        assert_ne!(
+            jittered_split_secs(base, "a"),
+            jittered_split_secs(base, "b"),
+            "不同房间应错开切分点"
+        );
+        assert_eq!(jittered_split_secs(0, "a"), 0, "0 表示不切分，不能抖动成 1");
     }
 }

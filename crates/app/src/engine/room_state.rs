@@ -19,6 +19,15 @@ pub(crate) struct RoomState {
     pub(super) no_publisher_at: Mutex<BTreeMap<String, i64>>,
     /// 最近一次录制结束时刻（Unix 毫秒）：下播状态滞后时的重开冷却。
     pub(super) session_end_at: Mutex<BTreeMap<String, i64>>,
+    /// 同平台启动串行闸：每平台一个容量 1 的信号量。
+    ///
+    /// 不同平台各持一把，天然并行；同平台必须等上一场进入 `Recording`（或
+    /// 失败退出）释放许可后才能开始下一场，避免同时打平台触发风控。
+    pub(super) platform_starts: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// 已拿到但尚未释放的启动许可：room_id → (task token, platform, permit)。
+    start_permits: Mutex<BTreeMap<String, (u64, String, tokio::sync::OwnedSemaphorePermit)>>,
+    /// 每平台上一次「启动许可释放」时刻（即上一房间进入录制）。
+    last_platform_release: Mutex<BTreeMap<String, i64>>,
     /// 本轮到 Stop 的 staging 根（多根时只停落在这根上的房间）。
     pub(super) disk_low_roots: Mutex<BTreeSet<PathBuf>>,
     /// archive 单根是否到 Stop（全机共享，满了所有新会话都停）。
@@ -39,6 +48,9 @@ impl Default for RoomState {
             soft_error_at: Mutex::new(BTreeMap::new()),
             no_publisher_at: Mutex::new(BTreeMap::new()),
             session_end_at: Mutex::new(BTreeMap::new()),
+            platform_starts: Mutex::new(BTreeMap::new()),
+            start_permits: Mutex::new(BTreeMap::new()),
+            last_platform_release: Mutex::new(BTreeMap::new()),
             disk_low_roots: Mutex::new(BTreeSet::new()),
             disk_low_archive: std::sync::atomic::AtomicBool::new(false),
         }
@@ -209,6 +221,58 @@ impl RoomState {
     pub(super) fn last_session_end_at(&self, room_id: &str) -> Option<i64> {
         self.session_end_at.lock().get(room_id).copied()
     }
+
+    /// 取某平台的启动串行信号量（容量 1，惰性创建并复用）。
+    pub(super) fn platform_start_sem(&self, platform: &str) -> Arc<tokio::sync::Semaphore> {
+        self.platform_starts
+            .lock()
+            .entry(platform.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone()
+    }
+
+    /// 登记本场持有的启动许可。`token` 是本任务的唯一代号，用于防止旧任务
+    /// 收尾时误释放新场次的许可。
+    pub(super) fn stash_start_permit(
+        &self,
+        room_id: &str,
+        platform: &str,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        token: u64,
+    ) {
+        self.start_permits
+            .lock()
+            .insert(room_id.to_string(), (token, platform.to_string(), permit));
+    }
+
+    /// 释放本场的启动许可（进入录制 / 会话结束 / 用户取消时调用）。
+    pub(super) fn release_start(&self, room_id: &str) {
+        let removed = self.start_permits.lock().remove(room_id);
+        if let Some((_, platform, permit)) = removed {
+            self.last_platform_release.lock().insert(platform, now_ms());
+            drop(permit);
+        }
+    }
+
+    /// 仅当任务代号匹配时释放，避免旧任务/看门狗误放掉新场次的许可。
+    pub(super) fn release_start_if(&self, room_id: &str, token: u64) {
+        let mut permits = self.start_permits.lock();
+        if permits.get(room_id).is_some_and(|(t, _, _)| *t == token) {
+            if let Some((_, platform, permit)) = permits.remove(room_id) {
+                self.last_platform_release.lock().insert(platform, now_ms());
+                drop(permit);
+            }
+        }
+    }
+
+    /// 该平台上一次启动许可释放时刻（Unix 毫秒，0 表示还没有）。
+    pub(super) fn last_platform_release(&self, platform: &str) -> i64 {
+        self.last_platform_release
+            .lock()
+            .get(platform)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +340,30 @@ mod tests {
         let b = st.merge_gate("b");
         assert!(Arc::ptr_eq(&a1, &a2));
         assert!(!Arc::ptr_eq(&a1, &b));
+    }
+
+    #[test]
+    fn platform_start_gate_is_per_platform_and_token_guarded() {
+        let st = RoomState::default();
+        let p1 = st.platform_start_sem("twitch");
+        let p2 = st.platform_start_sem("twitch");
+        let other = st.platform_start_sem("stripchat");
+        assert!(Arc::ptr_eq(&p1, &p2), "同平台必须复用同一把锁");
+        assert!(!Arc::ptr_eq(&p1, &other), "不同平台必须互相独立");
+
+        let permit = p1
+            .clone()
+            .try_acquire_owned()
+            .expect("首次获取平台启动许可必须成功");
+        st.stash_start_permit("r", "twitch", permit, 7);
+        assert!(p1.try_acquire().is_err(), "上一场没释放前同平台不能再开");
+        assert!(other.try_acquire().is_ok(), "不同平台不受影响");
+
+        st.release_start_if("r", 8);
+        assert!(p1.try_acquire().is_err(), "旧 token 不能释放新场次的许可");
+        st.release_start_if("r", 7);
+        assert!(p1.try_acquire().is_ok(), "本场 token 释放后下一场可进");
+        assert!(st.last_platform_release("twitch") > 0);
     }
 
     #[test]
