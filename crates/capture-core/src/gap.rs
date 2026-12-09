@@ -256,6 +256,21 @@ impl GapLedger {
     pub fn total_gaps(&self) -> u32 {
         self.total_gaps
     }
+
+    /// 记账一个**已观测到**的丢失分片（重试耗尽 / 被 CDN 逐出）。
+    ///
+    /// 与清单缺口不同：这不是「滑出窗口没看见」，而是分片确实下载失败、
+    /// 不会再有数据。但对下游而言同样是缺失内容，`missing_seqs` / `gap_count`
+    /// 必须计入——否则成品会显示「无缺口」而实际缺片。
+    ///
+    /// 调用方必须保证同一分片只记一次（`skip_permanent` 返回 `true` 时）。
+    pub fn note_loss(&mut self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.total_missing = self.total_missing.saturating_add(count);
+        self.total_gaps = self.total_gaps.saturating_add(1);
+    }
 }
 
 /// 把一组序号压缩成区间串（日志可读性，§7.4）。

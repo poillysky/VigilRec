@@ -22,7 +22,14 @@ pub struct RoomSummary {
     /// 当前人气（没有该字段的平台填 0）。
     pub viewers: u64,
     /// 平台原始状态串（`public` / `private` / …）。
+    ///
+    /// 这是**可录性**，不是在线与否：私秀（`private`）的主播依然在线。
     pub status: String,
+    /// 主播是否在线。
+    ///
+    /// 列表接口本身就只返回在线房间，所以恒为 `true`；显式给出是为了让前端
+    /// 不必拿 `status == "public"` 猜在线（那会把私秀误标成离线）。
+    pub online: bool,
 }
 
 /// 该平台是否提供在线房间列表接口。

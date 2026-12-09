@@ -431,14 +431,16 @@ async function loadStripchatRooms(append = false): Promise<void> {
   byRoomsLoading.value = true
   try {
     const limit = 99
-    // offset 必须是「上游已请求条数」，不能用 byRooms.length：后端按 q 本地
-    // 过滤后展示数会变少，用它续页会与上游重叠/漏页。
+    // offset 语义分两种：无关键字时是「上游已请求条数」；有关键字时后端
+    // 会跨页回溯并本地过滤，offset 必须按「已展示的匹配条数」推进，否则续页
+    // 会与上游偏移错位、导致重叠或漏页。
     const offset = append ? stripOffset.value : 0
     const d = await api.stripchatRooms(newTab.value, bySearch.value, limit, offset)
     stripTotal.value = d.total ?? 0
-    stripOffset.value = offset + limit
     const mapped = (d.rooms ?? []).map(stripToCand)
-    byRooms.value = append ? [...byRooms.value, ...mapped] : mapped
+    const next = append ? [...byRooms.value, ...mapped] : mapped
+    byRooms.value = next
+    stripOffset.value = bySearch.value.trim() ? next.length : offset + limit
   } catch (e) {
     ui.err(describeError(e))
   } finally {
@@ -521,12 +523,14 @@ async function loadFc2Rooms(append = false): Promise<void> {
   byRoomsLoading.value = true
   try {
     const limit = 120
+    // 同 Stripchat：有关键字时后端跨页回溯本地过滤，offset 按「已展示匹配条数」。
     const offset = append ? fc2Offset.value : 0
     const d = await api.fc2Rooms(newTab.value, bySearch.value, limit, offset)
     fc2Total.value = d.total ?? 0
-    fc2Offset.value = offset + limit
     const mapped = (d.rooms ?? []).map(fc2ToCand)
-    byRooms.value = append ? [...byRooms.value, ...mapped] : mapped
+    const next = append ? [...byRooms.value, ...mapped] : mapped
+    byRooms.value = next
+    fc2Offset.value = bySearch.value.trim() ? next.length : offset + limit
   } catch (e) {
     ui.err(describeError(e))
   } finally {
@@ -635,7 +639,7 @@ function nsfwToCand(r: NsfwRoom): CandRoom {
     name: r.name || r.id,
     title: r.title,
     cover: r.cover ?? '',
-    online: r.status === 'public',
+    online: r.online,
     viewers: r.viewers,
     raw: r.url,
   }
@@ -646,12 +650,14 @@ async function loadNsfwRooms(append = false): Promise<void> {
   byRoomsLoading.value = true
   try {
     const limit = 60
+    // 同 Stripchat / FC2：有关键字时 offset 按「已展示匹配条数」推进。
     const offset = append ? nsfwOffset.value : 0
     const d = await api.nsfwRooms(nsfwPlatform.value, nsfwTab.value, bySearch.value, limit, offset)
     nsfwTotal.value = d.total ?? 0
-    nsfwOffset.value = offset + limit
     const mapped = (d.rooms ?? []).map(nsfwToCand)
-    byRooms.value = append ? [...byRooms.value, ...mapped] : mapped
+    const next = append ? [...byRooms.value, ...mapped] : mapped
+    byRooms.value = next
+    nsfwOffset.value = bySearch.value.trim() ? next.length : offset + limit
   } catch (e) {
     ui.err(describeError(e))
   } finally {

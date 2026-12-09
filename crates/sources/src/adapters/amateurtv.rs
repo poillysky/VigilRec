@@ -201,6 +201,7 @@ fn parse_filtered_page(
                 "public"
             }
             .to_string(),
+            online: true,
         });
     }
 }

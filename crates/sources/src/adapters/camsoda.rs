@@ -179,6 +179,7 @@ fn parse_browse_page(j: &serde_json::Value, base: &str) -> (Vec<RoomSummary>, u6
                     .unwrap_or(0)
                     .max(0) as u64,
                 status: status.to_string(),
+                online: true,
             });
         }
     }

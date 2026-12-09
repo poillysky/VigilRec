@@ -80,6 +80,11 @@ pub struct DashStream {
     pub init_range: Option<String>,
     /// 分片列表（按播放顺序）。
     pub segments: Vec<DashSegment>,
+    /// MPD 是否是直播（根节点 `@type="dynamic"`）。
+    ///
+    /// 静态（`static`）清单展开出的分片就是全集，转出的播放列表带 `ENDLIST`；
+    /// 动态清单只能看到当前滚动窗口，必须由上层每轮重拉 MPD 取增量。
+    pub dynamic: bool,
 }
 
 impl DashStream {
@@ -199,6 +204,84 @@ fn parse_num(raw: &str, whole: &str) -> Result<f64, DashError> {
     }
     raw.parse::<f64>()
         .map_err(|_| DashError::BadDuration(whole.to_string()))
+}
+
+/// 直播 MPD 的已发布窗口（相对 `availabilityStartTime` 的毫秒偏移）。
+#[derive(Debug, Clone, Copy)]
+struct LiveWindow {
+    /// 窗口末端：`publishTime - availabilityStartTime`。
+    end_ms: u64,
+    /// 回看深度（`timeShiftBufferDepth`）；0 表示清单没写。
+    depth_ms: u64,
+}
+
+/// 解析 MPD 的时间点（`2024-01-01T00:00:00[.fff]Z`）成 Unix 毫秒。
+///
+/// 只认 UTC（规范要求 `availabilityStartTime`/`publishTime` 必须带 `Z`）。
+/// 用 [`days_from_civil`] 手算，避免为两个属性引入日期库。
+fn parse_utc_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
+    let (date, time) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() {
+        return None;
+    }
+    let mut t = time.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let minute: i64 = t.next()?.parse().ok()?;
+    let sec_part = t.next()?;
+    if t.next().is_some() {
+        return None;
+    }
+    let (sec, frac) = match sec_part.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (sec_part, None),
+    };
+    let sec: i64 = sec.parse().ok()?;
+    let ms = match frac {
+        Some(f) if !f.is_empty() && f.chars().all(|c| c.is_ascii_digit()) => {
+            let mut digits: String = f.chars().take(3).collect();
+            while digits.len() < 3 {
+                digits.push('0');
+            }
+            digits.parse::<i64>().ok()?
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + sec * 1000 + ms)
+}
+
+/// 公历日期 → 距 1970-01-01 的天数（Howard Hinnant 算法，支持闰年）。
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// 当前 Unix 毫秒（MPD 没写 `publishTime` 时兜底）。
+///
+/// 走项目唯一时钟入口，不直接调 `SystemTime::now()`。
+fn now_utc_ms() -> i64 {
+    vigilrec_config::clock::wall_ms()
 }
 
 /// 展开一个 URL 模板。
@@ -352,6 +435,33 @@ pub fn parse_mpd(text: &str, base_url: &str) -> Result<Vec<DashStream>, DashErro
         .map(parse_duration_ms)
         .transpose()?
         .unwrap_or(0);
+    // 直播清单：`@type="dynamic"` 没有总时长，只能按「已发布窗口」推算
+    // `$Number$` 的范围。窗口末端 = `publishTime`（缺省用本机时间）相对
+    // `availabilityStartTime` 的偏移，起点再往前退 `timeShiftBufferDepth`。
+    let dynamic = root
+        .attribute("type")
+        .is_some_and(|t| t.eq_ignore_ascii_case("dynamic"));
+    let live_window = if dynamic {
+        let depth_ms = root
+            .attribute("timeShiftBufferDepth")
+            .map(parse_duration_ms)
+            .transpose()?
+            .unwrap_or(0);
+        root.attribute("availabilityStartTime")
+            .and_then(parse_utc_ms)
+            .map(|ast| {
+                let now = root
+                    .attribute("publishTime")
+                    .and_then(parse_utc_ms)
+                    .unwrap_or_else(now_utc_ms);
+                LiveWindow {
+                    end_ms: u64::try_from(now.saturating_sub(ast)).unwrap_or(0),
+                    depth_ms,
+                }
+            })
+    } else {
+        None
+    };
     // MPD 级 `<BaseURL>` 改写基准地址（有的 CDN 把真实前缀放在这里）。
     let mpd_base = match child_text(root, "BaseURL") {
         Some(b) => join_url(base_url, b.trim())?,
@@ -405,7 +515,16 @@ pub fn parse_mpd(text: &str, base_url: &str) -> Result<Vec<DashStream>, DashErro
                     return Err(DashError::SegmentBaseUnsupported);
                 }
                 let Some((init, init_range, segments)) = build_segments(
-                    &rep_base, &rep_id, bandwidth, tmpl, list, timeline, period_ms,
+                    &rep_base,
+                    &rep_id,
+                    bandwidth,
+                    tmpl,
+                    list,
+                    timeline,
+                    SegmentClock {
+                        period_ms,
+                        live_window,
+                    },
                 )?
                 else {
                     // 既没模板也没列表：这个 Representation 无法寻址（可能是
@@ -437,6 +556,7 @@ pub fn parse_mpd(text: &str, base_url: &str) -> Result<Vec<DashStream>, DashErro
                     init,
                     init_range,
                     segments,
+                    dynamic,
                 });
             }
         }
@@ -567,6 +687,15 @@ fn timeline(node: roxmltree::Node<'_, '_>) -> Result<Option<Vec<TimelineEntry>>,
 
 type BuiltSegments = Option<(Option<String>, Option<String>, Vec<DashSegment>)>;
 
+/// 分片展开的时间基准：period 时长（静态）或直播可用窗口（动态）。
+#[derive(Debug, Clone, Copy)]
+struct SegmentClock {
+    /// `Period@duration`（缺省 0，表示未知）。
+    period_ms: u64,
+    /// 直播可用窗口；静态清单为 `None`。
+    live_window: Option<LiveWindow>,
+}
+
 fn build_segments(
     base: &str,
     rep_id: &str,
@@ -574,14 +703,14 @@ fn build_segments(
     tmpl: Option<Template>,
     list: Option<SegmentListInfo>,
     timeline: Option<Vec<TimelineEntry>>,
-    period_ms: u64,
+    clock: SegmentClock,
 ) -> Result<BuiltSegments, DashError> {
     // 优先 SegmentList：它逐条列 URL，不需要猜。
     if let Some(l) = list.filter(|l| !l.urls.is_empty()) {
         let scale = l.timescale.max(1);
         let mut segments = Vec::with_capacity(l.urls.len());
         let durations = match &timeline {
-            Some(t) => expand_timeline(t, scale, period_ms)?,
+            Some(t) => expand_timeline(t, scale, clock.period_ms)?,
             None => Vec::new(),
         };
         // 没有时间轴时用 `@duration` 均分；连 `@duration` 都没有就是未知时长。
@@ -624,7 +753,7 @@ fn build_segments(
     let mut segments = Vec::new();
     match &timeline {
         Some(tl) if !tl.is_empty() => {
-            let expanded = expand_timeline(tl, scale, period_ms)?;
+            let expanded = expand_timeline(tl, scale, clock.period_ms)?;
             for (i, (time, duration_ms)) in expanded.iter().enumerate() {
                 let number = t.start_number.saturating_add(i as u64);
                 segments.push(DashSegment {
@@ -650,19 +779,41 @@ fn build_segments(
                     "SegmentTemplate 的 @duration 折算后为 0ms".to_string(),
                 ));
             }
-            // period 时长未知时只生成一片：宁可能播出第一片，也不要凭空造
-            // 一个巨大的片数（直播场景 period 常不写时长）。
-            let count = if period_ms == 0 {
-                1
-            } else {
-                (period_ms.div_ceil(seg_ms)) as usize
+            // 只有 `@duration` 时：
+            // - 动态清单（有可用窗口）：按「已完成片数」算出真实 `$Number$` 区间，
+            //   只展开窗口内的分片——这是直播 DASH 每轮能拿到新片的关键；
+            // - 静态清单（有 period 时长）：从 `startNumber` 起展开全集；
+            // - 两者都没有：只生成一片，宁可能播出第一片，也不要凭空造一个
+            //   巨大的片数（直播场景 period 常不写时长）。
+            let (first_index, count) = match clock.live_window.filter(|_| clock.period_ms == 0) {
+                Some(w) => {
+                    let done = w.end_ms / seg_ms;
+                    if done == 0 {
+                        (0u64, 1usize)
+                    } else {
+                        // 清单没写 timeShiftBufferDepth 时只取最近 3 片：
+                        // 每轮都会重拉 MPD，取多了只是白耗带宽。
+                        let depth = if w.depth_ms > 0 {
+                            w.depth_ms
+                        } else {
+                            seg_ms.saturating_mul(3)
+                        };
+                        let span = (depth / seg_ms).saturating_add(1);
+                        let last = done - 1;
+                        let first = last.saturating_sub(span.saturating_sub(1));
+                        (first, (last - first + 1) as usize)
+                    }
+                }
+                None if clock.period_ms == 0 => (0, 1),
+                None => (0, (clock.period_ms.div_ceil(seg_ms)) as usize),
             };
             if count > MAX_FRAGMENTS {
                 return Err(DashError::TooManyFragments(count));
             }
             for i in 0..count {
-                let number = t.start_number.saturating_add(i as u64);
-                let time = (i as u64).saturating_mul(dur);
+                let index = first_index.saturating_add(i as u64);
+                let number = t.start_number.saturating_add(index);
+                let time = index.saturating_mul(dur);
                 segments.push(DashSegment {
                     url: join_url(
                         base,
@@ -744,12 +895,11 @@ impl DashStream {
     /// 而 DASH 的初始化段整条流只有一个。挂到每一片上会让写线程每片都重写
     /// 一次 `ftyp+moov`，成品里出现 N 个初始化段，播放器播到第二个就停。
     ///
-    /// # `end_list` 恒 `true`
+    /// # `end_list` 跟随清单类型
     ///
-    /// MPD 是静态清单（不像 HLS 直播清单会滚动），展开出的分片集合就是全集。
-    /// 标 `false` 会让 session 认为还有后续，永远等不到 `EXT-X-ENDLIST` 那样的
-    /// 收尾信号。真正的直播 DASH 靠 `availabilityStartTime` 滚动，那属于
-    /// 「预留之外」的范畴，不在本函数处理。
+    /// 静态 MPD 展开出的分片集合就是全集，标 `true`（VOD）；
+    /// `@type="dynamic"` 只能看到滚动窗口，标 `false`，让 session 继续轮询、
+    /// 由上层每轮重拉 MPD 取增量。
     pub fn to_media_playlist(&self, media_sequence: u64) -> crate::m3u8::MediaPlaylist {
         let segments = self
             .segments
@@ -786,8 +936,12 @@ impl DashStream {
             media_sequence,
             discontinuity_sequence: None,
             segments,
-            end_list: true,
-            playlist_type: Some("VOD".to_string()),
+            end_list: !self.dynamic,
+            playlist_type: if self.dynamic {
+                None
+            } else {
+                Some("VOD".to_string())
+            },
         }
     }
 }
@@ -1021,6 +1175,55 @@ mod tests {
 </MPD>"#;
         let streams = parse_mpd(mpd, "https://cdn.example.com/m.mpd").unwrap();
         assert_eq!(streams[0].segments.len(), 1);
+    }
+
+    #[test]
+    fn utc_timestamps_parse_to_epoch_ms() {
+        assert_eq!(parse_utc_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_utc_ms("2024-01-01T00:00:00.5Z"),
+            Some(1_704_067_200_500)
+        );
+        assert_eq!(parse_utc_ms("2024-01-01T00:00:00"), None, "必须带 Z");
+        assert_eq!(parse_utc_ms("bad"), None);
+    }
+
+    #[test]
+    fn dynamic_mpd_uses_publish_window() {
+        let mpd = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic"
+    availabilityStartTime="2024-01-01T00:00:00Z" publishTime="2024-01-01T00:01:00Z"
+    timeShiftBufferDepth="PT10S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate media="seg-$Number%05d$.m4s" timescale="1000" duration="2000" startNumber="1"/>
+      <Representation id="v" bandwidth="1"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let streams = parse_mpd(mpd, "https://cdn.example.com/live.mpd").unwrap();
+        let s = &streams[0];
+        assert!(s.dynamic, "type=dynamic 必须被识别");
+        // 60s 已发布 / 2s 一片 = 30 片完成；回看 10s + 1 片余量 = 最近 6 片。
+        assert_eq!(s.segments.len(), 6);
+        assert_eq!(s.segments[0].url, "https://cdn.example.com/seg-00025.m4s");
+        assert_eq!(s.segments[5].url, "https://cdn.example.com/seg-00030.m4s");
+        let pl = s.to_media_playlist(0);
+        assert!(!pl.end_list, "直播 DASH 不能标 ENDLIST");
+        assert!(pl.playlist_type.is_none());
+    }
+
+    #[test]
+    fn static_mpd_stays_vod() {
+        let mpd = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT4S">
+  <Period><AdaptationSet mimeType="video/mp4">
+    <SegmentTemplate media="$Number$.m4s" timescale="1000" duration="2000"/>
+    <Representation id="v" bandwidth="1"/>
+  </AdaptationSet></Period>
+</MPD>"#;
+        let s = &parse_mpd(mpd, "https://cdn.example.com/m.mpd").unwrap()[0];
+        assert!(!s.dynamic);
+        assert_eq!(s.segments.len(), 2);
+        assert!(s.to_media_playlist(0).end_list);
     }
 
     #[test]

@@ -283,6 +283,7 @@ async fn fetch_all_rooms(ctx: &AdapterCtx) -> Result<Vec<CbRoom>, SourceError> {
                     .and_then(|x| x.as_str())
                     .unwrap_or("public")
                     .to_string(),
+                online: true,
             },
         });
     }

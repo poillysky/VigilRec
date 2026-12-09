@@ -35,7 +35,7 @@ use std::time::Duration;
 use vigilrec_capture::{CancelFlag, LifecycleSet, TickReport, DEFAULT_SWEEP_INTERVAL_MS};
 use vigilrec_config::profile::DEFAULT_PROFILE_ID;
 use vigilrec_notify::event::AlertKind;
-use vigilrec_state::models::SessionRecord;
+use vigilrec_state::models::{SessionRecord, SessionStatus};
 
 use crate::wiring::Wired;
 
@@ -54,9 +54,24 @@ pub fn referenced_for(sessions: &[SessionRecord], domain: &str) -> HashSet<PathB
         if owner != domain || s.media_path.trim().is_empty() {
             continue;
         }
-        out.insert(vigilrec_capture::normalize(std::path::Path::new(
-            &s.media_path,
-        )));
+        let media = std::path::Path::new(&s.media_path);
+        out.insert(vigilrec_capture::normalize(media));
+        // 在录会话：把它所在目录下**现存的所有文件**一并当有主。
+        //
+        // 切片轮转/改名存在一个窗口：新 part 已经落盘开始写，但台账里的
+        // `media_path` 还没更新（`open_session` 之后、`update_session` 之前）。
+        // 只按 `media_path` 比对会把这个日期目录判成无主，宽限期一过整目录
+        // 连同正在写的分片一起删掉。显式并入整目录即可消除该窗口。
+        if s.status == SessionStatus::Recording {
+            let Some(dir) = media.parent() else {
+                continue;
+            };
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    out.insert(vigilrec_capture::normalize(&e.path()));
+                }
+            }
+        }
     }
     out
 }
@@ -241,6 +256,41 @@ mod tests {
         // 目录当「有主」而永远清不掉。
         let list = vec![session(1, Some("a"), "/a/staging/x.flv")];
         assert!(referenced_for(&list, "b").is_empty());
+    }
+
+    #[test]
+    fn recording_session_protects_whole_dir() {
+        // 轮转窗口：新 part 已落盘但台账还没更新（media_path 仍指旧 part），
+        // 只按 media_path 比对会把整个日期目录判成无主。
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("a-P01.hls");
+        let next_part = dir.path().join("a-P02.hls");
+        std::fs::write(&media, b"x").unwrap();
+        std::fs::write(&next_part, b"y").unwrap();
+
+        let list = vec![session(1, None, media.to_str().unwrap())];
+        let refs = referenced_for(&list, DEFAULT_PROFILE_ID);
+        assert!(refs.contains(&vigilrec_capture::normalize(&media)));
+        assert!(
+            refs.contains(&vigilrec_capture::normalize(&next_part)),
+            "在录会话目录内的文件必须一并受保护"
+        );
+    }
+
+    #[test]
+    fn ended_session_only_protects_its_media() {
+        // 已结束会话不再整目录兜底，否则目录里的残片永远清不掉。
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("a-P01.hls");
+        let other = dir.path().join("a-P02.hls");
+        std::fs::write(&media, b"x").unwrap();
+        std::fs::write(&other, b"y").unwrap();
+
+        let mut s = session(1, None, media.to_str().unwrap());
+        s.status = SessionStatus::Completed;
+        let refs = referenced_for(&[s], DEFAULT_PROFILE_ID);
+        assert!(refs.contains(&vigilrec_capture::normalize(&media)));
+        assert!(!refs.contains(&vigilrec_capture::normalize(&other)));
     }
 
     #[test]

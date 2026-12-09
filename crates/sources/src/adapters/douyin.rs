@@ -164,6 +164,12 @@ struct DyOwner {
 struct DyStreamUrl {
     #[serde(default)]
     live_core_sdk_data: DySdkData,
+    /// 竖屏直播的档位表：`{方向: {stream_data: "..."}}`。
+    ///
+    /// 部分房间（尤其竖屏）**只**在这里下发拉流地址，`live_core_sdk_data` 为空。
+    /// 漏掉它会把在线房间误判成无流（对齐 `refs/ihmily_streamget` 的 `pull_datas` 分支）。
+    #[serde(default)]
+    pull_datas: std::collections::BTreeMap<String, DyPullData>,
     #[serde(default)]
     hls_pull_url: String,
     #[serde(default)]
@@ -182,6 +188,33 @@ struct DySdkData {
 struct DyPullData {
     #[serde(default)]
     stream_data: String,
+}
+
+impl DyStreamUrl {
+    /// 所有 `stream_data` 原始串：先 `live_core_sdk_data.pull_data`，再 `pull_datas`。
+    ///
+    /// 竖屏房间常把档位表只放在 `pull_datas`（按方向分组）里，`live_core_sdk_data`
+    /// 为空。两处都要看，否则会把在线房间判成「无拉流地址」。
+    fn stream_data_strs(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        if !self.live_core_sdk_data.pull_data.stream_data.is_empty() {
+            out.push(&self.live_core_sdk_data.pull_data.stream_data);
+        }
+        for pd in self.pull_datas.values() {
+            if !pd.stream_data.is_empty() {
+                out.push(&pd.stream_data);
+            }
+        }
+        out
+    }
+
+    /// 是否存在任一拉流地址（含 `pull_datas` 与老字段）。
+    fn has_any_pull(&self) -> bool {
+        !self.stream_data_strs().is_empty()
+            || !self.flv_pull_url.is_empty()
+            || !self.hls_pull_url_map.is_empty()
+            || !self.hls_pull_url.is_empty()
+    }
 }
 
 /// `live_core_sdk_data.pull_data.stream_data` 解析后的档位表。
@@ -446,15 +479,7 @@ impl SourceAdapter for Douyin {
         // 对齐 04§4 矩阵：`status==2` 必须**同时有拉流地址**才算公开在播；
         // 有状态无地址是门票/私密（GATED）。`status==4` 是平台明确的下播；
         // 其余码（含空 data 之外的未知值）不兜底成离线。
-        let has_pull = !r
-            .stream_url
-            .live_core_sdk_data
-            .pull_data
-            .stream_data
-            .is_empty()
-            || !r.stream_url.flv_pull_url.is_empty()
-            || !r.stream_url.hls_pull_url_map.is_empty()
-            || !r.stream_url.hls_pull_url.is_empty();
+        let has_pull = r.stream_url.has_any_pull();
         let status = match r.status {
             2 if has_pull => crate::types::LiveStatus::Public,
             2 => crate::types::LiveStatus::Private,
@@ -546,24 +571,24 @@ impl Douyin {
     /// 全 codec），再用老字段 `flv_pull_url` / `hls_pull_url_map` / `hls_pull_url` 兜底补缺。
     fn stream_candidates(su: &DyStreamUrl) -> Vec<DyCandidate> {
         let mut out: Vec<DyCandidate> = Vec::new();
-        if !su.live_core_sdk_data.pull_data.stream_data.is_empty() {
-            if let Ok(parsed) =
-                serde_json::from_str::<DyStreamData>(&su.live_core_sdk_data.pull_data.stream_data)
-            {
-                for v in parsed.variants_desc() {
-                    let mut hls = v.hls;
-                    // origin 的 hls 不带 codec，补上（streamget 也只在 ORIGIN 上补）。
-                    if v.name == "origin" && !hls.contains("codec=") && !v.codec.is_empty() {
-                        let sep = if hls.contains('?') { "&" } else { "?" };
-                        hls = format!("{hls}{sep}codec={}", v.codec);
-                    }
-                    out.push(DyCandidate {
-                        quality: v.name,
-                        bitrate: v.bitrate,
-                        flv: v.flv,
-                        hls,
-                    });
+        // 先 `live_core_sdk_data.pull_data`，再 `pull_datas`（竖屏房间只给后者）。
+        for raw in su.stream_data_strs() {
+            let Ok(parsed) = serde_json::from_str::<DyStreamData>(raw) else {
+                continue;
+            };
+            for v in parsed.variants_desc() {
+                let mut hls = v.hls;
+                // origin 的 hls 不带 codec，补上（streamget 也只在 ORIGIN 上补）。
+                if v.name == "origin" && !hls.contains("codec=") && !v.codec.is_empty() {
+                    let sep = if hls.contains('?') { "&" } else { "?" };
+                    hls = format!("{hls}{sep}codec={}", v.codec);
                 }
+                out.push(DyCandidate {
+                    quality: v.name,
+                    bitrate: v.bitrate,
+                    flv: v.flv,
+                    hls,
+                });
             }
         }
         // 兜底：`stream_data` 解析不出来（或为空）时用老字段映射。`stream_data` 可用

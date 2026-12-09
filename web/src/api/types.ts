@@ -741,8 +741,10 @@ export interface NsfwRoom {
   /** 可直接用于建房间的规范 URL。 */
   url: string
   viewers: number
-  /** 平台原始状态（public / private / …）。 */
+  /** 平台原始状态（public / private / …），表达可录性而非在线与否。 */
   status: string
+  /** 主播是否在线。列表接口只返回在线房间，故恒为 `true`。 */
+  online: boolean
 }
 
 export interface NsfwRoomsReply {

@@ -390,8 +390,11 @@ impl Engine {
             .await;
             return Err(("disk_low".to_string(), why));
         }
-        // 录制中周期复查：该域到 Stop 就取消本房间（收尾/归档仍执行），
-        // 覆盖 FLV/RTMP/Agora 这些不走 playlist 主循环的驱动。
+        // 录制中周期复查：**只**看本房间落根的 staging 是否到 Stop。
+        // archive 是全局单根、满了只由调度侧停新会话，绝不在这里掐在录会话——
+        // 那会在 archive 短暂低水位时把全机在录房间集体 cancel（见
+        // `disk_guard.rs` 模块注释「为什么不在这里停录制」）。
+        // staging 根满了则本房间已写不进去，此时受控收尾比裸写错误更稳。
         let wd_cancel = cancel.clone();
         let wd_engine = Arc::clone(&self);
         let wd_root = disk_root.clone();
@@ -403,10 +406,10 @@ impl Engine {
                 if wd_cancel.is_cancelled() {
                     return;
                 }
-                if wd_engine.rooms.disk_low_archive() || wd_engine.rooms.disk_low_at(&wd_root) {
+                if wd_engine.rooms.disk_low_at(&wd_root) {
                     tracing::error!(
                         root = %wd_root.display(),
-                        "磁盘低水位，取消本房间录制以安全收尾"
+                        "staging 磁盘低水位，取消本房间录制以安全收尾"
                     );
                     wd_cancel.cancel();
                     return;
@@ -1770,15 +1773,16 @@ impl Engine {
                         biased;
                         out = &mut run_fut => break out,
                         _ = tokio::time::sleep(tick) => {
-                            // 磁盘到 Stop：本轮不再等 run 自然结束，直接取消让它
+                            // staging 根到 Stop：本轮不再等 run 自然结束，直接取消让它
                             // 把手里剩下的写完再收工（Cancelled 走 Completed 落库）。
-                            if self.rooms.disk_low_archive()
-                                || self.rooms.disk_low_at(&disk_root)
+                            // archive 低水位不在这里处理：那是全局单根，只由调度侧
+                            // 停新会话，掐在录会话会在低水位抖动时误杀全机录制。
+                            if self.rooms.disk_low_at(&disk_root)
                             {
                                 tracing::warn!(
                                     room_id,
                                     part_no,
-                                    "磁盘低水位，优雅收尾当前 part"
+                                    "staging 磁盘低水位，优雅收尾当前 part"
                                 );
                                 // 用提前克隆的取消句柄（run_fut 已借用 runner 可变引用）。
                                 handle.cancel();

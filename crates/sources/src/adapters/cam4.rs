@@ -222,6 +222,7 @@ impl Cam4 {
                     url: format!("{base}/{username}"),
                     viewers: u.viewers.max(0) as u64,
                     status: if u.private_room { "private" } else { "public" }.to_string(),
+                    online: true,
                 });
             }
             skip = 0;

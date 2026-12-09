@@ -65,19 +65,35 @@ async fn list_rooms(
         .unwrap_or(FC2_ROOM_LIMIT_MAX)
         .min(FC2_ROOM_LIMIT_MAX);
     let offset = q.offset.unwrap_or(0);
-    let (rooms, total) = st.fc2_rooms(&tab, limit, offset).await?;
     let keyword = q.q.unwrap_or_default().trim().to_lowercase();
-    let rooms = if keyword.is_empty() {
-        rooms
-    } else {
-        rooms
-            .into_iter()
-            .filter(|r| {
-                r.name.to_lowercase().contains(&keyword)
-                    || r.title.to_lowercase().contains(&keyword)
-            })
-            .collect()
-    };
+    if keyword.is_empty() {
+        let (rooms, total) = st.fc2_rooms(&tab, limit, offset).await?;
+        return Ok(Json(RoomsReply {
+            tab,
+            offset,
+            total,
+            rooms,
+        }));
+    }
+    // 有关键字：上游一次给全量、后端本地分页，这里跨页过滤并把 offset 语义
+    // 改为「已展示的匹配条数」，避免必须反复「加载更多」才搜得到。
+    let page = limit.max(1);
+    let (rooms, total) = crate::room_search::collect(
+        &keyword,
+        limit,
+        offset,
+        page,
+        |r: &Fc2Room, kw| r.name.to_lowercase().contains(kw) || r.title.to_lowercase().contains(kw),
+        |p| {
+            let st = st.clone();
+            let tab = tab.clone();
+            async move {
+                let off = p.saturating_mul(page);
+                st.fc2_rooms(&tab, page, off).await
+            }
+        },
+    )
+    .await?;
     Ok(Json(RoomsReply {
         tab,
         offset,

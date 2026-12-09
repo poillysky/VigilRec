@@ -1358,7 +1358,6 @@ impl SessionRunner {
                     }
                 }
                 self.spawn_prefetch(&mut prefetch);
-                self.spawn_prefetch(&mut prefetch);
                 if !skip_sleep && sleep_or_cancel(&self.cancel, self.cfg.poll_interval_ms).await {
                     return self.outcome_cancelled();
                 }
@@ -1512,8 +1511,12 @@ impl SessionRunner {
                             // 喂 CDN 失败线（参考 init 失败同样是 DownloadFailed）。
                             tracing::warn!(seq, url = %url, "init 段获取失败，分片按下载失败处理");
                             self.failures.record_failure(seq);
-                            self.ordered
-                                .skip_permanent(seq, duration_ms as f64 / 1000.0);
+                            if self
+                                .ordered
+                                .skip_permanent(seq, duration_ms as f64 / 1000.0)
+                            {
+                                self.gaps.note_loss(1);
+                            }
                             self.reorder.skip(seq);
                             stats.cdn_failures = stats.cdn_failures.saturating_add(1);
                             return stats;
@@ -1550,16 +1553,24 @@ impl SessionRunner {
                         "分片被 CDN 逐出，记缺口继续"
                     );
                     self.failures.record_failure(seq);
-                    self.ordered
-                        .skip_permanent(seq, duration_ms as f64 / 1000.0);
+                    if self
+                        .ordered
+                        .skip_permanent(seq, duration_ms as f64 / 1000.0)
+                    {
+                        self.gaps.note_loss(1);
+                    }
                     self.reorder.skip(seq);
                     return stats;
                 }
                 if self.failures.record_failure(seq) {
                     // 永久失效：不写数据但占住时长，缺口记一笔，后续片才能继续
                     tracing::warn!(seq, reason = %reason, "分片永久失效，记缺口继续");
-                    self.ordered
-                        .skip_permanent(seq, duration_ms as f64 / 1000.0);
+                    if self
+                        .ordered
+                        .skip_permanent(seq, duration_ms as f64 / 1000.0)
+                    {
+                        self.gaps.note_loss(1);
+                    }
                     self.reorder.skip(seq);
                 }
                 stats.cdn_failures = stats.cdn_failures.saturating_add(1);

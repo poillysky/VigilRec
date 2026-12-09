@@ -70,16 +70,35 @@ async fn list_rooms(
         .unwrap_or(STRIPCHAT_ROOM_LIMIT_MAX)
         .min(STRIPCHAT_ROOM_LIMIT_MAX);
     let offset = q.offset.unwrap_or(0);
-    let (rooms, total) = st.stripchat_rooms(&tab, limit, offset).await?;
     let keyword = q.q.unwrap_or_default().trim().to_lowercase();
-    let rooms = if keyword.is_empty() {
-        rooms
-    } else {
-        rooms
-            .into_iter()
-            .filter(|r| r.username.to_lowercase().contains(&keyword))
-            .collect()
-    };
+    if keyword.is_empty() {
+        let (rooms, total) = st.stripchat_rooms(&tab, limit, offset).await?;
+        return Ok(Json(RoomsReply {
+            tab,
+            offset,
+            total,
+            rooms,
+        }));
+    }
+    // 有关键字：上游无搜索参数，跨页回溯 + 本地过滤（offset 语义改为
+    // 「已展示的匹配条数」），否则用户要反复点「加载更多」才可能搜到。
+    let page = limit.max(1);
+    let (rooms, total) = crate::room_search::collect(
+        &keyword,
+        limit,
+        offset,
+        page,
+        |r: &StripchatRoom, kw| r.username.to_lowercase().contains(kw),
+        |p| {
+            let st = st.clone();
+            let tab = tab.clone();
+            async move {
+                let off = p.saturating_mul(page);
+                st.stripchat_rooms(&tab, page, off).await
+            }
+        },
+    )
+    .await?;
     Ok(Json(RoomsReply {
         tab,
         offset,

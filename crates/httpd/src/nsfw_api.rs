@@ -64,19 +64,39 @@ async fn list_rooms(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "all".into());
-    let (rooms, total) = st.nsfw_rooms(&platform, &tab, limit, offset).await?;
     let keyword = q.q.unwrap_or_default().trim().to_lowercase();
-    let rooms = if keyword.is_empty() {
-        rooms
-    } else {
-        rooms
-            .into_iter()
-            .filter(|r| {
-                r.name.to_lowercase().contains(&keyword)
-                    || r.title.to_lowercase().contains(&keyword)
-            })
-            .collect()
-    };
+    if keyword.is_empty() {
+        let (rooms, total) = st.nsfw_rooms(&platform, &tab, limit, offset).await?;
+        return Ok(Json(RoomsReply {
+            platform,
+            tab,
+            offset,
+            total,
+            rooms,
+        }));
+    }
+    // 有关键字：上游无搜索参数，跨页回溯 + 本地过滤（offset 语义改为
+    // 「已展示的匹配条数」），否则用户要反复「加载更多」才可能搜到。
+    let page = limit.max(1);
+    let (rooms, total) = crate::room_search::collect(
+        &keyword,
+        limit,
+        offset,
+        page,
+        |r: &RoomSummary, kw| {
+            r.name.to_lowercase().contains(kw) || r.title.to_lowercase().contains(kw)
+        },
+        |p| {
+            let st = st.clone();
+            let platform = platform.clone();
+            let tab = tab.clone();
+            async move {
+                let off = p.saturating_mul(page);
+                st.nsfw_rooms(&platform, &tab, page, off).await
+            }
+        },
+    )
+    .await?;
     Ok(Json(RoomsReply {
         platform,
         tab,

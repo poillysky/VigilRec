@@ -22,11 +22,20 @@
 //! 与 HLS 的 `EXT-X-KEY`（一个 URL 直接给 16 字节密钥）不是同一套机制。
 //! 遇到 `ContentProtection` 时明确报「加密 DASH 暂不支持」，而不是拿空 key
 //! 去解出一堆垃圾字节——后者会在收尾时才暴露，前面几十分钟的下载全白费。
+//!
+//! # 直播清单（`@type="dynamic"`）
+//!
+//! 直播 MPD 每轮只给出滚动窗口，展开出的分片会不断重复。这里用
+//! [`LiveState`] 记住最近出现过的分片键（URL + Range），每轮只把新分片
+//! 转进清单，并按累计序号保持 `seq` 单调——否则 session 会把旧片当新片
+//! 重下，或把窗口回退误判成源异常。转出的清单不带 `ENDLIST`，session 会
+//! 持续轮询，直到源下播或停滞超时。
 
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use vigilrec_media::dash::{parse_mpd, select_best, DashStream};
+use vigilrec_media::dash::{parse_mpd, select_best, DashSegment, DashStream};
 use vigilrec_media::m3u8::VariantPolicy;
 use vigilrec_net::HttpClient;
 
@@ -34,6 +43,60 @@ use crate::hls::short_url;
 use vigilrec_media::IngestError;
 
 use crate::session::{FetchedPlaylist, PlaylistSource};
+
+/// 直播分片去重窗口：记住最近出现过的分片键，避免重拉 MPD 后重复派发。
+///
+/// 只记窗口而不是全量：24h 长录的分片键有几万条，全量集合会一直涨。
+const LIVE_SEEN_WINDOW: usize = 8192;
+
+/// 直播清单的增量状态。
+#[derive(Default)]
+struct LiveState {
+    /// 已派发过的分片键（URL + Range）。
+    seen: HashSet<String>,
+    /// `seen` 的淘汰顺序。
+    order: VecDeque<String>,
+    /// 下一个可用的 `seq`（跨轮单调）。
+    next_seq: u64,
+    /// 是否已经派发过首批分片（决定 init 段挂在哪一轮）。
+    started: bool,
+}
+
+impl LiveState {
+    /// 过滤出本轮新增分片，返回 `(seq 起点, 新分片, 是否首轮非空)`。
+    ///
+    /// 第三项用于让 init 段只在**首个非空批次**出现：否则每轮的首片都带
+    /// init，写线程会把 `ftyp+moov` 重复写进成品。
+    fn take_new(&mut self, segments: &[DashSegment]) -> (u64, Vec<DashSegment>, bool) {
+        let mut out = Vec::new();
+        for seg in segments {
+            // 同一 URL 的不同字节范围是不同分片（SegmentList 常见）。
+            let key = match &seg.byte_range {
+                Some(r) => format!("{}|{r}", seg.url),
+                None => seg.url.clone(),
+            };
+            if !self.seen.insert(key.clone()) {
+                continue;
+            }
+            self.order.push_back(key);
+            out.push(seg.clone());
+        }
+        while self.order.len() > LIVE_SEEN_WINDOW {
+            if let Some(old) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        let first = !self.started && !out.is_empty();
+        if !out.is_empty() {
+            self.started = true;
+        }
+        let base = self.next_seq;
+        self.next_seq = self
+            .next_seq
+            .saturating_add(u64::try_from(out.len()).unwrap_or(0));
+        (base, out, first)
+    }
+}
 
 /// MPD 文本大小上限。
 ///
@@ -51,6 +114,8 @@ pub struct HttpDashSource {
     url: String,
     headers: Vec<(String, String)>,
     variant: VariantPolicy,
+    /// 直播清单增量状态（静态清单不会用到）。
+    live: Mutex<LiveState>,
 }
 
 impl HttpDashSource {
@@ -66,6 +131,7 @@ impl HttpDashSource {
             url: url.into(),
             headers,
             variant,
+            live: Mutex::new(LiveState::default()),
         }
     }
 
@@ -161,9 +227,30 @@ impl PlaylistSource for HttpDashSource {
                 "DASH 只选到音频轨：首版单轨录制，成品将没有画面"
             );
         }
-        // `media_sequence` 用 0 起：DASH 的 `$Number$` 已经由模板展开进 URL，
-        // 序号只用于 session 内部保序与缺口记账，与清单里的编号无关。
-        let playlist = picked.to_media_playlist(0);
+        // 静态 MPD：展开出的就是全集，序号从 0 起、清单带 ENDLIST。
+        // 直播 MPD：每轮重拉只派发新分片，序号跨轮单调；空轮返回空清单，
+        // 由 session 的空闲/停滞判定决定何时收尾。
+        let playlist = if picked.dynamic {
+            let (base, fresh, first_batch) = {
+                let mut state = self
+                    .live
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.take_new(&picked.segments)
+            };
+            let mut stream = picked.clone();
+            stream.segments = fresh;
+            let mut playlist = stream.to_media_playlist(base);
+            if !first_batch {
+                // 后续批次不再挂 init：初始化段整条流只有一份。
+                for s in &mut playlist.segments {
+                    s.init = None;
+                }
+            }
+            playlist
+        } else {
+            picked.to_media_playlist(0)
+        };
         Ok(FetchedPlaylist::new(self.url.clone(), playlist))
     }
 }
@@ -180,6 +267,8 @@ mod tests {
     #[derive(Default)]
     struct FakeClient {
         routes: BTreeMap<String, (u16, Vec<u8>)>,
+        /// 按调用顺序返回的脚本响应（优先于 `routes`），模拟直播 MPD 滚动。
+        script: Mutex<VecDeque<(u16, Vec<u8>)>>,
         calls: AtomicUsize,
     }
 
@@ -193,12 +282,32 @@ mod tests {
                 .insert(url.to_string(), (status, body.as_bytes().to_vec()));
             self
         }
+
+        fn with_script(mut self, body: &str) -> Self {
+            self.script
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_back((200, body.as_bytes().to_vec()));
+            self
+        }
     }
 
     #[async_trait]
     impl HttpClient for FakeClient {
         async fn get(&self, url: &str, _headers: &Headers) -> Result<HttpResponse, NetError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(r) = self
+                .script
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+            {
+                return Ok(HttpResponse {
+                    status: r.0,
+                    headers: Vec::new(),
+                    body: r.1,
+                });
+            }
             let (status, body) = self
                 .routes
                 .get(url)
@@ -348,5 +457,53 @@ mod tests {
         );
         let fetched = src.fetch().await.unwrap();
         assert_eq!(fetched.playlist.segments.len(), 2);
+    }
+
+    fn live_mpd(publish: &str) -> String {
+        format!(
+            r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic"
+    availabilityStartTime="2024-01-01T00:00:00Z" publishTime="{publish}" timeShiftBufferDepth="PT2S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate media="s-$Number$.m4s" initialization="init.mp4"
+                       startNumber="1" timescale="1000" duration="2000"/>
+      <Representation id="v" bandwidth="1000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+        )
+    }
+
+    #[tokio::test]
+    async fn dynamic_mpd_emits_only_new_segments() {
+        let first = live_mpd("2024-01-01T00:00:04Z");
+        let second = live_mpd("2024-01-01T00:00:06Z");
+        let client = Arc::new(FakeClient::new().with_script(&first).with_script(&second));
+        let src = HttpDashSource::new(
+            client,
+            "https://cdn/live.mpd",
+            Vec::new(),
+            VariantPolicy::HighestBitrate,
+        );
+        let a = src.fetch().await.unwrap();
+        assert!(!a.playlist.end_list, "直播清单不能带 ENDLIST");
+        assert_eq!(a.playlist.segments.len(), 2);
+        assert_eq!(a.playlist.segments[0].url, "https://cdn/s-1.m4s");
+        assert_eq!(a.playlist.segments[0].seq, 0);
+        assert_eq!(a.playlist.segments[1].url, "https://cdn/s-2.m4s");
+        assert_eq!(
+            a.playlist.segments[0].init.as_deref(),
+            Some("https://cdn/init.mp4")
+        );
+
+        // 第二轮窗口滑到 2..3：只有 s-3 是新的，seq 必须接着 2 而不是归零。
+        let b = src.fetch().await.unwrap();
+        assert_eq!(b.playlist.segments.len(), 1);
+        assert_eq!(b.playlist.segments[0].url, "https://cdn/s-3.m4s");
+        assert_eq!(b.playlist.segments[0].seq, 2);
+        assert!(
+            b.playlist.segments[0].init.is_none(),
+            "init 只在首个非空批次出现，否则成品会重复写 ftyp+moov"
+        );
     }
 }

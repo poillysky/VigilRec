@@ -311,6 +311,7 @@ fn parse_live_list(j: &serde_json::Value, base: &str) -> (Vec<PdRoom>, u64) {
                 url: format!("{base}/play/{id}"),
                 viewers: crate::jsonx::as_i64(item.get("user")).unwrap_or(0).max(0) as u64,
                 status: if private { "private" } else { "public" }.to_string(),
+                online: true,
             },
         });
     }
