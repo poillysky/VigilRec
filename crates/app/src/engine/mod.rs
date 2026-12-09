@@ -38,6 +38,13 @@ pub(super) use parking_lot::Mutex;
 /// 再进一次房确认。90 秒是「及时性」与「空频道重连成本」的折中。
 pub(crate) const NO_PUBLISHER_RETRY_MS: i64 = 90_000;
 
+/// 一场录制结束后、允许自动重开的最小间隔（毫秒）。
+///
+/// 主播下播后平台状态常有数十秒滞后，期间探测仍报在播；不冷却就会把同一场
+/// 直播反复重开成一堆碎文件（对齐参考 girlcams `cooldown = 30 * time.Second`）。
+/// 只约束自动路径：手动「开始录制」直接 `start_room`，不受此限。
+pub(crate) const SESSION_END_COOLDOWN_MS: i64 = 30_000;
+
 pub(super) use vigilrec_capture::dash::HttpDashSource;
 pub(super) use vigilrec_capture::hls::{HttpPlaylistSource, HttpSegmentFetcher};
 pub(super) use vigilrec_capture::{
@@ -866,5 +873,8 @@ impl Engine {
     }
     pub(crate) fn last_no_publisher_at(&self, room_id: &str) -> Option<i64> {
         self.rooms.last_no_publisher_at(room_id)
+    }
+    pub(crate) fn last_session_end_at(&self, room_id: &str) -> Option<i64> {
+        self.rooms.last_session_end_at(room_id)
     }
 }

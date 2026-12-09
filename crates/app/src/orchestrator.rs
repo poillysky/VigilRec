@@ -1535,6 +1535,15 @@ impl Scheduler {
                 return Some(crate::engine::NO_PUBLISHER_RETRY_MS - waited);
             }
         }
+        // 上一场刚结束（主播下播/断流/失败）：30 秒内不自动重开。平台下播状态
+        // 常有数十秒滞后，期间探测仍报在播，不冷却就会把同一场直播反复重开成
+        // 一堆碎文件（对齐 girlcams `cooldown = 30s`）。手动开始不受此限。
+        if let Some(at) = self.engine.last_session_end_at(room_id) {
+            let waited = now.saturating_sub(at);
+            if waited < crate::engine::SESSION_END_COOLDOWN_MS {
+                return Some(crate::engine::SESSION_END_COOLDOWN_MS - waited);
+            }
+        }
         // 串行启动闸门：同一秒里几十个房间同时开播会瞬间打满下载并发与磁盘写。
         //
         // **切分续录免闸门（对齐 girlscam `split_continue`）**：阈值切分后紧接的

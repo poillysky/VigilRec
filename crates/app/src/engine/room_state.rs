@@ -17,6 +17,8 @@ pub(crate) struct RoomState {
     pub(super) resolve_fail_streak: Mutex<BTreeMap<String, u32>>,
     pub(super) soft_error_at: Mutex<BTreeMap<String, i64>>,
     pub(super) no_publisher_at: Mutex<BTreeMap<String, i64>>,
+    /// 最近一次录制结束时刻（Unix 毫秒）：下播状态滞后时的重开冷却。
+    pub(super) session_end_at: Mutex<BTreeMap<String, i64>>,
     /// 本轮到 Stop 的 staging 根（多根时只停落在这根上的房间）。
     pub(super) disk_low_roots: Mutex<BTreeSet<PathBuf>>,
     /// archive 单根是否到 Stop（全机共享，满了所有新会话都停）。
@@ -36,6 +38,7 @@ impl Default for RoomState {
             resolve_fail_streak: Mutex::new(BTreeMap::new()),
             soft_error_at: Mutex::new(BTreeMap::new()),
             no_publisher_at: Mutex::new(BTreeMap::new()),
+            session_end_at: Mutex::new(BTreeMap::new()),
             disk_low_roots: Mutex::new(BTreeSet::new()),
             disk_low_archive: std::sync::atomic::AtomicBool::new(false),
         }
@@ -193,6 +196,18 @@ impl RoomState {
     pub(super) fn no_publisher_active(&self, room_id: &str) -> bool {
         self.last_no_publisher_at(room_id)
             .is_some_and(|at| now_ms().saturating_sub(at) < NO_PUBLISHER_RETRY_MS)
+    }
+
+    /// 记录一场录制结束（主播下播/断流/失败），供调度器做重开冷却。
+    pub(super) fn note_session_end(&self, room_id: &str) {
+        self.session_end_at
+            .lock()
+            .insert(room_id.to_string(), now_ms());
+    }
+
+    /// 最近一次录制结束时刻（Unix 毫秒）。
+    pub(super) fn last_session_end_at(&self, room_id: &str) -> Option<i64> {
+        self.session_end_at.lock().get(room_id).copied()
     }
 }
 

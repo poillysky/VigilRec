@@ -73,7 +73,13 @@ impl Engine {
         let engine = self.clone();
         let id = room_id.to_string();
         tokio::spawn(async move {
+            let stop_check = cancel.clone();
             let result = engine.clone().run_room(&id, cancel, force).await;
+            // 记录本场结束时刻：平台下播状态常滞后数十秒，若不冷却，调度会
+            // 把同一场直播反复重开成一堆碎文件。用户主动 stop 不算。
+            if !stop_check.is_cancelled() {
+                engine.rooms.note_session_end(&id);
+            }
             // 只摘自己的句柄：stop 后立刻重开时，旧任务仍在收尾，不能把新任务的
             // 句柄删掉（否则 is_running 变假 → 调度再开一场，且 stop 取消不了）。
             {
