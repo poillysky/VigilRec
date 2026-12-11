@@ -1476,7 +1476,8 @@ impl TaskSet {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.tasks.push(tokio::spawn(future));
+        self.tasks
+            .push(vigilrec_task::TaskSet::process_global().spawn("bigo-native-session", future));
     }
 
     fn disarm(&mut self) -> Vec<tokio::task::JoinHandle<()>> {

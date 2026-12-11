@@ -900,7 +900,7 @@ impl SegmentFetcher for HttpSegmentFetcher {
         let limiter = DownloadRateLimiter::new(0);
         let cancel = CancelFlag::new();
         let url = url.to_string();
-        tokio::spawn(async move {
+        vigilrec_task::TaskSet::process_global().spawn("hls-init-fetch", async move {
             let _ = cell
                 .get_or_try_init(|| async {
                     fetch_init_bytes(

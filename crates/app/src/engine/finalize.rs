@@ -715,7 +715,7 @@ impl Engine {
         let post_ready = ready;
         let post_path = post_ready.path.clone();
         if let Some(engine) = self.arc() {
-            tokio::spawn(async move {
+            vigilrec_task::TaskSet::process_global().spawn("post-run", async move {
                 let _ = engine.run_post(&post_ready, false).await;
             });
         } else {
@@ -1036,7 +1036,7 @@ impl Engine {
             // 后处理逐组触发，不阻塞录制收尾。
             let post_ready = ready;
             if let Some(engine) = self.arc() {
-                tokio::spawn(async move {
+                vigilrec_task::TaskSet::process_global().spawn("post-run", async move {
                     let _ = engine.run_post(&post_ready, false).await;
                 });
             }

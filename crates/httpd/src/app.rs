@@ -1875,7 +1875,7 @@ impl AppState {
     pub fn spawn_notify(&self, ev: vigilrec_notify::Event) {
         let hub = self.notify.clone();
         let ts = ev.ts;
-        tokio::spawn(async move {
+        vigilrec_task::TaskSet::process_global().spawn("notify-dispatch", async move {
             hub.notify(&ev, ts).await;
         });
     }

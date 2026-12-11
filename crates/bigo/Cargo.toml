@@ -11,6 +11,7 @@ vigilrec-contract = { path = "../contract" }
 vigilrec-config = { path = "../config" }
 vigilrec-state = { path = "../state" }
 vigilrec-media = { path = "../media" }
+vigilrec-task = { path = "../task" }
 thiserror = "1"
 async-trait = "0.1"
 tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt", "macros"] }

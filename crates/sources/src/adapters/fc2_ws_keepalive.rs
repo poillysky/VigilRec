@@ -265,7 +265,7 @@ impl Fc2Keepalive {
             playlist: Mutex::new(None),
         });
         let weak: Weak<Inner> = Arc::downgrade(&inner);
-        tokio::spawn(run_keeper(weak));
+        vigilrec_task::TaskSet::process_global().spawn("fc2-ws-keepalive", run_keeper(weak));
         reg.insert(channel_id.to_string(), Arc::clone(&inner));
         Ok(Fc2Keepalive {
             channel_id: channel_id.to_string(),

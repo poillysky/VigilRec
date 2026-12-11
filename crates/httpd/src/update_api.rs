@@ -382,7 +382,7 @@ async fn replace_update(
 
     // 响应必须先写出去再退出：否则前端拿到的是「连接被重置」，用户以为更新失败，
     // 而实际上替换脚本已经在跑了。
-    tokio::spawn(async move {
+    vigilrec_task::TaskSet::process_global().spawn("self-update-exit", async move {
         tokio::time::sleep(Duration::from_millis(RESTART_GRACE_MS)).await;
         tracing::warn!("自更新：替换脚本已启动，进程即将退出");
         std::process::exit(0);

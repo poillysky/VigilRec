@@ -16,6 +16,7 @@ vigilrec-agora = { path = "../agora" }
 vigilrec-post = { path = "../post" }
 vigilrec-notify = { path = "../notify" }
 vigilrec-observe = { path = "../observe" }
+vigilrec-task = { path = "../task" }
 
 axum = { version = "0.8", features = ["macros"] }
 tower-http = { version = "0.6", features = ["fs", "trace"] }

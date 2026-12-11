@@ -19,6 +19,7 @@ vigilrec-post = { path = "../post" }
 vigilrec-httpd = { path = "../httpd" }
 vigilrec-notify = { path = "../notify" }
 vigilrec-observe = { path = "../observe" }
+vigilrec-task = { path = "../task" }
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "fs", "io-util", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }

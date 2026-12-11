@@ -9,6 +9,7 @@ vigilrec-contract = { path = "../contract" }
 vigilrec-config = { path = "../config" }
 vigilrec-net = { path = "../net" }
 vigilrec-bigo = { path = "../bigo" }
+vigilrec-task = { path = "../task" }
 async-trait = "0.1"
 thiserror = "1"
 serde = { version = "1", features = ["derive"] }

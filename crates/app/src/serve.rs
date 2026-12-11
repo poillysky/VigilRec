@@ -25,6 +25,7 @@ use std::time::Duration;
 use vigilrec_config::obs::{global_process_sampler, now_wall_ms, SAMPLE_INTERVAL};
 use vigilrec_config::status::Liveness;
 use vigilrec_httpd::build_router;
+use vigilrec_task::TaskSet;
 
 use crate::concurrency::ShutdownPhase;
 use crate::lifecycle::{ShutdownCoordinator, ShutdownReason, ShutdownReport};
@@ -188,6 +189,8 @@ fn recover_staging(wired: &Wired) {
 
 /// 跑起来，直到收到关闭信号。
 pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
+    // 进程级任务集：本函数起的每条常驻任务都登记在这里，退出时打得出来。
+    let tasks = TaskSet::process_global();
     let cfg = wired.store.load_full();
     let bind = normalize_bind(&cfg.rpc.bind)?;
     let listener = tokio::net::TcpListener::bind(&bind)
@@ -271,7 +274,7 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     // 两件事放同一个任务里顺序执行：先收尾遗留会话（`sessions_needing_finalize`），
     // 再补合并「run 已收尾但未合并」的分片。合并侧由房间级 `merge_gate` 串行化，
     // 与录制中的滚动合并不会并发碰同一批分片。
-    tokio::spawn({
+    tasks.spawn("startup-finalize", {
         let engine = wired.engine.clone();
         async move {
             let finalized = engine.finalize_startup_sessions(pending).await;
@@ -292,7 +295,7 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     //    的，避免僵尸失败任务）。
     // 之后立刻消费所有 Pending：反查房间跑一遍 run_post 并标 Done/Failed——否则补出来
     // 的任务没人消费，又变成新的僵尸。放后台，别阻塞 HTTP 起来。
-    tokio::spawn({
+    tasks.spawn("startup-post-recover", {
         let engine = wired.engine.clone();
         let repo = wired.repo.clone();
         async move {
@@ -325,7 +328,7 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     // 用独立的 `CancelFlag` 而不是 `engine.stop_all()` 一起停：先停调度（不再
     // 开新录），再停录制（flush 已开的），顺序反了会在关闭过程中又开一场新的。
     let scheduler_cancel = vigilrec_capture::CancelFlag::new();
-    let mut scheduler_task = tokio::spawn({
+    let mut scheduler_task = tasks.spawn("scheduler", {
         let sched = wired.scheduler.clone();
         let cancel = scheduler_cancel.clone();
         async move { sched.run(cancel).await }
@@ -336,7 +339,7 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     // 用独立的 CancelFlag 关闭，和调度循环分开：采样只是读 /proc，不需要
     // 走「先停调度再停录制」的顺序，关闭时直接拉 flag 即可。
     let process_cancel = vigilrec_capture::CancelFlag::new();
-    let mut process_task = tokio::spawn({
+    let mut process_task = tasks.spawn("process-sampler", {
         let sampler = global_process_sampler().clone();
         let cancel = process_cancel.clone();
         async move {
@@ -361,7 +364,7 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     // 与调度循环共用 `scheduler_cancel`：关闭时「先停调度再停录制」的顺序对
     // 磁盘循环同样成立——它只读状态库、只删无主文件，跟着调度一起停即可，
     // 不需要独立阶段（它没有正在写的分片要 flush）。
-    let mut disk_task = tokio::spawn({
+    let mut disk_task = tasks.spawn("disk-guard", {
         let wired = wired.clone();
         let cancel = scheduler_cancel.clone();
         async move { crate::disk_guard::run(wired, cancel).await }
@@ -371,7 +374,7 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     // observe_pressure）。采样走全局 `LoadSampler`（已在别处驱动/可按需快照），
     // 每次快照喂给 PostService：CPU 高压乘性退避、内存临界压到 1、宽裕时加性增。
     // `adaptive_concurrency` 关闭则本任务空转（不采样、不改并发）。跟调度一起停。
-    let mut aimd_task = tokio::spawn({
+    let mut aimd_task = tasks.spawn("post-aimd", {
         let post = wired.post.clone();
         let store = wired.store.clone();
         let cancel = scheduler_cancel.clone();
@@ -418,7 +421,7 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     // 只探「配置了代理」的腿：直连腿没有「出口被换掉」的风险，探它纯属对外
     // 多发请求。首轮 `interval` 立即触发，重启后状态页马上就有最近一次结果。
     // 跟调度一起停：它只读配置、发诊断请求，没有要 flush 的本地状态。
-    let mut proxy_probe_task = tokio::spawn({
+    let mut proxy_probe_task = tasks.spawn("proxy-probe", {
         let st = wired.state.clone();
         let cancel = scheduler_cancel.clone();
         async move {
@@ -475,7 +478,7 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
         // 接收端被 drop 时这里也会返回，等于「不等了，直接关」。
         let _ = rx.await;
     });
-    let mut server_task = tokio::spawn(async move { server.await });
+    let mut server_task = tasks.spawn("http-serve", async move { server.await });
 
     // 等信号；期间若 serve 自己退出（端口被抢、内部错误），直接返回。
     let reason = tokio::select! {
@@ -558,6 +561,23 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
             "HTTP 连接未在超时内排空，放弃等待"
         );
         server_task.abort();
+    }
+
+    // 退出前枚举登记表：残留任务意味着某条链没走完自己的收尾。这条日志是
+    // 「进程退出可枚举所有在跑任务」的落点，排障从这里开始而不是猜。
+    let leftover = vigilrec_task::all_tasks();
+    if leftover.is_empty() {
+        tracing::info!("退出时登记表为空，无残留任务");
+    } else {
+        let names: Vec<String> = leftover
+            .iter()
+            .map(|t| format!("{}:{}#{}", t.group, t.name, t.id))
+            .collect();
+        tracing::warn!(
+            count = leftover.len(),
+            tasks = %names.join(", "),
+            "退出时仍有登记任务"
+        );
     }
     Ok(report)
 }

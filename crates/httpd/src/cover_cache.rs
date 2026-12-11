@@ -873,7 +873,7 @@ async fn fetch_image(
 /// 失败只记 debug，不影响添加房间：列表展示时 `GET /api/cover` 还会再按
 /// 正常路径取一次。日志**不打 URL**（doppiocdn 的缩略图 URL 带 token）。
 pub(crate) fn warm_cover(st: Arc<AppState>, url: String, platform: Option<String>) {
-    tokio::spawn(async move {
+    vigilrec_task::TaskSet::process_global().spawn("cover-warm", async move {
         let key = cache_key(&key_url(&url));
         match obtain_cover(&st, &url, platform.as_deref()).await {
             CoverOutcome::Ready {

@@ -1,6 +1,8 @@
 use super::helpers::*;
 use super::*;
 
+use vigilrec_task::TaskSet;
+
 /// 给单文件切分阈值加 ±10% 的稳定抖动（按房间 id）。
 ///
 /// `max_duration` 对所有房间相同，若不动，同平台多房间会在同一秒一起切分/
@@ -93,7 +95,7 @@ impl Engine {
         }
         let engine = self.clone();
         let id = room_id.to_string();
-        tokio::spawn(async move {
+        TaskSet::process_global().spawn(format!("room-run:{id}"), async move {
             let stop_check = cancel.clone();
             let result = engine.clone().run_room(&id, cancel, force, token).await;
             // 无论成功/失败/取消，都要释放同平台启动许可（正常路径已在
@@ -266,7 +268,7 @@ impl Engine {
             // 兜底：启动阶段异常卡住时强制放行同平台下一场。
             let eng = self.clone();
             let id = room_id.to_string();
-            tokio::spawn(async move {
+            TaskSet::process_global().spawn("start-permit-release", async move {
                 tokio::time::sleep(Duration::from_millis(START_HANDOFF_TIMEOUT_MS)).await;
                 eng.rooms.release_start_if(&id, token);
             });
@@ -432,24 +434,26 @@ impl Engine {
         let wd_cancel = cancel.clone();
         let wd_engine = Arc::clone(&self);
         let wd_root = disk_root.clone();
-        let _disk_wd = DiskWatchdog(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(10));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                ticker.tick().await;
-                if wd_cancel.is_cancelled() {
-                    return;
+        let _disk_wd = DiskWatchdog(
+            TaskSet::process_global().spawn("disk-watchdog", async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(10));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    if wd_cancel.is_cancelled() {
+                        return;
+                    }
+                    if wd_engine.rooms.disk_low_at(&wd_root) {
+                        tracing::error!(
+                            root = %wd_root.display(),
+                            "staging 磁盘低水位，取消本房间录制以安全收尾"
+                        );
+                        wd_cancel.cancel();
+                        return;
+                    }
                 }
-                if wd_engine.rooms.disk_low_at(&wd_root) {
-                    tracing::error!(
-                        root = %wd_root.display(),
-                        "staging 磁盘低水位，取消本房间录制以安全收尾"
-                    );
-                    wd_cancel.cancel();
-                    return;
-                }
-            }
-        }));
+            }),
+        );
 
         self.set_state(room_id, "Starting");
         let started_ms = Self::ts_ms();
@@ -1824,10 +1828,13 @@ impl Engine {
             let bridge = {
                 let inner = handle.clone();
                 let outer = cancel.clone();
-                tokio::spawn(async move {
-                    outer.cancelled().await;
-                    inner.cancel();
-                })
+                TaskSet::process_global().spawn(
+                    format!("part-cancel-bridge:{room_id}"),
+                    async move {
+                        outer.cancelled().await;
+                        inner.cancel();
+                    },
+                )
             };
 
             let outcome = {
@@ -1870,11 +1877,16 @@ impl Engine {
                                     tokio::time::Instant::now() + Duration::from_secs(30);
                                 if let Some(engine) = self.arc() {
                                     let rid = room_id.to_string();
-                                    tokio::spawn(async move {
-                                        if let Err((code, msg)) = engine.refresh_room_meta(&rid).await {
-                                            tracing::debug!(room_id = %rid, %code, error = %msg, "录制期刷新元数据失败");
-                                        }
-                                    });
+                                    TaskSet::process_global().spawn(
+                                        format!("meta-refresh:{rid}"),
+                                        async move {
+                                            if let Err((code, msg)) =
+                                                engine.refresh_room_meta(&rid).await
+                                            {
+                                                tracing::debug!(room_id = %rid, %code, error = %msg, "录制期刷新元数据失败");
+                                            }
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -2416,7 +2428,7 @@ impl Engine {
         drop(workers);
         let engine = Arc::clone(self);
         let rid = room_id.to_string();
-        tokio::spawn(async move {
+        TaskSet::process_global().spawn(format!("merge-worker:{rid}"), async move {
             engine.run_merge_worker(rid).await;
         });
     }
@@ -2590,7 +2602,7 @@ fn spawn_recorder_progress(
     progress: Option<vigilrec_capture::flv_driver::ProgressSlot>,
     finished_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    TaskSet::process_global().spawn(format!("recorder-progress:{room_id}"), async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

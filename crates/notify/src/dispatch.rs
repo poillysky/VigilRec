@@ -415,7 +415,10 @@ impl Dispatcher {
         for ch in &self.channels {
             let ch = ch.clone();
             let ev = ev.clone();
-            tasks.push(tokio::spawn(async move { deliver_one(ch, &ev).await }));
+            tasks.push(
+                vigilrec_task::TaskSet::process_global()
+                    .spawn("notify-deliver", async move { deliver_one(ch, &ev).await }),
+            );
         }
         let mut out = Vec::with_capacity(tasks.len());
         for t in tasks {

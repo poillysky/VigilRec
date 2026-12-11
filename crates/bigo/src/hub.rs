@@ -271,7 +271,8 @@ impl Hub {
             task: Mutex::new(None),
         });
         let runner = inner.clone();
-        let handle = tokio::spawn(async move { run(runner).await });
+        let handle = vigilrec_task::TaskSet::process_global()
+            .spawn("bigo-hub-run", async move { run(runner).await });
         *lock_sync(&inner.task) = Some(handle);
         Self { inner }
     }

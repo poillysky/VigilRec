@@ -533,7 +533,7 @@ fn spawn_chunker_task(
     session_id: u64,
     stdout: Option<tokio::process::ChildStdout>,
 ) -> tokio::task::JoinHandle<(u64, u64)> {
-    tokio::spawn(async move {
+    vigilrec_task::TaskSet::process_global().spawn(format!("relay-chunker:{room}"), async move {
         let mut stdout = match stdout {
             Some(s) => s,
             None => return (0, 0),
@@ -740,35 +740,38 @@ impl RelayService {
             return;
         }
         let this = Arc::clone(self);
-        tokio::spawn(async move {
-            let plan = match this.plans.plan_for(&room).await {
-                Ok(p) => p,
-                Err(e) => {
-                    this.manager
-                        .set_state(&room, session_id, RelayState::Error(e));
-                    this.guard.release(&room);
-                    return;
-                }
-            };
-            let job = RelayJob {
-                room: room.clone(),
-                plan,
-                http: Arc::clone(&this.http),
-                ffmpeg: this.ffmpeg_path(),
-                session_id,
-                stop_rx: new_worker.stop_rx,
-            };
-            let out = run(Arc::clone(&this.manager), job, CancelFlag::new()).await;
-            tracing::info!(
-                room = %room,
-                segments = out.segments,
-                elements = out.elements,
-                bytes = out.bytes,
-                reason = %out.reason,
-                "转推会话结束"
-            );
-            this.guard.release(&room);
-        });
+        vigilrec_task::TaskSet::process_global().spawn(
+            format!("relay-worker:{room}"),
+            async move {
+                let plan = match this.plans.plan_for(&room).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        this.manager
+                            .set_state(&room, session_id, RelayState::Error(e));
+                        this.guard.release(&room);
+                        return;
+                    }
+                };
+                let job = RelayJob {
+                    room: room.clone(),
+                    plan,
+                    http: Arc::clone(&this.http),
+                    ffmpeg: this.ffmpeg_path(),
+                    session_id,
+                    stop_rx: new_worker.stop_rx,
+                };
+                let out = run(Arc::clone(&this.manager), job, CancelFlag::new()).await;
+                tracing::info!(
+                    room = %room,
+                    segments = out.segments,
+                    elements = out.elements,
+                    bytes = out.bytes,
+                    reason = %out.reason,
+                    "转推会话结束"
+                );
+                this.guard.release(&room);
+            },
+        );
     }
 }
 
@@ -949,7 +952,7 @@ pub async fn start_listener(service: Arc<RelayService>, bind: &str) -> Result<u1
     let port = listener.local_addr()?.port();
     service.set_port(port);
     let router = stream_router(Arc::clone(&service));
-    tokio::spawn(async move {
+    vigilrec_task::TaskSet::process_global().spawn("relay-listen", async move {
         if let Err(e) = axum::serve(listener, router).await {
             tracing::warn!("转推监听退出：{e}");
         }

@@ -207,7 +207,7 @@ impl EchClients {
                 inf.insert(host.clone(), tx.clone());
                 let this = self.clone();
                 let h = host.clone();
-                tokio::spawn(async move {
+                vigilrec_task::TaskSet::process_global().spawn("ech-client-resolve", async move {
                     // 等锁期间可能已有别的解析写入（含负缓存），复查再干
                     let cached: Option<Option<wreq::Client>> = {
                         let map = this.map.lock().await;
@@ -369,7 +369,7 @@ impl EchClients {
         if BORROWED_REFRESHING.swap(true, Ordering::SeqCst) {
             return;
         }
-        tokio::spawn(async move {
+        vigilrec_task::TaskSet::process_global().spawn("ech-borrowed-refresh", async move {
             let _guard = RefreshFlagGuard;
             match resolve_borrowed(&doh).await {
                 Some(b) => {

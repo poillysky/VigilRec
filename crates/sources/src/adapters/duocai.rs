@@ -281,7 +281,7 @@ fn spawn_refresh(menus: Vec<i64>) {
     if menus.is_empty() || INFLIGHT.swap(true, Ordering::AcqRel) {
         return;
     }
-    tokio::spawn(async move {
+    vigilrec_task::TaskSet::process_global().spawn("duocai-menu-refresh", async move {
         // 必须走带「身份失效重登一次」的 fetch_menus：裸 fetch_menus 在
         // `403 LoginInit required` 时会一路失败，旧快照永远刷不进来。
         match fetch_menus(&menus).await {

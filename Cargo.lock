@@ -3757,6 +3757,7 @@ dependencies = [
  "vigilrec-media-ffmpeg",
  "vigilrec-net",
  "vigilrec-state",
+ "vigilrec-task",
  "webrtc",
 ]
 
@@ -3791,6 +3792,7 @@ dependencies = [
  "vigilrec-post",
  "vigilrec-sources",
  "vigilrec-state",
+ "vigilrec-task",
 ]
 
 [[package]]
@@ -3813,6 +3815,7 @@ dependencies = [
  "vigilrec-contract",
  "vigilrec-media",
  "vigilrec-state",
+ "vigilrec-task",
 ]
 
 [[package]]
@@ -3871,6 +3874,7 @@ dependencies = [
  "vigilrec-net",
  "vigilrec-sources",
  "vigilrec-state",
+ "vigilrec-task",
 ]
 
 [[package]]
@@ -3933,6 +3937,7 @@ dependencies = [
  "vigilrec-post",
  "vigilrec-sources",
  "vigilrec-state",
+ "vigilrec-task",
 ]
 
 [[package]]
@@ -4030,6 +4035,7 @@ dependencies = [
  "tracing",
  "url",
  "vigilrec-config",
+ "vigilrec-task",
  "webpki-root-certs",
  "wreq",
  "wreq-util",
@@ -4054,6 +4060,7 @@ dependencies = [
  "vigilrec-config",
  "vigilrec-mtproto",
  "vigilrec-net",
+ "vigilrec-task",
 ]
 
 [[package]]
@@ -4110,6 +4117,7 @@ dependencies = [
  "vigilrec-config",
  "vigilrec-contract",
  "vigilrec-net",
+ "vigilrec-task",
 ]
 
 [[package]]
@@ -4126,6 +4134,16 @@ dependencies = [
  "thiserror 1.0.69",
  "tracing",
  "url",
+ "vigilrec-config",
+]
+
+[[package]]
+name = "vigilrec-task"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "tokio",
+ "tracing",
  "vigilrec-config",
 ]
 

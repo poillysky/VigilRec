@@ -456,7 +456,7 @@ async fn create_room(
     if !existed && host_seed.is_none() && room_seed.is_none() && status_seed.is_none() {
         let st2 = st.clone();
         let probe_id = created_id.clone();
-        tokio::spawn(async move {
+        vigilrec_task::TaskSet::process_global().spawn("room-probe", async move {
             let _ = st2.control.probe(&probe_id).await;
         });
     }

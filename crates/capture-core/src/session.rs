@@ -1052,7 +1052,10 @@ impl SessionRunner {
             {
                 self.last_warm_refresh_ms = clock;
                 let src = self.source.clone();
-                self.warm_task = Some(tokio::spawn(async move { src.re_resolve().await }));
+                self.warm_task = Some(vigilrec_task::TaskSet::process_global().spawn(
+                    "capture-warm-re-resolve",
+                    async move { src.re_resolve().await },
+                ));
             }
 
             // ---- 段 0：非阻塞收割已完成分片 ----
@@ -1774,7 +1777,10 @@ impl SessionRunner {
         slot: &mut Option<tokio::task::JoinHandle<Result<FetchedPlaylist, IngestError>>>,
     ) {
         let src = self.source.clone();
-        *slot = Some(tokio::spawn(async move { src.fetch().await }));
+        *slot = Some(
+            vigilrec_task::TaskSet::process_global()
+                .spawn("capture-fetch", async move { src.fetch().await }),
+        );
     }
 
     fn outcome_ended(&self) -> SessionOutcome {

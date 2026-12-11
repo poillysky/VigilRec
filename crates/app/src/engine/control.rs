@@ -405,12 +405,12 @@ impl PostControl for Engine {
                 profile: None,
             });
         let ready = artifact_ready_from_record(&artifact, &room.name);
-        // `run_post` 要 `&self`，而 `tokio::spawn` 要求 `'static`：先把自己
-        // 升级成 `Arc` 再搬进任务。拿不到（引擎已析构）就当调用失败。
+        // `run_post` 要 `&self`，而 spawn 要求 `'static`：先把自己升级成
+        // `Arc` 再搬进任务。拿不到（引擎已析构）就当调用失败。
         let engine = self
             .arc()
             .ok_or_else(|| ApiError::unavailable("后处理服务"))?;
-        tokio::spawn(async move {
+        vigilrec_task::TaskSet::process_global().spawn("post-run", async move {
             let _ = engine.run_post(&ready, true).await;
         });
         Ok(())

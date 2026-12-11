@@ -1,0 +1,18 @@
+[package]
+name = "vigilrec-task"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+vigilrec-config = { path = "../config" }
+# `rt`：spawn / JoinHandle / AbortHandle；`time`：关闭超时；`sync`：完成信号。
+tokio = { version = "1", features = ["rt", "time", "sync"] }
+parking_lot = "0.12"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

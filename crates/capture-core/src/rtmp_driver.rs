@@ -296,7 +296,7 @@ impl Tunnel {
             .port();
         let (tx, mut rx) = oneshot::channel::<()>();
         let target = host.to_string();
-        let task = tokio::spawn(async move {
+        let task = vigilrec_task::TaskSet::process_global().spawn("rtmp-tunnel-accept", async move {
             loop {
                 tokio::select! {
                     _ = &mut rx => break,
@@ -304,7 +304,9 @@ impl Tunnel {
                         let Ok((mut inbound, _)) = accepted else { break };
                         let (host, auth, phost) =
                             (target.clone(), auth.clone(), phost.clone());
-                        tokio::spawn(async move {
+                        vigilrec_task::TaskSet::process_global().spawn(
+                            "rtmp-tunnel-conn",
+                            async move {
                             let Ok(mut up) = TcpStream::connect((phost.as_str(), pport)).await else {
                                 return;
                             };
@@ -344,7 +346,8 @@ impl Tunnel {
                                 return;
                             }
                             let _ = tokio::io::copy_bidirectional(&mut inbound, &mut up).await;
-                        });
+                            },
+                        );
                     }
                 }
             }
@@ -452,7 +455,7 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
             };
             // stderr 必须有读者：管道写满会让 ffmpeg 卡在日志输出上，表现为流突然停住。
             if let Some(mut err) = child.stderr.take() {
-                tokio::spawn(async move {
+                vigilrec_task::TaskSet::process_global().spawn("rtmp-ffmpeg-stderr", async move {
                     let mut s = String::new();
                     let _ = err.read_to_string(&mut s).await;
                     let s = s.trim();

@@ -510,7 +510,7 @@ pub async fn record_native(mut job: NativeJob) -> Result<NativeResult, (String, 
         let watcher = {
             let cancel = job.cancel.clone();
             let token = cancel_token.clone();
-            tokio::spawn(async move {
+            vigilrec_task::TaskSet::process_global().spawn("bigo-cancel-bridge", async move {
                 cancel.cancelled().await;
                 token.cancel();
             })

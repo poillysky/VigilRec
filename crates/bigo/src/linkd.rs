@@ -500,7 +500,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> LinkdClient<T> {
             return;
         }
         let shared = self.shared.clone();
-        *slot = Some(tokio::spawn(async move { reader_loop(shared).await }));
+        *slot = Some(vigilrec_task::TaskSet::process_global().spawn(
+            "bigo-linkd-reader",
+            async move { reader_loop(shared).await },
+        ));
     }
 
     /// 关闭连接并停止 reader。

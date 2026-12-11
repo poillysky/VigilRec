@@ -11,6 +11,7 @@ vigilrec-state = { path = "../state" }
 vigilrec-net = { path = "../net" }
 vigilrec-media = { path = "../media" }
 vigilrec-media-ffmpeg = { path = "../media-ffmpeg" }
+vigilrec-task = { path = "../task" }
 thiserror = "1"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros", "fs", "io-util", "process", "net"] }
 tokio-util = { version = "0.7", features = ["rt"] }

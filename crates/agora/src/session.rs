@@ -1085,7 +1085,7 @@ fn spawn_poller(
     tx: tokio::sync::mpsc::Sender<(bool, RtpPacket)>,
     ended: tokio::sync::mpsc::Sender<(bool, u32)>,
 ) {
-    tokio::spawn(async move {
+    vigilrec_task::TaskSet::process_global().spawn("agora-track-pump", async move {
         let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
         while let Some(evt) = track.poll().await {
             let TrackRemoteEvent::OnRtpPacket(packet) = evt else {
@@ -2726,9 +2726,12 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                         Some(refresh) => {
                             refresh_inflight = true;
                             let tx = refresh_tx.clone();
-                            tokio::spawn(async move {
-                                let _ = tx.send(refresh().await).await;
-                            });
+                            vigilrec_task::TaskSet::process_global().spawn(
+                                "agora-token-refresh",
+                                async move {
+                                    let _ = tx.send(refresh().await).await;
+                                },
+                            );
                             tracing::info!(reason = $reason, "token 即将过期，正在向平台刷新");
                         }
                         None => {
@@ -2992,18 +2995,21 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             let sid = session_sid.clone();
                             let deadline =
                                 tokio::time::Instant::now() + Duration::from_secs(HOT_STANDBY_SECS);
-                            warm_task = Some(tokio::spawn(async move {
-                                let r = warm_connection(
-                                    warm_plan,
-                                    new_uid_modes,
-                                    sid,
-                                    http,
-                                    cancel,
-                                    deadline,
-                                )
-                                .await;
-                                let _ = tx.send(r).await;
-                            }));
+                            warm_task = Some(vigilrec_task::TaskSet::process_global().spawn(
+                                "agora-warm-connection",
+                                async move {
+                                    let r = warm_connection(
+                                        warm_plan,
+                                        new_uid_modes,
+                                        sid,
+                                        http,
+                                        cancel,
+                                        deadline,
+                                    )
+                                    .await;
+                                    let _ = tx.send(r).await;
+                                },
+                            ));
                             tracing::info!(
                                 window_secs = HOT_STANDBY_SECS,
                                 "平台已换新身份，开始并行建立热备连接（无感续期）"
@@ -3031,25 +3037,32 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                         // `hA` 必须带本轮 join 的 edge 列表，否则 AP 回 code!=0。
                         let edges = sess.edges.clone();
                         let tx = ticket_tx.clone();
-                        tokio::spawn(async move {
-                            let (ticket, attempt) = fetch_ap_ticket_with_retry(
-                                &*http,
-                                &TicketReq {
-                                    app_id: &app_id,
-                                    channel: &channel,
-                                    string_uid: string_uid.as_deref(),
-                                    new_token: &token,
-                                    uid: uid_now,
-                                    sid: &sid,
-                                    edges: &edges,
-                                },
-                            )
-                            .await;
-                            if attempt > 1 {
-                                tracing::info!(attempt, ok = ticket.is_ok(), "换 ticket 重试结束");
-                            }
-                            let _ = tx.send((token, ticket)).await;
-                        });
+                        vigilrec_task::TaskSet::process_global().spawn(
+                            "agora-ticket-renew",
+                            async move {
+                                let (ticket, attempt) = fetch_ap_ticket_with_retry(
+                                    &*http,
+                                    &TicketReq {
+                                        app_id: &app_id,
+                                        channel: &channel,
+                                        string_uid: string_uid.as_deref(),
+                                        new_token: &token,
+                                        uid: uid_now,
+                                        sid: &sid,
+                                        edges: &edges,
+                                    },
+                                )
+                                .await;
+                                if attempt > 1 {
+                                    tracing::info!(
+                                        attempt,
+                                        ok = ticket.is_ok(),
+                                        "换 ticket 重试结束"
+                                    );
+                                }
+                                let _ = tx.send((token, ticket)).await;
+                            },
+                        );
                         tracing::info!("已向 AP 申请续期 ticket（后台）");
                     }
                     Ev::Ticket(Some((token, result))) => {
