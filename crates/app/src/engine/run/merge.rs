@@ -316,6 +316,7 @@ impl Engine {
                     0,
                     SessionStatus::Completed,
                 );
+                self.hooks.on_part_sealed(room_id, sealed);
             }
         }
         // 2. 登记刚开写的新片（此刻还没写完，保持 Recording）。

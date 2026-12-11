@@ -708,6 +708,7 @@ impl Engine {
             "artifact.created",
             room_id,
         );
+        self.hooks.on_artifact_ready(room_id, &ready);
 
         // 后处理按**不阻塞录制**执行：归档与产物落库已经完成，元数据/封面
         // 生成交给后台任务，房间循环立即返回继续下一场（`run_post` 内部自己

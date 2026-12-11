@@ -602,7 +602,7 @@ impl Engine {
         // 仅在非主动取消时触发（用户 stop / 磁盘低水位优雅收尾不算）。
         let cancelled = interrupt_reason.as_deref() == Some("cancelled");
         if let Some(err) = zero_fragment_error(
-            &c.room.platform,
+            self.hooks.zero_fragment_code(&c.room.platform),
             total_fragments,
             total_bytes,
             cancelled,
@@ -630,7 +630,7 @@ impl Engine {
 /// `no_media_live` 指数退避，把"秒停重试"变成"退避重试"。
 /// 仅在非主动取消时触发（用户 stop / 磁盘低水位优雅收尾不算）。
 pub(super) fn zero_fragment_error(
-    platform: &str,
+    code: &str,
     fragments: u64,
     bytes: u64,
     cancelled: bool,
@@ -640,18 +640,8 @@ pub(super) fn zero_fragment_error(
         return None;
     }
     let reason = reason.unwrap_or("no_fragments");
-    // FC2 死 token 是**自愈型瞬时错误**：起录撞上并发 control WS 的陪跑死
-    // token，子清单/分片全 403，但退避后再起录通常就拿到活 token 成功。
-    // 用独立码 `fc2.dead_token` 走软失败通道（面板只显示 Backoff、只打 WARN、
-    // 不写红字 PermanentError、不触发 5 分钟离线冷却），避免退避那一瞬在面板
-    // 闪一条红条。非 fc2 平台沿用 `no_media_live`（可能是主播真下播）。
-    let code = if platform == "fc2" {
-        "fc2.dead_token".to_string()
-    } else {
-        "no_media_live".to_string()
-    };
     Some((
-        code,
+        code.to_string(),
         format!("起录一帧未录到（{reason}），疑似死 token，退避重试"),
     ))
 }

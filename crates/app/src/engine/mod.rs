@@ -124,6 +124,7 @@ pub(super) use vigilrec_state::{artifact_id, room_id_for, Layout, Repo};
 mod control;
 mod finalize;
 mod helpers;
+mod hooks;
 mod probe;
 mod room_state;
 mod run;
@@ -132,6 +133,7 @@ mod run;
 mod tests;
 
 use helpers::*;
+pub(super) use hooks::StageHooks;
 use room_state::RoomState;
 
 /// 媒体扩展名判定（对外 API，保持 `vigilrec_app::engine::is_media_file` 路径）。
@@ -205,6 +207,8 @@ pub struct Engine {
     me: OnceLock<Weak<Engine>>,
     /// 录制任务单调编号（`JobHandle.token` 用）。
     next_job_id: std::sync::atomic::AtomicU64,
+    /// 阶段 Hook（平台差异注入点）。主链只调 Hook，不认平台名。
+    pub(super) hooks: Arc<dyn StageHooks>,
 }
 
 impl Engine {
@@ -237,6 +241,7 @@ impl Engine {
             ech: p.ech,
             me,
             next_job_id: std::sync::atomic::AtomicU64::new(1),
+            hooks: Arc::new(hooks::DefaultStageHooks),
         });
         // 登记失败只可能是「已登记过」，`new` 里不可能发生，但也不值得 panic。
         let _ = engine.me.set(Arc::downgrade(&engine));

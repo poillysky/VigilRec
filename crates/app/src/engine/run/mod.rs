@@ -30,14 +30,13 @@ mod webrtc;
 /// [`playlist::zero_fragment_error`]。
 #[cfg(test)]
 fn playlist_zero_fragment_code(
-    platform: &str,
+    code: &str,
     fragments: u64,
     bytes: u64,
     cancelled: bool,
     reason: Option<&str>,
 ) -> Option<String> {
-    playlist::zero_fragment_error(platform, fragments, bytes, cancelled, reason)
-        .map(|(code, _)| code)
+    playlist::zero_fragment_error(code, fragments, bytes, cancelled, reason).map(|(code, _)| code)
 }
 
 /// 一次 run 的阶段上下文：全部是不可变引用或按需克隆的句柄。
@@ -289,20 +288,11 @@ impl Engine {
             _ = cancel.cancelled() => return Ok(()),
         };
         // 同平台最小间隔（`recorder.start_gate_seconds`）：上一场进入录制后
-        // 至少隔这么久再开下一场。不同平台各自计时，互不影响。
-        //
-        // FC2 单 Cookie 并发 control WS 有上限（超限者拿「陪跑死 token」→ 子清单/
-        // 分片全 403，见 `fc2_ws_keepalive` 模块注释）。即便闸门把那场挡进排队，
-        // 冷启时若多场在本处「加载」阶段挤在一起、几乎同时逼近 `Recording`，
-        // 排队者紧接着获准、再同时进入，仍会短时超上限产生头几秒 403 瞬态。
-        // 故对 fc2 额外抬高启动间隔到 `FC2_MIN_START_GAP_MS`，让各房像真实观战
-        // 一样「一个一个」拉开进入录制——逐个拿到活 token，一起录不打架。
+        // 至少隔这么久再开下一场。不同平台各自计时，互不影响。平台特有的
+        // 抬升（FC2 的 control WS 并发上限）由 Hook 决定，主链不认平台名。
         if !self.rooms.is_split_continue(room_id) {
-            let mut gate_ms = cfg.recorder.start_gate_seconds.max(0).saturating_mul(1_000);
-            if platform == "fc2" {
-                gate_ms =
-                    gate_ms.max(vigilrec_sources::adapters::fc2_ws_keepalive::FC2_MIN_START_GAP_MS);
-            }
+            let base_ms = cfg.recorder.start_gate_seconds.max(0).saturating_mul(1_000);
+            let gate_ms = self.hooks.start_gate_ms(&platform, base_ms);
             loop {
                 let waited =
                     Self::ts_ms().saturating_sub(self.rooms.last_platform_release(&platform));
@@ -338,17 +328,9 @@ impl Engine {
             name: &room.name,
         };
 
-        // FC2：control WS 守护必须在**探测之前**建立。
-        // probe 内部（`stream_missing`→`fetch_playlist`）若此时无守护会自开一条短
-        // control WS、拿到即关；紧接着 resolve/acquire 再开第二条 WS，两条同 cookie
-        // 的 control WS 并发重叠 → 服务端按多连接（4512）互踢，或给后来者「陪跑死
-        // token」（master 200、子清单/分片全 403）。先 acquire 守护，probe/resolve
-        // 全程复用守护独占的 WS，从探测起就不打架。非 fc2 平台返回 None，零成本。
-        let _fc2_keepalive =
-            vigilrec_sources::adapters::fc2_ws_keepalive::Fc2Keepalive::acquire_for_url(
-                &ctx, &room.url,
-            )
-            .await;
+        // 探测前需要独占长连接的平台（FC2 control WS）由 Hook 先建好守护，
+        // 保证 probe/resolve 全程复用同一条 WS。其它平台返回空 guard，零成本。
+        let _probe_guard = self.hooks.before_probe(&ctx, &room.url).await;
 
         self.set_state(room_id, "Probing");
         let probe = match adapter.probe(&ctx, &roomref).await {
@@ -358,6 +340,7 @@ impl Engine {
                 return Err((code, format!("探测失败：{e}")));
             }
         };
+        self.hooks.on_probe(room_id, &probe);
         // 手动开录不要把「探测离线」直接写回面板：平台状态可能滞后，真实结论
         // 交给下面的解析/进房。自动开录（force=false）仍按探测状态即时显示。
         if !force || probe.live() {
@@ -415,8 +398,8 @@ impl Engine {
         }
 
         self.set_state(room_id, "Resolving");
-        // FC2 守护已在探测前建立（见上方 acquire_for_url），resolve 的清单请求
-        // 直接走守护常开的 WS，不再自开第二条把 token 弄死。
+        // 守护已在探测前由 Hook 建立（见上方 `before_probe`），resolve 的清单
+        // 请求直接走守护常开的 WS，不再自开第二条把 token 弄死。
         let plan = match adapter.resolve(&ctx, &probe).await {
             Ok(p) => p,
             // 探测与解析之间主播正好下播 / 房间被平台回收：这是正常下线，
@@ -571,8 +554,8 @@ impl Engine {
             room_id,
         );
 
-        // FC2 control WS 守护已在上面 `resolve` 之前 acquire（`_fc2_keepalive`），
-        // 此处 guard 仍在作用域内、存活到本场录制结束，无需重复获取。
+        // 探测前的独占连接守护由 Hook 建立（`_probe_guard`），此处仍在作用域内、
+        // 存活到本场录制结束，无需重复获取。
         let run_ctx = RunCtx {
             cfg: &cfg,
             room: &room,
@@ -687,6 +670,7 @@ impl Engine {
             }
         };
 
+        self.hooks.on_run_end(room_id, &recorded);
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
             v.current_session = Some(recorded.session_id);
         });

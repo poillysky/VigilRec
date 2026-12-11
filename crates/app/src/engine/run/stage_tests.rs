@@ -161,21 +161,41 @@ fn broken_stream_codes_are_classified_not_alerted() {
 #[test]
 fn zero_fragment_run_map_to_retry_error() {
     // 正常：有分片 → 不是错误。
-    assert!(super::playlist_zero_fragment_code("twitch", 3, 1024, false, None).is_none());
+    assert!(super::playlist_zero_fragment_code("no_media_live", 3, 1024, false, None).is_none());
     // 取消：用户主动停，不算失败。
-    assert!(super::playlist_zero_fragment_code("twitch", 0, 0, true, Some("cancelled")).is_none());
-    // 断流 + 0 分片：普通平台按 no_media_live（可能真下播）。
+    assert!(
+        super::playlist_zero_fragment_code("no_media_live", 0, 0, true, Some("cancelled"))
+            .is_none()
+    );
+    // 断流 + 0 分片：错误码来自阶段 Hook（普通平台 no_media_live，fc2 见下一条）。
     assert_eq!(
-        super::playlist_zero_fragment_code("twitch", 0, 0, false, Some("playlist_errors")),
+        super::playlist_zero_fragment_code("no_media_live", 0, 0, false, Some("playlist_errors")),
         Some("no_media_live".to_string())
     );
-    // 断流 + 0 分片：fc2 是死 token，走软失败通道避免闪红。
     assert_eq!(
-        super::playlist_zero_fragment_code("fc2", 0, 0, false, Some("playlist_errors")),
+        super::playlist_zero_fragment_code("fc2.dead_token", 0, 0, false, Some("playlist_errors")),
         Some("fc2.dead_token".to_string())
     );
     // 已经录到过字节（哪怕分片数为 0）不算「一帧未录」，不走退避。
-    assert!(super::playlist_zero_fragment_code("twitch", 0, 1, false, None).is_none());
+    assert!(super::playlist_zero_fragment_code("no_media_live", 0, 1, false, None).is_none());
+}
+
+/// 平台规则只活在 Hook 实现里：主链拿到的就是错误码/闸门毫秒数。
+#[test]
+fn platform_rules_live_in_hooks_not_in_run_chain() {
+    let hooks = super::super::hooks::DefaultStageHooks;
+    assert_eq!(hooks.zero_fragment_code("twitch"), "no_media_live");
+    assert_eq!(hooks.zero_fragment_code("fc2"), "fc2.dead_token");
+    assert_eq!(
+        hooks.start_gate_ms("twitch", 1_000),
+        1_000,
+        "普通平台沿用配置值"
+    );
+    assert!(
+        hooks.start_gate_ms("fc2", 1_000)
+            >= vigilrec_sources::adapters::fc2_ws_keepalive::FC2_MIN_START_GAP_MS,
+        "fc2 的启动闸门必须被抬高"
+    );
 }
 
 // ------------------------------------------------------------ 磁盘满
