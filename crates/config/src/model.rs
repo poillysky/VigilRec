@@ -142,6 +142,18 @@ pub struct OutputConfig {
     /// - `true`（直拼，默认）：零转码 `-c copy` 先归零时间戳再直拼，快、无损；
     /// - `false`（重编，最丝滑）：时间戳重置 + 统一 CFR + 音频对齐后重编码，接缝无缝但吃 CPU。
     pub archive_merge_copy: bool,
+    /// 合并前缺片守卫（`docs/03` §4.3）：
+    /// - `"off"`：不检查；
+    /// - `"warn"`（默认）：缺口超阈值只记告警，继续合并；
+    /// - `"block"`：缺口超阈值阻断合并，组内源片全留（不跑 ffmpeg、不删源）。
+    ///
+    /// 数据来源是组内各 part 的会话台账 `segment_count + missing_seqs`；台账缺失时
+    /// 视为未知，守卫不触发。
+    pub archive_merge_missing_guard: String,
+    /// 触发守卫的缺口占比上限（缺口数 ÷ 清单声明片数）。
+    ///
+    /// `0` = 任何缺口都触发；`>1` 归一为 `1`。
+    pub archive_merge_missing_max_ratio: f64,
 }
 
 impl Default for OutputConfig {
@@ -161,6 +173,8 @@ impl Default for OutputConfig {
             archive_merge_gap_sec: 5,
             archive_merge_delete_parts: true,
             archive_merge_copy: true,
+            archive_merge_missing_guard: "warn".into(),
+            archive_merge_missing_max_ratio: 0.05,
         }
     }
 }

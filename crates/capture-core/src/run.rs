@@ -217,6 +217,12 @@ pub struct PartFile {
     pub ended_ms: Option<i64>,
     /// 是否因流不连续而封口（合并时必须切组）。
     pub rollover: bool,
+    /// 清单声明分片总数（实到 + 缺口，来自会话台账 `segment_count + missing_seqs`）。
+    ///
+    /// `0` = 无台账 / 未知：合并前的缺片守卫据此跳过，不把「不知道」当成「没缺片」。
+    pub declared_frags: u64,
+    /// 清单缺口分片数（会话台账 `missing_seqs`：滑窗滑出的 + 重试耗尽记账的）。
+    pub missing_frags: u64,
 }
 
 impl PartFile {
@@ -557,6 +563,8 @@ mod tests {
             // 测试里默认不提供真实 ended，让 `end_ms` 走 started+duration 现算。
             ended_ms: None,
             rollover: false,
+            declared_frags: 0,
+            missing_frags: 0,
         }
     }
 

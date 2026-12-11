@@ -139,6 +139,17 @@ pub enum MergeError {
         /// 第几片（组内下标）。
         index: usize,
     },
+    /// 清单缺片超阈值，按 `block` 策略阻断合并（**一个源片都没删、没跑 ffmpeg**）。
+    MissingFragments {
+        /// 清单声明片数（实到 + 缺口）。
+        declared: u64,
+        /// 实到片数。
+        arrived: u64,
+        /// 缺口片数。
+        missing: u64,
+        /// 触发阈值（缺口占比上限）。
+        max_ratio: f64,
+    },
 }
 
 impl std::fmt::Display for MergeError {
@@ -158,6 +169,16 @@ impl std::fmt::Display for MergeError {
             Self::FormatMismatch { index } => {
                 write!(f, "组内第 {index} 片格式与首片不一致，不能直拼")
             }
+            Self::MissingFragments {
+                declared,
+                arrived,
+                missing,
+                max_ratio,
+            } => write!(
+                f,
+                "清单缺片 {missing}/{declared}（实到 {arrived}）超过阈值 {}%，按缺片守卫 block 阻断合并，源片已保留",
+                max_ratio * 100.0
+            ),
         }
     }
 }
@@ -173,6 +194,68 @@ impl From<ConcatError> for MergeError {
 impl From<PlaceError> for MergeError {
     fn from(e: PlaceError) -> Self {
         Self::Place(e)
+    }
+}
+
+/// 缺片守卫策略（`docs/03` §4.3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingGuardPolicy {
+    /// 不检查。
+    Off,
+    /// 缺口超阈值只告警，继续合并。
+    Warn,
+    /// 缺口超阈值阻断合并，组内源片全留。
+    Block,
+}
+
+/// 合并前缺片守卫配置。
+///
+/// 输入是组内各 part 的会话台账（`PartFile::declared_frags` /
+/// `PartFile::missing_frags`）：清单声明片数 = 实到 + 缺口。台账缺失时声明片数为
+/// 0，守卫不触发（不知道 ≠ 没缺片，但也不能凭空按「全缺」处理）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MissingGuard {
+    /// 策略。
+    pub policy: MissingGuardPolicy,
+    /// 触发守卫的缺口占比上限（缺口 ÷ 声明片数）。
+    pub max_ratio: f64,
+}
+
+impl Default for MissingGuard {
+    /// 默认关：`MergeConfig::new` 的其它调用方（finalize 尾片等）行为不变，
+    /// 由引擎按 `output.archive_merge_missing_guard` 显式打开。
+    fn default() -> Self {
+        Self {
+            policy: MissingGuardPolicy::Off,
+            max_ratio: 0.05,
+        }
+    }
+}
+
+impl MissingGuard {
+    /// 由配置构造（`output.archive_merge_missing_guard` / `..._max_ratio`）。
+    pub fn from_config(mode: &str, max_ratio: f64) -> Self {
+        let policy = match mode.trim().to_ascii_lowercase().as_str() {
+            "off" => MissingGuardPolicy::Off,
+            "block" => MissingGuardPolicy::Block,
+            _ => MissingGuardPolicy::Warn,
+        };
+        Self {
+            policy,
+            max_ratio: if max_ratio.is_finite() {
+                max_ratio.clamp(0.0, 1.0)
+            } else {
+                0.05
+            },
+        }
+    }
+
+    /// 是否触发（策略为 `off`、台账未知、无缺口、或占比未超阈值都不触发）。
+    pub fn triggered(&self, missing: u64, declared: u64) -> bool {
+        if self.policy == MissingGuardPolicy::Off || declared == 0 || missing == 0 {
+            return false;
+        }
+        missing as f64 / declared as f64 > self.max_ratio
     }
 }
 
@@ -203,6 +286,8 @@ pub struct MergeConfig {
     pub work_dir: PathBuf,
     /// 质量检查配置；`None` 只做时长校验，不做解码抽检/黑屏静音。
     pub quality: Option<QualityConfig>,
+    /// 合并前缺片守卫（`docs/03` §4.3）；默认 `off`，由引擎按配置打开。
+    pub missing_guard: MissingGuard,
 }
 
 impl MergeConfig {
@@ -226,6 +311,7 @@ impl MergeConfig {
             timeout: Duration::from_secs(CONCAT_TIMEOUT_SECS),
             work_dir: work_dir.into(),
             quality: None,
+            missing_guard: MissingGuard::default(),
         }
     }
 
@@ -247,6 +333,26 @@ impl MergeConfig {
         self.quality = Some(quality);
         self
     }
+
+    /// 挂上缺片守卫（`docs/03` §4.3）。
+    pub fn with_missing_guard(mut self, guard: MissingGuard) -> Self {
+        self.missing_guard = guard;
+        self
+    }
+}
+
+/// 组内分片对账：返回 `(声明片数, 缺口片数)`（`docs/03` §4.3）。
+///
+/// 每个 part 的缺口先夹到它的声明片数内，避免台账脏数据（`missing > declared`）
+/// 把占比算成负数或超过 1。
+fn tally_fragments(parts: &[PartFile]) -> (u64, u64) {
+    let mut declared = 0u64;
+    let mut missing = 0u64;
+    for p in parts {
+        declared = declared.saturating_add(p.declared_frags);
+        missing = missing.saturating_add(p.missing_frags.min(p.declared_frags));
+    }
+    (declared, missing)
 }
 
 /// 这个 part 直接搬进 archive 时，字节是否已经是目标容器。
@@ -390,6 +496,41 @@ pub fn merge_group(
             artifact: placed.dest,
             bytes: placed.bytes,
         });
+    }
+
+    // 合并前缺片对账（`docs/03` §4.3）：清单层缺口（滑窗滑出 / 重试耗尽）只有会话
+    // 台账知道，合并层不核对就会把「有空洞的短内容」当正常成品入库。
+    //
+    // 只判多片组：单片组的合并只是搬运原件，文件本身就是录到的全部内容，阻断没有
+    // 意义。判定放在空片过滤**之前**，0 字节 / 仅容器头空片的跳过规则不受影响。
+    let (declared_frags, missing_frags) = tally_fragments(group);
+    if cfg.missing_guard.triggered(missing_frags, declared_frags) {
+        let arrived = declared_frags.saturating_sub(missing_frags);
+        match cfg.missing_guard.policy {
+            MissingGuardPolicy::Block => {
+                tracing::warn!(
+                    declared = declared_frags,
+                    arrived,
+                    missing = missing_frags,
+                    max_ratio = cfg.missing_guard.max_ratio,
+                    "清单缺片超阈值，按 block 策略阻断合并（源片全留）"
+                );
+                return Err(MergeError::MissingFragments {
+                    declared: declared_frags,
+                    arrived,
+                    missing: missing_frags,
+                    max_ratio: cfg.missing_guard.max_ratio,
+                });
+            }
+            MissingGuardPolicy::Warn => tracing::warn!(
+                declared = declared_frags,
+                arrived,
+                missing = missing_frags,
+                max_ratio = cfg.missing_guard.max_ratio,
+                "清单缺片超阈值，按 warn 策略继续合并（成品会带空洞）"
+            ),
+            MissingGuardPolicy::Off => {}
+        }
     }
 
     // 多片：先确认每片都能播（可播预检），再确认格式一致
@@ -1022,6 +1163,8 @@ mod tests {
             bytes: 1024,
             ended_ms: None,
             rollover: false,
+            declared_frags: 0,
+            missing_frags: 0,
         }
     }
 
@@ -1158,6 +1301,184 @@ mod tests {
         );
         assert!(!cfg(dir.path()).with_copy(false).copy);
         assert!(cfg(dir.path()).with_copy(false).with_copy(true).copy);
+    }
+
+    /// 缺片守卫的 PartFile 夹具：在 [`part`] 基础上补台账片数。
+    fn part_with_frags(
+        no: u32,
+        started_ms: i64,
+        dur: f64,
+        path: &Path,
+        declared: u64,
+        missing: u64,
+    ) -> PartFile {
+        PartFile {
+            declared_frags: declared,
+            missing_frags: missing,
+            ..part(no, started_ms, dur, path)
+        }
+    }
+
+    #[test]
+    fn missing_guard_trigger_edges() {
+        let g = MissingGuard::from_config("warn", 0.05);
+        assert!(!g.triggered(0, 100), "无缺口不触发");
+        assert!(!g.triggered(5, 100), "正好等于阈值不触发（严格大于才算超）");
+        assert!(g.triggered(6, 100));
+        assert!(!g.triggered(3, 0), "台账未知（声明 0）不触发");
+        assert!(!MissingGuard::from_config("off", 0.0).triggered(50, 100));
+        assert!(MissingGuard::from_config("block", 0.0).triggered(1, 100));
+        // 非法值按 warn 处理，与 config normalize 口径一致。
+        assert_eq!(
+            MissingGuard::from_config("bogus", 0.05).policy,
+            MissingGuardPolicy::Warn
+        );
+    }
+
+    #[test]
+    fn tally_fragments_clamps_dirty_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = vec![
+            part_with_frags(0, 0, 1.0, &dir.path().join("a.mp4"), 10, 4),
+            // 脏台账：缺口数大于声明片数，必须夹到声明片数内。
+            part_with_frags(1, 1000, 1.0, &dir.path().join("b.mp4"), 5, 9),
+        ];
+        assert_eq!(tally_fragments(&parts), (15, 9));
+    }
+
+    /// `block`：缺口超阈值时不跑 ffmpeg、一个源片都不删。
+    #[test]
+    fn missing_guard_block_keeps_parts_without_touching_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        std::fs::write(&a, b"payload-a").unwrap();
+        std::fs::write(&b, b"payload-b").unwrap();
+        let parts = vec![
+            part_with_frags(0, 0, 10.0, &a, 100, 10),
+            part_with_frags(1, 10_000, 10.0, &b, 40, 10),
+        ];
+        let cfg = MergeConfig {
+            ffmpeg: "/nonexistent/ffmpeg".into(),
+            ..cfg(dir.path())
+        }
+        .with_missing_guard(MissingGuard::from_config("block", 0.05));
+        let err = merge_group(
+            &cfg,
+            &parts,
+            &dir.path().join("o.mp4"),
+            &dir.path().join("w"),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        match err {
+            MergeError::MissingFragments {
+                declared,
+                arrived,
+                missing,
+                ..
+            } => assert_eq!((declared, arrived, missing), (140, 120, 20)),
+            other => panic!("期望 MissingFragments，得到 {other:?}"),
+        }
+        assert!(msg.contains("缺片"), "错误信息要能直接读懂：{msg}");
+        assert!(a.exists() && b.exists(), "阻断合并绝不能删源片");
+    }
+
+    /// `warn`：缺口超阈值仍然合并，成品照常产出。
+    #[test]
+    fn missing_guard_warn_still_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        write_playable_mp4(&a);
+        write_playable_mp4(&b);
+        let parts = vec![
+            part_with_frags(0, 0, 0.5, &a, 50, 2),
+            part_with_frags(1, 500, 0.5, &b, 50, 2),
+        ];
+        let cfg = cfg(dir.path()).with_missing_guard(MissingGuard::from_config("warn", 0.0));
+        let out = merge_group(
+            &cfg,
+            &parts,
+            &dir.path().join("archive/o.mp4"),
+            &dir.path().join("w"),
+        )
+        .unwrap();
+        assert!(
+            matches!(out, MergeOutcome::Merged { .. }),
+            "warn 不该阻断合并：{out:?}"
+        );
+    }
+
+    /// `off`：有缺口也完全不检查（引入守卫前的行为）。
+    #[test]
+    fn missing_guard_off_merges_despite_shortfall() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        write_playable_mp4(&a);
+        write_playable_mp4(&b);
+        let parts = vec![
+            part_with_frags(0, 0, 0.5, &a, 50, 40),
+            part_with_frags(1, 500, 0.5, &b, 50, 40),
+        ];
+        let cfg = cfg(dir.path()).with_missing_guard(MissingGuard::from_config("off", 0.0));
+        let out = merge_group(
+            &cfg,
+            &parts,
+            &dir.path().join("archive/o.mp4"),
+            &dir.path().join("w"),
+        )
+        .unwrap();
+        assert!(
+            matches!(out, MergeOutcome::Merged { .. }),
+            "off 不该被缺口拦下：{out:?}"
+        );
+    }
+
+    /// 单片组只是搬运原件：守卫不参与（阻断只会让单片永远卡在 sta）。
+    #[test]
+    fn missing_guard_ignores_single_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        write_playable_mp4(&a);
+        let parts = vec![part_with_frags(0, 0, 0.5, &a, 100, 90)];
+        let cfg = cfg(dir.path()).with_missing_guard(MissingGuard::from_config("block", 0.0));
+        let out = merge_group(
+            &cfg,
+            &parts,
+            &dir.path().join("archive/o.mp4"),
+            &dir.path().join("w"),
+        )
+        .unwrap();
+        assert!(
+            matches!(out, MergeOutcome::Single { .. }),
+            "单片组应直接搬运：{out:?}"
+        );
+    }
+
+    /// 空片跳过规则不回归：0 字节片既不参与对账、也不阻断合并。
+    #[test]
+    fn missing_guard_does_not_change_empty_part_skipping() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let empty = dir.path().join("b.mp4");
+        write_playable_mp4(&a);
+        std::fs::write(&empty, b"").unwrap();
+        let parts = vec![part(0, 0, 0.5, &a), part(1, 500, 0.0, &empty)];
+        let cfg = cfg(dir.path()).with_missing_guard(MissingGuard::from_config("block", 0.0));
+        let out = merge_group(
+            &cfg,
+            &parts,
+            &dir.path().join("archive/o.mp4"),
+            &dir.path().join("w"),
+        )
+        .unwrap();
+        assert!(
+            matches!(out, MergeOutcome::Single { .. }),
+            "跳过 0 字节片后只剩一片：{out:?}"
+        );
+        assert!(!empty.exists(), "0 字节空片按既有规则清掉");
     }
 
     #[test]

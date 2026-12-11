@@ -121,6 +121,9 @@ impl Engine {
                     // 真实墙钟结束时刻（对齐 girlscam 用 session.ended_ms 算分组 gap）。
                     ended_ms: s.ended_at,
                     rollover,
+                    // 缺片守卫的输入：声明片数 = 实到 + 缺口（`docs/03` §4.3）。
+                    declared_frags: s.segment_count.saturating_add(s.missing_seqs),
+                    missing_frags: s.missing_seqs,
                 });
             }
         } else {
@@ -146,6 +149,9 @@ impl Engine {
                     bytes,
                     ended_ms: Some(last_end_ms),
                     rollover: false,
+                    // 扫目录兜底拿不到缺口台账：声明片数未知，守卫不触发。
+                    declared_frags: 0,
+                    missing_frags: 0,
                 });
             }
         }

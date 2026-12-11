@@ -233,6 +233,8 @@ fn part(no: u32, started_ms: i64, dur: f64, rollover: bool) -> vigilrec_capture:
         bytes: 1024,
         ended_ms: Some(started_ms + (dur * 1000.0) as i64),
         rollover,
+        declared_frags: 0,
+        missing_frags: 0,
     }
 }
 

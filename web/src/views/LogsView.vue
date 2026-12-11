@@ -72,6 +72,7 @@ const KEY_LABEL: Record<string, string> = {
   'room.failed': '已失败',
   'artifact.created': '产物已入库',
   'artifact.merged': '分片已合并',
+  'artifact.missing': '缺片合并（清单缺口）',
   'artifact.remuxed': '已转封装',
   'artifact.suspect_small': '残留片段过小（放宽保留）',
   'platform.breaker_open': '平台熔断已触发',

@@ -207,6 +207,23 @@ impl Config {
         if self.output.archive_merge_gap_sec < 0 {
             self.output.archive_merge_gap_sec = 5;
         }
+        // 缺片守卫：非法值收敛为 warn（默认档），比例夹到 [0,1]；非有限值也给默认。
+        let guard = self
+            .output
+            .archive_merge_missing_guard
+            .trim()
+            .to_ascii_lowercase();
+        self.output.archive_merge_missing_guard = match guard.as_str() {
+            "off" => "off".into(),
+            "block" => "block".into(),
+            _ => "warn".into(),
+        };
+        let ratio = self.output.archive_merge_missing_max_ratio;
+        self.output.archive_merge_missing_max_ratio = if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            0.05
+        };
     }
 
     fn tiering_normalize(&mut self) {
@@ -523,6 +540,34 @@ mod tests {
         assert_eq!(c.output.archive_merge_gap_sec, 5);
         assert_eq!(c.net.limits.per_host_rps, 8);
         assert_eq!(c.record.poll_interval_ms, 1200);
+    }
+
+    /// 缺片守卫归一：非法策略收敛为 `warn`，比例夹到 `[0,1]`，非有限值给默认。
+    ///
+    /// 策略写成 `Block` / ` BLOCK ` 这类大小写/空白差异一律按 `block` 处理——
+    /// 用户手写配置时这两种最常出现，静默降级成 `warn` 会让「阻断」失效。
+    #[test]
+    fn missing_guard_is_normalized() {
+        let mut c = Config::default();
+        c.output.archive_merge_missing_guard = " BLOCK ".into();
+        c.output.archive_merge_missing_max_ratio = 1.7;
+        c.normalize();
+        assert_eq!(c.output.archive_merge_missing_guard, "block");
+        assert_eq!(c.output.archive_merge_missing_max_ratio, 1.0);
+
+        let mut c = Config::default();
+        c.output.archive_merge_missing_guard = "off".into();
+        c.output.archive_merge_missing_max_ratio = -0.2;
+        c.normalize();
+        assert_eq!(c.output.archive_merge_missing_guard, "off");
+        assert_eq!(c.output.archive_merge_missing_max_ratio, 0.0);
+
+        let mut c = Config::default();
+        c.output.archive_merge_missing_guard = "bogus".into();
+        c.output.archive_merge_missing_max_ratio = f64::NAN;
+        c.normalize();
+        assert_eq!(c.output.archive_merge_missing_guard, "warn");
+        assert_eq!(c.output.archive_merge_missing_max_ratio, 0.05);
     }
 
     /// `relay` 段归一：只去首尾空白，不改「空 = 随机端口」的语义。
