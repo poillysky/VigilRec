@@ -208,6 +208,13 @@ pub struct StopLines {
     max_pending: u32,
     max_playlist_failures: u32,
     cdn_refresh_threshold: u32,
+    /// 是否已写出过至少一片（首片落盘前处于「启动就绪期」）。
+    ///
+    /// 首片写出前，平台（如 FC2）播放器要转圈十几到几十秒才吐首个可下载分片，
+    /// 这段 CDN 拉不到分片是**正常的启动延迟**，不能套用「CDN 失败加速判死」，
+    /// 否则开录 ~15s 就自我了断。首片之前的静默一律走完整 `stall_timeout_ms`、
+    /// 不加速；一旦有首片写出，恢复正常（写了首片后再断才是真故障，要快速重连）。
+    written_once: bool,
 }
 
 impl Default for StopLines {
@@ -231,6 +238,7 @@ impl StopLines {
             max_pending: MAX_CONSECUTIVE_PENDING_RETRIES,
             max_playlist_failures: MAX_PLAYLIST_REFRESH_FAILURES,
             cdn_refresh_threshold: CDN_FAILURE_REFRESH_THRESHOLD,
+            written_once: false,
         }
     }
 
@@ -261,6 +269,7 @@ impl StopLines {
         self.last_progress_ms = now_ms;
         self.consecutive_cdn_failures = 0;
         self.playlist_refresh_failures = 0;
+        self.written_once = true;
     }
 
     /// 清零「连续 CDN 失败」线（清单拉取失败 / 发起重解析前调用）。
@@ -420,7 +429,12 @@ impl StopLines {
         if idle_ms >= self.stall_timeout_ms {
             return StopVerdict::Stop(StopReason::Stall);
         }
-        if self.stall_err_divisor > 1 && self.consecutive_cdn_failures > 0 {
+        // CDN 故障加速判死只对「已经写出过首片」的稳态生效。
+        // 首片落盘前是启动就绪期：平台播放器转圈、分片尚未发布，此时的
+        // CDN 拉取失败是正常延迟，加速会把「起录慢」误判成「卡死」——
+        // 正是「起录偶发卡死、录起来后没事」的根因。启动期一律走完整
+        // stall_timeout_ms，不加速。
+        if self.written_once && self.stall_err_divisor > 1 && self.consecutive_cdn_failures > 0 {
             let fast_ms = (self.stall_timeout_ms / u64::from(self.stall_err_divisor)).max(8_000);
             if idle_ms >= fast_ms {
                 return StopVerdict::Stop(StopReason::Stall);
@@ -619,10 +633,11 @@ mod tests {
             warm.observe(RoundKind::NoNewSegments, 15_000),
             StopVerdict::Continue
         );
-        // 有连续 CDN 失败：45/3 = 15s 即判 Stall。
+        // 有连续 CDN 失败、且**已写过首片**（稳态）：45/3 = 15s 即判 Stall。
         let mut bad = StopLines::new(0)
             .with_stall_timeout(45_000)
             .with_stall_err_divisor(3);
+        bad.on_written(0); // 模拟已写出首片，进入稳态
         bad.observe_cdn_failure();
         assert_eq!(
             bad.observe(RoundKind::NoNewSegments, 15_000),
@@ -636,6 +651,50 @@ mod tests {
         assert_eq!(
             off.observe(RoundKind::NoNewSegments, 15_000),
             StopVerdict::Continue
+        );
+    }
+
+    /// 起录就绪期（首片写出前）不套用 CDN 加速判死。
+    ///
+    /// 回归背景：FC2 播放器起播要转圈十几~几十秒才吐首个可下载分片，这段
+    /// CDN 拉取失败属正常延迟；旧逻辑在 `consecutive_cdn_failures>0` 时用
+    /// 45/3=15s 加速判死，导致「起录偶发卡死（15s 自杀）、录起来后没事」。
+    /// 修复：首片写出前只走完整 45s、不加速。
+    #[test]
+    fn startup_grace_ignores_cdn_acceleration_until_first_write() {
+        let mut s = StopLines::new(0)
+            .with_stall_timeout(45_000)
+            .with_stall_err_divisor(3);
+        // 起录期连续 CDN 失败但还没写出首片。
+        s.observe_cdn_failure();
+        s.observe_cdn_failure();
+        s.observe_cdn_failure();
+        // 15s（旧加速线）不该停——仍处启动宽限。
+        assert_eq!(
+            s.observe(RoundKind::NoNewSegments, 15_000),
+            StopVerdict::Continue,
+            "首片写出前不应被 CDN 加速线 15s 判死"
+        );
+        // 30s 仍未到完整 45s 兜底，继续。
+        assert_eq!(
+            s.observe(RoundKind::NoNewSegments, 30_000),
+            StopVerdict::Continue
+        );
+        // 到 45s 完整兜底才判 Stall。
+        assert_eq!(
+            s.observe(RoundKind::NoNewSegments, 45_000),
+            StopVerdict::Stop(StopReason::Stall)
+        );
+        // 一旦写出首片，恢复正常加速：此后 CDN 失败 15s 即判死。
+        let mut t = StopLines::new(0)
+            .with_stall_timeout(45_000)
+            .with_stall_err_divisor(3);
+        t.on_written(0);
+        t.observe_cdn_failure();
+        assert_eq!(
+            t.observe(RoundKind::NoNewSegments, 15_000),
+            StopVerdict::Stop(StopReason::Stall),
+            "写出首片后 CDN 失败应恢复 15s 快速判死"
         );
     }
 

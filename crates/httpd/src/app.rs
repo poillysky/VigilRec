@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auth::{extract_token, Authenticator};
-use crate::error::{ApiError, ApiResult};
+use crate::error::{codes, ApiError, ApiResult};
 use crate::events::{format_sse, BusEvent, EventBus, SseEvent, VersionedFrame};
 use crate::fs_watch::{ChangeKind, FsChange};
 use crate::fsguard::PathGuard;
@@ -324,7 +324,12 @@ impl RuntimeRegistry {
         if let Some(status) = vigilrec_sources::LiveStatus::parse(&v.live_status) {
             let kind = status.online_kind();
             v.online = kind.is_some();
-            v.online_kind = kind.map(|k| k.as_str().to_string()).unwrap_or_default();
+            // 门票房的细分（积分 `point` vs 门票 `ticket`）由引擎写进 `online_kind`；
+            // 这里只在不是这种细分时才用 status 派生的默认值覆盖，否则会把引擎
+            // 写入的 `point` 冲回 `ticket`。
+            if v.online_kind != "point" {
+                v.online_kind = kind.map(|k| k.as_str().to_string()).unwrap_or_default();
+            }
         }
         v
     }
@@ -923,6 +928,8 @@ impl AppState {
         // 旧版 `room_meta.json` 只做一次性迁移：读过即止，之后新数据只写 redb。
         self.runtime
             .import_legacy_meta(&self.state_dir.join("room_meta.json"));
+        // 封面名字索引随状态目录懒加载：多彩按主播名复用鲍鱼半糖封面靠它。
+        self.covers.load_name_index(&self.state_dir);
         self.predictor = predictor;
         self.cdn = cdn;
         self
@@ -1478,7 +1485,7 @@ pub async fn require_auth(State(st): State<Arc<AppState>>, req: Request, next: N
 
     let token = token_from_request(&req);
     let Some(token) = token else {
-        return ApiError::unauthorized("auth.missing", "缺少访问令牌").into_response();
+        return ApiError::unauthorized(codes::AUTH_MISSING, "缺少访问令牌").into_response();
     };
     let ip = client_ip(req.headers());
     let now = i64::try_from(now_wall_ms()).unwrap_or(0);
@@ -1679,13 +1686,14 @@ async fn put_config(
     }
     if contains_mask(&body) {
         return Err(ApiError::bad_request(
-            "config.masked_payload",
+            codes::CONFIG_MASKED_PAYLOAD,
             "提交的配置含脱敏占位符 `***`，整份替换会覆盖真实凭据；请改用单字段更新",
         ));
     }
     let raw = body.get("config").cloned().unwrap_or(body);
-    let cfg: vigilrec_config::Config = serde_json::from_value(raw)
-        .map_err(|e| ApiError::bad_request("config.bad_value", format!("配置解析失败：{e}")))?;
+    let cfg: vigilrec_config::Config = serde_json::from_value(raw).map_err(|e| {
+        ApiError::bad_request(codes::CONFIG_BAD_VALUE, format!("配置解析失败：{e}"))
+    })?;
     let out = st.config.replace(cfg)?;
     // 配置落盘即文件变更：SSE 推 fs-change，前端据此刷新列表而非轮询。
     st.publish_fs_change(st.config.store().path().to_path_buf(), ChangeKind::Modified);
@@ -1718,8 +1726,9 @@ fn parse_field_update(body: &Value) -> ApiResult<Option<crate::state::FieldUpdat
     if !obj.contains_key("field") || !obj.contains_key("value") {
         return Ok(None);
     }
-    let update: crate::state::FieldUpdate = serde_json::from_value(body.clone())
-        .map_err(|e| ApiError::bad_request("config.bad_path", format!("字段更新体非法：{e}")))?;
+    let update: crate::state::FieldUpdate = serde_json::from_value(body.clone()).map_err(|e| {
+        ApiError::bad_request(codes::CONFIG_BAD_PATH, format!("字段更新体非法：{e}"))
+    })?;
     Ok(Some(update))
 }
 
@@ -1901,12 +1910,13 @@ async fn get_raw_config(State(st): State<Arc<AppState>>) -> ApiResult<String> {
 async fn put_raw_config(State(st): State<Arc<AppState>>, body: String) -> ApiResult<Json<Value>> {
     if body.contains(crate::state::MASK_TOKEN) {
         return Err(ApiError::bad_request(
-            "config.masked_payload",
+            codes::CONFIG_MASKED_PAYLOAD,
             "提交的配置含脱敏占位符 `***`，整份替换会覆盖真实凭据",
         ));
     }
-    let cfg: vigilrec_config::Config = serde_yaml::from_str(&body)
-        .map_err(|e| ApiError::bad_request("config.bad_value", format!("YAML 解析失败：{e}")))?;
+    let cfg: vigilrec_config::Config = serde_yaml::from_str(&body).map_err(|e| {
+        ApiError::bad_request(codes::CONFIG_BAD_VALUE, format!("YAML 解析失败：{e}"))
+    })?;
     let out = st.config.replace(cfg)?;
     let _ = reload_notify(&st);
     reload_lifecycle(&st);
@@ -1967,7 +1977,7 @@ async fn auth_setup(
         let mut a = st.auth.lock();
         if a.has_password() {
             return Err(ApiError::conflict(
-                "auth.already_setup",
+                codes::AUTH_ALREADY_SETUP,
                 "密码已设置，请走登录接口",
             ));
         }

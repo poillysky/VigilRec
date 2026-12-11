@@ -161,6 +161,11 @@ impl Engine {
                         | "agora.read_timeout"
                         | "agora.rejoin"
                         | "agora.join_rejected"
+                        // FC2 死 token：起录撞并发 control WS 的陪跑死 token，子清单
+                        // /分片全 403、0 字节收尾；退避后再起录通常即拿到活 token
+                        // 成功，属自愈型瞬时错误。走软失败（Backoff + WARN，不写面板
+                        // 红字、不 5 分钟冷却），避免闪红 PermanentError。
+                        | "fc2.dead_token"
                 ) {
                     // 平台接口偶发失败 / AP 临时不给节点：这些会自愈，**不写
                     // 面板错误**（否则一条过期红字会一直挂着），只记 WARN 和
@@ -227,8 +232,19 @@ impl Engine {
         };
         // 同平台最小间隔（`recorder.start_gate_seconds`）：上一场进入录制后
         // 至少隔这么久再开下一场。不同平台各自计时，互不影响。
+        //
+        // FC2 单 Cookie 并发 control WS 有上限（超限者拿「陪跑死 token」→ 子清单/
+        // 分片全 403，见 `fc2_ws_keepalive` 模块注释）。即便闸门把那场挡进排队，
+        // 冷启时若多场在本处「加载」阶段挤在一起、几乎同时逼近 `Recording`，
+        // 排队者紧接着获准、再同时进入，仍会短时超上限产生头几秒 403 瞬态。
+        // 故对 fc2 额外抬高启动间隔到 `FC2_MIN_START_GAP_MS`，让各房像真实观战
+        // 一样「一个一个」拉开进入录制——逐个拿到活 token，一起录不打架。
         if !self.rooms.is_split_continue(room_id) {
-            let gate_ms = cfg.recorder.start_gate_seconds.max(0).saturating_mul(1_000);
+            let mut gate_ms = cfg.recorder.start_gate_seconds.max(0).saturating_mul(1_000);
+            if platform == "fc2" {
+                gate_ms =
+                    gate_ms.max(vigilrec_sources::adapters::fc2_ws_keepalive::FC2_MIN_START_GAP_MS);
+            }
             loop {
                 let waited =
                     Self::ts_ms().saturating_sub(self.rooms.last_platform_release(&platform));
@@ -264,6 +280,18 @@ impl Engine {
             name: &room.name,
         };
 
+        // FC2：control WS 守护必须在**探测之前**建立。
+        // probe 内部（`stream_missing`→`fetch_playlist`）若此时无守护会自开一条短
+        // control WS、拿到即关；紧接着 resolve/acquire 再开第二条 WS，两条同 cookie
+        // 的 control WS 并发重叠 → 服务端按多连接（4512）互踢，或给后来者「陪跑死
+        // token」（master 200、子清单/分片全 403）。先 acquire 守护，probe/resolve
+        // 全程复用守护独占的 WS，从探测起就不打架。非 fc2 平台返回 None，零成本。
+        let _fc2_keepalive =
+            vigilrec_sources::adapters::fc2_ws_keepalive::Fc2Keepalive::acquire_for_url(
+                &ctx, &room.url,
+            )
+            .await;
+
         self.set_state(room_id, "Probing");
         let probe = match adapter.probe(&ctx, &roomref).await {
             Ok(p) => p,
@@ -275,7 +303,11 @@ impl Engine {
         // 手动开录不要把「探测离线」直接写回面板：平台状态可能滞后，真实结论
         // 交给下面的解析/进房。自动开录（force=false）仍按探测状态即时显示。
         if !force || probe.live() {
-            self.set_live(room_id, probe.status);
+            self.set_live(
+                room_id,
+                probe.status,
+                probe.flags.contains(vigilrec_sources::ProbeFlags::POINT),
+            );
         }
         let host = if probe.streamer.is_empty() {
             room.name.clone()
@@ -325,12 +357,14 @@ impl Engine {
         }
 
         self.set_state(room_id, "Resolving");
+        // FC2 守护已在探测前建立（见上方 acquire_for_url），resolve 的清单请求
+        // 直接走守护常开的 WS，不再自开第二条把 token 弄死。
         let plan = match adapter.resolve(&ctx, &probe).await {
             Ok(p) => p,
             // 探测与解析之间主播正好下播 / 房间被平台回收：这是正常下线，
             // 不是错误。按离线收尾，避免每轮开始录制都刷一次「分层错误」。
             Err(SourceError::Offline) => {
-                self.set_live(room_id, LiveStatus::Offline);
+                self.set_live(room_id, LiveStatus::Offline, false);
                 self.push_event(
                     EventLevel::Info,
                     NotifyCategory::Recording,
@@ -549,6 +583,9 @@ impl Engine {
                     .map(str::to_string),
             });
 
+        // FC2 control WS 守护已在上面 `resolve` 之前 acquire（`_fc2_keepalive`），
+        // 此处 guard 仍在作用域内、存活到本场录制结束，无需重复获取。
+
         let outcome = match &plan {
             StreamPlan::Hls(hls) => {
                 self.record_hls(
@@ -712,21 +749,32 @@ impl Engine {
                                     } else {
                                         (0, 0)
                                     };
-                                    let _ = self.repo.finish_session(
-                                        rec.id,
-                                        now,
-                                        bytes,
-                                        fragments,
-                                        SessionStatus::Completed,
-                                    );
+                                    // 整条 run 没有任何媒体落盘（P01 文件从未创建）：
+                                    // 判 Failed，不能留下「录制成功但 0 字节」的假成功。
+                                    let status = if rec.id == session.id && r.bytes == 0 {
+                                        SessionStatus::Failed
+                                    } else {
+                                        SessionStatus::Completed
+                                    };
+                                    let _ = self
+                                        .repo
+                                        .finish_session(rec.id, now, bytes, fragments, status);
                                 }
                             }
                         }
+                        // `final_media` 取 part0 的最终路径：关闭合并时驱动会在
+                        // 首次切分前把 part0 改名 `-P01`，入口 `paths.media` 已失效。
+                        let part0_final = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|r| r.parts.first())
+                            .map(|p| p.media_path.clone())
+                            .unwrap_or_else(|| paths.media.clone());
                         result.map(|r| Recorded {
                             session_id: session.id,
                             bytes: r.bytes,
                             fragments: r.fragments,
-                            final_media: paths.media.clone(),
+                            final_media: part0_final,
                         })
                     }
                 }
@@ -880,11 +928,19 @@ impl Engine {
                                 }
                             }
                         }
+                        // `final_media` 取 part0 的最终路径（关闭合并切分后 part0
+                        // 可能已改名 `-P01`，入口 `paths.media` 会失效）。
+                        let part0_final = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|r| r.parts.first())
+                            .map(|p| p.media_path.clone())
+                            .unwrap_or_else(|| paths.media.clone());
                         result.map(|r| Recorded {
                             session_id: session.id,
                             bytes: r.bytes,
                             fragments: r.fragments,
-                            final_media: paths.media.clone(),
+                            final_media: part0_final,
                         })
                     }
                 }
@@ -1067,11 +1123,19 @@ impl Engine {
                                 }
                             }
                         }
+                        // `final_media` 取 part0 的最终路径（关闭合并切分后 part0
+                        // 可能已改名 `-P01`，入口 `paths.media` 会失效）。
+                        let part0_final = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|r| r.parts.first())
+                            .map(|p| p.media_path.clone())
+                            .unwrap_or_else(|| paths.media.clone());
                         result.map(|r| Recorded {
                             session_id: session.id,
                             bytes: r.bytes,
                             fragments: r.fragments,
-                            final_media: paths.media.clone(),
+                            final_media: part0_final,
                         })
                     }
                 }
@@ -1317,21 +1381,33 @@ impl Engine {
         let recorded = match outcome {
             Ok(r) => r,
             Err((code, message)) => {
-                // 已落盘的部分仍然要归档：中途断流的素材不能因为最后一段失败就丢掉。
-                let _ = self
-                    .finalize_and_post(
-                        &SessionRef {
-                            cfg: &cfg,
-                            room: &room,
-                            host: &host,
-                            room_id,
-                            started_ms,
-                            protocol: plan.protocol(),
-                        },
-                        &paths,
-                        &layout,
-                    )
-                    .await;
+                // 0 字节 / 0 分片的会话（典型 FC2 死 token）：根本没有素材可归档，
+                // 直接跳过 finalize——否则 0 字节空文件进 finalize 会被判
+                // `unplayable` 并弹一条红色「不可恢复错误」（finalize.rs 的空容器
+                // 兜底），把一次本可自愈的退避刷成用户可见的硬错误红条。
+                let had_any_media = paths.media.exists()
+                    && std::fs::metadata(&paths.media)
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false);
+                if had_any_media {
+                    // 已落盘的部分仍然要归档：中途断流的素材不能因为最后一段失败就丢掉。
+                    let _ = self
+                        .finalize_and_post(
+                            &SessionRef {
+                                cfg: &cfg,
+                                room: &room,
+                                host: &host,
+                                room_id,
+                                started_ms,
+                                protocol: plan.protocol(),
+                            },
+                            &paths,
+                            &layout,
+                        )
+                        .await;
+                } else {
+                    tracing::debug!(room_id, context = %message, "0 字节会话，跳过 finalize 直接退避");
+                }
                 if code == "agora.no_publisher" {
                     // 频道里连发布者都没有：主播没开播/刚下播，属于正常情况。
                     // 不打错误、不报警，只做 5 分钟冷却，避免对空频道反复进房。
@@ -1343,7 +1419,7 @@ impl Engine {
                     );
                     // 媒体事实优先：立刻把面板翻成离线，不等下一轮平台探测
                     // 把滞后的「在线」再写回来（覆盖窗口见 NO_PUBLISHER_RETRY_MS）。
-                    self.set_live(room_id, LiveStatus::Offline);
+                    self.set_live(room_id, LiveStatus::Offline, false);
                     self.rooms.reset_no_media(room_id);
                     self.clear_error(room_id);
                     self.rooms.note_no_publisher(room_id);
@@ -1990,6 +2066,33 @@ impl Engine {
             )
             .await;
         }
+        // —— 起录 0 分片退避 ——
+        // 全程一帧没录到（`total_fragments == 0` 且 `total_bytes == 0`）：典型是
+        // FC2「死 token」——起录撞上并发 control WS 拿到的陪跑死 token，master
+        // 壳能解析（甚至能看到 from_seq），但其下发的子清单/分片全部 403，重解析
+        // 又拿回同一 URL，最终以 PlaylistErrors 收尾。此时若返回 Ok(Recorded{0})，
+        // 外层把它当"正常录到媒体"清零所有计数，30s 冷却后立刻重开 → 又撞死 token
+        // → 无限 0 字节循环（每轮都刷一条 unplayable）。改为走错误通道让外层按
+        // `no_media_live` 指数退避，把"秒停重试"变成"退避重试"。
+        // 仅在非主动取消时触发（用户 stop / 磁盘低水位优雅收尾不算）。
+        let cancelled = interrupt_reason.as_deref() == Some("cancelled");
+        if total_fragments == 0 && total_bytes == 0 && !cancelled {
+            let reason = interrupt_reason.as_deref().unwrap_or("no_fragments");
+            // FC2 死 token 是**自愈型瞬时错误**：起录撞上并发 control WS 的陪跑死
+            // token，子清单/分片全 403，但退避后再起录通常就拿到活 token 成功。
+            // 用独立码 `fc2.dead_token` 走软失败通道（面板只显示 Backoff、只打 WARN、
+            // 不写红字 PermanentError、不触发 5 分钟离线冷却），避免退避那一瞬在面板
+            // 闪一条红条。非 fc2 平台沿用 `no_media_live`（可能是主播真下播）。
+            let code = if room.platform == "fc2" {
+                "fc2.dead_token".to_string()
+            } else {
+                "no_media_live".to_string()
+            };
+            return Err((
+                code,
+                format!("起录一帧未录到（{reason}），疑似死 token，退避重试"),
+            ));
+        }
         Ok(Recorded {
             session_id: session_id_first,
             bytes: total_bytes,
@@ -1997,8 +2100,6 @@ impl Engine {
             final_media: part0_final,
         })
     }
-
-    /// 单文件直链（mp4/ts）：走断点续传下载器，不分片。
     #[allow(clippy::too_many_arguments)]
     async fn record_direct(
         &self,
@@ -2429,8 +2530,14 @@ impl Engine {
                 // 续录片的会话行在「开写」时就建好了，当时只能先写 provisional
                 // 的 threshold；真正封口时才知道它自己的 split_reason。这里必须
                 // 回写，否则 rollover 会落到**下一片**上，分组在错误的位置切开。
+                // 同时同步 media/index 路径：关闭合并时驱动会在首次切分前把
+                // part0 改名成 `-P01`，台账必须跟着走，否则清理/合并找不到文件。
+                let sealed_media = sealed.media_path.to_string_lossy().to_string();
+                let sealed_index = sealed.index_path.to_string_lossy().to_string();
                 let _ = self.repo.update_session(id, |s| {
                     s.split_reason = Some(sealed.split_reason.as_str().to_string());
+                    s.media_path = sealed_media;
+                    s.index_path = sealed_index;
                 });
                 let _ = self.repo.finish_session(
                     id,

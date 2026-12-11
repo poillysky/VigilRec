@@ -17,6 +17,11 @@
 config.yml
 /data/secrets/
 *.token
+# 本地临时配置副本（会被填入真实凭据，禁止入库）
+/check-config
+/help
+# 编辑器私有配置
+.claude/
 
 # 前端依赖与产物
 # `web/dist` 由 `npm run build` 生成，再被 `crates/httpd` 的 rust-embed 内嵌。

@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use crate::native::{native_video_type, NativeMediaFrame};
 
 /// TS 包长度（对齐 native_ts.go:271）。
-pub const NATIVE_TS_PACKET_SIZE: usize = 188;
+/// 复用 `media::ts` 的同一份常量（TS 包长 188 是同一物理事实）。
+pub const NATIVE_TS_PACKET_SIZE: usize = vigilrec_media::ts::TS_PACKET_SIZE;
 /// 视频 PID（对齐 native_ts.go:166）。
 pub const NATIVE_TS_VIDEO_PID: u16 = 0x0100;
 /// 音频 PID（对齐 native_ts.go:161）。

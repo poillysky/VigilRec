@@ -17,6 +17,9 @@ pub(crate) struct RoomState {
     pub(super) resolve_fail_streak: Mutex<BTreeMap<String, u32>>,
     pub(super) soft_error_at: Mutex<BTreeMap<String, i64>>,
     pub(super) no_publisher_at: Mutex<BTreeMap<String, i64>>,
+    /// 「频道内无人推流」连续次数：用于指数退避（主播迟迟不推流时逐步拉长冷却，
+    /// 避免对平台永远报在线的空频道每 90 秒空拉一次）。成功录制/确认下播后清零。
+    pub(super) no_publisher_streak: Mutex<BTreeMap<String, u32>>,
     /// 最近一次录制结束时刻（Unix 毫秒）：下播状态滞后时的重开冷却。
     pub(super) session_end_at: Mutex<BTreeMap<String, i64>>,
     /// 同平台启动串行闸：每平台一个容量 1 的信号量。
@@ -47,6 +50,7 @@ impl Default for RoomState {
             resolve_fail_streak: Mutex::new(BTreeMap::new()),
             soft_error_at: Mutex::new(BTreeMap::new()),
             no_publisher_at: Mutex::new(BTreeMap::new()),
+            no_publisher_streak: Mutex::new(BTreeMap::new()),
             session_end_at: Mutex::new(BTreeMap::new()),
             platform_starts: Mutex::new(BTreeMap::new()),
             start_permits: Mutex::new(BTreeMap::new()),
@@ -188,10 +192,17 @@ impl RoomState {
     }
 
     /// 记录「频道内无人推流」（正常未开播，不报警），供调度器冷却。
+    ///
+    /// 每次调用递增连续次数，冷却时长按次数指数退避：第 n 次冷却 = 基础值 × 2^(n-1)，
+    /// 封顶 `NO_PUBLISHER_BACKOFF_MAX_MS`。这样对「平台列表永远报在线、主播却迟迟
+    /// 不推流」的空频道不会每 90 秒空拉一次，而是逐步拉长到 30 分钟级。
     pub(super) fn note_no_publisher(&self, room_id: &str) {
         self.no_publisher_at
             .lock()
             .insert(room_id.to_string(), now_ms());
+        let mut s = self.no_publisher_streak.lock();
+        let e = s.entry(room_id.to_string()).or_insert(0);
+        *e = e.saturating_add(1);
     }
 
     /// 最近一次「频道内无人推流」的时刻（Unix 毫秒）。
@@ -199,15 +210,32 @@ impl RoomState {
         self.no_publisher_at.lock().get(room_id).copied()
     }
 
+    /// 当前该房「频道内无人推流」的连续次数（用于指数退避；1 表示第一次）。
+    pub(super) fn no_publisher_streak(&self, room_id: &str) -> u32 {
+        self.no_publisher_streak
+            .lock()
+            .get(room_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 当前该房应有的冷却时长（毫秒）：基础值 × 2^(streak-1)，封顶上限。
+    /// streak=0（从无记录）返回基础值。
+    pub(super) fn no_publisher_retry_ms(&self, room_id: &str) -> i64 {
+        let n = self.no_publisher_streak(room_id);
+        no_publisher_backoff_ms(n)
+    }
+
     /// 确认下播 / 成功录制后清掉空频道冷却，主播一上线就能立即开录。
     pub(super) fn clear_no_publisher(&self, room_id: &str) {
         self.no_publisher_at.lock().remove(room_id);
+        self.no_publisher_streak.lock().remove(room_id);
     }
 
     /// 是否处于「频道空、平台状态滞后」的覆盖窗口内。
     pub(super) fn no_publisher_active(&self, room_id: &str) -> bool {
         self.last_no_publisher_at(room_id)
-            .is_some_and(|at| now_ms().saturating_sub(at) < NO_PUBLISHER_RETRY_MS)
+            .is_some_and(|at| now_ms().saturating_sub(at) < self.no_publisher_retry_ms(room_id))
     }
 
     /// 记录一场录制结束（主播下播/断流/失败），供调度器做重开冷却。
@@ -330,6 +358,45 @@ mod tests {
         assert!(st.last_no_publisher_at("r").is_some());
         st.clear_no_publisher("r");
         assert!(!st.no_publisher_active("r"));
+    }
+
+    #[test]
+    fn no_publisher_backoff_grows_exponentially_and_caps() {
+        let st = RoomState::default();
+        // 无记录 → 基础值 90s。
+        assert_eq!(st.no_publisher_retry_ms("r"), 90_000);
+        // 连续次数递增，冷却按 2^(n-1) 指数增长。
+        for (expect_streak, expect_ms) in [
+            (1u32, 90_000i64),
+            (2, 180_000),
+            (3, 360_000),
+            (4, 720_000),
+            (5, 1_440_000),
+        ] {
+            st.note_no_publisher("r");
+            assert_eq!(st.no_publisher_streak("r"), expect_streak);
+            assert_eq!(st.no_publisher_retry_ms("r"), expect_ms);
+        }
+        // 再多也封顶 30 分钟。
+        for _ in 0..20 {
+            st.note_no_publisher("r");
+        }
+        assert_eq!(st.no_publisher_retry_ms("r"), 30 * 60 * 1_000);
+        // clear 后 streak 归零、冷却回落到基础值（主播真开播复位）。
+        st.clear_no_publisher("r");
+        assert_eq!(st.no_publisher_streak("r"), 0);
+        assert_eq!(st.no_publisher_retry_ms("r"), 90_000);
+    }
+
+    #[test]
+    fn no_publisher_backoff_pure_fn_matches_sequence() {
+        // 直接验证纯函数：streak 0/1 → 90s；2→180s；……封顶 30min。
+        assert_eq!(no_publisher_backoff_ms(0), 90_000);
+        assert_eq!(no_publisher_backoff_ms(1), 90_000);
+        assert_eq!(no_publisher_backoff_ms(2), 180_000);
+        assert_eq!(no_publisher_backoff_ms(3), 360_000);
+        assert_eq!(no_publisher_backoff_ms(11), 30 * 60 * 1_000);
+        assert_eq!(no_publisher_backoff_ms(99), 30 * 60 * 1_000);
     }
 
     #[test]

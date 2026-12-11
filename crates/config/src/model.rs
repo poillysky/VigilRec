@@ -329,6 +329,10 @@ pub struct NetConfig {
     pub proxy_fallback: String,
     /// 备份代理（按序尝试，主代理连不上时使用；不区分腿）。
     pub proxy_backups: Vec<String>,
+    /// 是否启用**后台周期代理探测**（默认 true，每 600s 探每腿一次，仅写日志
+    /// WARN、不进面板告警）。置 false 可彻底关掉这条定时探测噪声；手工探活
+    /// （UI 里点探测）与业务真实失败告警不受此开关影响。
+    pub periodic_probe: bool,
     /// 限流。
     pub limits: LimitsConfig,
 }
@@ -342,6 +346,7 @@ impl Default for NetConfig {
             proxy_auth: ProxyAuthConfig::default(),
             proxy_fallback: "direct".into(),
             proxy_backups: Vec::new(),
+            periodic_probe: true,
             limits: LimitsConfig::default(),
         }
     }
@@ -382,6 +387,7 @@ impl ProxyAuthConfig {
             "api" => &self.api,
             "cdn" => &self.cdn,
             "browse" => &self.browse,
+            "upload" => &self.upload,
             _ => return None,
         };
         c.as_pair()
@@ -389,7 +395,10 @@ impl ProxyAuthConfig {
 
     /// 是否全部为空。
     pub fn is_empty(&self) -> bool {
-        self.api.is_empty() && self.cdn.is_empty() && self.browse.is_empty()
+        self.api.is_empty()
+            && self.cdn.is_empty()
+            && self.browse.is_empty()
+            && self.upload.is_empty()
     }
 }
 

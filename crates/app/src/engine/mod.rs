@@ -36,7 +36,24 @@ pub(super) use parking_lot::Mutex;
 /// 平台列表可能滞后数分钟仍报在线，而 Agora 频道里已经没人推流。
 /// 这个窗口内面板显示离线、调度不重复进房；窗口结束后若平台仍报在线，
 /// 再进一次房确认。90 秒是「及时性」与「空频道重连成本」的折中。
+/// 这是**首次**冷却的基础值；连续 no_publisher 会按次数指数退避（见
+/// `no_publisher_backoff_ms`），避免对永远报在线的空频道每 90 秒空拉。
 pub(crate) const NO_PUBLISHER_RETRY_MS: i64 = 90_000;
+
+/// 「频道内没有发布者」指数退避的上限（毫秒，30 分钟）。
+///
+/// 多彩等平台 `f28==2`(真人房分类)永远为真，即使主播早已下播，全量列表也一直
+/// 挂着该房；纯 ws 客户端拿不到权威的 `live_in`(真在播) 字段。只能靠 Agora 实测
+/// `no_publisher` 兜底，并用指数退避把空拉频率逐步拉长到 30 分钟一次，主播真开播
+/// 时（重新有发布者/成功录制）再清零复位。
+pub(crate) const NO_PUBLISHER_BACKOFF_MAX_MS: i64 = 30 * 60 * 1_000;
+
+/// 连续 no_publisher 的指数退避：第 n 次冷却 = 基础值 × 2^(n-1)，封顶 30 分钟。
+/// streak=0/1 → 基础值 90s；2→180s；3→360s；……封顶 30min。
+pub(crate) fn no_publisher_backoff_ms(streak: u32) -> i64 {
+    let n = streak.saturating_sub(1).min(10);
+    (NO_PUBLISHER_RETRY_MS << n).min(NO_PUBLISHER_BACKOFF_MAX_MS)
+}
 
 /// 一场录制结束后、允许自动重开的最小间隔（毫秒）。
 ///
@@ -372,7 +389,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn set_live(&self, room_id: &str, status: LiveStatus) {
+    pub(crate) fn set_live(&self, room_id: &str, status: LiveStatus, point: bool) {
         // 「无法判定」不覆盖上次已知状态（docs/04 §2.1）：一次空响应/网络抖动
         // 不该把「在线」翻成「未知」。只有从未有过状态时才落 unknown。
         if matches!(status, LiveStatus::Unknown) {
@@ -383,10 +400,21 @@ impl Engine {
         }
         let at = Self::ts_ms();
         let kind = status.online_kind();
+        // 门票房的二级形态再细分：积分房（会员/扣点）标 `point`，其余 `ticket`。
+        let kind_str = match kind {
+            Some(k) => {
+                if point && matches!(k, vigilrec_sources::OnlineKind::Ticket) {
+                    "point".to_string()
+                } else {
+                    k.as_str().to_string()
+                }
+            }
+            None => String::new(),
+        };
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
             v.live_status = status.as_str().to_string();
             v.online = kind.is_some();
-            v.online_kind = kind.map(|k| k.as_str().to_string()).unwrap_or_default();
+            v.online_kind = kind_str.clone();
         });
         // 真实录制路径上的状态发布：先过 RoomCache 的世代号票据，再进 StateHub。
         Self::publish_live_state(
@@ -901,6 +929,9 @@ impl Engine {
     }
     pub(crate) fn last_no_publisher_at(&self, room_id: &str) -> Option<i64> {
         self.rooms.last_no_publisher_at(room_id)
+    }
+    pub(crate) fn no_publisher_retry_ms(&self, room_id: &str) -> i64 {
+        self.rooms.no_publisher_retry_ms(room_id)
     }
     pub(crate) fn last_session_end_at(&self, room_id: &str) -> Option<i64> {
         self.rooms.last_session_end_at(room_id)

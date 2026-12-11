@@ -14,14 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use super::bootstrap::bootstrap_session;
 use super::pb::{pb_int, pb_string, PbValue};
-use super::ws::WsClient;
+use super::ws::{KiwiEndpoint, WsClient, ENDPOINT_9875};
 use super::KiwiError;
 
 /// Agora 真实 App ID。所有鲍鱼系 Agora 子平台共用。
 pub const APP_ID: &str = "84437b2ceb75422ab1f7df9c2689241d";
-
-/// 客户端版本号，服务端会校验，必须与抓包一致。
-const APP_VER: &str = "20260226001";
 
 const DEFAULT_TIMEOUT_SECS: u64 = 12;
 const TOKEN_TTL_SECS: i64 = 24 * 3600;
@@ -65,6 +62,16 @@ impl Signer {
 
     /// 为 channel 签发 007e token；uid 为空时用身份里的 user_id。
     pub fn sign(&self, channel: &str, uid: &str) -> Result<Cred, KiwiError> {
+        self.sign_on(ENDPOINT_9875, channel, uid)
+    }
+
+    /// 在指定入口签发 token（多彩列表/token 走 9648，鲍鱼走 9875）。
+    pub(crate) fn sign_on(
+        &self,
+        endpoint: KiwiEndpoint,
+        channel: &str,
+        uid: &str,
+    ) -> Result<Cred, KiwiError> {
         if self.identity.jwt.is_empty()
             || self.identity.apns.is_empty()
             || self.identity.user_id.is_empty()
@@ -82,10 +89,10 @@ impl Signer {
 
         let mut last: Option<KiwiError> = None;
         for _ in 0..2 {
-            match self.generate(channel, uid) {
+            match self.generate(endpoint, channel, uid) {
                 Ok(token) if token.starts_with("007e") => {
                     return Ok(Cred {
-                        app_id: APP_ID.to_string(),
+                        app_id: super::env_param("DUOCAI_AGORA_APP_ID", APP_ID),
                         channel: channel.to_string(),
                         uid: uid.to_string(),
                         token,
@@ -103,21 +110,30 @@ impl Signer {
         Err(last.unwrap_or_else(|| KiwiError::msg("签发失败")))
     }
 
-    fn generate(&self, channel: &str, uid: &str) -> Result<String, KiwiError> {
+    fn generate(
+        &self,
+        endpoint: KiwiEndpoint,
+        channel: &str,
+        uid: &str,
+    ) -> Result<String, KiwiError> {
         let timeout = self.timeout;
         let t0 = std::time::Instant::now();
         let session = bootstrap_session(timeout)?;
         let t_boot = t0.elapsed();
-        let mut client = WsClient::new(&self.identity.jwt, &session)?;
+        // 9648 走节点池动态节点（dns 名 kiwi_go），9875 无对应 dns 名则回退静态地址。
+        let mut client = WsClient::new_auto(&self.identity.jwt, &session, endpoint, timeout)?;
         client.connect(timeout)?;
         let t_connect = t0.elapsed();
 
         // login/init 的 field1 是 apns 设备指纹；空值会让服务端进入未登录状态。
         let mut login_data = pb_string(1, &self.identity.apns);
         login_data.extend_from_slice(&pb_string(2, &self.identity.jwt));
-        login_data.extend_from_slice(&pb_string(3, APP_VER));
+        login_data.extend_from_slice(&pb_string(
+            3,
+            &super::env_param("DUOCAI_LOGIN_VER", endpoint.login_ver),
+        ));
         client
-            .request("/login/init", &login_data, 1, timeout)
+            .request("/login/init", &login_data, 1, 3, timeout)
             .map_err(|e| KiwiError::msg(format!("login/init 失败: {e}")))?;
         let t_login = t0.elapsed();
 
@@ -127,7 +143,7 @@ impl Signer {
         let mut agora_data = pb_string(2, channel);
         agora_data.extend_from_slice(&pb_int(3, uid_num));
         let resp = client
-            .request("/stream/generate_agora_token", &agora_data, 2, timeout)
+            .request("/stream/generate_agora_token", &agora_data, 2, 3, timeout)
             .map_err(|e| KiwiError::msg(format!("generate_agora_token 失败: {e}")))?;
         tracing::info!(
             channel,

@@ -278,7 +278,23 @@ pub struct HttpPlaylistSource {
     alternates: Vec<String>,
     /// 失败源 -> 失败时刻，避免每轮清单轮询都重复打同一个死源。
     failed_sources: Mutex<HashMap<String, Instant>>,
+    /// master 选中的变体 URL 与连续失败次数。
+    ///
+    /// **必须钉住**：直播 master 每轮重拉，若每次都按策略重选，带宽抖动会让
+    /// 策略在不同档位间来回跳（这次 1080p 下次 720p），录制文件分辨率反复变化。
+    /// 只有连续 `MAX_PIN_FAILURES` 次失败才允许重选。
+    pin: Mutex<Option<VariantPin>>,
 }
+
+/// 已钉住的变体。
+#[derive(Debug, Clone)]
+struct VariantPin {
+    url: String,
+    failures: u32,
+}
+
+/// 连续失败多少次才放弃钉住、重新选档。
+const MAX_PIN_FAILURES: u32 = 3;
 
 impl HttpPlaylistSource {
     /// 新建。
@@ -300,6 +316,7 @@ impl HttpPlaylistSource {
             resolver: None,
             alternates: Vec::new(),
             failed_sources: Mutex::new(HashMap::new()),
+            pin: Mutex::new(None),
         }
     }
 
@@ -351,6 +368,9 @@ impl HttpPlaylistSource {
     }
 
     /// 换清单地址（预热刷新用）。返回是否真的变了。
+    ///
+    /// 地址变化意味着旧 master 已失效，旧变体地址同样不可信：一并清掉钉住状态，
+    /// 下一轮按新 master 重新选档。
     pub fn set_url(&self, url: impl Into<String>) -> bool {
         let mut guard = self.url.lock();
         let next = url.into();
@@ -358,6 +378,7 @@ impl HttpPlaylistSource {
             return false;
         }
         *guard = next;
+        *self.pin.lock() = None;
         true
     }
 
@@ -425,12 +446,47 @@ impl HttpPlaylistSource {
         // （近期失败率/下载耗时由分片取回器喂进同一个控制器）。
         let concurrency = self.adaptive.decide();
         tracing::trace!(concurrency, url = %short_url(url), "自适应分片并发决策");
+
+        // 1) 已钉住变体：直接拉变体清单，不再重拉 master、不再重选。
+        //    否则带宽抖动会让策略在不同档位间来回跳，录出多分辨率碎片。
+        if let Some(pin_url) = self.pinned_url() {
+            match self.fetch_text(&pin_url).await {
+                Ok(text) => match parse_playlist(&text, &pin_url, self.keys.as_deref()) {
+                    Ok(Playlist::Media(m)) => {
+                        self.pin_succeeded();
+                        return Ok(FetchedPlaylist::new(pin_url, m));
+                    }
+                    Ok(Playlist::Master(_)) => {
+                        tracing::warn!(url = %short_url(&pin_url), "钉住的地址仍是 master，重新选档");
+                    }
+                    Err(e) => {
+                        tracing::warn!(url = %short_url(&pin_url), error = %e, "钉住的变体清单解析失败");
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(url = %short_url(&pin_url), error = %err, "钉住的 HLS 变体拉取失败");
+                }
+            }
+            if !self.pin_failed() {
+                return Err(IngestError::Transport(format!(
+                    "钉住的变体 {} 拉取失败，下一轮重试",
+                    short_url(&pin_url)
+                )));
+            }
+            tracing::warn!(url = %short_url(&pin_url), "钉住的变体连续失败，重新选档");
+        }
+
+        // 2) 正常路径：拉 master（或直接 media）并选档。
         let text = self.fetch_text(url).await?;
         let parsed = parse_playlist(&text, url, self.keys.as_deref())
             .map_err(|e| IngestError::Playlist(e.to_string()))?;
 
         match parsed {
-            Playlist::Media(m) => Ok(FetchedPlaylist::new(url, m)),
+            Playlist::Media(m) => {
+                // 顶层就是 media：不存在变体可选，清掉可能残留的旧钉住状态。
+                self.clear_pin();
+                Ok(FetchedPlaylist::new(url, m))
+            }
             Playlist::Master(master) => {
                 // 多码率：按策略选一条再拉一次。选中失败直接报错——退回「第一个
                 // 变体」看似宽容，实际会把 360p 当 1080p 录下来，事后才发现。
@@ -441,7 +497,10 @@ impl HttpPlaylistSource {
                 let inner = parse_playlist(&text, &variant_url, self.keys.as_deref())
                     .map_err(|e| IngestError::Playlist(e.to_string()))?;
                 match inner {
-                    Playlist::Media(m) => Ok(FetchedPlaylist::new(variant_url, m)),
+                    Playlist::Media(m) => {
+                        self.pin_variant(&variant_url);
+                        Ok(FetchedPlaylist::new(variant_url, m))
+                    }
                     // master 指向 master：规范允许但本项目不追（MAX_MASTER_DEPTH
                     // 只在解析器内部生效，这里再追下去就是无限循环风险）。
                     Playlist::Master(_) => Err(IngestError::Playlist(
@@ -450,6 +509,44 @@ impl HttpPlaylistSource {
                 }
             }
         }
+    }
+
+    fn pinned_url(&self) -> Option<String> {
+        self.pin.lock().as_ref().map(|p| p.url.clone())
+    }
+
+    fn pin_variant(&self, url: &str) {
+        *self.pin.lock() = Some(VariantPin {
+            url: url.to_string(),
+            failures: 0,
+        });
+    }
+
+    fn pin_succeeded(&self) {
+        if let Some(p) = self.pin.lock().as_mut() {
+            p.failures = 0;
+        }
+    }
+
+    /// 记一次失败；返回是否已放弃钉住（达到上限）。
+    fn pin_failed(&self) -> bool {
+        let mut guard = self.pin.lock();
+        match guard.as_mut() {
+            Some(p) => {
+                p.failures = p.failures.saturating_add(1);
+                if p.failures >= MAX_PIN_FAILURES {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        }
+    }
+
+    fn clear_pin(&self) {
+        *self.pin.lock() = None;
     }
 }
 
@@ -474,6 +571,9 @@ impl PlaylistSource for HttpPlaylistSource {
                 if failed.is_some_and(|at| at.elapsed() < ALTERNATE_COOLDOWN) {
                     continue;
                 }
+                // 换到备用源时旧钉住的变体地址属于另一个 host，必须作废，
+                // 让 fetch_one 按备用源的 master 重新选档。
+                self.clear_pin();
             }
             match self.fetch_one(&url).await {
                 Ok(playlist) => {
@@ -506,17 +606,22 @@ impl PlaylistSource for HttpPlaylistSource {
         let Some(resolver) = &self.resolver else {
             return PlaylistRefresh::Unsupported;
         };
-        let out = resolver.re_resolve().await;
-        if let PlaylistRefresh::Swapped(url) = &out {
-            // 先落地新地址：下一轮 `fetch()` 直接拉新 URL；会话侧比较
-            // `last_playlist_url` 决定是命中还是同 URL 失败。
-            self.set_url(url.clone());
-        }
-        out
+        // 注意：**不要在这里提前 `set_url`**。
+        // session 层拿到 `Swapped(url)` 后用 `is_new_source_url(&url)` 比较
+        // `current_url()` 判断是否真换源；若这里先把基址改成新 url，比较必然
+        // 相等 → 每次重解析都被误判成「同一清单 URL，刷新失败」→ 连续 5 次即
+        // `PlaylistErrors` 停录（0 分片 0 字节）。落地新址交给判定为换源后
+        // 的 `apply_playlist_swap`（它内部才 `set_url`），判定为同址时基址不变、
+        // 下一轮 `fetch()` 继续用旧 URL。故此处只解析、不落地。
+        resolver.re_resolve().await
     }
 
     fn set_url(&self, url: &str) -> bool {
         HttpPlaylistSource::set_url(self, url)
+    }
+
+    fn current_url(&self) -> Option<String> {
+        Some(HttpPlaylistSource::url(self))
     }
 }
 

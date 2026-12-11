@@ -359,11 +359,11 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             extra_modal: true,
             login: true,
         }),
-        // 多彩：与鲍鱼 pid=449「半糖直播」同一后端、同一 libkiwi SDK、同一 Agora
-        // AppId。底层登录/房间列表/Agora 007e 签发全同源，`adapters/duocai.rs`
-        // 直接委托鲍鱼适配器执行，故能力矩阵与鲍鱼完全一致（含专属选房弹窗）。
+        // 多彩：登录走 9875，房间列表/详情/token 走 9648 自有协议
+        // （对齐参考项目 `go_ws_client.py`）。不再借鲍鱼聚合网关。
         // 注意：多彩拉流**只有 Agora RTC（WebRTC）一路**，没有 HLS/FLV，
         // 因此 protocols 只声明 webrtc，别照抄鲍鱼的三协议。
+        // 游客身份是唯一登录方式，不提供账号密码（避免假配置）。
         cap(
             "duocai",
             "多彩",
@@ -371,12 +371,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             &["webrtc"],
             true,
             Priority::P1,
-            vec![
-                PlatformField::text("username"),
-                PlatformField::password("password"),
-                // 与鲍鱼共用同一聚合网关，换 IP 时改这里即可。
-                PlatformField::text_with_default("host", "https://103.44.236.131:8001"),
-            ],
+            vec![],
         )
         .with_capabilities(PlatformCapabilities {
             room_list: true,
@@ -736,16 +731,18 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
 /// 字段的默认值一致（有单测对齐），否则「整站可达」判断会打到一个错误的域。
 pub fn platform_home(id: &str) -> Option<&'static str> {
     match id {
-        "douyin" => Some("https://live.douyin.com"),
-        "stripchat" => Some("https://stripchat.com"),
-        "baoyu" => Some("https://103.44.236.131:8001"),
-        "duocai" => Some("https://103.44.236.131:8001"),
-        "bigo" => Some("https://www.bigo.tv"),
-        "chaturbate" => Some("https://chaturbate.com"),
-        "cam4" => Some("https://hu.cam4.com"),
-        "camsoda" => Some("https://www.camsoda.com"),
-        "amateurtv" => Some("https://www.amateur.tv"),
-        "pandatv" => Some("https://www.pandalive.co.kr"),
+        "douyin" => Some(crate::adapters::douyin::HOST_DEFAULT),
+        "stripchat" => Some(crate::adapters::stripchat::HOST_DEFAULT),
+        "baoyu" => Some(crate::adapters::baoyu::HOST_DEFAULT),
+        // duocai 走自有 ws 协议（9875 登录 / 9648 房间），没有统一 HTTP 入口根域；
+        // 曾误抄成 baoyu 的 `103.44.236.131:8001`（那是鲍鱼聚合网关，与多彩无关）。
+        "duocai" => None,
+        "bigo" => Some(crate::adapters::bigo::HOST_DEFAULT),
+        "chaturbate" => Some(crate::adapters::chaturbate::HOST_DEFAULT),
+        "cam4" => Some(crate::adapters::cam4::HOST_DEFAULT),
+        "camsoda" => Some(crate::adapters::camsoda::HOST_DEFAULT),
+        "amateurtv" => Some(crate::adapters::amateurtv::HOST_DEFAULT),
+        "pandatv" => Some(crate::adapters::pandatv::HOST_DEFAULT),
         _ => None,
     }
 }
@@ -875,6 +872,8 @@ mod tests {
             );
         }
         assert_eq!(platform_home("fc2"), None);
+        // duocai 走自有 ws 协议，无统一 HTTP 根域（曾误填 baoyu 的 8001 网关）。
+        assert_eq!(platform_home("duocai"), None);
     }
 
     #[test]

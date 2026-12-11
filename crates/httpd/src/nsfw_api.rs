@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{codes, ApiError, ApiResult};
 use vigilrec_sources::adapters::{supports_room_list, RoomSummary};
 
 /// 房间列表查询参数。
@@ -53,7 +53,7 @@ async fn list_rooms(
     let platform = q.platform.unwrap_or_default().trim().to_ascii_lowercase();
     if !supports_room_list(&platform) {
         return Err(ApiError::bad_request(
-            "nsfw.no_room_list",
+            codes::NSFW_NO_ROOM_LIST,
             format!("平台 {platform} 不提供在线房间列表"),
         ));
     }

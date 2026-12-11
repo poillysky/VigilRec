@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::app::AppState;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{codes, ApiError, ApiResult};
 use crate::fs_watch::{verify_package, ProgressThrottle, SelfUpdater, UpdateError, UpdateProgress};
 use vigilrec_net::HttpClient as _;
 
@@ -256,13 +256,13 @@ async fn replace_update(
     let cfg = st.config.store().load_full();
     if !cfg.update.allow_self_replace {
         return Err(ApiError::forbidden(
-            "update.replace_disabled",
+            codes::UPDATE_REPLACE_DISABLED,
             "update.allow_self_replace 为 false，拒绝替换自身二进制",
         ));
     }
     if cfg.update.manifest_url.trim().is_empty() {
         return Err(ApiError::bad_request(
-            "update.no_manifest",
+            codes::UPDATE_NO_MANIFEST,
             "未配置 update.manifest_url，无法检查更新",
         ));
     }
@@ -270,31 +270,37 @@ async fn replace_update(
     if let Some(c) = req.confirm.as_deref() {
         if c.trim() != current {
             return Err(ApiError::conflict(
-                "update.confirm_mismatch",
+                codes::UPDATE_CONFIRM_MISMATCH,
                 format!("确认版本 `{}` 与当前 `{current}` 不符", c.trim()),
             ));
         }
     } else {
         return Err(ApiError::bad_request(
-            "update.confirm_required",
+            codes::UPDATE_CONFIRM_REQUIRED,
             "请求体必须带 confirm 回显当前版本（防止误触重启）",
         ));
     }
 
     let manifest = fetch_manifest(&st, &cfg.update.manifest_url)
         .await
-        .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "update.manifest", e))?;
+        .map_err(|e| {
+            ApiError::new(
+                axum::http::StatusCode::BAD_GATEWAY,
+                codes::UPDATE_MANIFEST,
+                e,
+            )
+        })?;
     let platform = vigilrec_media_ffmpeg::build_platform()
         .map(|(p, _)| p.to_string())
         .ok_or_else(|| {
             ApiError::bad_request(
-                "update.unsupported_platform",
+                codes::UPDATE_UNSUPPORTED_PLATFORM,
                 "当前平台没有官方产物，请手工替换二进制",
             )
         })?;
     let asset = manifest.assets.get(&platform).cloned().ok_or_else(|| {
         ApiError::bad_request(
-            "update.no_asset",
+            codes::UPDATE_NO_ASSET,
             format!("清单里没有平台轨 `{platform}` 的产物"),
         )
     })?;
@@ -329,7 +335,11 @@ async fn replace_update(
             phase: "done".into(),
             error: Some(e.clone()),
         });
-        ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "update.download", e)
+        ApiError::new(
+            axum::http::StatusCode::BAD_GATEWAY,
+            codes::UPDATE_DOWNLOAD,
+            e,
+        )
     })?;
 
     st.update.publish(UpdateProgress {

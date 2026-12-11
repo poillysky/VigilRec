@@ -90,7 +90,7 @@ impl ApiError {
 
     /// 429。
     pub fn too_many_requests(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::TOO_MANY_REQUESTS, "auth.locked", message)
+        Self::new(StatusCode::TOO_MANY_REQUESTS, codes::AUTH_LOCKED, message)
     }
 
     /// 500。
@@ -182,6 +182,84 @@ impl From<vigilrec_state::StoreError> for ApiError {
 
 /// 处理器统一返回类型。
 pub type ApiResult<T> = Result<T, ApiError>;
+
+/// 稳定的 API 错误码契约（前端据此分支 + i18n 查表，见 `docs/1-架构/04-数据模型与API契约.md`）。
+///
+/// 集中在此避免各 api 文件手写字符串字面量导致拼写漂移、前端静默失配。
+/// 新增码请只在此登记，调用点一律引用常量。
+pub mod codes {
+    // config.*
+    pub const CONFIG_BAD_VALUE: &str = "config.bad_value";
+    pub const CONFIG_BAD_PATH: &str = "config.bad_path";
+    pub const CONFIG_VERSION_CONFLICT: &str = "config.version_conflict";
+    pub const CONFIG_NOT_WRITABLE: &str = "config.not_writable";
+    pub const CONFIG_MASKED_PAYLOAD: &str = "config.masked_payload";
+    // room.*
+    pub const ROOM_BAD_URL: &str = "room.bad_url";
+    pub const ROOM_BAD_VALUE: &str = "room.bad_value";
+    pub const ROOM_BAD_FIELD: &str = "room.bad_field";
+    pub const ROOM_UNKNOWN_PLATFORM: &str = "room.unknown_platform";
+    // fs.*
+    pub const FS_OUTSIDE_ROOTS: &str = "fs.outside_roots";
+    pub const FS_PURGE_DIR: &str = "fs.purge_dir";
+    pub const FS_PURGE_ARCHIVE: &str = "fs.purge_archive";
+    pub const FS_PURGE_DIR_SCOPE: &str = "fs.purge_dir_scope";
+    pub const FS_NOT_FOUND: &str = "fs.not_found";
+    pub const FS_NOT_DIR: &str = "fs.not_dir";
+    pub const FS_EXISTS: &str = "fs.exists";
+    pub const FS_INVALID: &str = "fs.invalid";
+    pub const FS_INVALID_REL: &str = "fs.invalid_rel";
+    pub const FS_EMPTY: &str = "fs.empty";
+    pub const FS_IO: &str = "fs.io";
+    // auth.*
+    pub const AUTH_BAD_TOKEN: &str = "auth.bad_token";
+    pub const AUTH_SETUP_REQUIRED: &str = "auth.setup_required";
+    pub const AUTH_BAD_PASSWORD: &str = "auth.bad_password";
+    pub const AUTH_WEAK_PASSWORD: &str = "auth.weak_password";
+    pub const AUTH_MISSING: &str = "auth.missing";
+    pub const AUTH_LOCKED: &str = "auth.locked";
+    pub const AUTH_IP_MISMATCH: &str = "auth.ip_mismatch";
+    // update.*
+    pub const UPDATE_VERIFY_FAILED: &str = "update.verify_failed";
+    pub const UPDATE_SPAWN_FAILED: &str = "update.spawn_failed";
+    pub const UPDATE_REPLACE_DISABLED: &str = "update.replace_disabled";
+    pub const UPDATE_IO_FAILED: &str = "update.io_failed";
+    pub const UPDATE_DOWNLOAD_FAILED: &str = "update.download_failed";
+    pub const UPDATE_NO_MANIFEST: &str = "update.no_manifest";
+    pub const UPDATE_NO_ASSET: &str = "update.no_asset";
+    pub const UPDATE_MANIFEST: &str = "update.manifest";
+    pub const UPDATE_DOWNLOAD: &str = "update.download";
+    pub const UPDATE_CONFIRM_REQUIRED: &str = "update.confirm_required";
+    pub const UPDATE_CONFIRM_MISMATCH: &str = "update.confirm_mismatch";
+    pub const UPDATE_UNSUPPORTED_PLATFORM: &str = "update.unsupported_platform";
+    // record.*
+    pub const RECORD_SEGMENT_FAIL_LIMIT: &str = "record.segment_fail_limit";
+    pub const RECORD_PENDING_LIMIT: &str = "record.pending_limit";
+    pub const RECORD_EMPTY_ROUND_LIMIT: &str = "record.empty_round_limit";
+    pub const CONFIG_SAVE_FAILED: &str = "config.save_failed";
+    // proxy.*
+    pub const PROXY_BAD_LEG: &str = "proxy.bad_leg";
+    pub const PROXY_AUTH_INCOMPLETE: &str = "proxy.auth_incomplete";
+    pub const PROXY_BAD_TARGET: &str = "proxy.bad_target";
+    pub const PROXY_RELOAD_FAILED: &str = "proxy.reload_failed";
+    // auth.*（补）
+    pub const AUTH_ALREADY_SETUP: &str = "auth.already_setup";
+    // fs.*（补）
+    pub const FS_MISSING_REL: &str = "fs.missing_rel";
+    pub const FS_CLEANUP: &str = "fs.cleanup";
+    pub const FS_CLEANUP_ROOT: &str = "fs.cleanup_root";
+    // alert.*
+    pub const ALERT_BAD_CONFIG: &str = "alert.bad_config";
+    pub const ALERT_UNKNOWN_CHANNEL: &str = "alert.unknown_channel";
+    pub const ALERT_TEST_TIMEOUT: &str = "alert.test_timeout";
+    // cover.*
+    pub const COVER_BAD_URL: &str = "cover.bad_url";
+    // bigo.* / stripchat.* / nsfw.* / secret.*
+    pub const BIGO_BAD_TAB: &str = "bigo.bad_tab";
+    pub const STRIPCHAT_BAD_TAB: &str = "stripchat.bad_tab";
+    pub const NSFW_NO_ROOM_LIST: &str = "nsfw.no_room_list";
+    pub const SECRET_NOT_READABLE: &str = "secret.not_readable";
+}
 
 #[cfg(test)]
 mod tests {

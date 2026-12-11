@@ -46,6 +46,8 @@ function onKey(e: KeyboardEvent, v: boolean): void {
         ]"
       />
     </span>
-    <slot />
+    <span v-if="label || $slots.default" class="text-xs font-medium">
+      <slot>{{ label }}</slot>
+    </span>
   </button>
 </template>

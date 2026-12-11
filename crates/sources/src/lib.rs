@@ -35,6 +35,6 @@ pub use registry::AdapterRegistry;
 pub use status::{from_live, Signals, StatusMap};
 pub use types::{
     Container, DashPlan, DirectPlan, FlvPlan, HlsKeys, HlsPlan, KeyDecoder, LiveStatus,
-    MouflonSpec, NativePlan, OnlineKind, Probe, ProbeData, ProxyLeg, RoomRef, RtmpPlan, StreamPlan,
-    VariantPolicy, WebRtcPlan,
+    MouflonSpec, NativePlan, OnlineKind, Probe, ProbeData, ProbeFlags, ProxyLeg, RoomRef, RtmpPlan,
+    StreamPlan, VariantPolicy, WebRtcPlan,
 };

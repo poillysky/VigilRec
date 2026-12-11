@@ -327,16 +327,15 @@ function onMouflonSelected(v: string): void {
 // ---------------------------------------------------------------- 鲍鱼房间
 
 /**
- * 聚合平台才有「子平台 → 房间」两级结构。
+ * 聚合平台才有「子平台/频道 → 房间」两级结构。
  *
- * 判据是 `platform.id === 'baoyu'` 而不是「有没有 username 字段」：后者会让
- * 任何将来带账号的平台都长出这个按钮，而两级房间只有鲍鱼一家有。
+ * 判据是后端能力位 `caps`，不再按平台 id 硬编码。
  */
 /** 能力位由后端 `/api/platforms` 下发；组件不再判 `id === 'baoyu'`。 */
 const caps = computed(() => props.platform?.capabilities)
 /**
- * 聚合平台（鲍鱼/多彩）端点选择器：多彩=鲍鱼 449 同一后端，接口形态对称，
- * 只是前缀不同。其它平台用不到这些接口，回退到鲍鱼也无妨。
+ * 聚合平台（鲍鱼/多彩）端点选择器。
+ * 多彩已是纯本地协议（六频道），与鲍鱼接口形态仅在路径前缀上对称。
  */
 const aggEp = computed(() =>
   props.platform?.id === 'duocai'
@@ -362,7 +361,7 @@ const subProxyMap = computed<Record<string, boolean>>(
 )
 
 /**
- * 聚合平台登录态（鲍鱼 / 多彩，二者同后端，端点见 `aggEp`）。
+ * 聚合平台登录态（鲍鱼 / 多彩）。
  *
  * 放在**平台配置弹窗**里而不是只在房间浏览弹窗里：登录是「配这个平台」的
  * 一步，用户填完账号密码就想立刻验证，不该先点「浏览房间」再找登录按钮。
@@ -696,6 +695,7 @@ watch(
               </div>
               <div class="flex items-center gap-2 p-3">
                 <button
+                  v-if="platform?.id !== 'duocai'"
                   type="button"
                   class="px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 disabled:opacity-50"
                   :disabled="baoyuBusy !== null"
@@ -731,7 +731,7 @@ watch(
                 平台连通性
               </button>
               <button
-                v-if="caps?.extra_modal"
+                v-if="caps?.extra_modal && platform?.id !== 'duocai'"
                 type="button"
                 class="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-xs font-medium text-slate-600 hover:border-violet-300 hover:text-violet-700 hover:bg-violet-50/40 transition-colors"
                 @click="subProxyOpen = true"

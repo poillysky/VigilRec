@@ -211,10 +211,20 @@ struct CamModel {
 struct CamInfo {
     #[serde(rename = "isCamAvailable")]
     available: bool,
+    /// `isCamActive` 在 2026-12 起的 v2 cam 响应里已不再返回（实测在播房间
+    /// 该字段缺失）。缺省必须当「未知」，不能按 `false` 判停流。
     #[serde(rename = "isCamActive")]
-    active: bool,
+    active: Option<bool>,
     #[serde(rename = "modelToken")]
     token: String,
+}
+
+/// cam 事实 → 「在线但没流」。
+///
+/// `isCamActive` 缺失（新版 v2 接口）表示未知，不参与判定；只有字段存在且为
+/// `false` 时才等同于 `isCamAvailable=false` 判停流。
+fn is_cam_unavailable(ci: &CamInfo) -> bool {
+    !ci.available || matches!(ci.active, Some(false))
 }
 
 /// 状态字符串 → LiveStatus（对齐 StripchatRecorder status 映射）。
@@ -447,10 +457,10 @@ impl SourceAdapter for Stripchat {
             if c.user.as_ref().is_some_and(|u| u.is_geo_banned) {
                 flags.insert(crate::types::ProbeFlags::RESTRICTED);
             }
-            // 对齐 StreaMonitor `stripchat.py:238`：public 必须 `isCamAvailable &&
-            // isCamActive` 同时成立，否则接口只是「挂着在线」，实际没有流。
+            // 对齐 StreaMonitor `stripchat.py:238`：cam 可用才可能 public；`isCamActive`
+            // 仅在显式 false 时判停流（新版接口已不返回该字段，见 `is_cam_unavailable`）。
             if let Some(ci) = c.cam.as_ref() {
-                cam_unavailable = !(ci.available && ci.active);
+                cam_unavailable = is_cam_unavailable(ci);
             }
         }
         let status = resolve_status(base, deleted, cam_unavailable, flags);
@@ -1024,6 +1034,22 @@ mod tests {
             resolve_status(LiveStatus::Public, false, false, none),
             LiveStatus::Public
         );
+    }
+
+    #[test]
+    fn cam_active_absent_means_unknown_not_stalled() {
+        // 2026-12 起 v2 cam 接口不再返回 isCamActive：缺省当未知，不能判停流。
+        let live: CamInfo =
+            serde_json::from_str(r#"{"isCamAvailable":true,"modelToken":""}"#).unwrap();
+        assert!(!is_cam_unavailable(&live));
+
+        let paused: CamInfo =
+            serde_json::from_str(r#"{"isCamAvailable":true,"isCamActive":false}"#).unwrap();
+        assert!(is_cam_unavailable(&paused));
+
+        let gone: CamInfo =
+            serde_json::from_str(r#"{"isCamAvailable":false,"isCamActive":true}"#).unwrap();
+        assert!(is_cam_unavailable(&gone));
     }
 
     #[test]

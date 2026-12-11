@@ -637,7 +637,11 @@ pub fn sweep_retention_with_space(
     report
 }
 
-/// 自底向上删空目录（archive 用）。
+/// 自底向上删空目录（archive 与 staging 周期清理共用）。
+///
+/// 「只剩 OS 元数据」也算空目录：用户在 Finder 里浏览一次 staging/archive，
+/// 就会在每个目录写下 `.DS_Store`，`remove_dir` 永远失败，留下删不掉的空壳。
+/// 这里先删这类垃圾再删目录；含真实文件的目录一律不动。
 pub fn sweep_empty_dirs(root: &Path) -> JanitorReport {
     let mut report = JanitorReport::default();
     let mut dirs = Vec::new();
@@ -652,9 +656,44 @@ pub fn sweep_empty_dirs(root: &Path) -> JanitorReport {
         }
         if std::fs::remove_dir(&d).is_ok() {
             report.empty_dirs += 1;
+            continue;
+        }
+        // 目录非空：只有全是 OS 元数据垃圾时才清掉再重试，避免误删真实文件。
+        if prune_os_junk_only(&d) && std::fs::remove_dir(&d).is_ok() {
+            report.empty_dirs += 1;
         }
     }
     report
+}
+
+/// 目录内**只**含 OS 元数据垃圾时删掉它们并返回 `true`；含任何真实内容返回
+/// `false`，调用方此时不得再删目录。目录本来就空（`remove_dir` 因其它原因失败）
+/// 也返回 `false`。
+fn prune_os_junk_only(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut junk = Vec::new();
+    for e in rd.flatten() {
+        let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if !is_file || !is_os_junk(name) {
+            return false;
+        }
+        junk.push(e.path());
+    }
+    if junk.is_empty() {
+        return false;
+    }
+    for p in &junk {
+        if std::fs::remove_file(p).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// 「删除文件夹」的目录清理结果。
@@ -1295,6 +1334,31 @@ mod tests {
         let report = sweep_empty_dirs(&root);
         assert_eq!(report.empty_dirs, 0);
         assert!(root.join("a/b").exists());
+    }
+
+    #[test]
+    fn empty_dir_sweep_removes_finder_junk_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("staging");
+        let shell = root.join("baoyu/host");
+        write(&shell.join(".DS_Store"), 10);
+        let report = sweep_empty_dirs(&root);
+        assert_eq!(report.empty_dirs, 2, "host 与 baoyu 都应删掉");
+        assert!(root.exists(), "根本身要留着");
+        assert!(!shell.exists());
+    }
+
+    #[test]
+    fn empty_dir_sweep_keeps_junk_beside_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("staging");
+        let room = root.join("baoyu/host");
+        write(&room.join("a.mp4"), 10);
+        write(&room.join(".DS_Store"), 10);
+        let report = sweep_empty_dirs(&root);
+        assert_eq!(report.empty_dirs, 0);
+        assert!(room.join("a.mp4").exists(), "真实文件不能被误删");
+        assert!(room.join(".DS_Store").exists(), "有真实文件时不碰目录");
     }
 
     #[test]

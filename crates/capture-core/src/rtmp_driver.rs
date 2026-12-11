@@ -41,13 +41,18 @@ use crate::{
     WriterConfig, WRITE_QUEUE_CAP,
 };
 use vigilrec_contract::{PartBoundary, PartRef, PartSealed, SplitReason};
+use vigilrec_media::sniff::{check_head, HeadContext, HeadVerdict};
+
+/// 首片校验至少攒够 3 个完整 TS 包（同步字节 + PES 判定都需要）。
+const TS_HEAD_MIN_BYTES: usize = 3 * TS_PACKET_BYTES;
 
 /// `recorder.flv.rw_timeout_sec = 0` 时的内置读超时基线（秒）。
 pub const DEFAULT_RW_TIMEOUT_SEC: u64 = 15;
 /// 单次读缓冲（字节）。mpegts 流按 64KB 块读即可，与 FLV 链一致。
 const READ_BUF_BYTES: usize = 64 * 1024;
 /// mpegts 固定包长。切分只能落在包边界，否则两片都会损坏。
-const TS_PACKET_BYTES: usize = 188;
+/// 复用 `media::ts` 的同一份常量（TS 包长 188 是同一物理事实，全项目唯一源）。
+const TS_PACKET_BYTES: usize = vigilrec_media::ts::TS_PACKET_SIZE;
 
 /// part 边界回调：在**第一字节写入前**同步调用，用于登记台账并触发滚动合并。
 pub type PartHook = Box<dyn Fn(&PartBoundary) + Send + Sync>;
@@ -124,6 +129,43 @@ fn writer_cfg(path: &Path) -> WriterConfig {
     WriterConfig::new(path.to_path_buf())
         .without_tfdt_patch()
         .with_queue_cap(WRITE_QUEUE_CAP)
+}
+
+/// 首次切分前把未带 `-Pnn` 的 part0 就地改名成 `-P01`（媒体 + `.idx`）。
+///
+/// 只在关闭合并的单片模板下发生；开启合并时 part0 本来就是 `-P01`。
+fn promote_part0_path(part0: &mut PartRef) {
+    let raw = part0
+        .media_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if vigilrec_state::layout::strip_part_suffix(raw) != raw {
+        return;
+    }
+    let dir = part0
+        .media_path
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .to_path_buf();
+    let ext = part0
+        .media_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("ts");
+    let media = dir.join(format!("{raw}-P01.{ext}"));
+    let index = vigilrec_state::layout::index_path(&media);
+    if let Err(e) = std::fs::rename(&part0.media_path, &media) {
+        tracing::warn!(
+            error = %e,
+            path = %part0.media_path.display(),
+            "part0 改名 -P01 失败，首个续片编号仍从 P02 起"
+        );
+        return;
+    }
+    let _ = std::fs::rename(&part0.index_path, &index);
+    part0.media_path = media;
+    part0.index_path = index;
 }
 
 /// 拉起 ffmpeg：rtmp 输入 → mpegts 到 stdout。
@@ -367,12 +409,9 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
             )
         })?;
     }
-    let mut writer = Some(SessionWriter::spawn(writer_cfg(&job.media)).map_err(|e| {
-        (
-            "io_failed".to_string(),
-            format!("打开写线程失败 {}: {e}", job.media.display()),
-        )
-    })?);
+    // 首片文件延迟到**首个合法 TS 块通过片首校验后**再创建：ffmpeg 立刻退出
+    // 或只吐垃圾字节时不会留下 0 字节 P01，保证第一个有内容的分片就是 P01。
+    let mut writer: Option<SessionWriter> = None;
 
     let limits = SplitLimits::from_config(job.max_duration_sec, job.max_size_mb);
     let mut tracker = RunTracker::new(0, job.started_ms, limits);
@@ -389,6 +428,8 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
     let mut total_fragments = 0u64;
     let mut seq = 0u64;
     let mut written_any = false;
+    // part0 的首块是否已经通过 TS 片首校验（重连后新流重新校验）。
+    let mut head_checked = false;
 
     // 单次 ffmpeg 连接断流很常见（CDN 主动断 / 代理抖动）。必须像 FLV 一样
     // **在同一个 part 内重连续写**：每次断流就 final_seal 会让 max_duration
@@ -447,6 +488,38 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
                         // 只写完整 TS 包；不足一包的尾巴留到下一次读（或下一片开头），
                         // 保证轮转点永远在 188 字节边界上。
                         pending.extend_from_slice(&buf[..n]);
+                        // part0 首块校验：ffmpeg 正常输出一定是合法 mpegts；若拿到
+                        // 错误响应/垃圾字节，宁可把本片留成 0 字节由合并侧清理，
+                        // 也不写出一个不可播的 `.ts`。轮转片天然接着合法流，不重复判。
+                        if !head_checked && parts.len() == 1 {
+                            if pending.len() < TS_HEAD_MIN_BYTES {
+                                continue;
+                            }
+                            let verdict = check_head(&pending[..], HeadContext::Ts);
+                            if verdict != HeadVerdict::Playable {
+                                tracing::warn!(
+                                    bytes = pending.len(),
+                                    ?verdict,
+                                    "RTMP 片首不是合法 TS，本片作废"
+                                );
+                                break 'outer Err((
+                                    "rtmp_decode".to_string(),
+                                    format!("片首不是合法 TS（{verdict:?}）"),
+                                ));
+                            }
+                            head_checked = true;
+                            // 首块已确认是合法 mpegts：此刻才创建 P01 文件。
+                            if writer.is_none() {
+                                writer = Some(
+                                    SessionWriter::spawn(writer_cfg(&job.media)).map_err(|e| {
+                                        (
+                                            "io_failed".to_string(),
+                                            format!("打开写线程失败 {}: {e}", job.media.display()),
+                                        )
+                                    })?,
+                                );
+                            }
+                        }
                         let aligned = pending.len() / TS_PACKET_BYTES * TS_PACKET_BYTES;
                         if aligned == 0 {
                             continue;
@@ -480,6 +553,13 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
                         if tracker.should_split() {
                             if let Some(w) = writer.take() {
                                 let _ = w.finish();
+                            }
+                            // 关闭合并时 part0 走单片模板、名字里没有 `-Pnn`：
+                            // 先就地改名 `-P01`，避免首个续片拼成 `-P02`（编号空档）。
+                            if parts.len() == 1 {
+                                if let Some(part0) = parts.first_mut() {
+                                    promote_part0_path(part0);
+                                }
                             }
                             // seal 会清零本片计数，所以先把封口信息取出来。
                             let sealed = parts.last().map(|prev| PartSealed {

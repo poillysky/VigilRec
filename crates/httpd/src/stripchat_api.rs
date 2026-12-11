@@ -17,7 +17,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{codes, ApiError, ApiResult};
 use vigilrec_sources::adapters::stripchat::{
     StripchatRoom, STRIPCHAT_ROOM_LIMIT_MAX, STRIPCHAT_ROOM_TABS,
 };
@@ -61,7 +61,7 @@ async fn list_rooms(
         .to_ascii_lowercase();
     if !STRIPCHAT_ROOM_TABS.contains(&tab.as_str()) {
         return Err(ApiError::bad_request(
-            "stripchat.bad_tab",
+            codes::STRIPCHAT_BAD_TAB,
             format!("未知 Stripchat 分区：{tab}（可用 girls/couples/trans/guys）"),
         ));
     }

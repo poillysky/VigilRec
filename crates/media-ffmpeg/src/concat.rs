@@ -134,7 +134,20 @@ fn absolutize(p: &Path) -> PathBuf {
 /// 的情况，直拼后总时长被撑大（实测 29.1s 的期望被撑成 35.0s → TooLong 误杀）。
 /// 输入侧 genpts 让入口就按缺失/异常时间戳重新生成，输出侧再保留一份兜底。
 pub fn normalize_args(input: &Path, output: &Path) -> Vec<String> {
-    vec![
+    normalize_args_with_tag(input, output, None)
+}
+
+/// 同 [`normalize_args`]，可指定视频 sample entry 标签。
+///
+/// HEVC 必须传 `Some("hvc1")`：ffmpeg 的 mp4 muxer 对 HEVC 默认写 `hev1`，
+/// 而 Apple 生态（QuickTime / Finder / Safari）只认 `hvc1`，`hev1` 的产物
+/// 双击就是「不可播放」。改标签仍是 `-c copy`，不动码流。
+pub fn normalize_args_with_tag(
+    input: &Path,
+    output: &Path,
+    video_tag: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "-y".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -165,12 +178,27 @@ pub fn normalize_args(input: &Path, output: &Path) -> Vec<String> {
         "-movflags".into(),
         "+faststart".into(),
         output.to_string_lossy().into_owned(),
-    ]
+    ];
+    if let Some(tag) = video_tag {
+        // 放在输出路径之前；`-tag:v` 只改 sample entry 四字符码，不触碰码流。
+        let out = args.pop().expect("输出路径必须在最后");
+        args.extend(["-tag:v".into(), tag.into(), out]);
+    }
+    args
 }
 
 /// concat demuxer 直拼参数（零转码）。
 pub fn concat_copy_args(list: &Path, output: &Path) -> Vec<String> {
-    vec![
+    concat_copy_args_with_tag(list, output, None)
+}
+
+/// 同 [`concat_copy_args`]，可指定视频 sample entry 标签（HEVC 传 `hvc1`）。
+pub fn concat_copy_args_with_tag(
+    list: &Path,
+    output: &Path,
+    video_tag: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "-y".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -189,7 +217,12 @@ pub fn concat_copy_args(list: &Path, output: &Path) -> Vec<String> {
         "-movflags".into(),
         "+faststart".into(),
         output.to_string_lossy().into_owned(),
-    ]
+    ];
+    if let Some(tag) = video_tag {
+        let out = args.pop().expect("输出路径必须在最后");
+        args.extend(["-tag:v".into(), tag.into(), out]);
+    }
+    args
 }
 
 /// 重编码保底（concat filter）参数——**唯一允许转码的路径**。
@@ -400,6 +433,7 @@ pub fn normalize_all(
     inputs: &[PathBuf],
     work_dir: &Path,
     timeout: std::time::Duration,
+    video_tag: Option<&str>,
 ) -> Result<Vec<PathBuf>, ConcatError> {
     if inputs.is_empty() {
         return Err(ConcatError::NoInput);
@@ -408,7 +442,7 @@ pub fn normalize_all(
     let mut out = Vec::with_capacity(inputs.len());
     for (i, src) in inputs.iter().enumerate() {
         let dst = work_dir.join(format!("normalized_{i:03}.mp4"));
-        let args = normalize_args(src, &dst);
+        let args = normalize_args_with_tag(src, &dst, video_tag);
         match run_ffmpeg(ffmpeg, args, timeout) {
             Ok(_) if dst.exists() => out.push(dst),
             Ok(o) => {
@@ -428,6 +462,74 @@ pub fn normalize_all(
     Ok(out)
 }
 
+/// 逐片归零并统一成 **MPEG-TS**（`-c copy`，零转码）。
+///
+/// 用于「同编码、同画幅、但分辨率不同」的分片：MP4 的 sample entry 只能锁定
+/// 首片参数，直接把 720p/540p 拼进一个 mp4 会让时间轴错乱；先各自转成 TS
+/// （TS 允许流内 SPS 变化）再 concat，音视频时长保持一致，接缝处画面正常切换。
+///
+/// 与 [`normalize_all`] 的区别只在输出容器：TS muxer 不认识 `-movflags` /
+/// `-video_track_timescale`，必须用独立参数集，不能复用 mp4 那套。
+pub fn normalize_all_ts(
+    ffmpeg: &str,
+    inputs: &[PathBuf],
+    work_dir: &Path,
+    timeout: std::time::Duration,
+) -> Result<Vec<PathBuf>, ConcatError> {
+    if inputs.is_empty() {
+        return Err(ConcatError::NoInput);
+    }
+    std::fs::create_dir_all(work_dir).map_err(ConcatError::List)?;
+    let mut out = Vec::with_capacity(inputs.len());
+    for (i, src) in inputs.iter().enumerate() {
+        let dst = work_dir.join(format!("normalized_{i:03}.ts"));
+        let args = normalize_ts_args(src, &dst);
+        match run_ffmpeg(ffmpeg, args, timeout) {
+            Ok(_) if dst.exists() => out.push(dst),
+            Ok(o) => {
+                return Err(ConcatError::Normalize {
+                    input: src.clone(),
+                    detail: format!("TS 输出未生成（stderr: {}）", o.stderr_tail),
+                })
+            }
+            Err(e) => {
+                return Err(ConcatError::Normalize {
+                    input: src.clone(),
+                    detail: e.to_string(),
+                })
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 归零 + 转 MPEG-TS 的参数（纯函数，便于单测）。
+pub fn normalize_ts_args(input: &Path, output: &Path) -> Vec<String> {
+    vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-fflags".into(),
+        "+genpts".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "0:a:0?".into(),
+        "-c".into(),
+        "copy".into(),
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
+        "-reset_timestamps".into(),
+        "1".into(),
+        "-f".into(),
+        "mpegts".into(),
+        output.to_string_lossy().into_owned(),
+    ]
+}
+
 /// concat demuxer 直拼（零转码）。
 pub fn concat_copy(
     ffmpeg: &str,
@@ -436,7 +538,7 @@ pub fn concat_copy(
     output: &Path,
     timeout: std::time::Duration,
 ) -> Result<ProcOutput, ConcatError> {
-    concat_copy_with_durations(ffmpeg, inputs, &[], list_path, output, timeout)
+    concat_copy_with_durations(ffmpeg, inputs, &[], list_path, output, timeout, None)
 }
 
 /// 带接缝时长的零转码直拼（见 [`concat_list_with_durations`]）。
@@ -447,13 +549,14 @@ pub fn concat_copy_with_durations(
     list_path: &Path,
     output: &Path,
     timeout: std::time::Duration,
+    video_tag: Option<&str>,
 ) -> Result<ProcOutput, ConcatError> {
     if inputs.is_empty() {
         return Err(ConcatError::NoInput);
     }
     std::fs::write(list_path, concat_list_with_durations(inputs, durations))
         .map_err(ConcatError::List)?;
-    let args = concat_copy_args(list_path, output);
+    let args = concat_copy_args_with_tag(list_path, output, video_tag);
     run_ffmpeg(ffmpeg, args, timeout)
 }
 
@@ -763,6 +866,38 @@ mod tests {
         assert!(!args.iter().any(|a| a == "libx264"), "直拼绝不能带编码器");
     }
 
+    /// HEVC 必须显式落 `hvc1`，否则 Apple 生态播不了；H.264 不带该参数。
+    #[test]
+    fn hevc_gets_hvc1_tag_in_copy_paths() {
+        for (args, out) in [
+            (
+                normalize_args_with_tag(Path::new("in.flv"), Path::new("out.mp4"), Some("hvc1")),
+                "out.mp4",
+            ),
+            (
+                concat_copy_args_with_tag(
+                    Path::new("/tmp/l.txt"),
+                    Path::new("/tmp/o.mp4"),
+                    Some("hvc1"),
+                ),
+                "/tmp/o.mp4",
+            ),
+        ] {
+            assert!(contains_pair(&args, "-tag:v", "hvc1"), "{args:?}");
+            assert_eq!(
+                args.last().map(String::as_str),
+                Some(out),
+                "输出路径必须在最后"
+            );
+        }
+        for args in [
+            normalize_args_with_tag(Path::new("in.flv"), Path::new("out.mp4"), None),
+            concat_copy_args_with_tag(Path::new("/tmp/l.txt"), Path::new("/tmp/o.mp4"), None),
+        ] {
+            assert!(!args.iter().any(|a| a == "-tag:v"), "{args:?}");
+        }
+    }
+
     #[test]
     fn concat_filter_args_are_the_only_transcode_path() {
         let inputs = vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")];
@@ -858,8 +993,14 @@ mod tests {
         assert!(matches!(err, ConcatError::NoInput));
         assert!(err.to_string().contains("为空"));
         assert!(matches!(
-            normalize_all("ffmpeg", &[], dir.path(), std::time::Duration::from_secs(1))
-                .unwrap_err(),
+            normalize_all(
+                "ffmpeg",
+                &[],
+                dir.path(),
+                std::time::Duration::from_secs(1),
+                None,
+            )
+            .unwrap_err(),
             ConcatError::NoInput
         ));
     }

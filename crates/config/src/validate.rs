@@ -274,6 +274,7 @@ impl Config {
                     ("api", &group.api),
                     ("cdn", &group.cdn),
                     ("browse", &group.browse),
+                    ("upload", &group.upload),
                 ] {
                     if url.is_empty() {
                         continue;
@@ -332,11 +333,12 @@ impl Config {
                 "必须 > 0",
             ));
         }
-        // 三腿代理 URL（22§7 门禁②：`ftp://` 必须在这里被拒，而不是等到建连）。
+        // 四腿代理 URL（22§7 门禁②：`ftp://` 必须在这里被拒，而不是等到建连）。
         for (name, url) in [
             ("api", &self.net.proxies.api),
             ("cdn", &self.net.proxies.cdn),
             ("browse", &self.net.proxies.browse),
+            ("upload", &self.net.proxies.upload),
         ] {
             let t = url.trim();
             if t.is_empty() {
@@ -352,6 +354,7 @@ impl Config {
             ("api", &self.net.proxy_auth.api),
             ("cdn", &self.net.proxy_auth.cdn),
             ("browse", &self.net.proxy_auth.browse),
+            ("upload", &self.net.proxy_auth.upload),
         ] {
             let has_user = !cred.username.trim().is_empty();
             let has_pass = !cred.password.is_empty();
@@ -557,13 +560,16 @@ pub fn structural_fingerprint(cfg: &Config) -> u64 {
     cfg.net.proxies.api.hash(&mut h);
     cfg.net.proxies.cdn.hash(&mut h);
     cfg.net.proxies.browse.hash(&mut h);
+    cfg.net.proxies.upload.hash(&mut h);
     cfg.net.proxy_fallback.hash(&mut h);
     cfg.net.proxy_backups.hash(&mut h);
+    cfg.net.periodic_probe.hash(&mut h);
     // 认证只哈希「有没有」，不哈希内容：只改密码也该触发重建，但密码本身
     // 不进哈希输入（结构性指纹会被写进日志与 `/api/config` 的 diff 摘要）。
     cfg.net.proxy_auth.api.is_empty().hash(&mut h);
     cfg.net.proxy_auth.cdn.is_empty().hash(&mut h);
     cfg.net.proxy_auth.browse.is_empty().hash(&mut h);
+    cfg.net.proxy_auth.upload.is_empty().hash(&mut h);
     cfg.rooms.len().hash(&mut h);
     for r in &cfg.rooms {
         r.platform.hash(&mut h);

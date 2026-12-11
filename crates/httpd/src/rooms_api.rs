@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::app::{AgoraSignTestResult, AppState, RoomRuntimeView, StreamPlanTag};
-use crate::error::{ApiError, ApiResult};
+use crate::error::{codes, ApiError, ApiResult};
 use crate::state::{FieldUpdate, PlatformView, RoomView, UpdateError};
 
 /// 房间对外对象（契约 §3.2）。
@@ -176,7 +176,10 @@ pub fn find_room_index(cfg: &vigilrec_config::Config, id: &str) -> Option<usize>
 pub fn validate_url(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(ApiError::bad_request("room.bad_url", "直播间 URL 不能为空"));
+        return Err(ApiError::bad_request(
+            codes::ROOM_BAD_URL,
+            "直播间 URL 不能为空",
+        ));
     }
     let with_scheme = if trimmed.contains("://") {
         trimmed.to_string()
@@ -184,15 +187,15 @@ pub fn validate_url(raw: &str) -> Result<String, ApiError> {
         format!("https://{trimmed}")
     };
     let parsed = url::Url::parse(&with_scheme)
-        .map_err(|e| ApiError::bad_request("room.bad_url", format!("URL 解析失败：{e}")))?;
+        .map_err(|e| ApiError::bad_request(codes::ROOM_BAD_URL, format!("URL 解析失败：{e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(ApiError::bad_request(
-            "room.bad_url",
+            codes::ROOM_BAD_URL,
             "只支持 http/https 直播间地址",
         ));
     }
     if parsed.host_str().unwrap_or("").is_empty() {
-        return Err(ApiError::bad_request("room.bad_url", "URL 缺少主机名"));
+        return Err(ApiError::bad_request(codes::ROOM_BAD_URL, "URL 缺少主机名"));
     }
     Ok(with_scheme)
 }
@@ -234,7 +237,10 @@ fn is_known_live_status(s: &str) -> bool {
 pub fn normalize_room_url(platform: &str, raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(ApiError::bad_request("room.bad_url", "直播间 URL 不能为空"));
+        return Err(ApiError::bad_request(
+            codes::ROOM_BAD_URL,
+            "直播间 URL 不能为空",
+        ));
     }
     // 显式带非 http(s) scheme 的自定义串（如 baoyu://...）原样保留。
     let has_custom_scheme = trimmed
@@ -274,7 +280,7 @@ pub fn normalize_room_url(platform: &str, raw: &str) -> Result<String, ApiError>
         let plausible = t.starts_with("http://") || t.starts_with("https://") || t.contains('.');
         if !plausible {
             return Err(ApiError::bad_request(
-                "room.bad_url",
+                codes::ROOM_BAD_URL,
                 "通用直链需填写完整 http/https 地址",
             ));
         }
@@ -357,7 +363,7 @@ async fn create_room(
         .any(|c| c.id == platform);
     if !known {
         return Err(ApiError::bad_request(
-            "room.unknown_platform",
+            codes::ROOM_UNKNOWN_PLATFORM,
             format!("未知平台：{platform}"),
         ));
     }
@@ -404,13 +410,11 @@ async fn create_room(
         let _ = st.control.stop(&created_id).await;
     }
     // 播种封面：添加弹窗刚探测到的封面直接写进运行态，列表立刻能显示，不必
-    // 等下一轮后台探测。只接受 http(s)，避免把奇怪 scheme 存进运行态。
-    if let Some(cover) = input
-        .cover
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| c.starts_with("http://") || c.starts_with("https://"))
-    {
+    // 等下一轮后台探测。接受 http(s) 外站封面，以及多彩私有封面伪 URL
+    // （`duocai-img://`，由 `/api/cover` 直连 7955 取图解密），避免把奇怪 scheme 存进运行态。
+    if let Some(cover) = input.cover.as_deref().map(str::trim).filter(|c| {
+        c.starts_with("http://") || c.starts_with("https://") || c.starts_with("duocai-img://")
+    }) {
         st.runtime.update(&created_id, |v| {
             v.cover = Some(cover.to_string());
         });
@@ -502,14 +506,15 @@ async fn patch_room(
         return Ok(out);
     }
     let input: RoomInput = serde_json::from_value(body)
-        .map_err(|e| ApiError::bad_request("room.bad_value", format!("房间参数非法：{e}")))?;
+        .map_err(|e| ApiError::bad_request(codes::ROOM_BAD_VALUE, format!("房间参数非法：{e}")))?;
     apply_room_update(st, id, input, false).await
 }
 
 /// 房间单字段原子更新：把房间相对字段拼成 `rooms[idx].<field>` 交给 ConfigEditor。
 fn patch_room_field(st: &AppState, id: &str, body: &Value) -> ApiResult<Json<RoomObject>> {
-    let mut update: FieldUpdate = serde_json::from_value(body.clone())
-        .map_err(|e| ApiError::bad_request("config.bad_path", format!("字段更新体非法：{e}")))?;
+    let mut update: FieldUpdate = serde_json::from_value(body.clone()).map_err(|e| {
+        ApiError::bad_request(codes::CONFIG_BAD_PATH, format!("字段更新体非法：{e}"))
+    })?;
 
     // 先定位房间下标：room_id 是 URL 派生 hash，配置里没有这一列，只能全表扫。
     // 与 config 侧 `rooms[i].<field>` 路径同一语义，并发增删由 version 乐观锁兜底。
@@ -523,7 +528,7 @@ fn patch_room_field(st: &AppState, id: &str, body: &Value) -> ApiResult<Json<Roo
         "enabled" | "important" | "name" | "profile" => {}
         other => {
             return Err(ApiError::bad_request(
-                "room.bad_field",
+                codes::ROOM_BAD_FIELD,
                 format!("房间单字段更新只支持 enabled/important/name/profile，收到：{other}"),
             ))
         }
@@ -568,7 +573,7 @@ async fn apply_room_update(
         .unwrap_or_else(|| "generic".to_string());
     let new_url = match input.url.as_deref() {
         Some(u) if !u.trim().is_empty() => Some(normalize_room_url(&platform_guess, u)?),
-        Some(_) => return Err(ApiError::bad_request("room.bad_url", "URL 不能为空")),
+        Some(_) => return Err(ApiError::bad_request(codes::ROOM_BAD_URL, "URL 不能为空")),
         None => None,
     };
     if let Some(p) = input
@@ -582,7 +587,7 @@ async fn apply_room_update(
             .any(|c| c.id == p);
         if !known {
             return Err(ApiError::bad_request(
-                "room.unknown_platform",
+                codes::ROOM_UNKNOWN_PLATFORM,
                 format!("未知平台：{p}"),
             ));
         }

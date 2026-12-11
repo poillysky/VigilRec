@@ -39,7 +39,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{codes, ApiError, ApiResult};
 
 /// 允许按需读取的字段白名单。
 ///
@@ -53,7 +53,7 @@ const READABLE: &[&str] = &[
     "platforms_cfg.{id}.cookie",
     // MOUFLON 同步 Token
     "mouflon.auth_token",
-    // 分腿代理认证。三条腿逐个列出来而不是写 `{leg}`：占位段接受任意名字，
+    // 分腿代理认证。四条腿逐个列出来而不是写 `{leg}`：占位段接受任意名字，
     // 用 `{leg}` 等于允许 `net.proxy_auth.<任意>.password`，将来 `ProxyAuthConfig`
     // 里多一个非代理字段就会被这个通配吞进来。
     "net.proxy_auth.api.username",
@@ -62,6 +62,8 @@ const READABLE: &[&str] = &[
     "net.proxy_auth.cdn.password",
     "net.proxy_auth.browse.username",
     "net.proxy_auth.browse.password",
+    "net.proxy_auth.upload.username",
+    "net.proxy_auth.upload.password",
 ];
 
 /// 请求体。
@@ -97,7 +99,7 @@ async fn read_secret(
     }
     if !allowed(&field) {
         return Err(ApiError::forbidden(
-            "secret.not_readable",
+            codes::SECRET_NOT_READABLE,
             format!("字段 `{field}` 不允许读取明文；可读字段见 secret_api::READABLE"),
         ));
     }
@@ -147,6 +149,7 @@ fn extract(cfg: &vigilrec_config::Config, field: &str) -> Option<String> {
                 "api" => &cfg.net.proxy_auth.api,
                 "cdn" => &cfg.net.proxy_auth.cdn,
                 "browse" => &cfg.net.proxy_auth.browse,
+                "upload" => &cfg.net.proxy_auth.upload,
                 _ => return None,
             };
             match *slot {
@@ -170,6 +173,7 @@ mod tests {
         assert!(allowed("mouflon.auth_token"));
         assert!(allowed("net.proxy_auth.cdn.password"));
         assert!(allowed("net.proxy_auth.browse.username"));
+        assert!(allowed("net.proxy_auth.upload.password"));
     }
 
     #[test]

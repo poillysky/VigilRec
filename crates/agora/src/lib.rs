@@ -39,16 +39,17 @@ pub use sdp::{
     media_mids, IceParameters, RemoteMedia, SdpError, TWCC_EXT_URI,
 };
 pub use segment::{
-    civil_from_unix, decide_rejoin, parse_sps_size, sanitize_host, segment_name, tail_index,
-    worth_sealing, PictureSize, RejoinPlan, RejoinReason, SegmentLimits, SegmentPlanner,
-    SplitTrigger, TrackChange, TrackWatcher, DEFAULT_MAX_SEGMENT_MB, DEFAULT_MAX_SEGMENT_SEC,
-    MIN_SEAL_BYTES, SEGMENT_CHECK_MS,
+    civil_from_unix, parse_sps_size, sanitize_host, segment_name, tail_index, worth_sealing,
+    PictureSize, SegmentLimits, SegmentPlanner, SplitTrigger, DEFAULT_MAX_SEGMENT_MB,
+    DEFAULT_MAX_SEGMENT_SEC, MIN_SEAL_BYTES, SEGMENT_CHECK_MS,
 };
 pub use signal::{
-    ap_request_json, build_ap_response, extract_error_code, gen_opid, host_uid_from_channel,
-    is_join_rejection, join_envelope, join_message_json, parse_ap_response, parse_signal,
-    pick_ap_buffer, ping_json, rand_hex, rand_str, switch_video_json, ApBuffer, SignalError,
-    SignalEvent, SubscribeRequest, UidMode, AP_SERVICE_IDS, AP_TIMEOUT_SECS, AP_URI, AP_URLS,
-    AP_WEBRTC_FLAG, BROWSER_UA, EDGE_HANDSHAKE_SECS, ERR_UID_BANNED, JOIN_DEADLINE_SECS,
-    PING_INTERVAL_SECS, READ_TIMEOUT_SECS, SDK_VERSION,
+    ap_request_json, build_ap_response, default_video_stream_json, extract_error_code, gen_opid,
+    host_uid_from_channel, is_join_rejection, join_envelope, join_message_json, parse_ap_response,
+    parse_signal, pick_ap_buffer, ping_json, rand_hex, rand_str, set_fallback_option_json,
+    switch_video_json, video_high_stream_json, ApBuffer, SignalError, SignalEvent,
+    SubscribeRequest, UidMode, AP_SERVICE_IDS, AP_TIMEOUT_SECS, AP_URI, AP_URLS, AP_WEBRTC_FLAG,
+    BROWSER_UA, EDGE_HANDSHAKE_SECS, ERR_UID_BANNED, FALLBACK_AUDIO_ONLY, FALLBACK_DISABLE,
+    FALLBACK_LOW_STREAM, JOIN_DEADLINE_SECS, PING_INTERVAL_SECS, READ_TIMEOUT_SECS, SDK_VERSION,
+    STREAM_TYPE_HIGH, STREAM_TYPE_LOW,
 };

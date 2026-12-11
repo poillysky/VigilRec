@@ -1049,7 +1049,13 @@ impl Scheduler {
             tracing::debug!(suppressed, "代理降级事件全部落在聚合窗口内");
             return;
         }
-        // 紧急（direct/give_up）走通知桥：它会把事件同时写流水与通知；
+        // 诊断用明细（哪条腿/什么原因/下一步），放在 debug 级避免正常降级时刷屏；
+        // 只有真正走到「发布」这步才拼，poll 型降级全被去抖挡在上面的分支。
+        let detail: Vec<String> = kept
+            .iter()
+            .map(|e| format!("{}|{}|{}", e.leg.as_str(), e.reason.as_str(), e.step))
+            .collect();
+        // 紧急（direct/give_up 且非链路抖动）走通知桥：它会把事件同时写流水与通知；
         // 其余只写流水。两条通道必须二选一，否则同一事件会被写两次。
         let (urgent, rest): (Vec<_>, Vec<_>) =
             kept.into_iter().partition(vigilrec_notify::is_urgent);
@@ -1059,10 +1065,11 @@ impl Scheduler {
         if !urgent.is_empty() {
             self.engine.alert_degrade(&urgent).await;
         }
-        tracing::warn!(
+        tracing::debug!(
             published = rest.len() + urgent.len(),
             urgent = urgent.len(),
             suppressed,
+            detail = ?detail,
             "代理降级事件已入总线"
         );
     }
@@ -1539,11 +1546,13 @@ impl Scheduler {
             }
         }
         // 上一场直接确认「频道内没有发布者」→ 正常未开播，冷却窗口内不重开；
-        // 不写 last_error（面板不报红），只在调度侧冷却。
+        // 不写 last_error（面板不报红），只在调度侧冷却。冷却按连续次数指数退避
+        // （90s→180s→…→30min），对平台永远报在线的空频道逐步拉长空拉间隔。
         if let Some(at) = self.engine.last_no_publisher_at(room_id) {
+            let retry_ms = self.engine.no_publisher_retry_ms(room_id);
             let waited = now.saturating_sub(at);
-            if waited < crate::engine::NO_PUBLISHER_RETRY_MS {
-                return Some(crate::engine::NO_PUBLISHER_RETRY_MS - waited);
+            if waited < retry_ms {
+                return Some(retry_ms - waited);
             }
         }
         // 上一场刚结束（主播下播/断流/失败）：30 秒内不自动重开。平台下播状态

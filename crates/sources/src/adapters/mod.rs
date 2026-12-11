@@ -12,6 +12,7 @@ pub mod douyin_abogus;
 pub mod duocai;
 pub mod duocai_agora;
 pub mod fc2;
+pub mod fc2_ws_keepalive;
 pub mod generic;
 pub mod pandatv;
 pub mod room_list;

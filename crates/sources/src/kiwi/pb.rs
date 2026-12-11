@@ -65,7 +65,15 @@ pub(crate) fn pb_string(field: i32, value: &str) -> Vec<u8> {
 
 /// 解析 protobuf。未知 wire 类型直接截断（对齐参考实现）。
 pub(crate) fn parse_proto(buf: &[u8]) -> HashMap<i32, PbValue> {
-    let mut result = HashMap::new();
+    parse_fields(buf)
+        .into_iter()
+        .map(|(field, _, value)| (field, value))
+        .collect()
+}
+
+/// 保留重复字段顺序的解析结果，供 `room/get_info_by_ids` 这类 repeated 消息使用。
+pub(crate) fn parse_fields(buf: &[u8]) -> Vec<(i32, u8, PbValue)> {
+    let mut result = Vec::new();
     let mut idx = 0usize;
     while idx < buf.len() {
         let (key, n) = read_varint(&buf[idx..]);
@@ -82,7 +90,7 @@ pub(crate) fn parse_proto(buf: &[u8]) -> HashMap<i32, PbValue> {
                     return result;
                 }
                 idx += n;
-                result.insert(field, PbValue::U64(v));
+                result.push((field, wire as u8, PbValue::U64(v)));
             }
             2 => {
                 let (len, n) = read_varint(&buf[idx..]);
@@ -94,7 +102,11 @@ pub(crate) fn parse_proto(buf: &[u8]) -> HashMap<i32, PbValue> {
                 if idx + len > buf.len() {
                     return result;
                 }
-                result.insert(field, PbValue::Bytes(buf[idx..idx + len].to_vec()));
+                result.push((
+                    field,
+                    wire as u8,
+                    PbValue::Bytes(buf[idx..idx + len].to_vec()),
+                ));
                 idx += len;
             }
             _ => return result,

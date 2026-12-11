@@ -10,12 +10,14 @@ pub mod chunk;
 pub mod dash;
 pub mod flv;
 pub mod fmp4;
+pub mod h264;
 pub mod ingest;
 pub mod m3u8;
 pub mod ogg;
 pub mod policy;
 pub mod sink;
 pub mod sniff;
+pub mod stability;
 pub mod ts;
 pub mod writer;
 
@@ -43,6 +45,7 @@ pub use fmp4::{
     first_tfdt, patch_sidx_times, patch_tfdt, patch_tfdt_with_scales, track_scales, trun_duration,
     Fmp4Error, Fmp4Writer, PatchStats, SegmentTimeline, TrackScale,
 };
+pub use h264::{parse_sps_size, PictureSize, NAL_SPS};
 pub use ingest::{
     verify_flv_head, IngestError, SegmentMeta, SegmentPayload, SourceCandidate, SourceHealth,
     SourceManager, SourceSwitched, StreamProtocol, SRC_DEMOTE_COOLDOWN_MAX_MS,
@@ -69,6 +72,9 @@ pub use sink::FileSink;
 pub use sniff::{
     needs_remux, sniff_file, sniff_head, ContainerKind, SNIFF_BYTES,
     TS_PACKET_SIZE as SNIFF_TS_PACKET_SIZE,
+};
+pub use stability::{
+    ParamChange, ParamWatcher, RotationPolicy, VideoParams, ROTATION_FORCE_MARGIN_DIVISOR,
 };
 pub use ts::{
     contains_keyframe, group_by_pid, parse_header, parse_pat, parse_pes, parse_pmt, payload_of,

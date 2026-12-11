@@ -218,7 +218,13 @@ pub fn build_with(
     // 鉴权：启动时从 `data/secrets/auth_pass` 载回访问密码。文件不存在 → disabled（开箱即用
     // 不拦）；存在 → enabled + 载入密码（重启后"登录保护"仍在）。用 `with_auth`
     // 注入，替换 `AppState::new` 里默认的 `disabled()`。
-    let auth = vigilrec_httpd::Authenticator::load_from(&layout.secrets_dir().join("auth_pass"));
+    let mut auth =
+        vigilrec_httpd::Authenticator::load_from(&layout.secrets_dir().join("auth_pass"));
+    // 会话一并落盘：重启（升级/改配置）后已登录的浏览器不必重新输密码。
+    auth.load_sessions_from(
+        &layout.secrets_dir().join("auth_sessions"),
+        vigilrec_config::clock::wall_ms(),
+    );
     let base = base.with_auth(auth);
 
     // 域磁盘生命周期（12§9.1）：一域一实例。必须在 `AppState` 之前建好并注入，

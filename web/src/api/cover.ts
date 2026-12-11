@@ -1,7 +1,7 @@
 // 封面图统一入口。
 //
 // 全站**不再直连任何外站图片域名**，一律走 `/api/cover?u=<原 URL>`：
-// 后端取一次、落盘 `data/covers/`，之后直接读盘（见 `crates/httpd/src/cover_cache.rs`）。
+// 后端取一次、落盘 `data/state/covers/`，之后直接读盘（见 `crates/httpd/src/cover_cache.rs`）。
 //
 // 这么做的三个理由：
 // 1. 外站封面会失效（鲍鱼 9 个子平台里 7 个已经 404），缓存住之后不会再每次
@@ -27,6 +27,28 @@ export function coverUrl(
   const token = getToken()
   if (token) q += `&token=${encodeURIComponent(token)}`
   // 带上平台：后端按 `platforms.<p>.use_proxy` 决定这张封面走不走代理。
+  const p = (platform ?? '').trim()
+  if (p) q += `&p=${encodeURIComponent(p)}`
+  return q
+}
+
+/**
+ * 按**主播名**取封面：`/api/cover?n=<主播名>`。
+ *
+ * 多彩现在有真封面（`duocai-img://` 伪 URL，后端直连 7955 取图解密）；仅当房间
+ * 没有封面时才回退到这里——按归一化名查本地名字索引：**本地命中即零外站**。
+ *
+ * `name` 为空返回 `null`（调用方走首字母占位块）。
+ */
+export function coverNameUrl(
+  name: string | null | undefined,
+  platform?: string | null,
+): string | null {
+  const n = (name ?? '').trim()
+  if (!n) return null
+  let q = `/api/cover?n=${encodeURIComponent(n)}`
+  const token = getToken()
+  if (token) q += `&token=${encodeURIComponent(token)}`
   const p = (platform ?? '').trim()
   if (p) q += `&p=${encodeURIComponent(p)}`
   return q

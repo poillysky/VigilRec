@@ -38,10 +38,16 @@ use crate::meta::{
 };
 
 /// 视频扩展名（独立视频文件的扫描判据）。
-pub const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mkv", "ts", "avi", "mov"];
+///
+/// 从 `vigilrec_config::media_ext::RECONCILE_VIDEO` 派生：本项目产物全集
+/// （mp4/ts/flv/h264）并上历史兼容容器（mkv/avi/mov）。历史上这里手写
+/// `mp4,mkv,ts,avi,mov`，漏了真实产出的 `flv/h264`。
+pub const VIDEO_EXTENSIONS: &[&str] = vigilrec_config::media_ext::RECONCILE_VIDEO;
 
 /// 分片目录判据扩展名（session_dir 分支）。
-pub const SEGMENT_EXTENSIONS: [&str; 2] = ["m4s", "ts"];
+///
+/// 复用 `vigilrec_config::media_ext::SEGMENT`（m4s/ts 的唯一真相源）。
+pub const SEGMENT_EXTENSIONS: &[&str] = vigilrec_config::media_ext::SEGMENT;
 
 /// 对账需要向外部（录制层 / 后处理队列）问的四个问题。
 ///

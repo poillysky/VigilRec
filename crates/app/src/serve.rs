@@ -261,16 +261,23 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
         );
     }
 
-    let finalized = wired.engine.finalize_startup_sessions(pending).await;
-    if !finalized.is_empty() {
-        tracing::info!(count = finalized.len(), "启动收尾完成");
-    }
-
-    // 启动补合并：上次遗留的「run 已收尾但未合并」分片（合并失败 / 合并前退出）
-    // 在后台补做。放后台是因为 ffmpeg 直拼可能耗时较长，不能阻塞 HTTP 起来。
+    // 启动收尾 + 补合并一定放后台，且不能同步 await：
+    //
+    // 收尾链路会跑 ffmpeg 直拼 + 成品质量抽检（`blackdetect` 全解码），一个
+    // 1GB 级成品就要几分钟。同步 await 会把 `axum::serve` 挡在启动流程后面：
+    // 端口已经 bind（TCP 能连上），但没有任何 accept，所有请求包括 `/healthz`
+    // 都只能干等，前端与探针表现为「服务假死」。
+    //
+    // 两件事放同一个任务里顺序执行：先收尾遗留会话（`sessions_needing_finalize`），
+    // 再补合并「run 已收尾但未合并」的分片。合并侧由房间级 `merge_gate` 串行化，
+    // 与录制中的滚动合并不会并发碰同一批分片。
     tokio::spawn({
         let engine = wired.engine.clone();
         async move {
+            let finalized = engine.finalize_startup_sessions(pending).await;
+            if !finalized.is_empty() {
+                tracing::info!(count = finalized.len(), "启动收尾完成");
+            }
             let n = engine.merge_pending_runs().await;
             if n > 0 {
                 tracing::info!(count = n, "启动补合并完成");
@@ -415,6 +422,12 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
         let st = wired.state.clone();
         let cancel = scheduler_cancel.clone();
         async move {
+            // 开关关闭就整条不进循环：`periodic_probe: false` 时后台探测彻底停，
+            // 只剩手工探活与业务真实失败告警。
+            if !st.config.store().load_full().net.periodic_probe {
+                cancel.cancelled().await;
+                return;
+            }
             let mut tick =
                 tokio::time::interval(vigilrec_httpd::proxy_api::periodic_probe_interval());
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

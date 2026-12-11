@@ -66,20 +66,18 @@ use crate::sdp::{
     build_remote_answer, local_dtls_fingerprint, local_ice_credentials, media_mids, IceParameters,
     RemoteMedia,
 };
-use crate::segment::{
-    segment_name, SegmentLimits, SegmentPlanner, SplitTrigger, TrackChange, TrackWatcher,
-    SEGMENT_CHECK_MS,
-};
+use crate::segment::{segment_name, SegmentLimits, SegmentPlanner, SplitTrigger, SEGMENT_CHECK_MS};
 use crate::signal::{
-    ap_request_json, ap_response_shape, ap_ticket_json, build_ap_response, gen_opid,
-    host_uid_from_channel, is_join_rejection, join_envelope, join_message_json, leave_json,
-    parse_ap_response, parse_ap_ticket, parse_signal, ping_json, rand_hex, renew_token_json,
-    switch_video_json, SignalError, SignalEvent, StreamId, SubscribeRequest, UidMode,
-    AP_TIMEOUT_SECS, AP_URLS, BROWSER_UA, EDGE_HANDSHAKE_SECS, JOIN_DEADLINE_SECS,
-    PING_INTERVAL_SECS, READ_TIMEOUT_SECS,
+    ap_request_json, ap_response_shape, ap_ticket_json, build_ap_response,
+    default_video_stream_json, gen_opid, host_uid_from_channel, is_join_rejection, join_envelope,
+    join_message_json, leave_json, parse_ap_response, parse_ap_ticket, parse_signal, ping_json,
+    rand_hex, renew_token_json, video_high_stream_json, SignalError, SignalEvent, StreamId,
+    SubscribeRequest, UidMode, AP_TIMEOUT_SECS, AP_URLS, BROWSER_UA, EDGE_HANDSHAKE_SECS,
+    JOIN_DEADLINE_SECS, PING_INTERVAL_SECS, READ_TIMEOUT_SECS,
 };
 use vigilrec_contract::{PartBoundary, PartRef, PartSealed, SplitReason};
 use vigilrec_media::ogg::OggOpusWriter;
+use vigilrec_media::stability::{ParamChange, ParamWatcher};
 use vigilrec_media::CancelFlag;
 use vigilrec_net::{HttpClient, NetError};
 use vigilrec_state::layout::next_part_media_path;
@@ -111,9 +109,10 @@ pub const FIRST_FRAME_TIMEOUT_SECS: u64 = 120;
 pub const NO_PUBLISHER_TIMEOUT_SECS: u64 = 15;
 /// 视频轨静默多久判定断流（秒）。
 ///
-/// 与 `params::VIDEO_STALL_SEC` 保持一致：Agora 在主播暂停时会停发 RTP 但不断
-/// WS，只靠 WS 存活判断会让文件尾部挂一段静止画面。
-pub const VIDEO_STALL_SEC: u64 = 6;
+/// 复用 `params::VIDEO_STALL_SEC`（唯一真相源，f64 秒）；下方用 `as_secs_f64`
+/// 比较，避免本文件再存一份整数导致两处漂移。Agora 在主播暂停时会停发 RTP 但
+/// 不断 WS，只靠 WS 存活判断会让文件尾部挂一段静止画面。
+pub const VIDEO_STALL_SEC: f64 = crate::params::VIDEO_STALL_SEC;
 /// 断流后请求重订阅的间隔（秒）。
 pub const STALL_RESUB_GAP_SEC: u64 = 8;
 /// 单次会话内最多重订阅次数（防止对已下播的频道无限请求）。
@@ -252,6 +251,8 @@ struct ReadyPart {
     ended_ms: i64,
     bytes: u64,
     stat: PartStat,
+    /// 该片为什么封口（落台账/决定合并分组）。
+    split_reason: SplitReason,
 }
 
 impl AgoraJob {
@@ -717,6 +718,23 @@ async fn send_text(
         .map_err(|e| NetError::Request(format!("WS 发送失败：{e}")))
 }
 
+/// 订阅视频后锁高流：`switch_video_stream 0` + `set_fallback_option 0`。
+///
+/// 只发 switch 不够：网关默认会在高流不可用时降级到低流（分辨率更低），
+/// 录制中就会出现 720x1280 / 540x960 反复切换。必须同时关闭降级。
+async fn send_video_lock(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    stream_id: &StreamId,
+) -> Result<(), NetError> {
+    for msg in video_high_stream_json(stream_id) {
+        tracing::debug!(payload = %msg, "发送锁高流信令");
+        send_text(ws, &msg).await?;
+    }
+    Ok(())
+}
+
 /// WS 读一条文本的便捷封装（返回 `None` 表示对端正常关闭）。
 trait NextText {
     /// 下一条文本消息。
@@ -1128,7 +1146,7 @@ struct VideoSink {
     planner: SegmentPlanner,
     depack: H264Depacketizer,
     reorder: RtpReorder,
-    watcher: TrackWatcher,
+    watcher: ParamWatcher,
     out: Option<std::io::BufWriter<std::fs::File>>,
     cur: Option<PathBuf>,
     parts: Vec<PathBuf>,
@@ -1151,8 +1169,6 @@ struct VideoSink {
     wall_first: Option<std::time::Instant>,
     wall_last: Option<std::time::Instant>,
     last_packet_at: Option<std::time::Instant>,
-    /// 分辨率变化（SPS 宽高变）已触发，等主循环重进房。
-    rejoin: bool,
     /// 尚未随帧落盘的非 VCL NAL（AUD/SPS/PPS/SEI）。
     ///
     /// 这些 NAL 不含图像，单独写入会构成一个无图 access unit，ffmpeg 解码时
@@ -1165,6 +1181,8 @@ struct VideoSink {
     cur_has_vcl: bool,
     /// 当前裸流路径的对外镜像（面板进度采样用），由 `open_current` 维护。
     progress_path: Option<Arc<std::sync::Mutex<PathBuf>>>,
+    /// 上次把缓冲刷到磁盘的时刻（面板按文件大小采样「正在录制」字节）。
+    last_flush: Option<std::time::Instant>,
 }
 
 impl VideoSink {
@@ -1177,7 +1195,7 @@ impl VideoSink {
             planner: SegmentPlanner::new(limits),
             depack: H264Depacketizer::new(),
             reorder: RtpReorder::new(DEFAULT_REORDER_WINDOW),
-            watcher: TrackWatcher::new(),
+            watcher: ParamWatcher::new(),
             out: None,
             cur: None,
             parts: Vec::new(),
@@ -1196,10 +1214,10 @@ impl VideoSink {
             wall_first: None,
             wall_last: None,
             last_packet_at: None,
-            rejoin: false,
             pending: Vec::new(),
             cur_has_vcl: false,
             progress_path: None,
+            last_flush: None,
         };
         sink.open_current();
         sink
@@ -1239,6 +1257,7 @@ impl VideoSink {
         match std::fs::File::create(&path) {
             Ok(f) => {
                 self.out = Some(std::io::BufWriter::with_capacity(256 * 1024, f));
+                self.last_flush = None;
                 self.publish_progress(&path);
                 self.cur = Some(path);
             }
@@ -1260,7 +1279,7 @@ impl VideoSink {
         }
     }
 
-    fn close_current(&mut self) {
+    fn close_current(&mut self, reason: SplitReason) {
         if let Some(mut w) = self.out.take() {
             if let Err(e) = IoWrite::flush(&mut w) {
                 tracing::warn!(error = %e, "刷新视频分片失败");
@@ -1283,6 +1302,7 @@ impl VideoSink {
                         ended_ms,
                         bytes,
                         stat,
+                        split_reason: reason,
                     });
                 }
                 self.parts.push(p);
@@ -1394,7 +1414,7 @@ impl VideoSink {
                 // 挂起的非 VCL 不能带进旧片：旧片会以「SPS/PPS/SEI 无图 AU」收尾，
                 // ffmpeg 解码时报 missing picture。新片头会重写 AUD+SPS+PPS，直接丢。
                 self.pending.clear();
-                self.close_current();
+                self.close_current(trigger.split_reason());
                 self.open_current();
                 // 新片头必须是「AUD+SPS+PPS」，否则后续合片/独立播放缺参数集。
                 let header = self.depack.segment_header();
@@ -1429,19 +1449,38 @@ impl VideoSink {
                 self.cur_rtp_last = Some(p.timestamp);
             }
             if is_idr {
-                // SPS 变了说明主播换了分辨率，旧轨的 SPS 与新轨不兼容，
-                // 继续写会让文件在中途变成花屏且 ffprobe 查不出来。
-                if let TrackChange::Resolution { from, to } =
-                    self.watcher.observe_depacketizer(&self.depack)
-                {
-                    tracing::warn!(
-                        old = ?from,
-                        new = ?to,
-                        "视频轨分辨率变化，请求重进房"
-                    );
-                    self.rejoin = true;
+                // 参数变化**不切分片、不重进房**：源头已锁高流（switch+fallback），
+                // 这里只观测并告警。旧轨的 SPS 与新轨不兼容时，Annex-B 流里会带
+                // 新的 SPS，归档侧按「同编码同画幅 → TS 归一化直拼」处理接缝。
+                let (sps, _) = self.depack.param_sets();
+                if !sps.is_empty() {
+                    let owned = sps.to_vec();
+                    if let ParamChange::Resolution { from, to } = self.watcher.observe_sps(&owned) {
+                        tracing::warn!(
+                            old = ?from,
+                            new = ?to,
+                            changes = self.watcher.changes(),
+                            "视频分辨率变化：继续同片录制（源已锁高流），归档按 TS 归一化直拼"
+                        );
+                    }
                 }
             }
+        }
+        // 面板的「正在录制」字节数按**当前片文件大小**每秒采样一次
+        // （`engine/run.rs` 的 `ProgressMedia::Current`）。256KB 的 BufWriter
+        // 在低码率/静止画面时可能几分钟都攒不满，面板会一直显示 0 B——
+        // 明明在正常录制。这里按秒把缓冲刷到磁盘（只 flush，不 fsync），
+        // 让面板字节数与真实落盘量同步。
+        if self
+            .last_flush
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+        {
+            if let Some(w) = self.out.as_mut() {
+                if let Err(e) = IoWrite::flush(w) {
+                    tracing::debug!(error = %e, "刷新视频分片失败（面板进度）");
+                }
+            }
+            self.last_flush = Some(now);
         }
         sealed
     }
@@ -1485,11 +1524,6 @@ impl VideoSink {
         self.last_packet_at = Some(std::time::Instant::now());
     }
 
-    /// 取走「需要重进房」标志（主循环每处理完一个包检查一次）。
-    fn take_rejoin(&mut self) -> bool {
-        std::mem::take(&mut self.rejoin)
-    }
-
     /// 重进房前把旧轨封片并开新片，返回新片序号。
     ///
     /// 新连接的第一帧是新的 SPS/PPS，绝不能续写旧片——否则同一文件里混入
@@ -1499,7 +1533,7 @@ impl VideoSink {
         let _ = self.planner.force_seal();
         // 旧连接尾巴上的非 VCL 不能落盘，否则旧片以无图 AU 结束。
         self.pending.clear();
-        self.close_current();
+        self.close_current(SplitReason::Discontinuity);
         self.open_current();
         self.reset_stream_state();
         self.planner.index()
@@ -1521,7 +1555,7 @@ impl VideoSink {
         if self.planner.pending().is_some() || self.bytes > 0 {
             let _ = self.planner.force_seal();
         }
-        self.close_current();
+        self.close_current(SplitReason::Interrupted);
         FinishedVideo {
             parts: std::mem::take(&mut self.parts),
             stats: std::mem::take(&mut self.part_stats),
@@ -1576,11 +1610,15 @@ struct AudioSink {
     last_payload: Option<Vec<u8>>,
     /// 最后一个成功写入包的采样数。
     last_samples: u64,
+    /// 当前片的开录侧 epoch 秒（懒开时用：首个音频包写之前不建文件，避免空壳）。
+    cur_name_secs: i64,
+    /// 是否已为该 index 建好文件（懒开标记）。
+    opened: bool,
 }
 
 impl AudioSink {
     fn new(dir: PathBuf, host: String, start_secs: i64) -> Self {
-        let mut sink = Self {
+        let sink = Self {
             dir,
             host,
             index: 1,
@@ -1593,8 +1631,12 @@ impl AudioSink {
             anchor: None,
             last_payload: None,
             last_samples: 0,
+            cur_name_secs: start_secs,
+            opened: false,
         };
-        sink.open(1, start_secs);
+        // 不在 new 里立刻 open：会话开始时视频首帧 IDR 还没到、音频一帧不能写，
+        // 此时建文件必产一只只有 Ogg 头的空壳（rejoin 频繁时越堆越多）。
+        // 改懒开：第一个音频包真正要写时才 open（见 push）。
         sink
     }
 
@@ -1608,15 +1650,27 @@ impl AudioSink {
 
     fn open(&mut self, index: u32, at_secs: i64) {
         self.index = index;
-        // 每个分片独立计时：mp4 封装时音轨从 0 开始，漂移不能跨片累计。
+        self.cur_name_secs = at_secs;
+        self.opened = false; // 真正建文件推迟到首包（懒开，见 push）
+                             // 每个分片独立计时：mp4 封装时音轨从 0 开始，漂移不能跨片累计。
         self.written_samples = 0;
         self.anchor = None;
         self.last_payload = None;
         self.last_samples = 0;
-        let path = self.path_for(index, at_secs);
+        self.writer = None;
+        self.cur = None;
+    }
+
+    /// 真正落盘建文件（首个音频包到达时调用）。
+    fn materialize(&mut self) {
+        if self.opened {
+            return;
+        }
+        self.opened = true;
+        let path = self.path_for(self.index, self.cur_name_secs);
         // serial 每个分片不同：Ogg 解复用器靠 serial 区分逻辑流，复用同一个值
         // 会让「切分后拼起来」被当成同一条流的重叠页。
-        let serial = 0x5647_0000u32.wrapping_add(index);
+        let serial = 0x5647_0000u32.wrapping_add(self.index);
         match OggOpusWriter::new(&path, 2, 48_000, serial) {
             Ok(w) => {
                 self.writer = Some(w);
@@ -1630,16 +1684,24 @@ impl AudioSink {
         }
     }
 
+    // current 片若懒开但未 materialize，则 writer=None；close() 里 take writer 为空什么也不做，
+    // 无需处理。这里把 opened 复位，保证下一次 materialize 正常。
     fn close(&mut self) {
         if let Some(mut w) = self.writer.take() {
+            // 判据用「本片是否真写过音频样本」，而不是文件字节数：
+            // OggOpusWriter::new() 一建就会写 OpusHead/OpusTags/空页（~126B），
+            // 即便一帧音频都没采到，metadata().len() 也 >0，用它判会把空壳当成品留下，
+            // staging 里堆一堆 126B 的 `_pN.ogg`。written_samples 每片 open() 清零、
+            // 每写一包累加，正好反映「这片有没有真实音频」。
+            let had_audio = self.written_samples > 0;
             match w.finish() {
                 Ok(_) => {
                     if let Some(p) = self.cur.take() {
-                        match std::fs::metadata(&p) {
-                            Ok(m) if m.len() > 0 => self.parts.push((self.index, p)),
-                            _ => {
-                                let _ = std::fs::remove_file(&p);
-                            }
+                        if had_audio && std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false)
+                        {
+                            self.parts.push((self.index, p));
+                        } else {
+                            let _ = std::fs::remove_file(&p);
                         }
                     }
                 }
@@ -1648,6 +1710,7 @@ impl AudioSink {
                 }
             }
         }
+        self.opened = false;
     }
 
     /// 跟随视频切分（`pionrec.go:1211-1260`）。
@@ -1665,6 +1728,10 @@ impl AudioSink {
     fn push(&mut self, pkt: &RtpPacket) {
         let now = std::time::Instant::now();
         self.last_packet_at = Some(now);
+        // 懒开：第一个真正要写的音频包到达时才建文件，避免"开了文件却一帧没写"的空壳。
+        if !self.opened {
+            self.materialize();
+        }
         let Some(w) = self.writer.as_mut() else {
             return;
         };
@@ -1839,7 +1906,7 @@ fn emit_ready_parts(
                 .max(std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0)),
             duration_ms: u64::try_from(raw.ended_ms.saturating_sub(raw.started_ms)).unwrap_or(0),
             container: "mp4".to_string(),
-            split_reason: SplitReason::Threshold,
+            split_reason: raw.split_reason,
         };
         if final_seal && i + 1 == total {
             hook(&PartBoundary::final_seal(sealed));
@@ -2257,15 +2324,19 @@ async fn establish_session(
     let current_audio_ssrc = adds.audio.as_ref().map(|(_, s)| *s).filter(|s| *s != 0);
     let mut last_video_stream = None;
     // 首轮 on_add 已被 collect_initial_adds 消费，这里直接补发订阅。
+    // 每连接一次：把默认视频档位钉死在高流，避免网关按带宽自适应降档。
+    let default_stream = default_video_stream_json(crate::signal::STREAM_TYPE_HIGH);
+    tracing::debug!(payload = %default_stream, "发送 default_video_stream（锁高流）");
+    send_text(&mut ws, &default_stream)
+        .await
+        .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
     if let Some((stream_id, ssrc)) = adds.video.clone() {
         let sub = SubscribeRequest::video(stream_id.clone(), u64::from(ssrc)).to_json();
         tracing::debug!(payload = %sub, "发送视频订阅");
         send_text(&mut ws, &sub)
             .await
             .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
-        let sw = switch_video_json(&stream_id);
-        tracing::debug!(payload = %sw, "发送 switch_video_stream");
-        send_text(&mut ws, &sw)
+        send_video_lock(&mut ws, &stream_id)
             .await
             .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
         // 密语类频道是字符串身份，发布者 on_add 的 uid 为空串、身份只在 uint_id。
@@ -2280,9 +2351,7 @@ async fn establish_session(
                     send_text(&mut ws, &sub)
                         .await
                         .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
-                    let sw = switch_video_json(&alt);
-                    tracing::debug!(payload = %sw, "发送 switch_video_stream（空 uid 兜底）");
-                    send_text(&mut ws, &sw)
+                    send_video_lock(&mut ws, &alt)
                         .await
                         .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
                 }
@@ -2493,7 +2562,7 @@ async fn warm_handle_signal(sess: &mut LiveSession, text: &str) {
                 &SubscribeRequest::video(stream_id.clone(), ssrc_id).to_json(),
             )
             .await;
-            let _ = send_text(&mut sess.ws, &switch_video_json(&stream_id)).await;
+            let _ = send_video_lock(&mut sess.ws, &stream_id).await;
             sess.last_video_stream = Some(stream_id);
             if ssrc32 != 0 && sess.current_video_ssrc.is_none() {
                 sess.current_video_ssrc = Some(ssrc32);
@@ -2781,7 +2850,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 outbox.push_back(
                                     SubscribeRequest::video(stream_id.clone(), ssrc_id).to_json(),
                                 );
-                                outbox.push_back(switch_video_json(&stream_id));
+                                outbox.extend(video_high_stream_json(&stream_id));
                                 if ssrc32 == 0 {
                                     tracing::debug!(
                                         ?stream_id,
@@ -3192,11 +3261,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     break Err(e);
                                 }
                             }
-                            if video.take_rejoin() {
-                                // 分辨率变了：旧轨的 SPS 与新轨不兼容，不能再往同一
-                                // 文件写。交给外层重建 WS/PC，part 序号继续。
-                                break Ok(RoundEnd::Rejoin);
-                            }
+                            // 分辨率变化不在这里重进房：源已锁高流，参数变化只观测
+                            // （`ParamWatcher` 在 `push` 里告警），继续同片续写。
                         } else {
                             if current_audio_ssrc != Some(pkt.ssrc) {
                                 continue;
@@ -3338,7 +3404,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 ));
                             }
                             if let Some(at) = video.last_seen() {
-                                let idle = std::time::Instant::now().duration_since(at).as_secs();
+                                let idle =
+                                    std::time::Instant::now().duration_since(at).as_secs_f64();
                                 if idle >= VIDEO_STALL_SEC {
                                     if resub_count >= MAX_STALL_RESUB {
                                         // 重订阅救不回来：换一整条连接。与换轨同一条
@@ -3354,7 +3421,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     // 只置订阅标志不重发报文没用：网关不会因为我们「忘了」
                                     // 就重发 `on_add_video_stream`。必须显式再要一次。
                                     if let Some(stream_id) = &last_video_stream {
-                                        outbox.push_back(switch_video_json(stream_id));
+                                        outbox.extend(video_high_stream_json(stream_id));
                                     }
                                     if media_ssrc != 0 {
                                         if let Some(track) = video_track.as_ref() {
@@ -3586,7 +3653,18 @@ fn mux_all_parts(
         let audio = audio_parts
             .iter()
             .find(|(idx, _)| *idx == no)
-            .map(|(_, p)| p);
+            .map(|(_, p)| p)
+            // 只有 Ogg 头、没有任何 Opus 包的空分片（126B 左右）不能交给 ffmpeg：
+            // 会 "Error opening input: End of file" 并可能拖垮整片封装。
+            // 命中即删，按纯视频封装（与 `emit_ready_parts` 的 >1024 判据一致）。
+            .filter(|p| {
+                let usable = std::fs::metadata(p).is_ok_and(|m| m.len() > 1024);
+                if !usable {
+                    tracing::warn!(path = %p.display(), "音频分片无有效数据，按纯视频封装");
+                    let _ = std::fs::remove_file(p);
+                }
+                usable
+            });
         mux_part(job, raw, audio, &tmp, part_fps(stats, i, global_fps))?;
         inputs.push(tmp);
     }
@@ -4006,7 +4084,8 @@ mod tests {
             dir.clone(),
             "host".into(),
             1_700_000_000,
-            SegmentLimits::new(0, 20),
+            // 片头(B 22) + IDR(7) + P(7) < 40，下一个 IDR 才越过上限 → 恰好在它之前切。
+            SegmentLimits::new(0, 40),
         );
         let mut seq = 0u16;
         let mut push = |sink: &mut VideoSink, payload: Vec<u8>, ts: u32| {
@@ -4019,7 +4098,10 @@ mod tests {
                 payload,
             })
         };
-        // p1：首个 IDR（片头 AUD + IDR）
+        // 参数集先到：没有 SPS/PPS 的首个 IDR 不会被对齐（片头缺参数集会导致封装失败）
+        push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 0);
+        push(&mut sink, vec![0x68, 0xce, 0x3c, 0x80], 0);
+        // p1：首个 IDR（片头 AUD + SPS + PPS + IDR）
         push(&mut sink, vec![0x65, 0x88, 0x84], 0);
         // P 帧把累计字节推过 20B 上限，等下一个 IDR 再切
         push(&mut sink, vec![0x41, 1, 2, 3], 3_000);
@@ -4057,6 +4139,8 @@ mod tests {
                 payload,
             })
         };
+        push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 0); // SPS
+        push(&mut sink, vec![0x68, 0xce, 0x3c, 0x80], 0); // PPS
         push(&mut sink, vec![0x65, 0x88, 0x84], 0); // IDR
         push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 3_000); // SPS
         push(&mut sink, vec![0x68, 0xce, 0x3c, 0x80], 6_000); // PPS
@@ -4067,7 +4151,7 @@ mod tests {
         let data = std::fs::read(&parts[0]).unwrap();
         let pos = |nal: u8| {
             data.windows(5)
-                .position(|w| w == [0, 0, 0, 1, nal])
+                .rposition(|w| w == [0, 0, 0, 1, nal])
                 .unwrap_or_else(|| panic!("缺少 NAL 0x{nal:02x}"))
         };
         assert!(pos(0x67) < pos(0x41), "SPS 必须紧贴下一帧之前落盘");
@@ -4090,8 +4174,23 @@ mod tests {
             1_700_000_000,
             SegmentLimits::unlimited(),
         );
+        // 参数集先到，保证首个 IDR 能对齐
         sink.push(RtpPacket {
             sequence: 1,
+            timestamp: 0,
+            ssrc: 7,
+            marker: true,
+            payload: vec![0x67, 0x64, 0x00, 0x1f],
+        });
+        sink.push(RtpPacket {
+            sequence: 2,
+            timestamp: 0,
+            ssrc: 7,
+            marker: true,
+            payload: vec![0x68, 0xce, 0x3c, 0x80],
+        });
+        sink.push(RtpPacket {
+            sequence: 3,
             timestamp: 0,
             ssrc: 7,
             marker: true,
@@ -4099,7 +4198,7 @@ mod tests {
         });
         // 结尾单独来一组参数集：不能写进片尾，否则就是无图 AU。
         sink.push(RtpPacket {
-            sequence: 2,
+            sequence: 4,
             timestamp: 3_000,
             ssrc: 7,
             marker: true,
@@ -4107,10 +4206,15 @@ mod tests {
         });
         let parts = sink.finish().parts;
         let data = std::fs::read(&parts[0]).unwrap();
-        assert!(
-            !data.windows(5).any(|w| w == [0, 0, 0, 1, 0x67]),
-            "片尾不应出现无图参数集 AU"
-        );
+        let sps = data
+            .windows(5)
+            .rposition(|w| w == [0, 0, 0, 1, 0x67])
+            .unwrap();
+        let idr = data
+            .windows(5)
+            .rposition(|w| w == [0, 0, 0, 1, 0x65])
+            .unwrap();
+        assert!(sps < idr, "片尾不应出现无图参数集 AU");
         assert_eq!(&data[data.len() - 7..], &[0, 0, 0, 1, 0x65, 0x88, 0x84]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4135,6 +4239,8 @@ mod tests {
                 payload,
             })
         };
+        push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 0); // SPS
+        push(&mut sink, vec![0x68, 0xce, 0x3c, 0x80], 0); // PPS
         push(&mut sink, vec![0x65, 0x88, 0x84], 0); // 首片 IDR
         push(&mut sink, vec![0x41, 1, 2, 3], 3_000); // 到点
         push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 6_000); // SPS 挂起
@@ -4143,10 +4249,15 @@ mod tests {
         let parts = sink.finish().parts;
         assert_eq!(parts.len(), 2);
         let p1 = std::fs::read(&parts[0]).unwrap();
-        assert!(
-            !p1.windows(5).any(|w| w == [0, 0, 0, 1, 0x67]),
-            "旧片不能以无图参数集收尾"
-        );
+        let sps = p1
+            .windows(5)
+            .rposition(|w| w == [0, 0, 0, 1, 0x67])
+            .unwrap();
+        let idr = p1
+            .windows(5)
+            .rposition(|w| w == [0, 0, 0, 1, 0x65])
+            .unwrap();
+        assert!(sps < idr, "旧片不能以无图参数集收尾");
         let p2 = std::fs::read(&parts[1]).unwrap();
         assert_eq!(&p2[..5], &[0, 0, 0, 1, 0x09], "新片必须以 AUD 起头");
         assert_eq!(&p1[p1.len() - 8..], &[0, 0, 0, 1, 0x41, 1, 2, 3]);
@@ -4164,6 +4275,20 @@ mod tests {
         );
         sink.push(RtpPacket {
             sequence: 1,
+            timestamp: 0,
+            ssrc: 7,
+            marker: true,
+            payload: vec![0x67, 0x64, 0x00, 0x1f],
+        });
+        sink.push(RtpPacket {
+            sequence: 2,
+            timestamp: 0,
+            ssrc: 7,
+            marker: true,
+            payload: vec![0x68, 0xce, 0x3c, 0x80],
+        });
+        sink.push(RtpPacket {
+            sequence: 3,
             timestamp: 0,
             ssrc: 7,
             marker: true,
@@ -4202,6 +4327,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 只写了 Ogg 头（OpusHead/OpusTags/空页，~126B）、一帧音频都没采到的空片，
+    /// `close()` 必须删掉、不进 parts 列表——否则 staging 里会堆一堆 126B 的
+    /// `_pN.ogg` 空壳（metadata().len() > 0 骗过旧判据）。
+    #[test]
+    fn empty_audio_part_with_only_header_is_dropped() {
+        let dir = test_dir("audioempty");
+        let mut audio = AudioSink::new(dir.clone(), "host".into(), 1_700_000_000);
+        // 打开第一片（writer 建头 ~126B），但一帧都不写，然后跟随视频切到下一片。
+        audio.open(1, 1_700_000_000);
+        audio.follow(2, 1_700_000_020); // 关掉空片1、打开片2
+                                        // 片2 写真实音频，确保保留
+        audio.push(&RtpPacket {
+            sequence: 1,
+            timestamp: 0,
+            ssrc: 9,
+            marker: false,
+            payload: vec![0x78, 0x00, 0x01, 0x02],
+        });
+        let (parts, bytes) = audio.finish();
+        assert!(bytes > 0, "片2 有真实音频，bytes 应 >0");
+        let idx: Vec<u32> = parts.iter().map(|(n, _)| *n).collect();
+        assert_eq!(idx, vec![2], "空片1（仅头）必须被丢弃，只保留有音频的片2");
+        // 目录里确实没有片1残留
+        let stray = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("_p1."));
+        assert!(!stray, "片1 空壳文件应已从磁盘删除");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 热落盘文件名必须跟着**本片**开始时间走，而不是整场第一片的时刻。
     ///
     /// 回归：p2/p3 的 `.h264`/`.ogg` 全挂着 part0 的 `_175318_`，而收尾后的
@@ -4236,6 +4392,14 @@ mod tests {
 
         let mut audio = AudioSink::new(dir.clone(), "host".into(), start);
         audio.follow(2, video.current_name_secs());
+        // 懒开：follow 只登记 index/时间，首个音频包到达才真正建文件、定 `cur`。
+        audio.push(&RtpPacket {
+            sequence: 1,
+            timestamp: 0,
+            ssrc: 9,
+            marker: false,
+            payload: vec![0x78, 0x00, 0x01, 0x02],
+        });
         let aname = audio
             .cur
             .as_ref()

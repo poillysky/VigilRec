@@ -1,0 +1,15 @@
+[package]
+name = "duocai-biz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "duocai-biz"
+path = "src/main.rs"
+
+[dependencies]
+vigilrec-sources = { path = "../../crates/sources" }
+
+[lints]
+workspace = true

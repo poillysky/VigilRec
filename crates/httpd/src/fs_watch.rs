@@ -99,7 +99,7 @@ pub fn classify(path: &Path, size: Option<u64>) -> DebounceClass {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "sprite") {
+    if vigilrec_config::media_ext::ext_in(vigilrec_config::media_ext::PREVIEW, &ext) {
         return DebounceClass::Preview;
     }
     if ext.is_empty() {

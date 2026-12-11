@@ -183,6 +183,14 @@ export const api = {
       `/api/platforms/duocai/rooms?plat=${plat}${q ? '&q=' + encodeURIComponent(q) : ''}`,
     ),
   duocaiState: () => request<BaoyuTokenState>('GET', '/api/platforms/duocai/state'),
+  /** 批量在线真值（`f12==2`），返回 `room_id -> 是否在播`，卡片轮询用。 */
+  duocaiOnline: async (ids: number[]): Promise<Record<string, boolean>> => {
+    const r = await request<{ online: Record<string, boolean> }>(
+      'GET',
+      `/api/platforms/duocai/online?ids=${ids.join(',')}`,
+    )
+    return r.online
+  },
   duocaiLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/duocai/login'),
   duocaiGuestLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/duocai/guest'),
 

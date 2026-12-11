@@ -31,7 +31,9 @@ pub const AUD_NAL: [u8; 2] = [0x09, 0xF0];
 
 /// NAL 类型常量（H.264 Table 7-1 的相关子集）。
 pub const NAL_IDR: u8 = 5;
-pub const NAL_SPS: u8 = 7;
+/// SPS：复用 `media::h264` 的同一份常量（H.264 的 NAL type 7 是同一物理事实，
+/// 两处各写一份会漂移）。
+pub const NAL_SPS: u8 = vigilrec_media::h264::NAL_SPS;
 pub const NAL_PPS: u8 = 8;
 pub const NAL_AUD: u8 = 9;
 pub const NAL_STAP_A: u8 = 24;
@@ -483,8 +485,14 @@ impl H264Depacketizer {
         }
 
         // 首个 IDR 之前不落盘。
+        //
+        // 还要等 SPS+PPS：Agora 订阅常从 GOP 中间接上，第一个 IDR 可能不带
+        // 参数集（实测多彩某房片头只有 AUD+IDR），此时写出的裸流没有
+        // SPS/PPS，收尾 `ffmpeg -c:v copy` 拿不到宽高，直接
+        // `dimensions not set / Could not write header` 整场封装失败。
+        // 参数集早晚会随下一个 IDR/STAP-A 到达，PLI 也会催它重发。
         if !self.got_keyframe {
-            if !is_idr {
+            if !is_idr || self.last_sps.is_empty() || self.last_pps.is_empty() {
                 self.dropped += 1;
                 out.dropped = 1;
                 return out;
@@ -865,13 +873,33 @@ mod tests {
         assert!(!d.is_started());
         assert_eq!(o.dropped, 1);
 
+        // 先到 IDR、参数集还没到：不能对齐（否则片头缺 SPS/PPS 封装必失败）。
+        let o = d.push(&idr_nal());
+        assert!(o.is_empty());
+        assert!(!d.is_started());
+
+        d.push(&sps());
+        d.push(&pps());
         let o = d.push(&idr_nal());
         assert!(o.started);
         assert!(d.is_started());
         // 首个 IDR 会先输出片头（AUD+SPS+PPS），再输出 IDR 本身。
         assert_eq!(o.units.len(), 2);
         assert_eq!(&o.units[0][..5], &[0, 0, 0, 1, 0x09]);
+        assert!(o.units[0].windows(4).any(|w| w == sps()));
+        assert!(o.units[0].windows(4).any(|w| w == pps()));
         assert_eq!(&o.units[1][..5], &[0, 0, 0, 1, 0x65]);
+    }
+
+    /// 已对齐到首帧的解包器（SPS+PPS+IDR 齐全）。
+    fn started_depack() -> H264Depacketizer {
+        let mut d = H264Depacketizer::new();
+        d.push(&sps());
+        d.push(&pps());
+        let o = d.push(&idr_nal());
+        assert!(d.is_started());
+        assert_eq!(o.units.len(), 2);
+        d
     }
 
     #[test]
@@ -889,8 +917,7 @@ mod tests {
 
     #[test]
     fn depacketizer_reassembles_fu_a() {
-        let mut d = H264Depacketizer::new();
-        d.push(&idr_nal());
+        let mut d = started_depack();
         // FU-A 起始片：FU indicator 0x7C（type 28），FU header 0x85（S=1,E=0,type=5）
         d.push(&[0x7C, 0x85, 0xAA, 0xBB]);
         let o = d.push(&[0x7C, 0x45, 0xCC]); // E=1
@@ -903,8 +930,7 @@ mod tests {
 
     #[test]
     fn depacketizer_marks_loss_and_waits_for_next_idr() {
-        let mut d = H264Depacketizer::new();
-        d.push(&idr_nal());
+        let mut d = started_depack();
         d.mark_loss();
         assert!(d.is_damaged());
         // 修复态下的 P 帧不写盘，但 SPS 仍被缓存。
@@ -923,8 +949,7 @@ mod tests {
 
     #[test]
     fn depacketizer_skips_interleaved_aggregates() {
-        let mut d = H264Depacketizer::new();
-        d.push(&idr_nal());
+        let mut d = started_depack();
         for t in [NAL_STAP_B, NAL_MTAP16, NAL_MTAP24] {
             let o = d.push(&[0x60 | t, 1, 2, 3]);
             assert!(o.is_empty(), "type {t} 必须跳过");
@@ -933,8 +958,7 @@ mod tests {
 
     #[test]
     fn depacketizer_drops_orphan_fu_continuation() {
-        let mut d = H264Depacketizer::new();
-        d.push(&idr_nal());
+        let mut d = started_depack();
         // 没有 start 的续包：拿不到 NAL 头，必须丢弃。
         let o = d.push(&[0x7C, 0x05, 0x11]);
         assert!(o.is_empty());
@@ -977,8 +1001,7 @@ mod tests {
 
     #[test]
     fn fu_buffer_is_bounded() {
-        let mut d = H264Depacketizer::new();
-        d.push(&idr_nal());
+        let mut d = started_depack();
         d.push(&[0x7C, 0x85, 0x00]);
         // 伪造一个超大续包：超过上限必须放弃而不是无限增长。
         let big = vec![0u8; MAX_FU_BYTES + 1];

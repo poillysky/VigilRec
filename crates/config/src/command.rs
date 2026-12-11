@@ -420,8 +420,8 @@ pub fn dispatch(cmd: &Command) -> Result<&'static CommandSpec, DispatchError> {
 
 /// 守护进程入口的 argv 是否应按 `-c/--check-config/...` 解析。
 ///
-/// 控制命令仍保留 `do_start <room>` / `start <room>` 的既有语义；单个词一律
-/// 视作位置配置路径，保持 `vigilrecd my.yml` 与旧手写循环一致。
+/// 控制命令仍保留 `do_start <room>` / `start <room>` 的既有语义；单个词除
+/// `run`/`do_run` 外一律视作位置配置路径（`vigilrecd my.yml`，与旧手写循环一致）。
 fn is_daemon_cli_input(words: &[String]) -> bool {
     let Some(first) = words.first() else {
         return false;
@@ -432,6 +432,11 @@ fn is_daemon_cli_input(words: &[String]) -> bool {
         return false;
     }
     if words.len() == 1 {
+        return true;
+    }
+    // `run` / `do_run` 是守护进程子命令本身（可带 `-c`），不是总线动作；
+    // 交给 `parse_daemon_cli` 才能保住 `vigilrecd run -c x.yml` 的路径。
+    if first == "run" || first == "do_run" {
         return true;
     }
     if first.starts_with("do_") || lookup(first).is_some() {
@@ -510,6 +515,11 @@ fn parse_daemon_cli(words: &[String], frontend: Frontend) -> Result<Command, Dis
             other if other.starts_with('-') => {
                 return Err(DispatchError::UnknownCliArg(other.to_string()));
             }
+            // `run` / `do_run` 是子命令本身，不是位置参数配置路径。
+            // 早先会把它们当成路径：`vigilrecd run` 于是在 cwd 造出名为 `run`
+            // 的默认配置并加载它（rooms 全空、profiles 只剩默认），而根配置
+            // 明明有房间——表现为「网页一个房间都没有」且启动日志 rooms=0。
+            "run" | "do_run" => {}
             other => config = other.to_string(),
         }
         i += 1;
@@ -874,6 +884,20 @@ mod tests {
         let c = cli(&["h.yml"]).unwrap();
         assert_eq!(c.action, "run");
         assert_eq!(c.args.get("config").map(String::as_str), Some("h.yml"));
+
+        // 子命令本身不能当配置路径：`vigilrecd run` 必须仍读 config.yml，
+        // 而不是在 cwd 造出名为 `run` 的默认配置（rooms 全空）。
+        for word in ["run", "do_run"] {
+            let c = cli(&[word]).unwrap();
+            assert_eq!(c.action, "run");
+            assert_eq!(
+                c.args.get("config").map(String::as_str),
+                Some("config.yml"),
+                "`{word}` 被误当配置文件路径"
+            );
+        }
+        let c = cli(&["run", "-c", "i.yml"]).unwrap();
+        assert_eq!(c.args.get("config").map(String::as_str), Some("i.yml"));
 
         assert_eq!(cli(&["--bad"]).unwrap_err().code(), "cmd.unknown_cli_arg");
         assert_eq!(cli(&["-c"]).unwrap_err().code(), "cmd.missing_cli_value");

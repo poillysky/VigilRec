@@ -32,13 +32,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::app::AppState;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{codes, ApiError, ApiResult};
 
 /// 探测默认目标（Cloudflare trace：回 `ip=` 与 `loc=`）。
-pub const DEFAULT_TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
+///
+/// 直接复用 `net::proxy_probe` 的同一份常量：手动探测（本模块）与周期探测
+/// （`net::proxy_probe`）必须用同一个目标，否则改一处漏一处、两套探测口径漂移。
+pub use vigilrec_net::proxy_probe::DEFAULT_TRACE_URL;
 
 /// 单次探测超时（22§4.1：8s）。
-pub const PROBE_TIMEOUT_SECS: u64 = 8;
+///
+/// 同样以 `net::proxy_probe::DEFAULT_PROBE_TIMEOUT` 为唯一真相源，避免手动
+/// test 与周期探测各写一份超时后漂移。
+pub const PROBE_TIMEOUT_SECS: u64 = vigilrec_net::proxy_probe::DEFAULT_PROBE_TIMEOUT.as_secs();
 
 /// 代理状态响应。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,10 +187,10 @@ async fn proxy_set_auth(
     State(st): State<Arc<AppState>>,
     Json(req): Json<AuthRequest>,
 ) -> ApiResult<Json<Value>> {
-    if !matches!(req.leg.as_str(), "api" | "cdn" | "browse") {
+    if !matches!(req.leg.as_str(), "api" | "cdn" | "browse" | "upload") {
         return Err(ApiError::bad_request(
-            "proxy.bad_leg",
-            format!("未知腿 `{}`；只允许 api / cdn / browse", req.leg),
+            codes::PROXY_BAD_LEG,
+            format!("未知腿 `{}`；只允许 api / cdn / browse / upload", req.leg),
         ));
     }
     let user = req.username.trim().to_string();
@@ -193,7 +199,7 @@ async fn proxy_set_auth(
     // 抛「net.proxy_auth.cdn 取值非法」让用户猜是哪个字段。
     if user.is_empty() != pass.is_empty() {
         return Err(ApiError::bad_request(
-            "proxy.auth_incomplete",
+            codes::PROXY_AUTH_INCOMPLETE,
             "用户名与密码必须同时提供（都填或都留空）",
         ));
     }
@@ -201,7 +207,7 @@ async fn proxy_set_auth(
         let now = st.config.version();
         if submitted != now {
             return Err(ApiError::conflict(
-                "config.version_conflict",
+                codes::CONFIG_VERSION_CONFLICT,
                 format!("版本冲突：提交 {submitted}，当前 {now}"),
             ));
         }
@@ -214,7 +220,9 @@ async fn proxy_set_auth(
             let cred = match leg.as_str() {
                 "api" => &mut cfg.net.proxy_auth.api,
                 "cdn" => &mut cfg.net.proxy_auth.cdn,
-                _ => &mut cfg.net.proxy_auth.browse,
+                "browse" => &mut cfg.net.proxy_auth.browse,
+                "upload" => &mut cfg.net.proxy_auth.upload,
+                _ => return Ok(false),
             };
             if cred.username == user && cred.password == pass {
                 return Ok(false);
@@ -274,8 +282,8 @@ async fn proxy_test(
     let leg = match req.leg.as_deref() {
         Some(raw) => vigilrec_net::ProxyLeg::parse(raw).ok_or_else(|| {
             ApiError::bad_request(
-                "proxy.bad_leg",
-                format!("未知代理腿 `{raw}`，只支持 api / cdn / browse"),
+                codes::PROXY_BAD_LEG,
+                format!("未知代理腿 `{raw}`，只支持 api / cdn / browse / upload"),
             )
         })?,
         // 省略时测 cdn 腿：录制数据面最常出问题，也是用户最想确认的那条。
@@ -291,7 +299,10 @@ async fn proxy_test(
     // 一个从服务器侧发起的 SSRF 跳板（`http://127.0.0.1:6379` 之类）。
     if let Some(t) = target {
         vigilrec_config::security::validate_outbound_url(t).map_err(|e| {
-            ApiError::bad_request("proxy.bad_target", format!("探测目标非法：{}", e.message()))
+            ApiError::bad_request(
+                codes::PROXY_BAD_TARGET,
+                format!("探测目标非法：{}", e.message()),
+            )
         })?;
     }
 
@@ -400,7 +411,7 @@ async fn proxy_reload(State(st): State<Arc<AppState>>) -> ApiResult<Json<Value>>
     let report = crate::app::reload_proxy(&st).map_err(|e| {
         // 配置非法是用户可修的问题，回 400 而不是 500——500 会让前端弹
         // 「后端崩了」并可能触发自动重试，把同一个错误刷满日志。
-        ApiError::bad_request("proxy.reload_failed", format!("代理热加载失败：{e}"))
+        ApiError::bad_request(codes::PROXY_RELOAD_FAILED, format!("代理热加载失败：{e}"))
     })?;
     Ok(Json(json!({
         "changed": report.changed.iter().map(|l| l.as_str()).collect::<Vec<_>>(),

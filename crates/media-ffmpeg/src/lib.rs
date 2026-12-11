@@ -26,9 +26,9 @@ pub use boundary::{
 };
 pub use concat::{
     concat_copy, concat_copy_args, concat_filter_args, concat_list, concat_reencode, extract_audio,
-    extract_audio_aac_args, extract_audio_args, normalize_all, normalize_args, remux, remux_args,
-    ConcatError, CONCAT_TIMEOUT_SECS, FALLBACK_AUDIO_BITRATE, FALLBACK_AUDIO_RATE, FALLBACK_CRF,
-    FALLBACK_FPS, FALLBACK_GOP, VIDEO_TIMESCALE,
+    extract_audio_aac_args, extract_audio_args, normalize_all, normalize_all_ts, normalize_args,
+    normalize_ts_args, remux, remux_args, ConcatError, CONCAT_TIMEOUT_SECS, FALLBACK_AUDIO_BITRATE,
+    FALLBACK_AUDIO_RATE, FALLBACK_CRF, FALLBACK_FPS, FALLBACK_GOP, VIDEO_TIMESCALE,
 };
 pub use probe::{
     duration_secs, expected_window, frame_rate_degraded, judge_probe, parse_probe_json,

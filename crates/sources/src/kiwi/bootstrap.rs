@@ -3,7 +3,9 @@
 //! 对齐 `refs/girlcams/app/internal/kiwi/bootstrap.go`：
 //! umid 格式为 `701#数字#7#hex`，服务端不校验；唯一动态的是节点 IP/端口与随机 session。
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::crypto::{base64_decode, decode_hex, hex_encode, rand_bytes, xor_byte};
@@ -26,13 +28,71 @@ const RESEND_INTERVAL: Duration = Duration::from_millis(600);
 const A1B2_HEADER_HEX: &str = "a1b2f7020000000078cbb2626affe4ed03003f3fe27eb56ff7\
 ec479dffe97b30a311f5105ee8db11ba4bb95756aeb7b7d2f1e75ee8de40df";
 
+/// 节点池缓存时长。池内节点/dns 路由是粗粒度的调度信息，10 分钟足够新鲜。
+const POOL_TTL: Duration = Duration::from_secs(600);
+
+/// 8003 引导响应解析出的节点池快照。
+///
+/// ```text
+/// node[] : { IP, Port(字符串), gid }        → gid → (ip, port)
+/// dns[]  : { name, route(base64 56B), gid } → name → (gid, route_id)
+/// session: base64 8B
+/// ```
+///
+/// `route_id` 直接从 route 模板 `[20:24]`（BE32）读出，避免再维护一张常量表。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NodePool {
+    pub session: Vec<u8>,
+    nodes: HashMap<u32, (String, u16)>,
+    dns: HashMap<String, (u32, u32)>,
+}
+
+impl NodePool {
+    /// gid 对应的业务节点地址。
+    pub(crate) fn node(&self, gid: u32) -> Option<(String, u16)> {
+        self.nodes.get(&gid).cloned()
+    }
+
+    /// dns 名（`kiwi_go` / `kiwi_cdn` …）对应的业务节点地址。
+    pub(crate) fn node_by_name(&self, name: &str) -> Option<(String, u16)> {
+        let gid = self.dns.get(name)?.0;
+        self.node(gid)
+    }
+}
+
+fn pool_cache() -> &'static Mutex<Option<(Arc<NodePool>, Instant)>> {
+    static C: OnceLock<Mutex<Option<(Arc<NodePool>, Instant)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+/// 进程级节点池（10 分钟缓存）：业务主机动态解析用，失败回退调用方的静态常量。
+pub(crate) fn pool_cached(timeout: Duration) -> Result<Arc<NodePool>, KiwiError> {
+    {
+        let g = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((pool, at)) = g.as_ref() {
+            if at.elapsed() <= POOL_TTL {
+                return Ok(Arc::clone(pool));
+            }
+        }
+    }
+    let pool = Arc::new(fetch_pool(timeout)?);
+    let mut g = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some((Arc::clone(&pool), Instant::now()));
+    Ok(pool)
+}
+
 /// 取本次会话的 8 字节 session；失败重试 3 轮，每轮有独立短超时。
 pub(crate) fn bootstrap_session(timeout: Duration) -> Result<Vec<u8>, KiwiError> {
+    Ok(fetch_pool(timeout)?.session)
+}
+
+/// 走一次 8003 引导并解析出完整节点池（含 session）。
+fn fetch_pool(timeout: Duration) -> Result<NodePool, KiwiError> {
     let attempt = timeout.min(ATTEMPT_TIMEOUT);
     let mut last: Option<KiwiError> = None;
     for _ in 0..3 {
         match bootstrap_once(attempt) {
-            Ok(session) => return Ok(session),
+            Ok(pool) => return Ok(pool),
             Err(e) => last = Some(e),
         }
     }
@@ -42,7 +102,7 @@ pub(crate) fn bootstrap_session(timeout: Duration) -> Result<Vec<u8>, KiwiError>
     )))
 }
 
-fn bootstrap_once(timeout: Duration) -> Result<Vec<u8>, KiwiError> {
+fn bootstrap_once(timeout: Duration) -> Result<NodePool, KiwiError> {
     let umid = make_umid();
     let android_id = hex_encode(&rand_bytes(8));
 
@@ -65,8 +125,8 @@ fn bootstrap_once(timeout: Duration) -> Result<Vec<u8>, KiwiError> {
     loop {
         // 拿到完整 JSON 就立刻返回：原实现即使首包已含 session 也要空等到
         // 读超时（12s），这就是半糖 Agora 签名慢的主因。
-        if let Ok(session) = extract_session(&segs) {
-            return Ok(session);
+        if let Ok(pool) = extract_pool(&segs) {
+            return Ok(pool);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -88,7 +148,7 @@ fn bootstrap_once(timeout: Duration) -> Result<Vec<u8>, KiwiError> {
     if segs.is_empty() {
         return Err(KiwiError::msg("8003 无响应"));
     }
-    extract_session(&segs)
+    extract_pool(&segs)
 }
 
 /// 生成 `701#<3位数字>#7#<8位hex>` 形式的设备标识。
@@ -182,12 +242,18 @@ fn parse_bootstrap_segs(w: &[u8]) -> Vec<(u32, Vec<u8>)> {
     segs
 }
 
-/// 从引导响应还原节点池 JSON 并取出 session。
+/// 从引导响应还原节点池 JSON 并解析出 session / 节点 / dns 路由。
 ///
 /// 数据段以 0x3f XOR 加密，前 16 字节可能是 0x31 0x32 前缀，需要剥掉。
-fn extract_session(segs: &[(u32, Vec<u8>)]) -> Result<Vec<u8>, KiwiError> {
+fn extract_pool(segs: &[(u32, Vec<u8>)]) -> Result<NodePool, KiwiError> {
+    // UDP 段可能乱序/重传（实测：偶发乱序时 JSON 被拼坏 → `EOF while parsing`）。
+    // 按 sn 排序去重后再拼，重传的同一 sn 只保留一份（对齐 duocai_login 的做法）。
+    let mut by_sn: std::collections::BTreeMap<u32, &[u8]> = std::collections::BTreeMap::new();
+    for (sn, pay) in segs {
+        by_sn.insert(*sn, pay.as_slice());
+    }
     let mut body = Vec::new();
-    for (_, pay) in segs {
+    for pay in by_sn.values() {
         if pay.len() < 4 || pay[0] != 0x57 || pay[1] != 0x03 {
             continue;
         }
@@ -225,17 +291,81 @@ fn extract_session(segs: &[(u32, Vec<u8>)]) -> Result<Vec<u8>, KiwiError> {
             _ => {}
         }
     }
-    let pool: serde_json::Value = serde_json::from_slice(&dec[start..end])
-        .map_err(|e| KiwiError::msg(format!("解析节点池失败: {e}")))?;
-    let session = pool
+    let pool: serde_json::Value = if end > start {
+        serde_json::from_slice(&dec[start..end])
+            .map_err(|e| KiwiError::msg(format!("解析节点池失败: {e}")))?
+    } else {
+        // 只有 `{` 没有配对 `}`：JSON 被截断（段丢失/仍在传输），交给上层重试。
+        return Err(KiwiError::msg("引导响应 JSON 不完整"));
+    };
+    parse_pool(&pool)
+}
+
+/// 解析节点池 JSON。字段容错：`IP/Port/gid` 键名大小写与 Port 的字符串/数字
+/// 两种形态都接受（不同 App 版本序列化不一致）。
+fn parse_pool(v: &serde_json::Value) -> Result<NodePool, KiwiError> {
+    let session = v
         .get("session")
-        .and_then(|v| v.as_str())
+        .and_then(|x| x.as_str())
         .ok_or_else(|| KiwiError::msg("节点池缺少 session"))?;
-    let bytes = base64_decode(session)?;
-    if bytes.len() != 8 {
-        return Err(KiwiError::msg(format!("session 长度异常 {}", bytes.len())));
+    let session = base64_decode(session)?;
+    if session.len() != 8 {
+        return Err(KiwiError::msg(format!(
+            "session 长度异常 {}",
+            session.len()
+        )));
     }
-    Ok(bytes)
+    let mut pool = NodePool {
+        session,
+        ..Default::default()
+    };
+
+    if let Some(arr) = v.get("node").and_then(|x| x.as_array()) {
+        for n in arr {
+            let gid = n.get("gid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let ip = n
+                .get("IP")
+                .or_else(|| n.get("ip"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let port = match n.get("Port").or_else(|| n.get("port")) {
+                Some(serde_json::Value::String(s)) => s.trim().parse::<u16>().ok(),
+                Some(serde_json::Value::Number(x)) => x.as_u64().map(|v| v as u16),
+                _ => None,
+            }
+            .unwrap_or(0);
+            if gid > 0 && !ip.is_empty() && port > 0 {
+                pool.nodes.entry(gid).or_insert((ip, port));
+            }
+        }
+    }
+
+    if let Some(arr) = v.get("dns").and_then(|x| x.as_array()) {
+        for d in arr {
+            let name = d
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let gid = d.get("gid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            // route 模板 56B：`[20:24]` = BE32 服务路由 id（kiwi_go=0x1a8…）。
+            let route_id = d
+                .get("route")
+                .and_then(|x| x.as_str())
+                .and_then(|s| base64_decode(s).ok())
+                .filter(|b| b.len() >= 24)
+                .map(|b| u32::from_be_bytes([b[20], b[21], b[22], b[23]]))
+                .unwrap_or(0);
+            if !name.is_empty() && gid > 0 {
+                pool.dns.insert(name, (gid, route_id));
+            }
+        }
+    }
+
+    Ok(pool)
 }
 
 #[cfg(test)]
@@ -260,5 +390,41 @@ mod tests {
         assert_eq!(1, parsed.len());
         assert_eq!(4, parsed[0].0);
         assert_eq!(payload, parsed[0].1);
+    }
+
+    /// 节点池 JSON 解析：gid→节点、dns 名→(gid, route_id)（route `[20:24]`）。
+    #[test]
+    fn parses_node_pool_json() {
+        use base64::Engine;
+        let route = super::super::route::build_route(0x1a8, 0x97, 0x89, 0x6b19_14bb);
+        let route_b64 = base64::engine::general_purpose::STANDARD.encode(&route);
+        let cdn = super::super::route::build_route(0x1aa, 0x8a, 0x12, 0x6b1b_bcb1);
+        let cdn_b64 = base64::engine::general_purpose::STANDARD.encode(&cdn);
+        let v = serde_json::json!({
+            "node": [
+                {"IP": "162.14.205.62", "Port": "9111", "gid": 67},
+                {"IP": "1.13.188.176", "Port": 7757, "gid": 66},
+            ],
+            "dns": [
+                {"name": "kiwi_go", "route": route_b64, "gid": 67},
+                {"name": "kiwi_cdn", "route": cdn_b64, "gid": 48},
+            ],
+            "session": "xx+dOKBqL+Q=",
+        });
+        let pool = parse_pool(&v).expect("pool");
+        assert_eq!(
+            pool.session,
+            vec![0xc7, 0x1f, 0x9d, 0x38, 0xa0, 0x6a, 0x2f, 0xe4]
+        );
+        assert_eq!(
+            pool.node_by_name("kiwi_go"),
+            Some(("162.14.205.62".to_string(), 9111))
+        );
+        // dns 里的 route 模板 `[20:24]` 必须能解出服务路由 id。
+        assert_eq!(pool.dns.get("kiwi_go").map(|v| v.1), Some(0x1a8));
+        assert_eq!(pool.dns.get("kiwi_cdn").map(|v| v.1), Some(0x1aa));
+        // gid 48 未出现在 node 列表 → 取不到地址（封面回退静态 7955）。
+        assert_eq!(pool.node_by_name("kiwi_cdn"), None);
+        assert_eq!(pool.nodes.len(), 2);
     }
 }

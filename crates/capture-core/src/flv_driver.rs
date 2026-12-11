@@ -52,6 +52,8 @@ pub use vigilrec_config::normalize::DEFAULT_RECONNECT_DELAY_MAX_SEC;
 pub const DEFAULT_BUF_SIZE_KB: u64 = 64;
 /// 读缓冲收敛区间（KB），见 11-媒体面 §6.3。
 const BUF_SIZE_RANGE: (u64, u64) = (32, 256);
+/// 首个媒体 tag 之前缓存的前导 tag 上限（script + 音视频 sequence header）。
+const MAX_PENDING_HEAD_TAGS: usize = 8;
 
 /// 配置值 → 读超时基线（秒）。`0`/负数取内置 15s。
 pub fn effective_rw_timeout_sec(cfg: i64) -> u64 {
@@ -187,17 +189,10 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
             )
         })?;
     }
-    let writer = SessionWriter::spawn(writer_cfg(&job.media)).map_err(|e| {
-        (
-            "io_failed".to_string(),
-            format!("打开写线程失败 {}: {e}", job.media.display()),
-        )
-    })?;
-    if let Some(slot) = &job.progress {
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(writer.progress_handle());
-        }
-    }
+    // 首片的文件**不在这里创建**：等第一个音视频 tag 到齐、确定有真实媒体后
+    // 再 `File::create`（见 `FlvSink::ensure_writer`）。开录时只建目录，
+    // 这样连接只给元数据就断时不会留下一个 0 字节的 P01 占位，第一个有用的
+    // 分片才会是 P01。
 
     // 读超时 / 退避 / 读缓冲：配置 0 一律回落内置默认，越界按 11-媒体面 §6.3 收敛。
     let rw_sec = effective_rw_timeout_sec(job.rw_timeout_sec);
@@ -213,8 +208,10 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
         preamble: FlvPreambleCache::new(),
         dedupe: FlvBoundaryDedupe::new(),
         rotate: FlvSplitRuntime::new(max_duration_ms, max_bytes, 0),
-        writer: Some(writer),
+        writer: None,
         seq: 0,
+        head_written: false,
+        pending_head: Vec::new(),
         written_this_connection: 0,
         last_write_wall_ms: now_ms(),
         part_list: vec![PartRef {
@@ -238,12 +235,10 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
         finished: false,
     };
 
-    // 首片由本驱动自己创建，源流的文件头会被 `split_tags_any_header` 当作
-    // 非 tag 字节丢掉；必须先补写标准文件头，否则首片只有 onMetaData、
-    // ffprobe 判 invalid，整组合并会被这一片拖死。
-    if let Some(w) = sink.writer.as_ref() {
-        let _ = w.try_send(Fragment::init(0, file_header_block().to_vec()));
-    }
+    // 首片的文件与文件头**都不在这里创建/写入**：等第一个音视频 tag 到齐，
+    // 再创建 P01 并连同 script / sequence header 一起落盘。连接只给元数据
+    // 就断时连文件都不会出现（不是留一个 0 字节 P01），不会产出
+    // 「FLV 头 + onMetaData」的坏开头，也不会白占一个分片编号。
 
     let mut backoff = RECONNECT_BACKOFF_MIN_MS.min(max_backoff_ms);
     let mut idle_rounds = 0u32;
@@ -368,6 +363,17 @@ struct FlvSink {
     split_initialized: bool,
     /// 轮转回调（登记会话台账）。
     on_part: Option<SharedPartHook>,
+    /// 当前分片是否已经把文件头/前导写进写线程。
+    ///
+    /// 首片必须等到**首个音视频 tag** 才写前导：连接只给元数据就断时，part
+    /// 保持 0 字节，由合并侧清理并判 Failed，绝不产出「FLV 头 + onMetaData」
+    /// 的坏开头（ffprobe 判 invalid，整组 concat 会卡死）。
+    head_written: bool,
+    /// 首个媒体 tag 之前收到的 script/sequence header 原始字节。
+    ///
+    /// 前导缓存通常已包含它们（`FlvPreambleCache::render`）；缓存没拿到文件头
+    /// （续接块从 tag 中间开始）时用这份兜底，保证 part 仍可独立解码。
+    pending_head: Vec<Vec<u8>>,
     /// 当前分片写线程的进度账本槽。
     progress: Option<ProgressSlot>,
     total_bytes: u64,
@@ -394,6 +400,38 @@ fn is_seq_header(tag: &FlvTag<'_>) -> bool {
     }
 }
 
+/// 拼出 part 开头的文件头字节。
+///
+/// 前导缓存命中时直接用缓存（文件头 + script tag + sequence header）；缓存
+/// 没拿到文件头（续接块从 tag 中间开始）时用标准头兜底，再补上先于媒体
+/// 收到的前导 tag，保证 part 至少结构合法。
+fn compose_head(preamble: &FlvPreambleCache, pending: &[Vec<u8>]) -> Vec<u8> {
+    let Some(mut out) = preamble.render() else {
+        let mut out = file_header_block().to_vec();
+        for tag in pending {
+            out.extend_from_slice(tag);
+        }
+        return out;
+    };
+    // 前导缓存按「第一块数据」捕获；读缓冲可能把 sequence header 切到下一块，
+    // 缓存里没有的类型再用 pending 补上，避免 part 有文件头但缺解码参数。
+    for tag in pending {
+        let Some(&tag_type) = tag.first() else {
+            continue;
+        };
+        let missing = match tag_type {
+            0x12 => preamble.script_tag.is_none(),
+            0x09 => preamble.video_seq_header.is_none(),
+            0x08 => preamble.audio_seq_header.is_none(),
+            _ => false,
+        };
+        if missing {
+            out.extend_from_slice(tag);
+        }
+    }
+    out
+}
+
 impl FlvSink {
     /// 一次连接结束：记墙钟、标记续接。
     fn end_connection(&mut self) {
@@ -406,6 +444,21 @@ impl FlvSink {
     fn push_tag(&mut self, tag: &FlvTag<'_>) {
         let mut buf = Vec::with_capacity(tag.total_len);
         write_tag(&mut buf, tag, tag.timestamp);
+        if !self.head_written {
+            if matches!(tag.tag_type, TagType::Script) || is_seq_header(tag) {
+                // 首个媒体 tag 之前的前导只缓存：连接只给元数据就断时，
+                // part 必须保持 0 字节，绝不能产出「FLV 头 + onMetaData」。
+                if self.pending_head.len() < MAX_PENDING_HEAD_TAGS {
+                    self.pending_head.push(buf);
+                }
+                return;
+            }
+            self.write_head();
+            if !self.head_written {
+                // 前导没写成功，媒体 tag 也不能先落盘（否则文件头不在最前）。
+                return;
+            }
+        }
         let Some(w) = self.writer.as_ref() else {
             return;
         };
@@ -424,11 +477,81 @@ impl FlvSink {
         self.last_write_wall_ms = now_ms();
     }
 
+    /// 首个真实媒体落盘前才创建 part0 文件。
+    ///
+    /// 开录时只登记 P01 路径、不创建文件：否则连接只给元数据就断会留下
+    /// 0 字节 P01，随后被清理，第一个有用的分片被迫叫 P02。延迟到这里，
+    /// P01 一定对应第一份真实媒体。
+    fn ensure_writer(&mut self) -> bool {
+        if self.writer.is_some() {
+            return true;
+        }
+        let path = self
+            .part_list
+            .first()
+            .map(|p| p.media_path.clone())
+            .unwrap_or_else(|| self.media.clone());
+        match SessionWriter::spawn(writer_cfg(&path)) {
+            Ok(w) => {
+                if let Some(slot) = &self.progress {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(w.progress_handle());
+                    }
+                }
+                self.writer = Some(w);
+                true
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    path = %path.display(),
+                    "FLV 创建首片文件失败，结束录制"
+                );
+                self.finished = true;
+                false
+            }
+        }
+    }
+
+    /// 写当前 part 的文件头与前导（每个 part 只写一次）。
+    ///
+    /// 只有第一个音视频 tag 到来时才调用：文件也是此刻才创建，没有媒体就
+    /// 相等于没有 part，不会留下任何残片。
+    fn write_head(&mut self) {
+        if self.head_written {
+            return;
+        }
+        if !self.ensure_writer() {
+            return;
+        }
+        let head = compose_head(&self.preamble, &self.pending_head);
+        let Some(w) = self.writer.as_ref() else {
+            return;
+        };
+        if !w.send_wait(Fragment::init(0, head), 500) {
+            tracing::warn!("FLV 前导写队列持续满载 500ms，等待下一个 tag 重试");
+            return;
+        }
+        self.pending_head.clear();
+        self.head_written = true;
+    }
+
     /// 轮转：收尾当前分片，开新文件并重写前导。
     fn rotate_now(&mut self, base_ts: u32) {
+        // 首片还没有任何媒体落盘（文件都没创建）：此刻切 P02 只会白留一个
+        // 空 P01，把「第一个有用的分片」挤成 P02。忽略这次轮转，只把切分
+        // 基准重置到当前帧；媒体随后写入 P01，后续再按真实阈值切。
+        if self.writer.is_none() {
+            self.rotate.restart(u64::from(base_ts));
+            self.seq = 0;
+            return;
+        }
         if let Some(w) = self.writer.take() {
             let _ = w.finish();
         }
+        // 关闭合并时 part0 走单片模板、名字里没有 `-Pnn`：先把它就地改名成
+        // `-P01`，否则第一个续片会拼成 `-P02`，编号出现空档（§6）。
+        self.promote_part0();
         // 会话台账的 part_no 是 0 起的（part0=0），文件名 `-Pnn` 是 1 起的，
         // 两者差 1。绝不能用「轮转次数」直接拼文件名：part0 本身已命名为
         // `-P01` 时（开启合并的默认路径），第一次轮转会拼出同名文件，
@@ -496,12 +619,10 @@ impl FlvSink {
                 self.part_list.push(info);
                 self.writer = Some(w);
                 // 新分片必须重发前导：没有文件头与 sequence header，
-                // 这一段单独播放是黑屏。
-                if let Some(head) = self.preamble.render() {
-                    if let Some(w) = self.writer.as_ref() {
-                        let _ = w.try_send(Fragment::init(0, head));
-                    }
-                }
+                // 这一段单独播放是黑屏。轮转由媒体关键帧触发，必有媒体。
+                self.head_written = false;
+                self.pending_head.clear();
+                self.write_head();
                 self.rotate.restart(u64::from(base_ts));
                 self.seq = 0;
             }
@@ -512,16 +633,68 @@ impl FlvSink {
         }
     }
 
+    /// 首次切分前把未带 `-Pnn` 的 part0 就地改名成 `-P01`（媒体 + `.idx`）。
+    ///
+    /// 只在关闭合并的单片模板下发生：开启合并时 part0 本来就是 `-P01`。
+    /// 此刻 part0 已封口（写线程已 finish），rename 不会与写入竞争。
+    fn promote_part0(&mut self) {
+        if self.part_list.len() != 1 {
+            return;
+        }
+        let Some(part0) = self.part_list.first_mut() else {
+            return;
+        };
+        let raw = part0
+            .media_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if vigilrec_state::layout::strip_part_suffix(raw) != raw {
+            return;
+        }
+        let dir = part0
+            .media_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        let ext = part0
+            .media_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("flv");
+        let media = dir.join(format!("{raw}-P01.{ext}"));
+        let index = vigilrec_state::layout::index_path(&media);
+        if let Err(e) = std::fs::rename(&part0.media_path, &media) {
+            tracing::warn!(
+                error = %e,
+                path = %part0.media_path.display(),
+                "part0 改名 -P01 失败，首个续片编号仍从 P02 起"
+            );
+            return;
+        }
+        let _ = std::fs::rename(&part0.index_path, &index);
+        part0.media_path = media;
+        part0.index_path = index;
+    }
+
     /// 收尾，返回 `(字节, 分片)`。
     fn close(&mut self) -> (u64, u64) {
         if let Err(e) = self.flush_pending() {
             tracing::warn!(error = %e, "FLV 关闭前余量解析失败，已写数据保留");
         }
+        let had_writer = self.writer.is_some();
         if let Some(w) = self.writer.take() {
             if let Some(s) = w.finish() {
                 self.total_bytes = self.total_bytes.max(s.bytes);
                 self.total_fragments = self.total_fragments.max(s.fragments);
             }
+        }
+        // 整条 run 没有任何媒体落盘（P01 文件从未创建）：不伪造封口事件，
+        // 交给 engine 把 part0 判 Failed。0 字节文件从未存在，也无需清理，
+        // 更不会占掉「第一个有用的分片」的 P01 编号。
+        if !had_writer && self.total_bytes == 0 {
+            self.finished = true;
+            return (0, 0);
         }
         // run 收尾：最后一片也要发封口事件，否则 L3a 的台账里这片永远是
         // Recording，合并/清理都看不到它。字节数以文件实际大小为准（写线程
@@ -679,6 +852,28 @@ mod tests {
         assert!(!is_seq_header(&tag(TagType::Audio, &[0xAF, 0x01])));
         // script tag 单独按类型排除，不属于 sequence header 判定
         assert!(!is_seq_header(&tag(TagType::Script, &[])));
+    }
+
+    #[test]
+    fn compose_head_falls_back_to_standard_header_plus_pending() {
+        let pending = vec![vec![
+            0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]];
+        let head = compose_head(&FlvPreambleCache::new(), &pending);
+        assert!(head.starts_with(b"FLV"));
+        assert!(head.ends_with(&pending[0]));
+    }
+
+    #[test]
+    fn compose_head_backfills_seq_header_captured_after_header_chunk() {
+        let header = vigilrec_media::flv::FlvHeader::parse(&file_header_block()).unwrap();
+        let mut preamble = FlvPreambleCache::new();
+        preamble.file_header = Some(header);
+        // 读缓冲把视频 sequence header 切到下一块：前导缓存没它，pending 有。
+        let pending = vec![vec![0x09u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]];
+        let head = compose_head(&preamble, &pending);
+        assert!(head.starts_with(b"FLV"));
+        assert!(head.ends_with(&pending[0]));
     }
 
     #[test]

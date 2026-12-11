@@ -103,6 +103,12 @@ async fn list_rooms(
     }
     let keyword = q.q.unwrap_or_default();
     let rooms = st.baoyu_rooms(plat, &keyword).await?;
+    // 自动捕获：边浏览边把「主播名 → 封面」写进名字索引（多彩按名复用靠它）。
+    if st.covers.capture_rooms(&rooms, "baoyu") > 0 {
+        if let Err(e) = st.covers.persist_name_index(&st.state_dir) {
+            tracing::warn!(error = %e, "封面名字索引落盘失败");
+        }
+    }
     Ok(Json(RoomsReply { plat, rooms }))
 }
 

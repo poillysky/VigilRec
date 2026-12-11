@@ -39,7 +39,8 @@ pub struct Baoyu;
 
 /// 具体子平台 ID 常量。
 const PLAT_XIAODAJI: i64 = 383; // 小妲己：getPrivateLimit FLV
-const PLAT_BANTANG: i64 = 449; // 半糖：Agora（channel=real_room_id）
+/// 半糖：Agora（channel=real_room_id）。公开给 httpd 侧「封面名字索引」实时搜 449 兜底用。
+pub const PLAT_BANTANG: i64 = 449;
 const PLAT_MIYU: i64 = 474; // 密语：Agora encrypt_ext 直给（string_uid）
 /// Hot51：RTMP 源站，CDN 有地区白名单，缺省必须走代理。
 const PLAT_HOT51: i64 = 473;
@@ -663,6 +664,28 @@ pub struct BaoyuRoom {
     pub cover: String,
     pub online: bool,
     pub viewers: i64,
+    /// 是否付费房（多彩 `livePayType != 0`；其它平台恒 false）。
+    pub paid: bool,
+    /// 付费类型：0 免费 / 2 按场 / 4 按分钟（多彩；其它平台 0）。
+    pub pay_type: i64,
+    /// 展示价（多彩 = `liveFee / 2`，单位见 `pay_unit`；其它平台 0）。
+    pub price: i64,
+    /// 计价单位：`session`（鑽/场）/ `minute`（鑽/分钟）/ 空。
+    pub pay_unit: String,
+    /// 是否正在 PK（多彩 `battleId != 0`；其它平台恒 false）。
+    pub in_pk: bool,
+    /// PK 场次 id：同一场 PK 的两间房共享该值，0 表示不在 PK。
+    pub pk_id: i64,
+    /// 该房命中的频道名（多彩合并视图里可能有多个；单频道视图为空）。
+    pub channels: Vec<String>,
+    /// 是否真人直播房（多彩 `f28==2`）；搜索结果里未开播/非真人房为 false。
+    pub live: bool,
+    /// 房间所属频道 id（多彩 `menu_id`；合并视图拼房间 URL 用，其它平台 0）。
+    pub menu: i64,
+    /// 城市（多彩 `f5`，如「杭州市」；其它平台空串）。
+    pub city: String,
+    /// 第二张图（多彩 `f31` 竖版封面/侧脸，详情预览用；其它平台空串）。
+    pub cover2: String,
 }
 
 /// 取业务 token；遇到 1035 时 invalidate 后强制重登一次再试。
@@ -782,6 +805,58 @@ impl Baoyu {
     /// 服务端的 `keyword` 参数实测不生效（对齐参考实现
     /// `refs/girlcams/app/internal/live/sites/baoyu.go:511` 的兜底注释），
     /// 所以本地再过滤一次——不然用户搜「小」会拿到整页房间。
+    /// 用半糖(449) 房间列表做「主播是否在线」的**外部判据**（多彩主播在线判定用）。
+    ///
+    /// 语义（老大拍板）：某个主播名在半糖 449 的**当前房间列表里出现 = 在线**，
+    /// 不出现 = 离线。这比多彩自身的 `f28==2`（永远是真人房分类、下播也留着）
+    /// 准得多——半糖列表只挂真在播的房间。
+    ///
+    /// 注意：**用的是「名字在不在列表里」这个存在性**，不是 `online` 字段
+    /// （实测 449 的 `room_list[].online` 恒为 1，是伪字段，见 probe 注释）。
+    ///
+    /// 返回：
+    /// - `Some(true)`：列表可用且含该名（在线）；
+    /// - `Some(false)`：列表完整且不含该名（离线）；
+    /// - `None`：列表拉取失败/不完整/无登录态，调用方应回退自身判据 + Agora 兜底。
+    ///
+    /// 走 `plat_room_cached` 同一份 30s 缓存，不会每个房间各拉一次全量列表。
+    pub async fn bantang_has_name(ctx: &AdapterCtx, name: &str) -> Option<bool> {
+        let want = name.trim();
+        if want.is_empty() {
+            return None;
+        } // 用 449 的完整列表快照（复用 plat 缓存槽）。
+        let slot = plat_slot(PLAT_BANTANG);
+        let mut guard = slot.lock().await;
+        let fresh = guard
+            .as_ref()
+            .is_some_and(|c| c.at.elapsed() < PLAT_LIST_TTL);
+        if !fresh {
+            match fetch_plat_rooms(ctx, PLAT_BANTANG).await {
+                Ok((items, complete)) => {
+                    *guard = Some(PlatListCache {
+                        at: Instant::now(),
+                        items,
+                        complete,
+                    });
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "半糖 449 列表获取失败，在线判据回退");
+                    return None;
+                }
+            }
+        }
+        let cache = guard.as_ref()?;
+        let verdict = bantang_name_verdict(&cache.items, cache.complete, want);
+        tracing::debug!(
+            want,
+            total = cache.items.len(),
+            complete = cache.complete,
+            verdict = ?verdict,
+            "半糖 449 在线判据"
+        );
+        verdict
+    }
+
     pub async fn sub_rooms(
         ctx: &AdapterCtx,
         plat_id: i64,
@@ -807,6 +882,17 @@ impl Baoyu {
                 cover: it.cover,
                 online: it.online,
                 viewers: it.viewers,
+                paid: false,
+                pay_type: 0,
+                price: 0,
+                pay_unit: String::new(),
+                in_pk: false,
+                pk_id: 0,
+                channels: Vec::new(),
+                live: it.online,
+                menu: 0,
+                city: String::new(),
+                cover2: String::new(),
             });
         }
         Ok(out)
@@ -1109,6 +1195,30 @@ async fn plat_room_cached(ctx: &AdapterCtx, plat: i64, rid: &str) -> CachedRoom 
         Some(it) => CachedRoom::Hit(it.clone()),
         None if cache.complete => CachedRoom::Absent,
         None => CachedRoom::Unknown,
+    }
+}
+
+/// 半糖 449「主播是否在线」的纯判定：看主播名在不在当前房间列表里。
+///
+/// - 命中 → `Some(true)`（在线）；
+/// - 列表完整且未命中 → `Some(false)`（离线）；
+/// - 列表不完整且未命中 → `None`（不能断言，调用方回退）。
+///
+/// 名字按 `trim` 后**精确**匹配（多彩与半糖按主播名关联，见封面复用同源）。
+fn bantang_name_verdict(items: &[PlatRoomItem], complete: bool, want: &str) -> Option<bool> {
+    let want = want.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let hit = items
+        .iter()
+        .any(|it| it.name.trim() == want || it.title.trim() == want);
+    if hit {
+        Some(true)
+    } else if complete {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -1503,6 +1613,34 @@ mod tests {
         assert!(!it2.online);
 
         assert!(PlatRoomItem::from_value(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn bantang_name_verdict_three_states() {
+        let mk = |n: &str| PlatRoomItem {
+            id: 1,
+            room_id: 1,
+            name: n.to_string(),
+            title: String::new(),
+            cover: String::new(),
+            online: true,
+            viewers: 0,
+        };
+        let items = vec![mk("疯狂女团"), mk("阿冷不太冷o")];
+
+        // 命中 → 在线。
+        assert_eq!(bantang_name_verdict(&items, true, "疯狂女团"), Some(true));
+        // 不命中 + 列表完整 → 离线。
+        assert_eq!(
+            bantang_name_verdict(&items, true, "差不多姑娘"),
+            Some(false)
+        );
+        // 不命中 + 列表不完整 → 不能断言。
+        assert_eq!(bantang_name_verdict(&items, false, "差不多姑娘"), None);
+        // 空名 → 不判。
+        assert_eq!(bantang_name_verdict(&items, true, "  "), None);
+        // 首尾空白 trim 后匹配。
+        assert_eq!(bantang_name_verdict(&items, true, " 疯狂女团 "), Some(true));
     }
 
     #[test]

@@ -9,6 +9,7 @@ import { ui } from './stores/ui'
 import ToastLayer from './components/ToastLayer.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
 import { notifyMessageKey } from './i18n/notify'
+import type { BusEvent } from './api/types'
 
 const store = useAppStore()
 const route = useRoute()
@@ -83,6 +84,23 @@ function fmtTime(ms: number): string {
   const d = new Date(ms)
   const p = (n: number) => String(n).padStart(2, '0')
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+/**
+ * 从事件 detail 里抽出一段「人话」的具体描述，接在固定文案后面。
+ *
+ * 后端 `BusEvent.detail` 里通常带 `detail`（具体原因，如「にゃん 分片不可播放
+ * （0 字节、认不出容器）…」）。只显示固定键文案（如「不可恢复错误」）会让用户
+ * 完全看不出到底哪出问题；这里把具体描述补上。取 `detail`/`message`/`reason`/`error`
+ * 中第一个非空串；都没有则返回空串（前端只显示标题）。
+ */
+function notifyDetail(n: { event: BusEvent }): string {
+  const d = n.event.detail ?? {}
+  for (const k of ['detail', 'message', 'reason', 'error']) {
+    const v = d[k]
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  }
+  return ''
 }
 
 /** 进入业务页：连 SSE + 拉首屏 + 启通知轮询。幂等（重复调用由 store.connect 内部去重）。 */
@@ -282,6 +300,12 @@ onBeforeUnmount(() => {
                 <div class="min-w-0 flex-1">
                   <div class="break-words text-sm leading-5 text-slate-700">
                     {{ notifyMessageKey(n.event.message_key) }}
+                  </div>
+                  <div
+                    v-if="notifyDetail(n)"
+                    class="mt-1 break-words text-[12.5px] leading-5 text-slate-500"
+                  >
+                    {{ notifyDetail(n) }}
                   </div>
                   <div class="mt-1 flex items-center gap-1.5 text-[11px] text-slate-400">
                     <span class="truncate">{{ n.event.category }}</span>

@@ -357,7 +357,7 @@ impl FieldPath {
             return None;
         }
         let leg = names[2];
-        if !matches!(leg, "api" | "cdn" | "browse") {
+        if !matches!(leg, "api" | "cdn" | "browse" | "upload") {
             return None;
         }
         let slot = names[3];
@@ -1239,6 +1239,16 @@ pub fn apply_update(
         |c: &mut Config, v| c.net.proxies.browse = v,
         as_str_owned
     );
+    // 上传腿（封面抓取 / 成品上传，见 model.rs `ProxiesConfig::upload`）：与
+    // api/cdn/browse 平级，前端 `setSharedProxy` 一次写四腿，漏了这里会让
+    // 「保存共用出口」在第四次写入时抛 `config.not_writable`(403)。
+    simple!(
+        "net.proxies.upload",
+        [("net", false), ("proxies", false), ("upload", false)],
+        |c: &Config| c.net.proxies.upload.clone(),
+        |c: &mut Config, v| c.net.proxies.upload = v,
+        as_str_owned
+    );
     // 期望出口地区（ISO 3166-1 alpha-2）：`cdn-cgi/trace` 的 `loc=` 与它不符
     // 就记 `proxy_exit_mismatch`（22§4.2）。空 = 不校验。
     simple!(
@@ -1342,7 +1352,8 @@ pub fn apply_update(
             "api" => &mut cfg.net.proxy_auth.api,
             "cdn" => &mut cfg.net.proxy_auth.cdn,
             "browse" => &mut cfg.net.proxy_auth.browse,
-            _ => unreachable!("matches_proxy_auth 只认三腿"),
+            "upload" => &mut cfg.net.proxy_auth.upload,
+            _ => unreachable!("matches_proxy_auth 只认四腿"),
         };
         let target = if slot == "username" {
             &mut cred.username
@@ -1934,7 +1945,7 @@ mod tests {
         assert_eq!(p.render(), "platforms_cfg.baoyu.enabled");
     }
 
-    /// 分腿认证路径必须能被 `matches_proxy_auth` 认出来，且只认三腿两槽。
+    /// 分腿认证路径必须能被 `matches_proxy_auth` 认出来，且只认四腿两槽。
     ///
     /// 这条容易写错的地方是段数：`net.proxy_auth.api.password` 是四段，而
     /// `matches` 系列方法都按段数精确匹配，多一个 `.extra` 就会静默落到
@@ -1952,7 +1963,7 @@ mod tests {
             Some(("browse".to_string(), "username".to_string()))
         );
         for bad in [
-            "net.proxy_auth.direct.password",   // 腿名不在三腿内
+            "net.proxy_auth.direct.password",   // 腿名不在四腿内
             "net.proxy_auth.api.token",         // 槽名不对
             "net.proxy_auth.api",               // 段数不足
             "net.proxy_auth.api.password.deep", // 段数过多

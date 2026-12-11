@@ -59,7 +59,10 @@ pub fn parse_agora_url(url: &str) -> Result<WebRtcPlan, SourceError> {
         uid,
         uid_str,
         string_uid,
-        proxy: ProxyLeg::Api,
+        // agora 信令（AP 选路/join/ticket 续期）直连：实测直连 AP 四域名可达，
+        // 走 api 腿代理反而受代理出口抖动连累（曾导致「AP 选路失败：4 个候选
+        // 域名均不可用」）。媒体面本来就是 UDP 直连，不受此影响。
+        proxy: ProxyLeg::Direct,
     })
 }
 
@@ -177,7 +180,7 @@ mod tests {
         assert_eq!(plan.channel, "chan9");
         assert_eq!(plan.app_id, "A1");
         assert_eq!(plan.uid, 7);
-        assert_eq!(plan.proxy, ProxyLeg::Api);
+        assert_eq!(plan.proxy, ProxyLeg::Direct);
         // opaque 里的 url 能被重新解析成同一 plan
         let again = parse_agora_url(
             probe

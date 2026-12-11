@@ -22,7 +22,11 @@ pub const WORKER_CAP: usize = 4;
 ///
 /// 小于 64 KiB 时，一个 6 秒的 1080p 分片会产生上千次 `write` 系统调用；
 /// 大于 4 MiB 则在「录制刚结束要立刻读这个文件做后处理」时多一次全量 flush。
-pub const WRITE_BUF_BYTES: usize = vigilrec_config::units::MB as usize;
+///
+/// 直接复用 `media::writer::WRITE_BUF_BYTES`：这既是资源估算里
+/// `resident_bytes` 的每路写缓冲，也是 `FileSink` 实际建 `BufWriter` 用的容量，
+/// 必须是同一个真相源，否则估算与实占长期对不上。
+pub const WRITE_BUF_BYTES: usize = vigilrec_media::writer::WRITE_BUF_BYTES;
 
 /// 写盘通道容量（单位：分片/块）。
 pub const WRITE_CHANNEL_CAP: usize = 256;

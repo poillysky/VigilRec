@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::app::AppState;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{codes, ApiError, ApiResult};
 
 /// 组装路由。
 pub fn router() -> Router<Arc<AppState>> {
@@ -339,17 +339,7 @@ async fn download_artifact(
 }
 
 fn content_type_for(container: &str) -> &'static str {
-    match container {
-        "mp4" => "video/mp4",
-        "flv" => "video/x-flv",
-        "ts" => "video/mp2t",
-        "mkv" => "video/x-matroska",
-        "srt" => "application/x-subrip",
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        _ => "application/octet-stream",
-    }
+    vigilrec_config::media_ext::mime_for_ext(container)
 }
 
 /// 缩略图生成并发上限：列表页一屏可能触发多张，不能无限拉 ffmpeg。
@@ -698,7 +688,7 @@ async fn fs_cleanup(
     let root = st.fs.resolve_existing(&wanted)?;
     let canon = std::fs::canonicalize(&root).map_err(|e| {
         ApiError::bad_request(
-            "fs.cleanup",
+            codes::FS_CLEANUP,
             format!("无法解析目录 {}: {e}", root.display()),
         )
     })?;
@@ -709,7 +699,7 @@ async fn fs_cleanup(
     });
     if !is_staging {
         return Err(ApiError::bad_request(
-            "fs.cleanup_root",
+            codes::FS_CLEANUP_ROOT,
             "只能清理 staging 根（archive 不在手动清理范围内）",
         ));
     }
@@ -774,10 +764,13 @@ async fn fs_purge_dir(
     let cfg = st.config.store().load_full();
     let archive = cfg.output.archive.trim();
     if archive.is_empty() {
-        return Err(ApiError::bad_request("fs.purge_dir", "未配置归档根"));
+        return Err(ApiError::bad_request(codes::FS_PURGE_DIR, "未配置归档根"));
     }
     let arch = std::fs::canonicalize(archive).map_err(|e| {
-        ApiError::bad_request("fs.purge_dir", format!("无法解析归档根 {archive}: {e}"))
+        ApiError::bad_request(
+            codes::FS_PURGE_DIR,
+            format!("无法解析归档根 {archive}: {e}"),
+        )
     })?;
     let target = match st.fs.resolve_existing(&body.path) {
         Ok(p) => p,
@@ -796,18 +789,18 @@ async fn fs_purge_dir(
     };
     let canon = std::fs::canonicalize(&target).map_err(|e| {
         ApiError::bad_request(
-            "fs.purge_dir",
+            codes::FS_PURGE_DIR,
             format!("无法解析目录 {}: {e}", target.display()),
         )
     })?;
     if canon == arch || !canon.starts_with(&arch) {
         return Err(ApiError::bad_request(
-            "fs.purge_dir_scope",
+            codes::FS_PURGE_DIR_SCOPE,
             "只能清理归档根下的子目录",
         ));
     }
     if !canon.is_dir() {
-        return Err(ApiError::bad_request("fs.purge_dir", "目标不是目录"));
+        return Err(ApiError::bad_request(codes::FS_PURGE_DIR, "目标不是目录"));
     }
     let scan = canon.clone();
     let report = tokio::task::spawn_blocking(move || vigilrec_capture::janitor::purge_dir(&scan))
@@ -832,13 +825,22 @@ async fn fs_purge_archive(State(st): State<Arc<AppState>>) -> ApiResult<Json<Val
     let cfg = st.config.store().load_full();
     let archive = cfg.output.archive.trim();
     if archive.is_empty() {
-        return Err(ApiError::bad_request("fs.purge_archive", "未配置归档根"));
+        return Err(ApiError::bad_request(
+            codes::FS_PURGE_ARCHIVE,
+            "未配置归档根",
+        ));
     }
     let arch = std::fs::canonicalize(archive).map_err(|e| {
-        ApiError::bad_request("fs.purge_archive", format!("无法解析归档根 {archive}: {e}"))
+        ApiError::bad_request(
+            codes::FS_PURGE_ARCHIVE,
+            format!("无法解析归档根 {archive}: {e}"),
+        )
     })?;
     if !arch.is_dir() {
-        return Err(ApiError::bad_request("fs.purge_archive", "归档根不是目录"));
+        return Err(ApiError::bad_request(
+            codes::FS_PURGE_ARCHIVE,
+            "归档根不是目录",
+        ));
     }
     let scan = arch.clone();
     let report =
@@ -942,7 +944,7 @@ async fn fs_probe(
     let requested = match (q.root.as_deref(), q.rel.as_deref()) {
         (Some(root), Some(rel)) if !rel.is_empty() => {
             if rel.starts_with('/') || rel.contains("..") {
-                return Err(ApiError::bad_request("fs.invalid_rel", "非法相对路径"));
+                return Err(ApiError::bad_request(codes::FS_INVALID_REL, "非法相对路径"));
             }
             if root.is_empty() {
                 rel.to_string()
@@ -951,7 +953,7 @@ async fn fs_probe(
             }
         }
         (_, Some(rel)) if !rel.is_empty() => rel.to_string(),
-        _ => return Err(ApiError::bad_request("fs.missing_rel", "缺少文件路径")),
+        _ => return Err(ApiError::bad_request(codes::FS_MISSING_REL, "缺少文件路径")),
     };
 
     let path = st.fs.resolve_existing(&requested)?;
@@ -961,11 +963,17 @@ async fn fs_probe(
     match probe_with_timeout(&ffprobe, &path, timeout) {
         Ok(p) => {
             let video = p.video();
+            // 裸流（`.h264`/`.h265`）没有时间戳，ffprobe 只能按 SPS 或默认 25fps
+            // 猜一个标称帧率；它和成品 mp4 的实测平均帧率（如 12~15fps）差一半，
+            // 用户会误以为合并丢帧。裸流不报帧率，规格列显示「—」，以成品为准。
+            let raw_h26x = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(e.to_ascii_lowercase().as_str(), "h264" | "h265" | "hevc")
+            });
             let video_json = video.map(|v| {
                 json!({
                     "width": v.width,
                     "height": v.height,
-                    "fps": v.frame_rate(),
+                    "fps": if raw_h26x { Value::Null } else { json!(v.frame_rate()) },
                     "codec": v.codec_name,
                 })
             });

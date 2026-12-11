@@ -15,6 +15,7 @@ pub mod command;
 pub mod errcode;
 pub mod layering;
 pub mod mask;
+pub mod media_ext;
 pub mod metrics;
 pub mod model;
 pub mod normalize;

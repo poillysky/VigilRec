@@ -116,6 +116,23 @@ pub struct HttpDashSource {
     variant: VariantPolicy,
     /// 直播清单增量状态（静态清单不会用到）。
     live: Mutex<LiveState>,
+    /// 已选中的 Representation 与连续缺失次数（见 [`DashPin`]）。
+    pin: Mutex<Option<DashPin>>,
+}
+
+/// 已钉住的 DASH 表示。
+#[derive(Debug, Clone)]
+struct DashPin {
+    key: String,
+    failures: u32,
+}
+
+/// 连续多少轮看不到钉住的表示才重新选轨。
+const MAX_PIN_FAILURES: u32 = 3;
+
+/// 表示的唯一键：`Representation@id|bandwidth`。
+fn dash_stream_key(s: &DashStream) -> String {
+    format!("{}|{}", s.representation_id, s.bandwidth)
 }
 
 impl HttpDashSource {
@@ -132,12 +149,61 @@ impl HttpDashSource {
             headers,
             variant,
             live: Mutex::new(LiveState::default()),
+            pin: Mutex::new(None),
         }
     }
 
     /// 清单地址。
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    fn pinned_key(&self) -> Option<String> {
+        let guard = self
+            .pin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(|p| p.key.clone())
+    }
+
+    fn pin_stream(&self, s: &DashStream) {
+        *self
+            .pin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(DashPin {
+            key: dash_stream_key(s),
+            failures: 0,
+        });
+    }
+
+    fn pin_succeeded(&self) {
+        let mut guard = self
+            .pin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = guard.as_mut() {
+            p.failures = 0;
+        }
+    }
+
+    /// 记一次缺失；返回是否已放弃钉住（达到上限）。
+    fn pin_failed(&self) -> bool {
+        let mut guard = self
+            .pin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(p) => {
+                p.failures = p.failures.saturating_add(1);
+                if p.failures >= MAX_PIN_FAILURES {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        }
     }
 
     /// 拉一次 MPD 文本。
@@ -164,6 +230,14 @@ impl HttpDashSource {
         resp.text()
             .map_err(|e| IngestError::Transport(format!("MPD 解码失败: {e}")))
     }
+}
+
+/// MPD 里没有可用轨道时的统一错误。
+fn no_stream_error(streams: &[DashStream]) -> IngestError {
+    IngestError::Playlist(format!(
+        "MPD 里没有可用的音视频轨（共 {} 条 Representation）",
+        streams.len()
+    ))
 }
 
 /// 按策略从多条 Representation 里挑一条。
@@ -214,12 +288,31 @@ impl PlaylistSource for HttpDashSource {
         }
         let streams =
             parse_mpd(&text, &self.url).map_err(|e| IngestError::Playlist(e.to_string()))?;
-        let picked = pick_stream(&streams, self.variant).ok_or_else(|| {
-            IngestError::Playlist(format!(
-                "MPD 里没有可用的音视频轨（共 {} 条 Representation）",
-                streams.len()
-            ))
-        })?;
+        // 档位必须钉住：直播 MPD 每轮重拉，若每轮按策略重选，带宽抖动会让
+        // 分辨率和码率在不同 Representation 间来回跳。连续 3 轮看不到才重选。
+        let picked = match self.pinned_key() {
+            Some(key) => match streams.iter().find(|s| dash_stream_key(s) == key) {
+                Some(s) => {
+                    self.pin_succeeded();
+                    s
+                }
+                None => {
+                    if !self.pin_failed() {
+                        return Err(IngestError::Playlist(
+                            "钉住的 DASH 表示本轮缺失，等待重试".to_string(),
+                        ));
+                    }
+                    tracing::warn!("钉住的 DASH 表示连续缺失，重新选轨");
+                    pick_stream(&streams, self.variant).ok_or_else(|| no_stream_error(&streams))?
+                }
+            },
+            None => {
+                let s =
+                    pick_stream(&streams, self.variant).ok_or_else(|| no_stream_error(&streams))?;
+                self.pin_stream(s);
+                s
+            }
+        };
         if !picked.is_video() {
             tracing::warn!(
                 url = %short_url(&self.url),

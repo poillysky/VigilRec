@@ -24,6 +24,7 @@
 //! 一旦设了密码，空密码登录立即失效。
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -230,7 +231,7 @@ pub fn check_password_strength(password: &str) -> Result<(), AuthError> {
 }
 
 /// 一个会话。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     /// token（调用方用 CSPRNG 生成后传入；本模块只管会话登记）。
     pub token: String,
@@ -286,6 +287,8 @@ pub struct Authenticator {
     enabled: bool,
     password: Option<String>,
     sessions: BTreeMap<String, Session>,
+    /// 会话落盘文件（`data/secrets/auth_sessions`）。`None` = 只在内存（测试/纯 API）。
+    sessions_path: Option<PathBuf>,
     fails: BTreeMap<String, FailCounter>,
     total_logins: u64,
     total_rejections: u64,
@@ -354,6 +357,7 @@ impl Authenticator {
         self.enabled = true;
         self.password = Some(hash);
         self.sessions.clear();
+        self.save_sessions();
         self.fails.clear();
         Ok(())
     }
@@ -427,6 +431,68 @@ impl Authenticator {
         }
     }
 
+    /// 从盘上恢复历史会话（启动期调用，同时绑定后续落盘路径）。
+    ///
+    /// 文件缺失/损坏一律当「没有历史会话」：会话文件是辅助状态，读失败不能
+    /// 让进程起不来。恢复前剔除过期与空 token；超过 [`MAX_SESSIONS`] 时按最近
+    /// 使用保留，避免早已被挤掉的 token 重启后复活。
+    pub fn load_sessions_from(&mut self, path: &Path, now_ms: i64) {
+        self.sessions_path = Some(path.to_path_buf());
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(list) = serde_json::from_str::<Vec<Session>>(&raw) else {
+            tracing::warn!(path = %path.display(), "会话文件损坏，忽略历史会话");
+            return;
+        };
+        let mut alive: Vec<Session> = list
+            .into_iter()
+            .filter(|s| !s.token.is_empty() && !s.expired(now_ms))
+            .collect();
+        alive.sort_by_key(|s| std::cmp::Reverse((s.last_used_ms, s.created_ms)));
+        alive.truncate(MAX_SESSIONS);
+        self.sessions = alive.into_iter().map(|s| (s.token.clone(), s)).collect();
+    }
+
+    /// 会话落盘（`sessions_path` 未绑定或未启用时 no-op）。
+    ///
+    /// 权限收窄到 0600：文件里是 bearer token，等同登录凭据。写失败只告警
+    /// 不中断请求——本次运行内存里仍然有效，最坏情况是重启后要重新登录。
+    fn save_sessions(&self) {
+        let Some(path) = self.sessions_path.as_deref() else {
+            return;
+        };
+        let list: Vec<&Session> = self.sessions.values().collect();
+        let Ok(raw) = serde_json::to_vec(&list) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    tracing::warn!(error = %e, "创建会话目录失败");
+                    return;
+                }
+            }
+        }
+        #[cfg(unix)]
+        let written = {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .and_then(|mut f| f.write_all(&raw))
+        };
+        #[cfg(not(unix))]
+        let written = std::fs::write(path, &raw);
+        if let Err(e) = written {
+            tracing::warn!(error = %e, path = %path.display(), "会话落盘失败");
+        }
+    }
+
     /// 校验密码（不做会话管理）。`ip` 用于失败计数。
     pub fn check_password(
         &mut self,
@@ -496,6 +562,7 @@ impl Authenticator {
         };
         self.sessions.insert(token.to_string(), session.clone());
         self.total_logins = self.total_logins.saturating_add(1);
+        self.save_sessions();
         Ok(session)
     }
 
@@ -520,6 +587,7 @@ impl Authenticator {
         };
         if session.expired(now_ms) {
             self.sessions.remove(token);
+            self.save_sessions();
             self.total_rejections = self.total_rejections.saturating_add(1);
             return Err(AuthError::BadToken);
         }
@@ -531,21 +599,34 @@ impl Authenticator {
         }
         session.last_used_ms = now_ms;
         // 只在剩余寿命低于阈值时续期
-        if session.remaining_secs(now_ms) < TOKEN_RENEW_SECS {
+        let renewed = session.remaining_secs(now_ms) < TOKEN_RENEW_SECS;
+        if renewed {
             session.expires_ms = now_ms + TOKEN_TTL_SECS * 1000;
         }
-        Ok(session.clone())
+        let out = session.clone();
+        if renewed {
+            // 续期后立刻落盘：否则重启会按旧到期时间把仍在用的会话丢掉。
+            self.save_sessions();
+        }
+        Ok(out)
     }
 
     /// 注销单个 token。
     pub fn logout(&mut self, token: &str) -> bool {
-        self.sessions.remove(token).is_some()
+        let removed = self.sessions.remove(token).is_some();
+        if removed {
+            self.save_sessions();
+        }
+        removed
     }
 
     /// 注销全部会话（改密/踢人）。
     pub fn logout_all(&mut self) -> usize {
         let n = self.sessions.len();
         self.sessions.clear();
+        if n > 0 {
+            self.save_sessions();
+        }
         n
     }
 
@@ -553,7 +634,11 @@ impl Authenticator {
     pub fn prune_expired(&mut self, now_ms: i64) -> usize {
         let before = self.sessions.len();
         self.sessions.retain(|_, s| !s.expired(now_ms));
-        before - self.sessions.len()
+        let removed = before - self.sessions.len();
+        if removed > 0 {
+            self.save_sessions();
+        }
+        removed
     }
 
     /// 清理已过期的锁定记录，返回清理数。
@@ -883,6 +968,51 @@ mod tests {
         let mut reloaded = Authenticator::load_from(&path);
         assert!(reloaded.is_enabled());
         assert!(reloaded.check_password("secret9", "1.2.3.4", 0).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sessions_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("vigilrec_sess_{}", std::process::id()));
+        let path = dir.join("auth_sessions");
+        let _ = std::fs::remove_file(&path);
+
+        let mut a = auth();
+        a.load_sessions_from(&path, 0);
+        a.login("abc123", "1.2.3.4", "tok-keep", TOKEN_TTL_SECS * 1000)
+            .unwrap();
+
+        // 模拟重启：新实例从盘上恢复，未过期 token 直接可用。
+        let mut b = auth();
+        b.load_sessions_from(&path, TOKEN_TTL_SECS * 1000 + 2_000);
+        assert_eq!(b.session_count(), 1);
+        assert!(b
+            .verify("tok-keep", "1.2.3.4", TOKEN_TTL_SECS * 1000 + 3_000)
+            .is_ok());
+
+        // 注销后落盘同步清空，重启不会让 token 复活。
+        assert!(b.logout("tok-keep"));
+        let mut c = auth();
+        c.load_sessions_from(&path, TOKEN_TTL_SECS * 1000 + 4_000);
+        assert_eq!(c.session_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_sessions_skips_expired() {
+        let dir = std::env::temp_dir().join(format!("vigilrec_sess_exp_{}", std::process::id()));
+        let path = dir.join("auth_sessions");
+        let _ = std::fs::remove_file(&path);
+
+        let mut a = auth();
+        a.load_sessions_from(&path, 0);
+        a.login("abc123", "1.2.3.4", "tok-old", 0).unwrap();
+
+        let mut b = auth();
+        b.load_sessions_from(&path, TOKEN_TTL_SECS * 1000 + 1);
+        assert_eq!(b.session_count(), 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -37,7 +37,7 @@ impl FileSink {
     /// 由已打开的文件句柄构造（测试 / 需要自定义打开方式时用）。
     pub fn from_file(file: File, path: PathBuf) -> Self {
         Self {
-            inner: BufWriter::new(file),
+            inner: BufWriter::with_capacity(crate::writer::WRITE_BUF_BYTES, file),
             path,
             init: None,
             bytes: 0,

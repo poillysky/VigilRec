@@ -39,7 +39,34 @@ const MEMBER_API: &str = "https://live.fc2.com/api/memberApi.php";
 const CONTROL_API: &str = "https://live.fc2.com/api/getControlServer.php";
 
 /// 对齐 fc2-live-dl-go `api_client.go`：`2.2.1` 与 `[1]` 之间是**两个空格**。
-const CLIENT_VERSION: &str = "2.2.1  [1]";
+pub(crate) const CLIENT_VERSION: &str = "2.2.1  [1]";
+
+/// `getControlServer` 的表单体（`mode=play` → 请求推送清单）。
+/// 抽出来给适配器本体与长连接守护 [`super::fc2_ws_keepalive`] 共用，避免两处漂移。
+pub(crate) fn control_form(channel_id: &str, version: &str, orz: &str) -> Vec<u8> {
+    form_encode(&[
+        ("channel_id", channel_id),
+        ("mode", "play"),
+        ("orz", orz),
+        ("channel_version", version),
+        ("client_version", CLIENT_VERSION),
+        ("client_type", "pc"),
+        ("client_app", "browser_hls"),
+        ("ipv6", ""),
+    ])
+}
+
+/// 由 `getControlServer` 返回的 `url` + `control_token` 拼出 control WS 地址。
+/// 返回 `None` 表示 `url` 为空。
+pub(crate) fn build_control_ws_url(url: &str, control_token: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let token = vigilrec_net::percent_encode(control_token);
+    let sep = if url.contains('?') { '&' } else { '?' };
+    Some(format!("{url}{sep}control_token={token}"))
+}
 
 /// 从发起到拿到清单的总预算（参考实现 5s×5 次重试；这里一次连接即够）。
 const WS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -50,7 +77,7 @@ const WS_MSG_TIMEOUT: Duration = Duration::from_secs(10);
 /// 从 URL（或裸频道号）提取 FC2 channel id。
 ///
 /// 支持 `https://live.fc2.com/{id}/`、`https://live.fc2.com/adult/{id}/` 与纯数字。
-fn channel_id(url: &str) -> Option<String> {
+pub(crate) fn channel_id(url: &str) -> Option<String> {
     let u = url.trim();
     if u.is_empty() {
         return None;
@@ -118,8 +145,24 @@ static SESSION_COOKIE: OnceLock<Mutex<Option<(String, i64)>>> = OnceLock::new();
 /// 最近一次续期**尝试**时间，避免失败时每轮探测都打登录页。
 static LAST_REFRESH_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+/// 全局串行锁：FC2 同一 Cookie 的 control WS 会话**有并发上限**（实测并发开两个
+/// control WS 后，服务端给后来者的 token 是「陪跑死 token」——master_playlist 仍返
+/// 200，但其下发的子清单/分片 token 不续签、GET 一律 403）。probe / resolve /
+/// stream_missing 会并发调 [`fetch_playlist`]，必须保证同一时刻只开一个 control WS
+/// 会话，否则拿到的清单 token 是死的、录制子清单 403。此锁把「getControlServer POST
+/// + 连 WS + 收 get_hls_information」整段串行化。
+static WS_SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+/// 获取全局 WS 串行锁。
+async fn ws_serial_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    WS_SERIAL
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
 /// 当前生效的 Cookie：优先进程内续期结果，否则配置值。
-fn effective_cookie(ctx: &AdapterCtx) -> String {
+pub(crate) fn effective_cookie(ctx: &AdapterCtx) -> String {
     if let Some((cookie, _)) = SESSION_COOKIE
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -153,6 +196,18 @@ fn merge_set_cookie(existing: &str, headers: &[(String, String)]) -> (String, bo
         };
         let (k, v) = (k.trim(), v.trim());
         if k.is_empty() {
+            continue;
+        }
+        // 会话身份 cookie 不能被**游客态**的登录页响应覆盖：`GET /login/` 会
+        // 对未识别会话回 307 并下发一个全新的 PHPSESSID（游客态），合并进正在
+        // 用的登录会话会把它毒化成游客 → 之后分片（media-worker 严格校验登录）
+        // 一律 403。master/子清单层宽松不校验，所以只有分片炸，极具迷惑性。
+        // 已有 PHPSESSID 时永不覆盖；缺失时（首次）才接受服务端下发的。
+        if k.eq_ignore_ascii_case("PHPSESSID")
+            && pairs
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("PHPSESSID"))
+        {
             continue;
         }
         match pairs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(k)) {
@@ -216,7 +271,7 @@ async fn maybe_refresh_session(ctx: &AdapterCtx) {
 
 /// 从 Cookie 串里取 `l_ortkn`（getControlServer 的 `orz` 参数；无则空串）。
 /// 共享件见 [`vigilrec_net::cookie::field`]（C10）。
-fn orz_from_cookie(ctx: &AdapterCtx) -> String {
+pub(crate) fn orz_from_cookie(ctx: &AdapterCtx) -> String {
     let cookie = effective_cookie(ctx);
     vigilrec_net::cookie::field(&cookie, "l_ortkn").unwrap_or_default()
 }
@@ -263,6 +318,13 @@ struct ChannelData {
     ticket_only: serde_json::Value,
     #[serde(default)]
     ticket_price: serde_json::Value,
+    /// 登录限制标志：`>0` 表示「需登录才能观看」（会员/积分直播等）。
+    /// 这类房间未授权时 control WS 会直接回 4508，不该当公开房去拉流。
+    #[serde(default)]
+    login_only: serde_json::Value,
+    /// 会员专享标志（部分房）。与 `login_only` 同属受限番組。
+    #[serde(default)]
+    is_premium: serde_json::Value,
 }
 
 #[derive(Deserialize, Default)]
@@ -280,7 +342,7 @@ struct ControlResponse {
 }
 
 #[derive(Deserialize, Default)]
-struct HlsInfo {
+pub(crate) struct HlsInfo {
     #[serde(default)]
     playlists: Vec<Playlist>,
     #[serde(default)]
@@ -335,6 +397,26 @@ fn parse_quality_target(raw: &str) -> Option<i64> {
 /// `prefers_higher=false` 默认方向），再考虑升档；无目标时取最高档。
 ///
 /// 返回 `(URL, 实际档位)`，调用方据此判断要不要等更高画质。
+///
+/// **注意 master_playlist 与 media playlist 的区别（FC2 新版结构）**：
+/// WS 的 `get_hls_information` 会同时给出两类条目——
+/// - `mode 0/1/2`（`/N/master_playlist?targets=..`）是 **master 清单**，本身
+///   可 GET 200，返回 `#EXT-X-STREAM-INF` 多码率变体，**里面下发的新 token 才有
+///   效**；
+/// - `mode 20/30/40/90`（`/N/playlist?c=..&d=..`）是 **media 子清单直链**，其
+///   token 是死的——直接 GET 一律 403。
+///
+/// 早先按 `mode_key` 取最高档会挑中 `mode 4x` 的 media 直链（403），导致
+/// 「清单拉取失败 返回 403」死循环。正解是**一律以 master 清单为入口**：让
+/// capture 侧走 `master → select_variant → media` 两级解析，子清单与分片才能
+/// 带上 master 下发的新 token 正常下载。因此这里优先挑 master 条目。
+/// 供长连接守护解析 `_response_`：把 `arguments` 解析成 `HlsInfo` 并挑出
+/// master 清单 `(url, quality)`。失败/空返回 `None`（守护忽略该帧即可）。
+pub(crate) fn parse_hls_response(args: &serde_json::Value) -> Option<(String, i64)> {
+    let info: HlsInfo = serde_json::from_value(args.clone()).ok()?;
+    pick_quality(&info, None)
+}
+
 fn pick_quality(info: &HlsInfo, target: Option<i64>) -> Option<(String, i64)> {
     let mut all: Vec<&Playlist> = info
         .playlists
@@ -343,6 +425,22 @@ fn pick_quality(info: &HlsInfo, target: Option<i64>) -> Option<(String, i64)> {
         .chain(info.playlists_middle_latency.iter())
         .filter(|p| !p.url.trim().is_empty())
         .collect();
+
+    // 1) 优先返回 master 清单条目（mode 0/1/2，或 path 含 master_playlist）。
+    //    三组里各有一条 master（latency 不同），取 mode 最小者（0=标准延迟）。
+    let master = all
+        .iter()
+        .filter(|p| p.url.contains("master_playlist") || p.mode <= 2)
+        .min_by_key(|p| p.mode)
+        .copied();
+    if let Some(m) = master {
+        // master 本身不锁档位，quality 报 0 表示「交给 capture 侧按 variant 选档」。
+        // 目标画质由 HlsPlan.variant 决定（见 resolve 里映射）。
+        let _ = target;
+        return Some((m.url.trim().to_string(), 0));
+    }
+
+    // 2) 兜底：没有 master 条目时（旧结构/异常），退回原来的按档挑 media 直链逻辑。
     all.sort_by_key(|p| std::cmp::Reverse(mode_key(p.mode)));
     let pick = match target {
         None => all.first().copied(),
@@ -414,9 +512,71 @@ async fn fetch_channel(
     Ok((channel, data.profile_data))
 }
 
-/// 是否付费番組（有料 / 门票）。
+/// 只取频道当前的 `version` 字段（`channel_version`，是每场流的随机 token，会变）。
+///
+/// `getControlServer.php` 的 `channel_version` 必须是这个**真实频道 version**，
+/// 而不是客户端版本串（`CLIENT_VERSION`）。传错（如把 `"2.2.1  [1]"` 当
+/// `channel_version`）会让 control WS 一握手就被 `control_disconnection 4501`
+/// 踢下线——这正是守护 WS 连上即 4501 的根因。
+///
+/// 供 [`super::fc2_ws_keepalive`] 守护在每次建立 control WS 前调用。
+pub(crate) async fn fetch_channel_version(
+    http: &dyn vigilrec_net::HttpClient,
+    cookie: &str,
+    id: &str,
+) -> Option<String> {
+    let mut headers = vec![
+        ("referer".to_string(), format!("{HOST}/")),
+        ("origin".to_string(), HOST.to_string()),
+        (
+            "accept".to_string(),
+            "application/json, text/javascript, */*; q=0.01".to_string(),
+        ),
+        (
+            "content-type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        ),
+    ];
+    if !cookie.is_empty() {
+        headers.push(("cookie".to_string(), cookie.to_string()));
+    }
+    let body = form_encode(&[
+        ("channel", "1"),
+        ("profile", "1"),
+        ("user", "1"),
+        ("streamid", id),
+    ]);
+    let resp = http.post(MEMBER_API, &headers, body).await.ok()?;
+    if !resp.is_success() {
+        return None;
+    }
+    let parsed: MemberApiResponse = serde_json::from_slice(&resp.body).ok()?;
+    let ch = parsed.data?.channel_data?;
+    let v = ch.version.trim().to_string();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// 是否付费/受限番組（有料 / 门票 / 需登录观看）。
+/// `login_only>0` 涵盖会员/积分直播——未授权时 WS 回 4508，不能当公开房拉流。
 fn is_paid(ch: &ChannelData) -> bool {
-    loose_i64(&ch.fee) > 0 || loose_i64(&ch.ticket_only) > 0 || loose_i64(&ch.ticket_price) > 0
+    loose_i64(&ch.fee) > 0
+        || loose_i64(&ch.ticket_only) > 0
+        || loose_i64(&ch.ticket_price) > 0
+        || loose_i64(&ch.login_only) > 0
+        || loose_i64(&ch.is_premium) > 0
+}
+
+/// 受限房子类：积分房 vs 门票房。
+/// - 积分房（会员/按分钟扣点）：`login_only>0` / `is_premium>0`（FC2 的会员积分直播）。
+/// - 门票房（单场买票）/ 有料番組：`ticket_only`/`ticket_price`/`fee`。
+///
+/// 两者都归 `LiveStatus::Ticket`，再靠 [`crate::types::ProbeFlags::POINT`] 区分显示。
+fn is_point_room(ch: &ChannelData) -> bool {
+    loose_i64(&ch.login_only) > 0 || loose_i64(&ch.is_premium) > 0
 }
 
 /// 停流判定缓存：`channel_id → (检查时间, 是否无流)`。
@@ -464,6 +624,11 @@ enum PlaylistOutcome {
 /// 拉一次 HLS 清单（control + WS）。
 ///
 /// `Err` = 网络/协议/鉴权失败（调用方决定是报错还是保留状态）。
+///
+/// **串行化**：FC2 同一 Cookie 的 control WS 会话有并发上限，并发开会拿到死 token
+/// （见 [`WS_SERIAL`]）。这里的做法是——每次真正去做「getControlServer + WS」时持
+/// [`WS_SERIAL`] 锁，遇 4507（登录失效）**先释放锁**、续期 Cookie，再重新加锁重试，
+/// 避免在锁内递归造成自锁。
 async fn fetch_playlist(
     ctx: &AdapterCtx,
     channel_id: &str,
@@ -471,6 +636,138 @@ async fn fetch_playlist(
     target: Option<i64>,
     allow_refresh: bool,
 ) -> Result<PlaylistOutcome, SourceError> {
+    // 0) 若该频道有存活的 control WS 守护，优先复用它缓存的 master 清单地址
+    //    （这条 WS 活着 → 采集层拉子清单/分片不会被 403）。守护存在时**绝不**
+    //    再自开 control WS，否则并发会把彼此的 token 弄死；改为等待守护就绪。
+    tracing::debug!(channel = %channel_id, keeper_active = super::fc2_ws_keepalive::keeper_active(channel_id), "fc2 fetch_playlist 入口");
+    if super::fc2_ws_keepalive::keeper_active(channel_id) {
+        if let Some(p) = super::fc2_ws_keepalive::wait_playlist(channel_id, WS_TIMEOUT).await {
+            match p {
+                super::fc2_ws_keepalive::KeeperPlaylist::Ready { url, quality } => {
+                    return Ok(PlaylistOutcome::Ready { url, quality });
+                }
+            }
+        }
+        // 守护在但超时没给出清单：多半是流还没就绪，返回错误让上层下轮重试，
+        // 而不是自开第二条 WS 把守护踢成死 token。
+        return Err(SourceError::Upstream(
+            "fc2 守护暂未产出清单（录制中等待就绪）".into(),
+        ));
+    }
+    let mut refresh_left = allow_refresh;
+    loop {
+        // 1) 先看短期缓存：抓到一份 token 后数秒内复用，避免并发/频繁重开 control WS
+        //    把彼此的 token 弄死（FC2 会限制同一 Cookie 的 WS 会话并发）。
+        if let Some(outcome) = cached_playlist(channel_id) {
+            return Ok(outcome);
+        }
+        // 2) 持锁串行抓取：整段 control+WS 收清单串行执行。
+        let outcome = {
+            let _guard = ws_serial_guard().await;
+            // 双检：等锁期间可能已有别的调用抓好了，直接复用。
+            if let Some(outcome) = cached_playlist(channel_id) {
+                return Ok(outcome);
+            }
+            fetch_playlist_once(ctx, channel_id, version, target).await
+        };
+        match outcome {
+            // 锁已释放，此时再续期 Cookie，然后重试一次（不再继续续期）。
+            Err(Fc2Attempt::NeedRefresh) if refresh_left => {
+                refresh_left = false;
+                if refresh_session(ctx).await {
+                    continue;
+                }
+                return Err(SourceError::Auth("fc2 需要登录（Cookie 失效）".into()));
+            }
+            Err(Fc2Attempt::NeedRefresh) => {
+                return Err(SourceError::Auth("fc2 需要登录（Cookie 失效）".into()));
+            }
+            Err(Fc2Attempt::Fatal(e)) => return Err(e),
+            Ok(o) => {
+                store_cached_playlist(channel_id, &o);
+                return Ok(o);
+            }
+        }
+    }
+}
+
+/// token 缓存 TTL：FC2 的 master/子清单 token 存活窗口较短（实测约 10s 级），
+/// 取 5s 保守值——足够覆盖同一轮里 probe/resolve/stream_missing 的并发重入，
+/// 又不会拿到真正过期的 token。
+const PLAYLIST_CACHE_TTL_MS: i64 = 5_000;
+
+/// channel → (抓取时间, 清单条目序列化快照)。只缓存 `Ready`，`Empty`/`Stopped`
+/// 不入缓存（状态变化快，需要实时判定）。
+/// 缓存条目类型：(抓取时刻 ms, 清单 URL, 画质档)。
+type PlaylistCacheEntry = (i64, String, i64);
+static PLAYLIST_CACHE: OnceLock<Mutex<HashMap<String, PlaylistCacheEntry>>> = OnceLock::new();
+
+fn cached_playlist(channel_id: &str) -> Option<PlaylistOutcome> {
+    let now = vigilrec_net::now_ms();
+    let cache = PLAYLIST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = cache.lock().ok()?;
+    let (at, url, quality) = guard.get(channel_id)?;
+    if now.saturating_sub(*at) < PLAYLIST_CACHE_TTL_MS {
+        Some(PlaylistOutcome::Ready {
+            url: url.clone(),
+            quality: *quality,
+        })
+    } else {
+        None
+    }
+}
+
+fn store_cached_playlist(channel_id: &str, outcome: &PlaylistOutcome) {
+    if let PlaylistOutcome::Ready { url, quality } = outcome {
+        let cache = PLAYLIST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(
+                channel_id.to_string(),
+                (vigilrec_net::now_ms(), url.clone(), *quality),
+            );
+        }
+    }
+}
+
+/// [`fetch_playlist`] 单次尝试的中间结果：`NeedRefresh` 表示遇到 4507（登录失效），
+/// 需要由外层释放锁后续期重试。
+enum Fc2Attempt {
+    NeedRefresh,
+    Fatal(SourceError),
+}
+
+impl From<Fc2Attempt> for SourceError {
+    fn from(a: Fc2Attempt) -> Self {
+        match a {
+            Fc2Attempt::NeedRefresh => SourceError::Auth("fc2 需要登录（Cookie 失效）".into()),
+            Fc2Attempt::Fatal(e) => e,
+        }
+    }
+}
+
+impl From<SourceError> for Fc2Attempt {
+    /// `?` 在 [`fetch_playlist_once`] 内把普通 `SourceError` 视作致命错误。
+    fn from(e: SourceError) -> Self {
+        Fc2Attempt::Fatal(e)
+    }
+}
+
+impl From<vigilrec_net::NetError> for Fc2Attempt {
+    /// `?` 在 [`fetch_playlist_once`] 内把网络错误视作致命错误（经 `SourceError`）。
+    fn from(e: vigilrec_net::NetError) -> Self {
+        Fc2Attempt::Fatal(SourceError::from(e))
+    }
+}
+
+/// 单次拉清单：getControlServer + control WS 收 `get_hls_information`。
+/// **不加锁**（由 [`fetch_playlist`] 负责串行化）。遇 4507 返回 `NeedRefresh`，
+/// 不在本函数内递归续期，以免持锁自锁。
+async fn fetch_playlist_once(
+    ctx: &AdapterCtx,
+    channel_id: &str,
+    version: &str,
+    target: Option<i64>,
+) -> Result<PlaylistOutcome, Fc2Attempt> {
     let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
     let mut headers = fc2_headers(ctx);
     headers.push((
@@ -478,35 +775,28 @@ async fn fetch_playlist(
         "application/x-www-form-urlencoded".into(),
     ));
     let orz = orz_from_cookie(ctx);
-    let body = form_encode(&[
-        ("channel_id", channel_id),
-        ("mode", "play"),
-        ("orz", &orz),
-        ("channel_version", version),
-        ("client_version", CLIENT_VERSION),
-        ("client_type", "pc"),
-        ("client_app", "browser_hls"),
-        ("ipv6", ""),
-    ]);
+    let body = control_form(channel_id, version, &orz);
     let resp = http.post(CONTROL_API, &headers, body).await?;
     if !resp.is_success() {
-        return Err(SourceError::Upstream(format!(
+        return Err(Fc2Attempt::Fatal(SourceError::Upstream(format!(
             "fc2 getControlServer HTTP {}",
             resp.status
-        )));
+        ))));
     }
     let ctrl: ControlResponse = serde_json::from_slice(&resp.body)
         .map_err(|e| SourceError::Upstream(format!("fc2 getControlServer 解析失败: {e}")))?;
     if ctrl.url.trim().is_empty() {
-        return Err(SourceError::Upstream(
+        return Err(Fc2Attempt::Fatal(SourceError::Upstream(
             "fc2 getControlServer 未返回 WS 地址".into(),
-        ));
+        )));
     }
 
     // WS 握手沿用同一组头（Cookie 决定成人内容的登录身份）。
-    let sep = if ctrl.url.contains('?') { '&' } else { '?' };
-    let token = vigilrec_net::percent_encode(&ctrl.control_token);
-    let ws_url = format!("{}{sep}control_token={token}", ctrl.url.trim());
+    let ws_url = build_control_ws_url(&ctrl.url, &ctrl.control_token).ok_or_else(|| {
+        Fc2Attempt::Fatal(SourceError::Upstream(
+            "fc2 getControlServer 未返回 WS 地址".into(),
+        ))
+    })?;
 
     let mut ws = http.websocket(&ws_url, &headers).await?;
     let result = async {
@@ -516,14 +806,18 @@ async fn fetch_playlist(
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                return Err(SourceError::Upstream("fc2 WS 等待清单超时".into()));
+                return Err(Fc2Attempt::Fatal(SourceError::Upstream(
+                    "fc2 WS 等待清单超时".into(),
+                )));
             }
             let wait = left.min(WS_MSG_TIMEOUT);
             let msg = tokio::time::timeout(wait, ws.recv_text())
                 .await
                 .map_err(|_| SourceError::Upstream("fc2 WS 收消息超时".into()))?;
             let Some(msg) = msg else {
-                return Err(SourceError::Upstream("fc2 WS 提前关闭".into()));
+                return Err(Fc2Attempt::Fatal(SourceError::Upstream(
+                    "fc2 WS 提前关闭".into(),
+                )));
             };
             let text = msg?;
             let value: serde_json::Value = serde_json::from_str(&text)
@@ -545,18 +839,16 @@ async fn fetch_playlist(
                         .and_then(|a| a.get("code"))
                         .map(loose_i64)
                         .unwrap_or(0);
-                    // 4507 = 登录失效。先用现有 Cookie 续期一次再重试；
-                    // 续期失败才把「需要登录」抛给编排层（会告警 CookieInvalid）。
-                    if code == 4507 && allow_refresh && refresh_session(ctx).await {
-                        return Box::pin(fetch_playlist(ctx, channel_id, version, target, false))
-                            .await;
+                    // 4507 = 登录失效。交给外层 [`fetch_playlist`] 释放锁后续期重试
+                    // （不能在持锁状态下递归，否则自锁）。
+                    if code == 4507 {
+                        return Err(Fc2Attempt::NeedRefresh);
                     }
-                    return Err(match code {
+                    return Err(Fc2Attempt::Fatal(match code {
                         4101 => SourceError::Auth("fc2 付费节目，需购票/登录".into()),
-                        4507 => SourceError::Auth("fc2 需要登录（Cookie 失效）".into()),
                         4512 => SourceError::Upstream("fc2 多连接限制".into()),
                         _ => SourceError::Upstream(format!("fc2 WS 断开 code={code}")),
-                    });
+                    }));
                 }
                 // 平台明确说停止推流：在线但无流。
                 "publish_stop" => return Ok(PlaylistOutcome::Stopped),
@@ -634,6 +926,11 @@ impl SourceAdapter for Fc2 {
         // 这类房间即使在线也不该当公开房处理，更不该去 WS 拉清单——
         // 未购票时 WS 会直接回 4101，白跑一次还容易被误判成停流。
         let paid = is_paid(&channel);
+        // 积分房（会员/按分钟扣点）置 POINT 位，供上层把「在线·积分」与「门票」区分。
+        let mut flags = crate::types::ProbeFlags::NONE;
+        if paid && is_point_room(&channel) {
+            flags.insert(crate::types::ProbeFlags::POINT);
+        }
         // 接口说在线 ≠ 真有流：主播断流/编码器掉线时 `is_publish` 仍为 1。
         // 用一次 control+WS 清单检查（30s 缓存）补出「在线·停流」。
         let stalled = if paid {
@@ -662,7 +959,7 @@ impl SourceAdapter for Fc2 {
                 if paid { ",paid=1" } else { "" },
                 if stalled { ",stream=missing" } else { "" }
             )),
-            flags: crate::types::ProbeFlags::NONE,
+            flags,
             title,
             streamer,
             cover,
@@ -725,6 +1022,12 @@ impl SourceAdapter for Fc2 {
         Ok(StreamPlan::Hls(HlsPlan {
             url,
             alternates: Vec::new(),
+            // 分片在 `media-worker*.live.fc2.com`，URL 自带 `?time=&hash=` 签名，
+            // **绝不能带登录 Cookie**：实测同一分片「不带 cookie=200、带 cookie=403」，
+            // 主站 cookie（PHPSESSID/fcu/fgcv 等）会让分片服务器判成跨站请求拒绝。
+            // capture 侧清单/密钥/分片下载统一用 `HlsPlan.headers`，故这里只放
+            // referer/origin，**不放 cookie**。master/子清单本身靠 URL 里的 c/d token
+            // 鉴权，也不需要 cookie（子清单不带 cookie 也能 200）。
             headers: vec![
                 ("referer".into(), format!("{HOST}/")),
                 ("origin".into(), HOST.into()),
@@ -732,8 +1035,27 @@ impl SourceAdapter for Fc2 {
             // 清单/分片与控制接口同属 FC2 域，沿用 api 腿出口（日本代理通常只需一条）。
             proxy: ProxyLeg::Api,
             keys: HlsKeys::PLAIN,
-            // FC2 每个 mode 直接给媒体清单，不需要再选变体。
-            variant: VariantPolicy::First,
+            // `url` 现在是 master 清单（见 pick_quality），capture 侧按此策略从
+            // `#EXT-X-STREAM-INF` 选一条 media 子清单再拉。目标画质走 MaxHeight：
+            // 150Kbps→144p、400Kbps→240p、1.2Mbps→360p、2Mbps→480p、3Mbps→720p，
+            // 不设目标或 sound 档则取最高码率（HighestBitrate）。
+            variant: {
+                let target = ctx
+                    .platform_cfg()
+                    .and_then(|c| c.extra.get("quality"))
+                    .and_then(|s| parse_quality_target(s));
+                match target {
+                    Some(90) | None => VariantPolicy::HighestBitrate,
+                    Some(t) => VariantPolicy::MaxHeight(match t {
+                        10 => 144,
+                        20 => 240,
+                        30 => 360,
+                        40 => 480,
+                        50 => 720,
+                        _ => 720,
+                    }),
+                }
+            },
         }))
     }
 }
@@ -925,6 +1247,13 @@ mod tests {
         let free: ChannelData =
             serde_json::from_value(serde_json::json!({ "fee": 0, "ticket_only": 0 })).unwrap();
         assert!(!is_paid(&free));
+        // 会员/积分直播（login_only>0）：未授权 WS 回 4508，必须归为受限房。
+        let login: ChannelData =
+            serde_json::from_value(serde_json::json!({ "login_only": 2 })).unwrap();
+        assert!(is_paid(&login));
+        let premium: ChannelData =
+            serde_json::from_value(serde_json::json!({ "is_premium": 1 })).unwrap();
+        assert!(is_paid(&premium));
     }
 
     #[test]
@@ -995,6 +1324,28 @@ mod tests {
             pick_quality(&info, None).map(|(u, _)| u).as_deref(),
             Some("mid-sound")
         );
+    }
+
+    #[test]
+    fn prefers_master_playlist_entry() {
+        // FC2 新版 WS 同时给 master（mode 0/1/2）与 media 直链（mode 2x/3x/4x/9x）。
+        // media 直链 token 是死的（403），必须让 capture 走 master → select_variant。
+        let info: HlsInfo = serde_json::from_value(serde_json::json!({
+            "playlists": [
+                { "mode": 0, "url": "https://x/a/stream/1/0/master_playlist?targets=20,30,40,90&c=tok" },
+                { "mode": 20, "url": "https://x/a/stream/1/20/playlist?c=dead" },
+                { "mode": 30, "url": "https://x/a/stream/1/30/playlist?c=dead" },
+                { "mode": 40, "url": "https://x/a/stream/1/40/playlist?c=dead" },
+                { "mode": 90, "url": "https://x/a/stream/1/90/playlist?c=dead" }
+            ]
+        }))
+        .unwrap();
+        // 无论目标档位，都返回 master 入口；quality 报 0 表示交由 variant 选档。
+        for t in [None, Some(30), Some(40), Some(90)] {
+            let (u, q) = pick_quality(&info, t).unwrap();
+            assert!(u.contains("master_playlist"), "应选 master，实得 {u}");
+            assert_eq!(q, 0);
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
 import { api } from '../api/client'
-import { coverUrl } from '../api/cover'
+import { coverNameUrl, coverUrl } from '../api/cover'
 import SelDropdown from '../components/SelDropdown.vue'
 import SwToggle from '../components/SwToggle.vue'
 import { describeError, ui } from '../stores/ui'
@@ -257,41 +257,59 @@ function roomPlatformLabel(room: Room): string {
 // 鲍鱼是聚合站：选区平台后还要再选「子平台」，房间号是「子平台ID/房间ID」。
 // 其它平台无房间列表接口，点添加时按输入行并发探测当候选确认。
 const isBaoyu = computed(() => newPlatform.value === 'baoyu')
-/** 多彩：与鲍鱼 449 同一后端，房间列表/选房接口形态一致，也走「子平台 → 房间」两级。 */
+/** 多彩：纯本地六频道（热门/星秀/颜值/新人/舞蹈/交友），也走「频道 → 房间」两级。 */
 const isDuocai = computed(() => newPlatform.value === 'duocai')
 /** 聚合平台（鲍鱼 / 多彩）共用「子平台二级下拉 + 房间候选弹窗」这套交互。 */
 const isAggregator = computed(() => isBaoyu.value || isDuocai.value)
 const byPlats = ref<{ id: number; name: string; channel: string; room_count: number }[]>([])
 /** byPlats 是为哪个聚合平台加载的；切换平台时据此重拉，避免鲍鱼/多彩子平台串台。 */
 const byPlatsFor = ref<string>('')
+/** 子平台请求代数：切平台时递增，旧请求晚返回直接丢弃，避免覆盖成上一平台的列表。 */
+let byPlatsGen = 0
 const byPlat = ref<string>('')
 const byPlatOptions = computed(() =>
-  byPlats.value.map((p) => ({ value: String(p.id), label: `${p.name}（${p.room_count}）` })),
+  byPlats.value.map((p) => ({
+    value: String(p.id),
+    label: p.room_count > 0 ? `${p.name}（${p.room_count}）` : p.name,
+  })),
 )
 async function loadByPlats(): Promise<void> {
   const forPlat = newPlatform.value
-  if (byPlats.value.length && byPlatsFor.value === forPlat) return
+  if (byPlats.value.length && byPlatsFor.value === forPlat) {
+    if (forPlat === 'duocai' && !byPlats.value.some((p) => String(p.id) === byPlat.value)) {
+      byPlat.value = String(byPlats.value[0]?.id ?? '6')
+    }
+    return
+  }
+  const gen = ++byPlatsGen
   byPlats.value = []
   byPlatsFor.value = forPlat
   try {
     const d = forPlat === 'duocai' ? await api.duocaiPlatforms() : await api.baoyuPlatforms()
+    // 请求飞行期间用户又切了平台：丢弃这次结果，交给最新一次加载。
+    if (gen !== byPlatsGen || newPlatform.value !== forPlat) return
     byPlats.value = (d.platforms ?? []).map((p) => ({
       id: p.id,
       name: p.name,
       channel: p.channel,
       room_count: p.room_count,
     }))
+    // 多彩默认热门(6)；切换后若当前选择不属于新列表，回到第一项。
+    if (
+      forPlat === 'duocai' &&
+      !byPlats.value.some((p) => String(p.id) === byPlat.value)
+    ) {
+      byPlat.value = String(byPlats.value[0]?.id ?? '6')
+    }
   } catch (e) {
+    if (gen !== byPlatsGen) return
     ui.err(describeError(e))
   }
 }
 watch(newPlatform, (v) => {
+  // 切平台先清空子平台/频道，避免上一平台的值带过去；多彩会在加载后落到热门。
+  byPlat.value = ''
   if (v === 'baoyu' || v === 'duocai') void loadByPlats()
-  else byPlat.value = ''
-  // 切平台时子平台选择清空（避免上一平台的子平台 id 带到新平台）。
-  if (byPlatsFor.value !== v) byPlat.value = ''
-  // 多彩只有半糖(449)一个来源，直接固定，不显示子平台下拉。
-  if (v === 'duocai') byPlat.value = '449'
   // 分类下拉（放在添加栏）：切平台时回到该平台第一项；
   // 两级分类（BIGO）先落第一组，再取该组第一个地区。
   const groups = newPlatformTabGroups.value
@@ -321,6 +339,13 @@ interface CandRoom {
   probing?: boolean
   live?: boolean
   error?: string
+  /** 以下为聚合平台（鲍鱼/多彩）后端额外下发的卡片信息，其它平台缺省不渲染。 */
+  city?: string
+  paid?: boolean
+  price?: number
+  pay_unit?: string
+  in_pk?: boolean
+  channels?: string[]
 }
 
 const showByRooms = ref(false)
@@ -354,11 +379,8 @@ async function loadByRooms(): Promise<void> {
     return
   }
   if (!byPlat.value) {
-    if (candidateMode.value === 'duocai') byPlat.value = '449'
-    else {
-      ui.warn('请先选择子平台')
-      return
-    }
+    ui.warn('请先选择子平台或频道')
+    return
   }
   byRoomsLoading.value = true
   try {
@@ -769,13 +791,10 @@ async function openCandidateList(mode: 'all' | 'match'): Promise<void> {
     )
     return
   }
-  // 聚合平台（鲍鱼 / 多彩）：拉取子平台房间做候选
+  // 聚合平台（鲍鱼 / 多彩）：拉取子平台/频道房间做候选
   if (!byPlat.value) {
-    if (isDuocai.value) byPlat.value = '449'
-    else {
-      ui.warn('请先选择子平台')
-      return
-    }
+    ui.warn('请先选择子平台或频道')
+    return
   }
   const aggMode = isDuocai.value ? 'duocai' : 'baoyu'
   candidateMode.value = aggMode
@@ -973,13 +992,43 @@ function markCoverBroken(id: string | number, raw: string | null | undefined): v
   brokenCovers.value = next
 }
 
+/**
+ * 本房自己的封面取不到时，改走「同名跨站封面」的房间键。
+ *
+ * 封面池由多彩（自有 7955 通道取 f20）和鲍鱼（自家网关取外站图）共同写入后端
+ * 名字索引；同名主播互相补图。本地已缓存则直接读盘，未缓存才回源一次。
+ */
+const nameCoverFallback = ref<Set<string>>(new Set())
+
 /** 该房间可展示的封面地址（无封面或冷却中为 `null`）。 */
 function coverOf(room: Room): string | null {
-  const url = coverUrl(room.runtime.cover, room.platform)
+  const raw = room.runtime.cover
+  const key = coverKey(room.id, raw)
+  const name = room.name || room.runtime.host_name
+  // 自己那张优先；它加载失败过一次后改用同名兜底（可能是另一个站缓存的图）。
+  const own = coverUrl(raw, room.platform)
+  const url =
+    !own || nameCoverFallback.value.has(key)
+      ? coverNameUrl(name, room.platform)
+      : own
   if (!url) return null
-  const until = brokenCovers.value.get(coverKey(room.id, room.runtime.cover))
+  const until = brokenCovers.value.get(key)
   if (until && Date.now() < until) return null
   return url
+}
+
+/** 房间封面加载失败：先换同名兜底试一次，再失败才进 60s 冷却。 */
+function onRoomCoverError(room: Room): void {
+  const raw = room.runtime.cover
+  const key = coverKey(room.id, raw)
+  const name = room.name || room.runtime.host_name
+  if (raw && name && !nameCoverFallback.value.has(key)) {
+    const next = new Set(nameCoverFallback.value)
+    next.add(key)
+    nameCoverFallback.value = next
+    return
+  }
+  markCoverBroken(room.id, raw)
 }
 
 /// 浏览候选封面的失败重试次数（`coverKey → 次数`）。
@@ -993,18 +1042,35 @@ function browseCover(
   id: string | number,
   raw: string | null | undefined,
   platform?: string | null,
+  name?: string | null,
 ): string | null {
-  const base = coverUrl(raw, platform)
-  if (!base) return null
+  // 多彩优先用真封面（`duocai-img://`），取不到时按主播名复用另一站缓存的图。
   const key = coverKey(id, raw)
+  const own = coverUrl(raw, platform)
+  const base =
+    !own || nameCoverFallback.value.has(key)
+      ? coverNameUrl(name, platform)
+      : own
+  if (!base) return null
   const until = brokenCovers.value.get(key)
   if (until && Date.now() < until) return null
   const n = browseCoverRetry.value.get(key) ?? 0
   return n ? `${base}${base.includes('?') ? '&' : '?'}_r=${n}` : base
 }
 
-function onBrowseCoverError(id: string | number, raw: string | null | undefined): void {
+function onBrowseCoverError(
+  id: string | number,
+  raw: string | null | undefined,
+  name?: string | null,
+): void {
   const key = coverKey(id, raw)
+  // 第一次失败先换同名兜底（另一个站可能已经缓存了同名主播的图）。
+  if (raw && name && !nameCoverFallback.value.has(key)) {
+    const fb = new Set(nameCoverFallback.value)
+    fb.add(key)
+    nameCoverFallback.value = fb
+    return
+  }
   const n = (browseCoverRetry.value.get(key) ?? 0) + 1
   const next = new Map(browseCoverRetry.value)
   if (n >= 3) {
@@ -1064,7 +1130,10 @@ function statusLine2(room: Room): string {
 function statusLine3(room: Room): string {
   const rt = store.runtimeOf(room.id)
   if (rt.state !== 'Recording' || !rt.recorder) return ''
-  return '已录制 ' + fmtDur(rt.recorder.duration_ms || 0)
+  // 后端每秒因录制进度变化推 `rooms` 增量帧（id+runtime），前端按 id 就地合并
+  // 进 runtime，所以这里是纯被动渲染：duration_ms 每秒由后端权威驱动，走秒。
+  const ms = rt.recorder.duration_ms || 0
+  return '已录制 ' + fmtDur(ms)
 }
 /** 丢片数（CDN 跳号），0 表示不显示告警。 */
 function gapsOf(room: Room): number {
@@ -1119,11 +1188,8 @@ async function create(): Promise<void> {
   // 统一流程：点「添加」一律先弹候选确认弹窗，不直接落库。
   if (isAggregator.value) {
     if (!byPlat.value) {
-      if (isDuocai.value) byPlat.value = '449'
-      else {
-        ui.warn('请先选择子平台')
-        return
-      }
+      ui.warn('请先选择子平台或频道')
+      return
     }
     // 空输入 → 弹该子平台完整房间列表；有输入 → 按输入匹配候选
     await openCandidateList(newUrl.value.trim() ? 'match' : 'all')
@@ -1226,7 +1292,7 @@ function isLive(room: Room): boolean {
   return showKind(room) === 'lobby'
 }
 /** 在线二级形态；优先读后端 `online_kind`，旧后端回落到 `live_status`。 */
-type ShowKind = 'lobby' | 'private' | 'ticket' | 'p2p' | 'group_show' | ''
+type ShowKind = 'lobby' | 'private' | 'ticket' | 'point' | 'p2p' | 'group_show' | ''
 function showKind(room: Room): ShowKind {
   const rt = store.runtimeOf(room.id)
   const k = String(rt.online_kind ?? '')
@@ -1234,6 +1300,7 @@ function showKind(room: Room): ShowKind {
     k === 'lobby' ||
     k === 'private' ||
     k === 'ticket' ||
+    k === 'point' ||
     k === 'p2p' ||
     k === 'group_show'
   )
@@ -1249,7 +1316,8 @@ function showKind(room: Room): ShowKind {
 function showLabel(room: Room): string {
   const k = showKind(room)
   if (k === 'private') return '私秀'
-  if (k === 'ticket') return '门票'
+  if (k === 'point') return '积分' // 会员/按分钟扣点的积分房（FC2 login_only）
+  if (k === 'ticket') return '门票' // 单场买票的门票房
   if (k === 'p2p') return 'P2P'
   if (k === 'group_show') {
     const t = store.runtimeOf(room.id).room_name || ''
@@ -1262,6 +1330,7 @@ function showLabel(room: Room): string {
 function statusDotClass(room: Room): string {
   const k = showKind(room)
   if (k === 'private') return 'bg-fuchsia-500'
+  if (k === 'point') return 'bg-amber-500'
   if (k === 'ticket') return 'bg-orange-500'
   if (k === 'p2p') return 'bg-indigo-500'
   if (k === 'group_show') return 'bg-cyan-500'
@@ -1320,6 +1389,7 @@ function statusClass(room: Room): string {
     return rt.last_error ? 'text-amber-600' : 'text-amber-500'
   const k = showKind(room)
   if (k === 'private') return 'text-fuchsia-600'
+  if (k === 'point') return 'text-amber-600'
   if (k === 'ticket') return 'text-orange-600'
   if (k === 'group_show') return 'text-cyan-600'
   if (k === 'p2p') return 'text-indigo-600'
@@ -1459,18 +1529,13 @@ onBeforeUnmount(() => {
 
         <!-- 聚合平台（鲍鱼 / 多彩）：子平台二级下拉 + 输入框 + 备注 + 添加 -->
         <template v-if="isAggregator">
-          <!-- 多彩固定半糖(449)，不显示子平台下拉；鲍鱼才是手动多选子平台。 -->
+          <!-- 鲍鱼为子平台，多彩为真人频道；统一由后端能力矩阵下发。 -->
           <SelDropdown
-            v-if="isBaoyu"
             v-model="byPlat"
             :options="byPlatOptions"
-            placeholder="选择子平台"
+            placeholder="选择子平台/频道"
             class="w-48 shrink-0"
           />
-          <span
-            v-else
-            class="px-3 py-2 rounded-lg bg-slate-100 text-slate-500 text-sm font-medium shrink-0"
-          >半糖直播</span>
           <input
             v-model="newUrl"
             type="text"
@@ -1588,7 +1653,7 @@ onBeforeUnmount(() => {
                   alt=""
                   class="w-7 h-7 rounded-md object-cover bg-slate-100 shrink-0"
                   referrerpolicy="no-referrer"
-                  @error="markCoverBroken(room.id, room.runtime.cover)"
+                  @error="onRoomCoverError(room)"
                 />
                 <span
                   v-else
@@ -1615,9 +1680,14 @@ onBeforeUnmount(() => {
                 </span>
               </div>
             </td>
-            <!-- 直播间标题 -->
-            <td class="px-4 py-2.5 text-slate-600 max-w-[280px] truncate" :title="room.runtime.room_name">
-              {{ room.runtime.room_name || room.live_url }}
+            <!-- 直播间标题：探测拿到标题前别直接甩 URL（首屏闪一串链接），
+                 空态显示「检测中…」，完整 URL 留在悬浮提示里便于核对。 -->
+            <td
+              class="px-4 py-2.5 text-slate-600 max-w-[280px] truncate"
+              :title="room.runtime.room_name || room.live_url"
+            >
+              <span v-if="room.runtime.room_name">{{ room.runtime.room_name }}</span>
+              <span v-else class="text-slate-400">检测中…</span>
             </td>
             <!-- 平台 -->
             <td class="px-4 py-2.5 text-center">
@@ -1792,11 +1862,11 @@ onBeforeUnmount(() => {
                 >
                   <div class="w-9 h-9 rounded overflow-hidden bg-slate-100 shrink-0">
                     <img
-                      v-if="browseCover(r.room_id, r.cover, candidatePlatform)"
-                      :src="browseCover(r.room_id, r.cover, candidatePlatform) ?? ''"
+                      v-if="browseCover(r.room_id, r.cover, candidatePlatform, r.name)"
+                      :src="browseCover(r.room_id, r.cover, candidatePlatform, r.name) ?? ''"
                       class="w-full h-full object-cover"
                       loading="lazy"
-                      @error="onBrowseCoverError(r.room_id, r.cover)"
+                      @error="onBrowseCoverError(r.room_id, r.cover, r.name)"
                     />
                     <div v-else class="w-full h-full flex items-center justify-center text-slate-300 text-xs">👤</div>
                   </div>
@@ -1825,28 +1895,55 @@ onBeforeUnmount(() => {
                   :class="bySelected.has(r.room_id) ? 'border-blue-500 ring-2 ring-blue-200' : 'border-slate-200 hover:border-slate-300'"
                   @click="toggleBySel(r.room_id)"
                 >
-                  <div class="aspect-[4/5] bg-slate-100 overflow-hidden">
+                  <div class="aspect-[4/5] bg-slate-100 overflow-hidden relative">
                     <img
-                      v-if="browseCover(r.room_id, r.cover, candidatePlatform)"
-                      :src="browseCover(r.room_id, r.cover, candidatePlatform) ?? ''"
-                      class="w-full h-full object-cover"
+                      v-if="browseCover(r.room_id, r.cover, candidatePlatform, r.name)"
+                      :src="browseCover(r.room_id, r.cover, candidatePlatform, r.name) ?? ''"
+                      class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                       loading="lazy"
-                      @error="onBrowseCoverError(r.room_id, r.cover)"
+                      @error="onBrowseCoverError(r.room_id, r.cover, r.name)"
                     />
                     <div v-else class="w-full h-full flex items-center justify-center text-slate-300 text-xl">👤</div>
+                    <!-- 信息叠加在封面底部：黑色渐变保证白字可读 -->
+                    <div class="absolute inset-x-0 bottom-0 px-1.5 pb-1.5 pt-8 bg-gradient-to-t from-black/80 via-black/40 to-transparent">
+                      <div class="text-[11px] font-medium text-white truncate drop-shadow-sm">{{ r.name }}</div>
+                      <div class="mt-0.5 text-[10px] text-white/75 flex items-center gap-1 min-w-0">
+                        <span v-if="r.city" class="truncate max-w-[72px]" :title="r.city">{{ r.city }}</span>
+                        <span v-if="r.channels && r.channels.length > 1" class="shrink-0" :title="r.channels.join(' / ')">
+                          {{ r.channels.length }}频道
+                        </span>
+                      </div>
+                    </div>
                   </div>
-                  <div class="absolute top-1 left-1 flex gap-1">
-                    <span v-if="r.online" class="px-1 py-0.5 rounded bg-green-500 text-white text-[9px] font-medium">在线</span>
+                  <div class="absolute top-1 left-1 flex flex-col items-start gap-1">
+                    <span v-if="r.online" class="px-1 py-0.5 rounded bg-green-500/95 text-white text-[9px] font-medium shadow-sm">在线</span>
+                    <span
+                      v-if="r.paid"
+                      class="px-1 py-0.5 rounded bg-amber-500/95 text-white text-[9px] font-medium tabular-nums shadow-sm"
+                      title="付费房"
+                    >
+                      {{ r.price }}{{ r.pay_unit === 'minute' ? '鑽/分' : r.pay_unit === 'session' ? '鑽/場' : '鑽' }}
+                    </span>
                   </div>
-                  <div class="px-1.5 py-1">
-                    <div class="text-[11px] font-medium text-slate-700 truncate">{{ r.name }}</div>
-                    <div class="text-[10px] text-slate-400">人气 {{ r.viewers }}</div>
-                  </div>
-                  <div
-                    v-if="bySelected.has(r.room_id)"
-                    class="absolute top-1 right-1 w-4 h-4 rounded-full bg-blue-600 text-white flex items-center justify-center text-[10px]"
-                  >
-                    ✓
+                  <div class="absolute top-1 right-1 flex flex-col items-end gap-1">
+                    <div class="flex items-center gap-1">
+                      <span
+                        v-if="bySelected.has(r.room_id)"
+                        class="w-4 h-4 rounded-full bg-blue-600 text-white flex items-center justify-center text-[10px] shadow-sm"
+                      >
+                        ✓
+                      </span>
+                      <span class="px-1 py-0.5 rounded bg-black/55 backdrop-blur-sm text-white text-[9px] font-medium tabular-nums shadow-sm">
+                        人气 {{ r.viewers }}
+                      </span>
+                    </div>
+                    <span
+                      v-if="r.in_pk"
+                      class="px-1 py-0.5 rounded bg-rose-500/95 text-white text-[9px] font-bold shadow-sm"
+                      :title="r.pk_id ? `PK 场次 ${r.pk_id}` : 'PK 中'"
+                    >
+                      PK
+                    </span>
                   </div>
                 </div>
               </div>

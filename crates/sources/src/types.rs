@@ -255,6 +255,9 @@ impl ProbeFlags {
     pub const BLOCKED: Self = Self(1 << 0);
     /// 地区限制 / IP 封禁 / 风控。
     pub const RESTRICTED: Self = Self(1 << 1);
+    /// 付费子类：积分房（会员/按分钟扣点观看）。仅在与 `Ticket` 组合时有意义，
+    /// 用来把「在线·积分」与「在线·门票」区分开（FC2 `login_only>0`）。
+    pub const POINT: Self = Self(1 << 2);
 
     /// 是否包含 `other` 的全部位。
     pub const fn contains(self, other: Self) -> bool {

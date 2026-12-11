@@ -467,7 +467,8 @@ onMounted(() => {
               :key="leg"
               class="rounded-xl border border-slate-200/80 bg-white px-4 py-3"
             >
-              <div class="flex items-center gap-2 mb-2">
+              <!-- 头部：状态点 + 名称 + 副说明 + 探测结果（右） -->
+              <div class="flex items-center gap-2 mb-2.5">
                 <span
                   class="w-1.5 h-1.5 rounded-full shrink-0"
                   :class="
@@ -480,8 +481,8 @@ onMounted(() => {
                         : 'bg-slate-300'
                   "
                 ></span>
-                <span class="text-[13px] font-semibold text-slate-800">{{ LEG_META[leg].label }}</span>
-                <span class="text-[11px] text-slate-500">{{ LEG_META[leg].hint }}</span>
+                <span class="text-[13px] font-semibold text-slate-800 shrink-0">{{ LEG_META[leg].label }}</span>
+                <span class="text-[11px] text-slate-400 truncate">{{ LEG_META[leg].hint }}</span>
                 <span
                   v-if="hasAuth(leg)"
                   class="text-[10px] px-1.5 py-[1px] rounded-full bg-emerald-50 text-emerald-600 shrink-0"
@@ -490,7 +491,7 @@ onMounted(() => {
                 </span>
                 <span
                   v-if="tested[leg]"
-                  class="ml-auto text-[11px] tabular-nums shrink-0"
+                  class="ml-auto text-[11px] tabular-nums shrink-0 font-medium"
                   :class="tested[leg].ok ? 'text-emerald-600' : 'text-red-600'"
                 >
                   {{ tested[leg].ok ? `${tested[leg].latency_ms}ms` : failureLabel(tested[leg].failure) }}
@@ -499,9 +500,10 @@ onMounted(() => {
                 </span>
               </div>
 
-              <div class="flex items-center gap-1.5">
+              <!-- 地址行：URL 输入（占满）+ 探测按钮（等高对齐） -->
+              <div class="flex items-stretch gap-2">
                 <input
-                  class="cfgtext"
+                  class="cfgtext flex-1 min-w-0"
                   placeholder="http://127.0.0.1:7890（留空 = 直连）"
                   :value="draft[`net.proxies.${leg}`] ?? ''"
                   @input="draft[`net.proxies.${leg}`] = ($event.target as HTMLInputElement).value"
@@ -510,7 +512,7 @@ onMounted(() => {
                 />
                 <button
                   type="button"
-                  class="shrink-0 px-2.5 py-1.5 rounded-lg border border-slate-200 text-[11px] font-medium text-slate-600 hover:border-blue-300 hover:text-blue-600 disabled:opacity-50"
+                  class="shrink-0 px-3 rounded-lg border border-slate-200 text-[11px] font-medium text-slate-600 hover:border-blue-300 hover:text-blue-600 disabled:opacity-50 flex items-center justify-center"
                   :disabled="testing === leg"
                   @click="testLeg(leg)"
                 >
@@ -518,17 +520,18 @@ onMounted(() => {
                 </button>
               </div>
 
-              <div class="flex items-center gap-1.5 mt-1.5">
+              <!-- 认证行：标签 + 用户名 + 密码（等分）+ 显示/保存 -->
+              <div class="flex items-center gap-2 mt-2">
                 <span class="text-[11px] text-slate-500 w-8 shrink-0">认证</span>
                 <input
-                  class="cfgtext"
+                  class="cfgtext flex-1 min-w-0"
                   placeholder="用户名"
                   :value="authDraft[`${leg}.username`] ?? ''"
                   @input="authDraft[`${leg}.username`] = ($event.target as HTMLInputElement).value"
                 />
-                <div class="relative flex-1 min-w-0">
+                <div class="relative flex-1 min-w-0 flex items-center">
                   <input
-                    class="cfgtext pr-7"
+                    class="cfgtext pr-8 flex-1 min-w-0"
                     :type="revealed.has(leg) ? 'text' : 'password'"
                     :placeholder="hasAuth(leg) ? '已设置，留空不改' : '密码'"
                     :value="passwordValue(leg)"
@@ -538,7 +541,7 @@ onMounted(() => {
                   <button
                     :disabled="peekBusy === leg"
                     type="button"
-                    class="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 flex items-center justify-center rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                    class="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 flex items-center justify-center rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                     :title="revealed.has(leg) ? '隐藏' : '显示'"
                     @click="toggleReveal(leg)"
                   >
@@ -551,7 +554,7 @@ onMounted(() => {
                 </div>
                 <button
                   type="button"
-                  class="w-7 h-7 shrink-0 rounded-md text-slate-500 hover:text-blue-600 hover:bg-blue-50 flex items-center justify-center disabled:opacity-50"
+                  class="w-8 h-8 shrink-0 rounded-lg border border-slate-200 text-slate-500 hover:text-blue-600 hover:border-blue-300 hover:bg-blue-50 flex items-center justify-center disabled:opacity-50"
                   title="保存该腿认证"
                   :disabled="saving === `auth.${leg}`"
                   @click="saveAuth(leg)"
@@ -562,7 +565,7 @@ onMounted(() => {
                 </button>
               </div>
 
-              <div v-if="tested[leg] && !tested[leg].ok" class="text-[11px] text-red-500 mt-1.5">
+              <div v-if="tested[leg] && !tested[leg].ok" class="text-[11px] text-red-500 mt-2 pl-9">
                 {{ tested[leg].hint }}
               </div>
             </div>
@@ -585,7 +588,7 @@ onMounted(() => {
               </div>
               <div v-for="p in platformProxyRows" :key="p" class="py-2.5 border-b border-slate-100 last:border-0">
                 <div class="text-[12px] font-medium text-slate-700 mb-1.5">{{ platformName(p) }}</div>
-                <div class="grid grid-cols-3 gap-1.5">
+                <div class="grid grid-cols-4 gap-1.5">
                   <input
                     v-for="leg in LEGS"
                     :key="leg"

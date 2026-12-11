@@ -1,45 +1,43 @@
-//! duocai 适配器（多彩直播）—— **独立平台**。
+//! duocai 适配器（多彩直播）—— **独立平台，纯本地协议**。
 //!
-//! 多彩（duocai）与鲍鱼 pid=449「半糖直播」是同一后端、同一 libkiwi SDK、同一
-//! Agora AppId（`84437b2ceb75422ab1f7df9c2689241d`），但本适配器遵循「多彩是
-//! 独立项目」的定位：
+//! 登录走多彩 9875，房间列表/详情/token 走 9648 `/go/ws/chat`
+//! （逐字段对齐参考项目 `go_ws_client.py` / `pure_agora_token.py`）。
+//! 不再借鲍鱼聚合网关。
 //!
-//! - **房间列表 / 房间 detail（real_room_id）**：借鲍鱼聚合网关（游客身份，绝不
-//!   用会员号）——这是唯一允许借鲍鱼的部分。
-//! - **登录 / JWT / Agora token 签发**：全部走多彩自己的 9875（`duocai_guest_login`
-//!   + 多彩身份自签 007e），**不碰鲍鱼 identity_file / 会员账号**。
-//! - **收流**：标准 Agora WebRTC（`StreamPlan::WebRtc`），与平台无关。
+//! 收流仍是标准 Agora WebRTC（`StreamPlan::WebRtc`），录制完全复用通用
+//! Agora 通道，适配器只负责给出 appid/channel/token。
 //!
-//! URL 约定：`duocai://{plat_id}/{room_id}` 或 `duocai://{room_id}`（默认 449）。
+//! URL 约定：`duocai://[menu_id/]real_room_id`，默认 `menu_id=6`（热门）。
 
 use async_trait::async_trait;
 
+use std::collections::{HashMap, HashSet};
+
 use crate::adapter::{AdapterCtx, SourceAdapter};
 use crate::error::SourceError;
-use crate::types::{Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan, WebRtcPlan};
+use crate::kiwi::duocai_room::{self, RoomInfo, DEFAULT_MENU, LIVE_CHANNELS};
+use crate::kiwi::{DuocaiIdentity, KiwiError};
+use crate::types::{
+    LiveStatus, Probe, ProbeData, ProbeFlags, ProxyLeg, RoomRef, StreamPlan, WebRtcPlan,
+};
 
-use super::baoyu::Baoyu;
+use super::baoyu::{Baoyu, BaoyuRoom, BaoyuSubPlatform, TokenState};
 use super::duocai_agora;
 
-/// 多彩默认子平台 = 449 半糖（与鲍鱼半糖同一后端）。
-pub const DUOCAI_DEFAULT_PLAT: i64 = 449;
+const NET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// 伪子平台 id：六个真人频道合并去重（前端第一项「全部（去重）」）。
+pub const MERGED_PLAT_ID: i64 = 0;
 
 /// duocai 适配器。
 pub struct DuoCai;
 
-/// 把多彩 URL（`duocai://[plat/]room`）归一成鲍鱼 URL（`baoyu://plat/room`），
-/// 用于「借鲍鱼网关取房间 detail」这一段。
-pub fn to_baoyu_url(url: &str) -> Result<String, SourceError> {
+/// 解析 `duocai://[menu/]real_room_id`，返回 `(menu_id, real_room_id)`。
+///
+/// 允许裸串（`normalize_room_url` 之前调用或旧数据）：`6/123`、`123`。
+pub fn parse_duocai_url(url: &str) -> Result<(i64, i64), SourceError> {
     let s = url.trim();
-    if let Some(rest) = s.strip_prefix("baoyu://") {
-        return Ok(format!("baoyu://{rest}"));
-    }
-    // 允许裸串：`duocai://...` 前缀可省（新建房间经 normalize 后常存成 `449/561`
-    // 或纯 `561`）。
-    let rest = match s.strip_prefix("duocai://") {
-        Some(r) => r,
-        None => s.strip_prefix("baoyu://").unwrap_or(s),
-    };
+    let rest = s.strip_prefix("duocai://").unwrap_or(s);
     let rest = rest.trim_matches('/');
     if rest.is_empty() {
         return Err(SourceError::Unsupported(format!(
@@ -47,66 +45,416 @@ pub fn to_baoyu_url(url: &str) -> Result<String, SourceError> {
         )));
     }
     let parts: Vec<&str> = rest.splitn(2, '/').collect();
-    match parts.as_slice() {
-        [plat, room] if !plat.is_empty() && !room.is_empty() => {
-            if plat.parse::<i64>().is_err() {
-                return Err(SourceError::Unsupported("duocai 子平台 ID 非数字".into()));
-            }
-            Ok(format!("baoyu://{plat}/{room}"))
-        }
-        [room] if !room.is_empty() => Ok(format!("baoyu://{DUOCAI_DEFAULT_PLAT}/{room}")),
-        _ => Err(SourceError::Unsupported(format!(
-            "duocai URL 需 duocai://[plat/]room: {url}"
-        ))),
+    let (menu, room) = match parts.as_slice() {
+        [menu, room] => (*menu, *room),
+        [room] => ("", *room),
+        _ => ("", ""),
+    };
+    let room_id = room
+        .parse::<i64>()
+        .map_err(|_| SourceError::Unsupported(format!("duocai 房间号必须是数字: {url}")))?;
+    if room_id <= 0 {
+        return Err(SourceError::Unsupported(format!(
+            "duocai 房间号非法: {url}"
+        )));
+    }
+    let menu_id = if menu.is_empty() {
+        DEFAULT_MENU
+    } else {
+        menu.parse::<i64>()
+            .map_err(|_| SourceError::Unsupported(format!("duocai 频道 ID 非数字: {url}")))?
+    };
+    Ok((menu_id, room_id))
+}
+
+/// 多彩私有封面 → 本机 `/api/cover` 可识别的伪 URL。
+///
+/// `duocai-img://<size><f20>` 由 `cover_cache` 识别后直连 `36.158.250.17:7955`
+/// 取图并解密（零 App）；完整 http(s) 封面原样返回。
+fn cover_url_of(r: &RoomInfo) -> Option<String> {
+    if let Some(u) = r.cover.as_deref() {
+        return Some(u.to_string());
+    }
+    r.cover_path
+        .as_deref()
+        .map(|p| format!("duocai-img://256{p}"))
+}
+
+/// 第二张图（竖版封面/侧脸），详情预览用。
+fn cover2_url_of(r: &RoomInfo) -> Option<String> {
+    if let Some(u) = r.cover2.as_deref() {
+        return Some(u.to_string());
+    }
+    r.cover2_path
+        .as_deref()
+        .map(|p| format!("duocai-img://512{p}"))
+}
+
+/// 房列表按热度（`f21/2`）降序，与 App 卡片热度榜同序。
+fn sort_by_heat(rooms: &mut [RoomInfo]) {
+    rooms.sort_by(|a, b| b.heat.cmp(&a.heat));
+}
+
+fn room_to_baoyu(r: &RoomInfo) -> BaoyuRoom {
+    BaoyuRoom {
+        id: r.real_room_id,
+        room_id: r.real_room_id,
+        name: r.name.clone(),
+        title: r.name.clone(),
+        cover: cover_url_of(r).unwrap_or_default(),
+        // 多彩 ws 拿不到权威「真在播」(参考项目 live_in)，f28==2 只是真人房分类。
+        // 卡片用候选态：真人房且有人气才显示在线；真在播由 Agora 实测兜底。
+        online: r.online_hint(),
+        // 界面热度 = f21 / 2（§35 实测对齐），不是原始 f21。
+        viewers: r.heat as i64,
+        // 免费/付费/PK 区分（§37 实测）：f9 livePayType、f10 liveFee、f14 battleId。
+        paid: r.is_paid(),
+        pay_type: r.live_pay_type,
+        price: r.price(),
+        pay_unit: r.pay_unit().to_string(),
+        in_pk: r.in_pk(),
+        pk_id: r.battle_id,
+        channels: Vec::new(),
+        live: r.is_on_air(),
+        menu: r.menu_id,
+        city: r.city.clone(),
+        cover2: cover2_url_of(r).unwrap_or_default(),
     }
 }
 
-/// 复制成鲍鱼上下文（`platform` 切 `baoyu`，其余共享）。仅用于「借鲍鱼网关取
-/// 房间列表/详情」这一段。
+fn live_probe(r: &RoomInfo) -> Probe {
+    Probe {
+        status: LiveStatus::Public,
+        raw_status: Some(format!("menu={} type={}", r.menu_id, r.room_type)),
+        flags: ProbeFlags::NONE,
+        title: r.name.clone(),
+        streamer: r.name.clone(),
+        cover: cover_url_of(r),
+        opaque: Some(ProbeData(serde_json::json!({
+            "menu_id": r.menu_id,
+            "real_room_id": r.real_room_id,
+            "room_type": r.room_type,
+        }))),
+    }
+}
+
+fn offline_probe(name: &str, room_type: i64) -> Probe {
+    let mut p = Probe::offline(name.to_string(), LiveStatus::Offline);
+    p.raw_status = Some(format!("type={room_type}"));
+    p
+}
+
+async fn current_identity() -> Result<DuocaiIdentity, SourceError> {
+    tokio::task::spawn_blocking(duocai_agora::identity)
+        .await
+        .map_err(|e| SourceError::Upstream(format!("多彩身份任务失败: {e}")))?
+}
+
+/// 持久身份可能过期：列表/详情失败时重登一次再试，避免旧 JWT 一直卡到
+/// token 签发阶段才被动重登（参考项目每次运行都会重新登录）。
+async fn with_identity_retry<T, F>(f: F) -> Result<T, SourceError>
+where
+    T: Send + 'static,
+    F: Fn(&DuocaiIdentity) -> Result<T, KiwiError> + Send + Sync + 'static,
+{
+    let id = current_identity().await?;
+    let f = std::sync::Arc::new(f);
+    let first_fn = f.clone();
+    let first = tokio::task::spawn_blocking(move || first_fn(&id))
+        .await
+        .map_err(|e| SourceError::Upstream(format!("多彩请求任务失败: {e}")))?;
+    match first {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            let fresh = tokio::task::spawn_blocking(duocai_agora::relogin)
+                .await
+                .map_err(|e| SourceError::Upstream(format!("多彩重登任务失败: {e}")))??;
+            tokio::task::spawn_blocking(move || f(&fresh))
+                .await
+                .map_err(|e| SourceError::Upstream(format!("多彩重试任务失败: {e}")))?
+                .map_err(|second| {
+                    SourceError::Upstream(format!(
+                        "多彩请求失败（重登后仍失败）: first={first_err}; second={second}"
+                    ))
+                })
+        }
+    }
+}
+
+/// 构造一个 `platform="baoyu"` 的上下文副本：让 `Baoyu::bantang_has_name`
+/// 用鲍鱼的平台配置（账号/token/host/腿），而不是多彩的。
+/// `AdapterCtx` 是 `Clone`，字段全是 `Arc`，克隆很轻。
+fn ctx_of_baoyu(ctx: &AdapterCtx) -> AdapterCtx {
+    let mut c = ctx.clone();
+    c.platform = "baoyu".to_string();
+    c
+}
+
+/// 合并视图的缓存房间数（六频道按 `real_room_id` 去重）。
 ///
-/// **关键**：清空 username/password，强制鲍鱼 token 走游客路径——多彩只在房间
-/// 列表这一环借鲍鱼，且绝不用会员号。
-fn as_baoyu_guest_ctx(ctx: &AdapterCtx) -> AdapterCtx {
-    // cfg 是 Arc<Config>：克隆一份、清空 baoyu 凭据后重新包 Arc，
-    // 这样 baoyu_token 闭包内 `user/pass` 为空 → 自动走 guest_login（游客）。
-    let mut cfg = (*ctx.cfg).clone();
-    if let Some(pc) = cfg.platforms_cfg.get_mut("baoyu") {
-        pc.username = String::new();
-        pc.password = String::new();
+/// 用 `stale_menu`：下拉里的数量跟着最近的快照走，过期也先显示旧值，
+/// 避免每 2 分钟窗口一过就掉成 0。
+fn merged_cached_count() -> i64 {
+    let mut seen = HashSet::new();
+    for (menu, _) in LIVE_CHANNELS {
+        if let Some(rooms) = duocai_room::stale_menu(*menu) {
+            for r in rooms {
+                seen.insert(r.real_room_id);
+            }
+        }
     }
-    AdapterCtx {
-        http: ctx.http.clone(),
-        cfg: std::sync::Arc::new(cfg),
-        platform: "baoyu".to_string(),
-        cdn: ctx.cdn.clone(),
-        profile: ctx.profile.clone(),
-        endpoints: ctx.endpoints.clone(),
+    seen.len() as i64
+}
+
+/// 六频道结果去重合并（纯函数）：同房保留热度更高的一条，频道名做并集。
+fn merge_channels(per_menu: Vec<(i64, Vec<RoomInfo>)>) -> Vec<(RoomInfo, Vec<String>)> {
+    let order: HashMap<i64, usize> = LIVE_CHANNELS
+        .iter()
+        .enumerate()
+        .map(|(i, (menu, _))| (*menu, i))
+        .collect();
+    let mut per_menu = per_menu;
+    per_menu.sort_by_key(|(menu, _)| order.get(menu).copied().unwrap_or(usize::MAX));
+
+    let mut merged: Vec<(RoomInfo, Vec<String>)> = Vec::new();
+    let mut index: HashMap<i64, usize> = HashMap::new();
+    for (menu, rooms) in per_menu {
+        let channel = LIVE_CHANNELS
+            .iter()
+            .find(|(id, _)| *id == menu)
+            .map(|(_, name)| (*name).to_string())
+            .unwrap_or_default();
+        for room in rooms {
+            match index.get(&room.real_room_id) {
+                Some(&i) => {
+                    let (keep, channels) = &mut merged[i];
+                    if room.heat > keep.heat {
+                        *keep = room;
+                    }
+                    if !channels.contains(&channel) {
+                        channels.push(channel.clone());
+                    }
+                }
+                None => {
+                    index.insert(room.real_room_id, merged.len());
+                    merged.push((room, vec![channel.clone()]));
+                }
+            }
+        }
     }
+    merged.sort_by(|a, b| b.0.heat.cmp(&a.0.heat));
+    merged
+}
+
+/// 并发现场拉多个频道；全部失败时重登一次再试（与单频道自救策略一致）。
+async fn fetch_menus(menus: &[i64]) -> Result<Vec<(i64, Vec<RoomInfo>)>, SourceError> {
+    let identity = current_identity().await?;
+    let menus_owned = menus.to_vec();
+    let run = {
+        let identity = identity.clone();
+        let menus = menus_owned.clone();
+        move || duocai_room::fetch_menus(&identity, &menus, NET_TIMEOUT)
+    };
+    let first = tokio::task::spawn_blocking(run)
+        .await
+        .map_err(|e| SourceError::Upstream(format!("多彩频道任务失败: {e}")))?;
+    if first.iter().all(|(_, r)| r.is_err()) {
+        let fresh = tokio::task::spawn_blocking(duocai_agora::relogin)
+            .await
+            .map_err(|e| SourceError::Upstream(format!("多彩重登任务失败: {e}")))??;
+        let retry = tokio::task::spawn_blocking(move || {
+            duocai_room::fetch_menus(&fresh, &menus_owned, NET_TIMEOUT)
+        })
+        .await
+        .map_err(|e| SourceError::Upstream(format!("多彩频道重试任务失败: {e}")))?;
+        return collect_menus(retry);
+    }
+    collect_menus(first)
+}
+
+/// 后台刷新频道快照（SWR）：不阻塞当前请求，已有刷新在飞时直接跳过。
+///
+/// 只用「已有旧快照可展示」的路径；首次完全无数据时仍走阻塞拉取。
+fn spawn_refresh(menus: Vec<i64>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static INFLIGHT: AtomicBool = AtomicBool::new(false);
+    if menus.is_empty() || INFLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        // 必须走带「身份失效重登一次」的 fetch_menus：裸 fetch_menus 在
+        // `403 LoginInit required` 时会一路失败，旧快照永远刷不进来。
+        match fetch_menus(&menus).await {
+            Ok(fetched) => duocai_room::store_menus(fetched),
+            Err(e) => tracing::warn!(error = %e, "多彩后台刷新失败"),
+        }
+        INFLIGHT.store(false, Ordering::Release);
+    });
+}
+
+/// 汇总并发结果：部分失败只告警，全失败才算错误。
+fn collect_menus(
+    raw: Vec<(i64, Result<Vec<RoomInfo>, KiwiError>)>,
+) -> Result<Vec<(i64, Vec<RoomInfo>)>, SourceError> {
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    for (menu, r) in raw {
+        match r {
+            Ok(v) => out.push((menu, v)),
+            Err(e) => errors.push(format!("{menu}: {e}")),
+        }
+    }
+    if out.is_empty() && !errors.is_empty() {
+        return Err(SourceError::Upstream(format!(
+            "六频道全部失败: {}",
+            errors.join("; ")
+        )));
+    }
+    if !errors.is_empty() {
+        tracing::warn!(errors = %errors.join("; "), "多彩部分频道拉取失败");
+    }
+    Ok(out)
 }
 
 impl DuoCai {
-    /// 子平台列表（借鲍鱼网关，游客）。
-    pub async fn sub_platforms(
-        ctx: &AdapterCtx,
-    ) -> Result<Vec<super::baoyu::BaoyuSubPlatform>, SourceError> {
-        let bctx = as_baoyu_guest_ctx(ctx);
-        Baoyu::sub_platforms(&bctx).await
+    /// 取一个房间的多彩房信息（主播名/封面/room_type），逐级缓存、尽量不空打上游。
+    async fn room_info(menu_id: i64, room_id: i64) -> Result<Option<RoomInfo>, SourceError> {
+        if let Some(rooms) = duocai_room::cached_menu(menu_id) {
+            if let Some(r) = rooms.iter().find(|r| r.real_room_id == room_id) {
+                return Ok(Some(r.clone()));
+            }
+        }
+        if let Some(hit) = duocai_room::cached_detail(room_id) {
+            return Ok(hit);
+        }
+        let infos =
+            with_identity_retry(move |id| duocai_room::fetch_infos(id, &[room_id], NET_TIMEOUT))
+                .await?;
+        let hit = infos.into_iter().find(|r| r.real_room_id == room_id);
+        duocai_room::store_detail(room_id, hit.clone());
+        Ok(hit)
     }
 
-    /// 某子平台房间列表（借鲍鱼网关，游客）。
+    /// 用半糖(449) 列表判主播是否在线：`Some(true/false)` 明确，`None` 表示列表不可用。
+    /// 单独抽出来便于单测时序/回退逻辑。
+    async fn bantang_online(baoyu_ctx: AdapterCtx, name: &str) -> Option<bool> {
+        Baoyu::bantang_has_name(&baoyu_ctx, name).await
+    }
+
+    /// 首项「全部（去重）」+ 六个真人频道（热门/星秀/颜值/新人/舞蹈/交友）。
+    pub async fn sub_platforms(_ctx: &AdapterCtx) -> Result<Vec<BaoyuSubPlatform>, SourceError> {
+        let mut out = Vec::with_capacity(LIVE_CHANNELS.len() + 1);
+        out.push(BaoyuSubPlatform {
+            id: MERGED_PLAT_ID,
+            name: "全部".to_string(),
+            channel: "tui1".to_string(),
+            cover: String::new(),
+            room_count: merged_cached_count(),
+        });
+        out.extend(LIVE_CHANNELS.iter().map(|(id, name)| {
+            BaoyuSubPlatform {
+                id: *id,
+                name: (*name).to_string(),
+                channel: "tui1".to_string(),
+                cover: String::new(),
+                room_count: duocai_room::stale_menu(*id)
+                    .map(|v| v.len() as i64)
+                    .unwrap_or(0),
+            }
+        }));
+        Ok(out)
+    }
+
+    /// 某频道房间列表；`plat_id=0` 走六频道合并去重；有关键词时走多彩搜索接口。
     pub async fn sub_rooms(
-        ctx: &AdapterCtx,
+        _ctx: &AdapterCtx,
         plat_id: i64,
         keyword: &str,
-    ) -> Result<Vec<super::baoyu::BaoyuRoom>, SourceError> {
-        let bctx = as_baoyu_guest_ctx(ctx);
-        Baoyu::sub_rooms(&bctx, plat_id, keyword).await
+    ) -> Result<Vec<BaoyuRoom>, SourceError> {
+        let kw = keyword.trim().to_string();
+        if !kw.is_empty() {
+            // 搜索**不过滤**未开播/非真人房：搜不到人比看到灰卡更糟，前端用 `live` 标注。
+            let mut rooms =
+                with_identity_retry(move |id| duocai_room::search_rooms(id, &kw, NET_TIMEOUT))
+                    .await?;
+            sort_by_heat(&mut rooms);
+            return Ok(rooms.iter().map(room_to_baoyu).collect());
+        }
+
+        if plat_id == MERGED_PLAT_ID {
+            return Self::merged_rooms().await;
+        }
+
+        if let Some(mut rooms) = duocai_room::cached_menu(plat_id) {
+            sort_by_heat(&mut rooms);
+            return Ok(rooms.iter().map(room_to_baoyu).collect());
+        }
+
+        // 过期快照先返回（秒开），后台刷新；完全没有才阻塞拉。
+        if let Some(mut rooms) = duocai_room::stale_menu(plat_id) {
+            spawn_refresh(vec![plat_id]);
+            sort_by_heat(&mut rooms);
+            return Ok(rooms.iter().map(room_to_baoyu).collect());
+        }
+
+        let mut rooms =
+            with_identity_retry(move |id| duocai_room::fetch_menu(id, plat_id, NET_TIMEOUT))
+                .await?;
+        sort_by_heat(&mut rooms);
+        duocai_room::store_menu(plat_id, rooms.clone());
+        Ok(rooms.iter().map(room_to_baoyu).collect())
+    }
+
+    /// 批量刷新在线真值（卡片定时轮询用）：返回 `{real_room_id: f12==2}`。
+    ///
+    /// 只打一次 `/room/get_info_by_ids`，不翻页、不渲染，成本极低。
+    pub async fn online_status(ids: Vec<i64>) -> Result<HashMap<i64, bool>, SourceError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        with_identity_retry(move |id| duocai_room::refresh_on_air(id, &ids, NET_TIMEOUT)).await
+    }
+
+    /// 六频道合并去重视图：按 `real_room_id` 去重，`channels` 记归属，按热度降序。
+    async fn merged_rooms() -> Result<Vec<BaoyuRoom>, SourceError> {
+        // 1) 新鲜快照直接用；过期快照先展示、后台刷新；完全没有才阻塞拉。
+        let mut per_menu: Vec<(i64, Vec<RoomInfo>)> = Vec::new();
+        let mut missing: Vec<i64> = Vec::new();
+        for (menu, _) in LIVE_CHANNELS {
+            if let Some(v) = duocai_room::cached_menu(*menu) {
+                per_menu.push((*menu, v));
+            } else if let Some(v) = duocai_room::stale_menu(*menu) {
+                per_menu.push((*menu, v));
+                missing.push(*menu);
+            } else {
+                missing.push(*menu);
+            }
+        }
+        if !missing.is_empty() {
+            if per_menu.is_empty() {
+                // 内存和磁盘都没有：只能阻塞拉一次，否则弹窗无内容可展示。
+                let fetched = fetch_menus(&missing).await?;
+                duocai_room::store_menus(fetched.clone());
+                per_menu.extend(fetched);
+            } else {
+                spawn_refresh(missing);
+            }
+        }
+
+        // 2) 去重合并：同房出现在多频道时保留热度更高的一条，频道名做并集。
+        Ok(merge_channels(per_menu)
+            .into_iter()
+            .map(|(room, channels)| {
+                let mut out = room_to_baoyu(&room);
+                out.channels = channels;
+                out
+            })
+            .collect())
     }
 
     /// 多彩自己的游客登录（9875），刷新并缓存多彩身份。返回成功与否。
     pub async fn login_now(_ctx: &AdapterCtx) -> Result<bool, SourceError> {
-        let timeout = std::time::Duration::from_secs(12);
-        tokio::task::spawn_blocking(move || duocai_agora::ensure_login(timeout))
+        tokio::task::spawn_blocking(move || duocai_agora::ensure_login(NET_TIMEOUT))
             .await
             .map_err(|e| SourceError::Upstream(format!("多彩登录任务失败: {e}")))?
             .map(|_| true)
@@ -118,10 +466,9 @@ impl DuoCai {
     }
 
     /// 多彩登录态快照：根据本地是否缓存了有效多彩身份。
-    pub async fn token_state(ctx: &AdapterCtx) -> Result<super::baoyu::TokenState, SourceError> {
-        let _ = ctx;
+    pub async fn token_state(_ctx: &AdapterCtx) -> Result<TokenState, SourceError> {
         let (ok, exp) = duocai_agora::identity_state();
-        Ok(super::baoyu::TokenState {
+        Ok(TokenState {
             member: false,
             guest: ok,
             active: if ok { "guest" } else { "none" },
@@ -140,89 +487,71 @@ impl SourceAdapter for DuoCai {
         url.trim().starts_with("duocai://")
     }
 
-    async fn probe(&self, ctx: &AdapterCtx, room: &RoomRef<'_>) -> Result<Probe, SourceError> {
-        // 探活/房间详情借鲍鱼网关（游客）——属于「房间列表」范畴。
-        // 走 Baoyu.probe 拿到完整 Probe（含 room detail 判活结果），再**把本次
-        // detail 里解析出的 real_room_id 写进 opaque**，让 resolve 直接复用，
-        // 省掉进房时对鲍鱼网关的第二次 `room/detail` 往返（多彩进房加速）。
-        let bctx = as_baoyu_guest_ctx(ctx);
-        let burl = to_baoyu_url(room.url)?;
-        let bref = RoomRef {
-            platform: "baoyu",
-            url: &burl,
-            name: room.name,
-        };
-        let mut p = Baoyu.probe(&bctx, &bref).await?;
-        // 复用 probe 阶段的 {plat,rid}，并在直播时补取一次 real_room_id 写入 opaque。
-        // （只在 live 时补取；离线房没必要再打 detail。即便如此这也只是把 resolve
-        //  的那次 detail 前移到 probe，resolve 不再重复请求。）
-        if p.live() {
-            if let Some(ProbeData(val)) = p.opaque.as_ref() {
-                let plat = val
-                    .get("plat")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(DUOCAI_DEFAULT_PLAT);
-                let rid = val
-                    .get("rid")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if !rid.is_empty() {
-                    if let Ok(data) = super::baoyu::room_detail_pub(&bctx, plat, &rid).await {
-                        let channel = super::baoyu::real_room_id_of(&data);
-                        if !channel.is_empty() {
-                            p.opaque = Some(ProbeData(serde_json::json!({
-                                "plat": plat,
-                                "rid": rid,
-                                "channel": channel,
-                            })));
-                        }
-                    }
+    async fn probe(&self, _ctx: &AdapterCtx, room: &RoomRef<'_>) -> Result<Probe, SourceError> {
+        let (menu_id, room_id) = parse_duocai_url(room.url)?;
+
+        // 1) 先拿多彩房信息（主要为了主播名，以及供 f28 兜底）。
+        //    频道快照 → 详情缓存 → 现场 fetch_infos，逐级取，尽量不空打上游。
+        let info: Option<RoomInfo> = Self::room_info(menu_id, room_id).await?;
+        let name = info
+            .as_ref()
+            .map(|r| r.name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if room.name.trim().is_empty() {
+                    None
+                } else {
+                    Some(room.name.trim().to_string())
                 }
-            }
+            })
+            .unwrap_or_default();
+
+        // 2) 用半糖(449) 列表做权威在线判据：主播名在列表里=在线，不在=离线。
+        //    半糖列表挂的都是真在播房间，比多彩 f28==2（下播也留着）准得多。
+        //    构造一个 platform="baoyu" 的上下文，复用鲍鱼账号/token/host。
+        if let Some(verdict) = Self::bantang_online(ctx_of_baoyu(_ctx), &name).await {
+            return Ok(if verdict {
+                // 半糖确认在线：多彩房信息只用于补元信息（封面/标题），拿不到也无妨。
+                info.as_ref().map(live_probe).unwrap_or_else(|| {
+                    let mut p = offline_probe(&name, 0);
+                    p.status = LiveStatus::Public;
+                    p.raw_status = Some("bantang=online".to_string());
+                    p
+                })
+            } else {
+                // 半糖列表里没有 = 真离线。此时即使多彩 f28==2 也不采信。
+                offline_probe(&name, info.as_ref().map(|r| r.room_type).unwrap_or(0))
+            });
         }
-        Ok(p)
+
+        // 3) 半糖列表不可用（无登录态/网络/不完整）→ 回退多彩自身 f28 判据；
+        //    真正在播与否仍由编排器的 Agora `no_publisher` 实测兜底。
+        match info {
+            Some(r) if r.is_live() => Ok(live_probe(&r)),
+            Some(r) => Ok(offline_probe(
+                if name.is_empty() { &r.name } else { &name },
+                r.room_type,
+            )),
+            None => Ok(offline_probe(room.name, 0)),
+        }
     }
 
-    async fn resolve(&self, ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
-        // opaque 里 probe 阶段已带真实 Agora channel（real_room_id）。命中就用，
-        // 未带（离线/探活未补取）才回退到借鲍鱼网关补取一次。
-        let was_live = probe.live();
+    async fn resolve(&self, _ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
+        if !probe.live() {
+            return Err(SourceError::Offline);
+        }
         let d = probe
             .opaque
             .as_ref()
             .ok_or_else(|| SourceError::Upstream("duocai probe 缺少 opaque".into()))?;
-        let plat =
-            d.0.get("plat")
+        let channel =
+            d.0.get("real_room_id")
                 .and_then(|v| v.as_i64())
-                .unwrap_or(DUOCAI_DEFAULT_PLAT);
-        let rid =
-            d.0.get("rid")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| SourceError::Upstream("duocai probe 缺少 rid".into()))?
-                .to_string();
+                .filter(|v| *v > 0)
+                .map(|v| v.to_string())
+                .ok_or_else(|| SourceError::Upstream("duocai probe 缺少 real_room_id".into()))?;
 
-        let mut channel =
-            d.0.get("channel")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-        // probe 没带 channel（未直播补取 / 旧 opaque）：回退借鲍鱼网关游客取一次。
-        if channel.is_empty() {
-            let bctx = as_baoyu_guest_ctx(ctx);
-            let data = super::baoyu::room_detail_pub(&bctx, plat, &rid).await?;
-            channel = super::baoyu::real_room_id_of(&data);
-        }
-        if channel.is_empty() {
-            return Err(if was_live {
-                SourceError::Upstream("多彩房间无 real_room_id（可能未开播/付费房）".into())
-            } else {
-                SourceError::Offline
-            });
-        }
-
-        // 多彩自己签 007e token（不借鲍鱼 identity；命中 token 缓存则跳过握手）。
+        // 多彩自己签 007e token（9648，命中 token 缓存则跳过握手）。
         let ch = channel.clone();
         let cred = tokio::task::spawn_blocking(move || duocai_agora::sign_duocai_agora(&ch, ""))
             .await
@@ -246,7 +575,9 @@ impl SourceAdapter for DuoCai {
             uid: parsed_uid.unwrap_or(0),
             uid_str,
             string_uid,
-            proxy: ProxyLeg::Api,
+            // 多彩是境内平台，AP 选路/ticket/收流一律直连；它在 `platforms_cfg`
+            // 里也是 `use_proxy=false`，这里显式声明腿，避免全局 api 代理被误用。
+            proxy: ProxyLeg::Direct,
         }))
     }
 }
@@ -258,41 +589,82 @@ mod tests {
 
     #[test]
     fn matches_duocai_scheme() {
-        assert!(DuoCai.matches("duocai://449/123"));
+        assert!(DuoCai.matches("duocai://6/123"));
         assert!(DuoCai.matches("duocai://877109"));
         assert!(!DuoCai.matches("baoyu://449/123"));
     }
 
     #[test]
-    fn to_baoyu_url_with_plat() {
+    fn parse_url_with_menu() {
         assert_eq!(
-            to_baoyu_url("duocai://449/19778547").unwrap(),
-            "baoyu://449/19778547"
+            parse_duocai_url("duocai://202/740255908").unwrap(),
+            (202, 740255908)
         );
     }
 
     #[test]
-    fn to_baoyu_url_defaults_plat() {
+    fn parse_url_defaults_menu() {
         assert_eq!(
-            to_baoyu_url("duocai://19778547").unwrap(),
-            format!("baoyu://{DUOCAI_DEFAULT_PLAT}/19778547")
+            parse_duocai_url("duocai://740255908").unwrap(),
+            (DEFAULT_MENU, 740255908)
         );
+        assert_eq!(parse_duocai_url("6/740255908").unwrap(), (6, 740255908));
     }
 
     #[test]
-    fn to_baoyu_url_passthrough_baoyu() {
-        assert_eq!(to_baoyu_url("baoyu://449/x").unwrap(), "baoyu://449/x");
-    }
-
-    #[test]
-    fn to_baoyu_url_rejects_garbage() {
-        assert!(to_baoyu_url("http://x/y").is_err());
-        assert!(to_baoyu_url("duocai://").is_err());
-        assert!(to_baoyu_url("duocai://abc/123").is_err());
+    fn parse_url_rejects_garbage() {
+        assert!(parse_duocai_url("duocai://").is_err());
+        assert!(parse_duocai_url("duocai://abc/123").is_err());
+        assert!(parse_duocai_url("duocai://6/abc").is_err());
     }
 
     #[test]
     fn name_is_duocai() {
         assert_eq!(<DuoCai as SourceAdapter>::name(&DuoCai), "duocai");
+    }
+
+    fn room(id: i64, menu: i64, heat: u64) -> RoomInfo {
+        RoomInfo {
+            real_room_id: id,
+            menu_id: menu,
+            name: format!("room{id}"),
+            cover: None,
+            cover_path: None,
+            room_type: 2,
+            viewers: heat * 2,
+            heat,
+            live_pay_type: 0,
+            live_fee: 0,
+            battle_id: 0,
+            battle_info_id: 0,
+            on_air: true,
+            city: "杭州市".into(),
+            cover2: None,
+            cover2_path: None,
+        }
+    }
+
+    /// 合并视图：同房去重（保留高热度）、频道名并集、结果按热度降序。
+    #[test]
+    fn merge_channels_dedups_and_unions() {
+        let per_menu = vec![
+            (6, vec![room(1, 6, 100), room(2, 6, 50)]),
+            (202, vec![room(1, 202, 120), room(3, 202, 300)]),
+        ];
+        let merged = merge_channels(per_menu);
+        assert_eq!(
+            merged
+                .iter()
+                .map(|(r, _)| r.real_room_id)
+                .collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+        let hit = merged
+            .iter()
+            .find(|(r, _)| r.real_room_id == 1)
+            .expect("room 1");
+        assert_eq!(hit.0.heat, 120, "同房应保留热度更高的一条");
+        assert_eq!(hit.1, vec!["热门", "星秀"], "频道归属应做并集");
+        assert_eq!(merged[0].1, vec!["星秀"]);
     }
 }

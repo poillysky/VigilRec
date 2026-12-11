@@ -85,7 +85,7 @@ pub fn is_masked(s: &str) -> bool {
 /// 恰好是撞库字典最省事的筛选维度。整段打码没有信息量损失——前端只需要
 /// 知道「这里有个已配置的凭据」，`is_masked` 足以回答这个问题。
 ///
-/// 另一层原因是口径统一：`net.proxy_auth.{api,cdn,browse}` 一直是整段
+/// 另一层原因是口径统一：`net.proxy_auth.{api,cdn,browse,upload}` 一直是整段
 /// `MASK`，同一个 `/api/config` 响应里一半凭据露两位、一半全遮，读起来
 /// 像是漏了一处。
 pub fn mask_secret(s: &str) -> String {
@@ -126,6 +126,7 @@ impl Config {
                 g.api = mask_userinfo(&g.api);
                 g.cdn = mask_userinfo(&g.cdn);
                 g.browse = mask_userinfo(&g.browse);
+                g.upload = mask_userinfo(&g.upload);
             }
         }
         // 代理 url 可能含 user:pass
@@ -133,11 +134,13 @@ impl Config {
         c.net.proxies.api = mask_userinfo(&c.net.proxies.api);
         c.net.proxies.cdn = mask_userinfo(&c.net.proxies.cdn);
         c.net.proxies.browse = mask_userinfo(&c.net.proxies.browse);
+        c.net.proxies.upload = mask_userinfo(&c.net.proxies.upload);
         // 分腿独立认证整段掩码（不露长度与前缀：部分脱敏等于泄露密码形态）
         for cred in [
             &mut c.net.proxy_auth.api,
             &mut c.net.proxy_auth.cdn,
             &mut c.net.proxy_auth.browse,
+            &mut c.net.proxy_auth.upload,
         ] {
             if !cred.username.is_empty() {
                 cred.username = MASK.into();

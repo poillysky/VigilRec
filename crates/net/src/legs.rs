@@ -761,6 +761,29 @@ impl FallbackClient {
         }
         (step, failure)
     }
+
+    /// 记录一次**最终失败**（该代理确实不可用），推迟到「同一候选已重试仍失败」后
+    /// 才调用。与 [`step`] 分开的核心原因：链路层瞬时抖动（`Connect`/`Timeout`）
+    /// 不该一次就计入降级计数并发紧急告警——单代理（无备份、`fallback=fail`）配置
+    /// 下，一次 connect 抖动会被 `next_step` 判成 `GiveUp` 进而弹「代理质量下降」
+    /// 红警，而实测代理随后立刻恢复正常。这里让「同候选就地重试一次」先行自愈，
+    /// 只有重试后仍失败才真正记账报障，避免一惊一乍。
+    fn record_final_failure(&self, idx: usize, err: &crate::NetError) -> (NextStep, AttemptError) {
+        self.step(idx, err)
+    }
+
+    /// 该失败是否值得**同一候选就地重试一次**：链路层瞬时抖动（连接被拒 / 超时）
+    /// 且是同一次调用内可重发的请求（get/post/head/websocket，体在内存里可 clone）。
+    fn transient_retryable(err: &crate::NetError) -> bool {
+        matches!(
+            AttemptError::from_net(err).failure,
+            AttemptFailure::Connect | AttemptFailure::Timeout
+        )
+    }
+
+    /// 单候选瞬时失败的就地重试延迟（ms）。只重一次、短延迟：抖动多为亚秒级，
+    /// 给一点缓冲即可自愈；拖长会放大每次真实故障的等待。
+    const TRANSIENT_RETRY_DELAY_MS: u64 = 250;
 }
 
 #[async_trait::async_trait]
@@ -772,17 +795,29 @@ impl crate::HttpClient for FallbackClient {
     ) -> Result<crate::HttpResponse, crate::NetError> {
         let mut last: Option<crate::NetError> = None;
         for idx in self.attempt_order() {
-            match self.client_at(idx).get(url, headers).await {
-                Ok(r) => {
-                    self.breakers.note_success(idx);
-                    return Ok(r);
-                }
-                Err(e) => {
-                    let (step, _) = self.step(idx, &e);
-                    if step == NextStep::GiveUp {
-                        return Err(e);
+            // 同一候选最多尝试两次：瞬时抖动（connect/timeout）就地重试一次自愈，
+            // 不把一次抖动升级成降级事件。
+            for attempt in 0..2 {
+                match self.client_at(idx).get(url, headers).await {
+                    Ok(r) => {
+                        self.breakers.note_success(idx);
+                        return Ok(r);
                     }
-                    last = Some(e);
+                    Err(e) => {
+                        if attempt == 0 && Self::transient_retryable(&e) {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                Self::TRANSIENT_RETRY_DELAY_MS,
+                            ))
+                            .await;
+                            continue;
+                        }
+                        let (step, _) = self.record_final_failure(idx, &e);
+                        if step == NextStep::GiveUp {
+                            return Err(e);
+                        }
+                        last = Some(e);
+                        break;
+                    }
                 }
             }
         }
@@ -797,17 +832,27 @@ impl crate::HttpClient for FallbackClient {
     ) -> Result<crate::HttpResponse, crate::NetError> {
         let mut last: Option<crate::NetError> = None;
         for idx in self.attempt_order() {
-            match self.client_at(idx).post(url, headers, body.clone()).await {
-                Ok(r) => {
-                    self.breakers.note_success(idx);
-                    return Ok(r);
-                }
-                Err(e) => {
-                    let (step, _) = self.step(idx, &e);
-                    if step == NextStep::GiveUp {
-                        return Err(e);
+            for attempt in 0..2 {
+                match self.client_at(idx).post(url, headers, body.clone()).await {
+                    Ok(r) => {
+                        self.breakers.note_success(idx);
+                        return Ok(r);
                     }
-                    last = Some(e);
+                    Err(e) => {
+                        if attempt == 0 && Self::transient_retryable(&e) {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                Self::TRANSIENT_RETRY_DELAY_MS,
+                            ))
+                            .await;
+                            continue;
+                        }
+                        let (step, _) = self.record_final_failure(idx, &e);
+                        if step == NextStep::GiveUp {
+                            return Err(e);
+                        }
+                        last = Some(e);
+                        break;
+                    }
                 }
             }
         }
@@ -817,17 +862,27 @@ impl crate::HttpClient for FallbackClient {
     async fn head(&self, url: &str, headers: &crate::Headers) -> Result<u16, crate::NetError> {
         let mut last: Option<crate::NetError> = None;
         for idx in self.attempt_order() {
-            match self.client_at(idx).head(url, headers).await {
-                Ok(s) => {
-                    self.breakers.note_success(idx);
-                    return Ok(s);
-                }
-                Err(e) => {
-                    let (step, _) = self.step(idx, &e);
-                    if step == NextStep::GiveUp {
-                        return Err(e);
+            for attempt in 0..2 {
+                match self.client_at(idx).head(url, headers).await {
+                    Ok(s) => {
+                        self.breakers.note_success(idx);
+                        return Ok(s);
                     }
-                    last = Some(e);
+                    Err(e) => {
+                        if attempt == 0 && Self::transient_retryable(&e) {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                Self::TRANSIENT_RETRY_DELAY_MS,
+                            ))
+                            .await;
+                            continue;
+                        }
+                        let (step, _) = self.record_final_failure(idx, &e);
+                        if step == NextStep::GiveUp {
+                            return Err(e);
+                        }
+                        last = Some(e);
+                        break;
+                    }
                 }
             }
         }
@@ -843,17 +898,27 @@ impl crate::HttpClient for FallbackClient {
         // 一旦返回 `Ok`，连接就归调用方所有，本装饰器不再介入。
         let mut last: Option<crate::NetError> = None;
         for idx in self.attempt_order() {
-            match self.client_at(idx).websocket(url, headers).await {
-                Ok(ws) => {
-                    self.breakers.note_success(idx);
-                    return Ok(ws);
-                }
-                Err(e) => {
-                    let (step, _) = self.step(idx, &e);
-                    if step == NextStep::GiveUp {
-                        return Err(e);
+            for attempt in 0..2 {
+                match self.client_at(idx).websocket(url, headers).await {
+                    Ok(ws) => {
+                        self.breakers.note_success(idx);
+                        return Ok(ws);
                     }
-                    last = Some(e);
+                    Err(e) => {
+                        if attempt == 0 && Self::transient_retryable(&e) {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                Self::TRANSIENT_RETRY_DELAY_MS,
+                            ))
+                            .await;
+                            continue;
+                        }
+                        let (step, _) = self.record_final_failure(idx, &e);
+                        if step == NextStep::GiveUp {
+                            return Err(e);
+                        }
+                        last = Some(e);
+                        break;
+                    }
                 }
             }
         }
@@ -1466,8 +1531,8 @@ mod tests {
         }
         assert_eq!(
             dead_calls.load(Ordering::SeqCst),
-            BREAKER_FAILURE_THRESHOLD as usize,
-            "每次请求都先撞一次死代理"
+            BREAKER_FAILURE_THRESHOLD as usize * 2,
+            "每次请求先撞死代理两次（同候选瞬时失败就地重试一次；connect 可重试）"
         );
 
         client
@@ -1476,7 +1541,7 @@ mod tests {
             .expect("备份应成功");
         assert_eq!(
             dead_calls.load(Ordering::SeqCst),
-            BREAKER_FAILURE_THRESHOLD as usize,
+            BREAKER_FAILURE_THRESHOLD as usize * 2,
             "熔断后不该再碰已挂候选"
         );
         assert_eq!(alive_calls.load(Ordering::SeqCst), 4);

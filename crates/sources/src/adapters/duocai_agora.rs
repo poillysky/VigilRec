@@ -1,4 +1,7 @@
-//! 多彩自签 Agora token —— 用多彩自己的游客身份（9875），不借鲍鱼 identity。
+//! 多彩自签 Agora token —— 用多彩自己的游客身份，不借鲍鱼 identity。
+//!
+//! 身份登录走 9875；房间列表与 token 签发走多彩 9648 `/go/ws/chat`
+//! （对齐参考项目 `go_ws_client.py`）。
 //!
 //! **身份完全持久化**：登录一次后把身份落地 `data/secrets/duocai_identity.json`，
 //! 重启/跨小时都优先复用磁盘身份，**不因时间惰性重登、不主动替换**；唯有真正
@@ -12,7 +15,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::error::SourceError;
-use crate::kiwi::{duocai_guest_login, Cred, DuocaiIdentity, Signer};
+use crate::kiwi::{duocai_guest_login, Cred, DuocaiIdentity, Signer, ENDPOINT_9648};
 
 const SIGN_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -85,10 +88,18 @@ fn save_disk(id: &DuocaiIdentity) -> Result<(), SourceError> {
 /// 进程内缓存（避免每次签名都读盘/加锁重登）。
 static MEM: Mutex<Option<DuocaiIdentity>> = Mutex::new(None);
 
+/// 把身份写入磁盘并更新内存缓存（命令行登录工具落盘用，后续 `identity()` 直接复用）。
+pub fn persist_identity(id: &DuocaiIdentity) -> Result<(), SourceError> {
+    save_disk(id)?;
+    *MEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.clone());
+    Ok(())
+}
+
 /// 取当前多彩身份：内存 → 磁盘 → （都没有才）新登录一次并落盘。
 ///
 /// **不按时间失效**：只要磁盘里有 jwt 就直接用。
-fn identity() -> Result<DuocaiIdentity, SourceError> {
+/// 公开给 `bins/duocai-biz` 等调试工具复用同一份持久身份。
+pub fn identity() -> Result<DuocaiIdentity, SourceError> {
     {
         let g = MEM.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = g.as_ref() {
@@ -110,18 +121,43 @@ fn identity() -> Result<DuocaiIdentity, SourceError> {
     Ok(id)
 }
 
-/// 强制重登一次并覆写磁盘（仅在被服务器拒绝后调用）。
-fn relogin() -> Result<DuocaiIdentity, SourceError> {
+/// 两次「强制重登」的最小间隔。
+///
+/// 实测：短时间连续打游客登录会被服务端节流，随后**所有业务接口一律
+/// `500 internal error`**（约 45s 后才恢复）。列表/搜索失败重试恰好是
+/// 「一失败就重登」的形态，没有闸门时一次抖动就会连打多次登录、把 403 放大成
+/// 全链路 500。成功重登后的 60s 内再有重登请求，直接复用当前内存身份。
+const RELOGIN_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+static LAST_RELOGIN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// 强制重登一次并覆写磁盘（仅在被服务器拒绝后调用；60s 内复用当前身份）。
+pub fn relogin() -> Result<DuocaiIdentity, SourceError> {
+    {
+        let at = LAST_RELOGIN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = *at {
+            if at.elapsed() < RELOGIN_MIN_INTERVAL {
+                let g = MEM.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(id) = g.as_ref() {
+                    return Ok(id.clone());
+                }
+            }
+        }
+    }
     let id = duocai_guest_login(SIGN_TIMEOUT)
         .map_err(|e| SourceError::Auth(format!("多彩游客登录失败: {e}")))?;
     save_disk(&id)?;
-    let mut g = MEM.lock().unwrap_or_else(|e| e.into_inner());
-    *g = Some(id.clone());
+    {
+        let mut g = MEM.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(id.clone());
+    }
+    let mut at = LAST_RELOGIN.lock().unwrap_or_else(|e| e.into_inner());
+    *at = Some(std::time::Instant::now());
     Ok(id)
 }
 
-fn do_sign(id: &DuocaiIdentity, channel: &str, uid: &str) -> Result<Cred, SourceError> {
-    let use_uid = if uid.trim().is_empty() {
+fn resolve_uid(id: &DuocaiIdentity, uid: &str) -> String {
+    if uid.trim().is_empty() {
         if id.user_id.trim().is_empty() {
             crate::kiwi::DUOCAI_DEFAULT_UID.to_string()
         } else {
@@ -129,21 +165,39 @@ fn do_sign(id: &DuocaiIdentity, channel: &str, uid: &str) -> Result<Cred, Source
         }
     } else {
         uid.to_string()
-    };
-    let identity = crate::kiwi::Identity {
-        jwt: id.jwt.clone(),
-        apns: id.apns.clone(),
-        user_id: id.user_id.clone(),
-    };
-    let signer = Signer::new(identity, SIGN_TIMEOUT);
-    signer
+    }
+}
+
+fn signer_for(id: &DuocaiIdentity) -> Signer {
+    Signer::new(
+        crate::kiwi::Identity {
+            jwt: id.jwt.clone(),
+            apns: id.apns.clone(),
+            user_id: id.user_id.clone(),
+        },
+        SIGN_TIMEOUT,
+    )
+}
+
+/// 主路径：9648 `/go/ws/chat`（对齐参考项目）。
+fn do_sign(id: &DuocaiIdentity, channel: &str, uid: &str) -> Result<Cred, SourceError> {
+    let use_uid = resolve_uid(id, uid);
+    signer_for(id)
+        .sign_on(ENDPOINT_9648, channel, &use_uid)
+        .map_err(|e| SourceError::Upstream(format!("多彩 Agora 签发失败（9648）: {e}")))
+}
+
+/// 备用路径：9875 旧网关（实测仍能签发 007e，仅在 9648 连续失败时启用）。
+fn do_sign_legacy(id: &DuocaiIdentity, channel: &str, uid: &str) -> Result<Cred, SourceError> {
+    let use_uid = resolve_uid(id, uid);
+    signer_for(id)
         .sign(channel, &use_uid)
-        .map_err(|e| SourceError::Upstream(format!("多彩 Agora 签发失败: {e}")))
+        .map_err(|e| SourceError::Upstream(format!("多彩 Agora 签发失败（9875 兜底）: {e}")))
 }
 
 // ==================== Agora token 缓存（进房提速） ====================
 //
-// 多彩签 token 每次都要走 9875 WS 全握手（bootstrap→login/init→generate），
+// 多彩签 token 每次都要走 9648 WS 全握手（bootstrap→login/init→generate），
 // 比鲍鱼的 `sign_cached` 慢很多。这里加一层「channel|uid → Cred」缓存：
 // 命中直接返回，跳过整个握手；TTL 保守取 5 小时（Agora 官方 007e 默认 24h，
 // 留余量防服务端更短）。同时落盘，进程重启后仍命中。
@@ -265,7 +319,7 @@ pub fn sign_duocai_agora(channel: &str, uid: &str) -> Result<Cred, SourceError> 
     if channel.is_empty() {
         return Err(SourceError::Upstream("多彩 Agora channel 为空".into()));
     }
-    // 先用该 channel 的缓存 token（跳过 9875 WS 握手，进房显著提速）。
+    // 先用该 channel 的缓存 token（跳过 9648 WS 握手，进房显著提速）。
     if let Some(cred) = token_cache_get(channel, uid) {
         tracing::debug!(channel, "多彩 agora token 命中缓存");
         return Ok(cred);
@@ -274,13 +328,25 @@ pub fn sign_duocai_agora(channel: &str, uid: &str) -> Result<Cred, SourceError> 
     let cred = match do_sign(&id, channel, uid) {
         Ok(c) => c,
         Err(first) => {
-            // 持久身份被拒：重登一次（覆写磁盘）再试。仍失败才把错误抛出去。
+            // 持久身份被拒：重登一次（覆写磁盘）再试 9648。
             let fresh = relogin()?;
-            do_sign(&fresh, channel, uid).map_err(|second| {
-                SourceError::Upstream(format!(
-                    "多彩 Agora 签发失败（重登后仍失败）: first={first}; second={second}"
-                ))
-            })?
+            match do_sign(&fresh, channel, uid) {
+                Ok(c) => c,
+                Err(second) => {
+                    // 9648 连续失败时启用 9875 旧网关兜底（实测仍可签发 007e）。
+                    tracing::warn!(
+                        channel,
+                        error = %second,
+                        "多彩 9648 签发失败，尝试 9875 兜底"
+                    );
+                    do_sign_legacy(&fresh, channel, uid).map_err(|third| {
+                        SourceError::Upstream(format!(
+                            "多彩 Agora 签发失败（9648 重登后仍失败，9875 兜底也失败）: \
+                             first={first}; second={second}; fallback={third}"
+                        ))
+                    })?
+                }
+            }
         }
     };
     token_cache_put(channel, uid, &cred);

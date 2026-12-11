@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use vigilrec_media_ffmpeg::concat::{
-    concat_copy_with_durations, concat_reencode_with_audio, normalize_all, pad_audio_silence,
-    remux, trim_to_duration, ConcatError, CONCAT_TIMEOUT_SECS,
+    concat_copy_with_durations, concat_reencode_with_audio, normalize_all, normalize_all_ts,
+    pad_audio_silence, remux, trim_to_duration, ConcatError, CONCAT_TIMEOUT_SECS,
 };
 use vigilrec_media_ffmpeg::probe::{self, VerifyOutcome};
 use vigilrec_media_ffmpeg::quality::{self, CheckVerdict, QualityConfig};
@@ -61,6 +61,23 @@ fn is_header_only(pb: &probe::MediaProbe, part: &PartFile) -> bool {
         None => true,
         Some(d) => d < probe::MIN_PLAYABLE_SECS,
     }
+}
+
+/// `probe` 失败时的结构兜底：文件是否「只有容器头，没有任何音视频负载」。
+///
+/// 抖音等平台会在流开头单独下发一个**纯元数据分片**（FLV 头 + `onMetaData`，
+/// 没有任何音视频 tag）。它可能几百 KB，超过 [`EMPTY_PART_MAX_BYTES`]，而
+/// ffprobe 遇到它直接非零退出（`End of file`），`MediaProbe` 根本拿不到，
+/// [`is_header_only`] 无从判断。若仍按 [`MergeError::UnplayablePart`] 拒绝，
+/// 这个开录残片会把整组永久卡在 staging，后面的好分片永远不合并、不转移。
+///
+/// 只有结构扫描**确认**无媒体负载（`Some(true)`）才当空片；`None`（未知容器 /
+/// 结构损坏 / 文件过大）保持保守，仍按无法播放拒绝，避免丢掉半截但有数据的片。
+fn structurally_header_only(part: &PartFile) -> bool {
+    matches!(
+        vigilrec_media::sniff::is_header_only_file(&part.media),
+        Some(true)
+    )
 }
 
 /// 合并结果。
@@ -240,6 +257,14 @@ fn part_matches_archive(kind: vigilrec_media::ContainerKind, want: &str) -> bool
     !matches!(kind, vigilrec_media::ContainerKind::Unknown) && kind.as_str() == want
 }
 
+/// 画幅（横/竖）。宽高缺失或为 0 时返回 `None`（无法判定，不参与比较）。
+fn orientation(width: Option<u32>, height: Option<u32>) -> Option<bool> {
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some(h > w),
+        _ => None,
+    }
+}
+
 /// 合并一组 part 到一个成品。
 ///
 /// `dest` 是 archive 里的目标路径（由 `layout.archive_path` 渲染）。同名冲突
@@ -262,7 +287,13 @@ pub fn merge_group(
         let p = &group[0];
         // 只有容器头的空片（断流瞬间切出的几百字节 FLV/MP4）没有任何音视频流，
         // 搬进 archive 或换封装都只会产出打不开的文件。直接清掉，按「无片」返回。
-        if probe::probe(&cfg.ffprobe, &p.media).is_ok_and(|pb| is_header_only(&pb, p)) {
+        // `probe` 失败时（纯元数据分片会触发）再用字节结构兜底判一次，避免
+        // 把「只有 onMetaData、没有一帧媒体」的 descriptor part 当成坏片。
+        let header_only = match probe::probe(&cfg.ffprobe, &p.media) {
+            Ok(pb) => is_header_only(&pb, p),
+            Err(_) => structurally_header_only(p),
+        };
+        if header_only {
             tracing::warn!(
                 media = %p.media.display(),
                 bytes = p.bytes,
@@ -402,7 +433,14 @@ pub fn merge_group(
         // 否则它的 0x0 分辨率会让格式签名比较把整组判成不一致。
         let playable = probed.as_ref().is_ok_and(|x| x.is_playable());
         if !playable {
-            if probed.as_ref().is_ok_and(|pb| is_header_only(pb, p)) {
+            // `probe` 成功用可播时长判；失败则回到字节结构，识别「只有
+            // onMetaData、没有一帧媒体」的 descriptor part（ffprobe 对它
+            // 直接 `End of file`，拿不到 `MediaProbe`）。
+            let header_only = match probed.as_ref() {
+                Ok(pb) => is_header_only(pb, p),
+                Err(_) => structurally_header_only(p),
+            };
+            if header_only {
                 tracing::warn!(
                     media = %p.media.display(),
                     bytes = p.bytes,
@@ -433,21 +471,29 @@ pub fn merge_group(
         // 空片被剔除后只剩一片：回到单片路径（搬运/换封装），不为一片走 concat。
         return merge_group(cfg, &kept, dest, work_dir);
     }
-    // 编码/分辨率不一致 = 真的不能拼，硬失败；**帧率不一致**只说明源在抖
-    // （Agora 实测 9~15fps 波动，Go 参考实现也是直接重编码到 CFR）。
-    // 这种情况不能再报“格式不一致”把整组留在 staging，而是跳过直拼、
-    // 走重编码保底，接缝才不会卡顿。
-    let mut fps_variance = false;
+    // 编码或画幅不一致 = 真的不能拼，硬失败二分；**同编码、同画幅但分辨率不同**
+    // 不做二分（那会把一场直播切出几十个碎片），改为 TS 归一化后直拼。
+    // 帧率波动也不再触发重编码：直拼按各片真实时长推进，接缝不会卡顿。
+    let mut same_resolution = true;
     if let Some(first) = signatures.first().and_then(|s| s.as_ref()) {
         for (i, sig) in signatures.iter().enumerate().skip(1) {
             if let Some(s) = sig {
-                if first.vcodec != s.vcodec || first.width != s.width || first.height != s.height {
-                    // 回传**原 group 下标**，而非 kept 下标：调用方按原 slice 二分。
+                if first.vcodec != s.vcodec {
                     let orig = kept_orig.get(i).copied().unwrap_or(i);
                     return Err(MergeError::FormatMismatch { index: orig });
                 }
-                if !first.fps_close(s) {
-                    fps_variance = true;
+                // 横竖画幅切换无法用「同一条视频流」表达，必须分组。
+                if let (Some(a), Some(b)) = (
+                    orientation(first.width, first.height),
+                    orientation(s.width, s.height),
+                ) {
+                    if a != b {
+                        let orig = kept_orig.get(i).copied().unwrap_or(i);
+                        return Err(MergeError::FormatMismatch { index: orig });
+                    }
+                }
+                if first.width != s.width || first.height != s.height {
+                    same_resolution = false;
                 }
             }
         }
@@ -481,20 +527,19 @@ pub fn merge_group(
         }
     }
 
-    // 1) 归零 + 直拼；`archive_merge_copy=false`、帧率有波动或任何一步失败
-    //    都降级重编码（对齐 girlscam merge.rs：帧率不一致直拼会在接缝卡顿）。
+    // 1) 归零 + 直拼；`archive_merge_copy=false` 或任何一步失败才降级重编码。
     // 补过静音的分片音轨是 AAC，和原始 Opus 拼不到一起，必须走重编码。
-    let need_reencode = !cfg.copy || fps_variance || !padded.is_empty();
-    if fps_variance && cfg.copy {
-        tracing::warn!(
-            parts = inputs.len(),
-            expected_secs = expected,
-            "分片帧率波动，跳过直拼，重编码到 CFR 保底"
-        );
-    }
+    let need_reencode = !cfg.copy || !padded.is_empty();
     // 滚动分组没有上层兜底：直拼失败就地重编码，否则整组永远卡在 staging。
-    let (produced, reencoded, expected) =
-        run_concat(cfg, &inputs, work_dir, expected, need_reencode, true)?;
+    let (produced, reencoded, expected) = run_concat(
+        cfg,
+        &inputs,
+        work_dir,
+        expected,
+        need_reencode,
+        true,
+        same_resolution,
+    )?;
     for p in &padded {
         let _ = std::fs::remove_file(p);
     }
@@ -558,6 +603,7 @@ fn run_concat(
     expected: f64,
     need_reencode: bool,
     reencode_on_copy_failure: bool,
+    same_resolution: bool,
 ) -> Result<(PathBuf, bool, f64), MergeError> {
     let reencode = |cfg: &MergeConfig| -> Result<PathBuf, MergeError> {
         let out = work_dir.join(format!("reencoded.{}", cfg.archive_container.as_str()));
@@ -567,7 +613,7 @@ fn run_concat(
     if need_reencode {
         return Ok((reencode(cfg)?, true, expected));
     }
-    match try_copy_path(cfg, inputs, work_dir) {
+    match try_copy_path(cfg, inputs, work_dir, same_resolution) {
         Ok((p, normalized_secs)) => {
             // 直拼成品的真实长度 = 归零后可播时长之和（断流空洞已被压掉）。
             let expected = normalized_secs
@@ -731,8 +777,28 @@ fn try_copy_path(
     cfg: &MergeConfig,
     inputs: &[PathBuf],
     work_dir: &Path,
+    same_resolution: bool,
 ) -> Result<(PathBuf, Option<f64>), ConcatError> {
-    let normalized = normalize_all(&cfg.ffmpeg, inputs, work_dir, cfg.timeout)?;
+    // HEVC 的 sample entry 必须落 `hvc1`：ffmpeg 的 mp4 muxer 对 HEVC 默认写
+    // `hev1`，Apple 生态（QuickTime / Finder / Safari）只认 `hvc1`，产物双击
+    // 表现为「不可播放」。改标签仍是 `-c copy`，不动码流。
+    let video_tag = probe::probe_with_timeout(&cfg.ffprobe, &inputs[0], cfg.timeout)
+        .ok()
+        .and_then(|p| p.video().and_then(|v| v.codec_name.clone()))
+        .filter(|name| name.eq_ignore_ascii_case("hevc"))
+        .map(|_| "hvc1");
+    // 同编码但分辨率不同：MP4 只能锁一套 sample entry，直接拼会让音视频时长
+    // 错乱（实测视频 623s / 音频 516s）。先各片转 TS（允许流内 SPS 变化）再拼，
+    // 实测时长一致、接缝处画面正常切换，仍是 `-c copy` 零转码。
+    let normalized = if same_resolution {
+        normalize_all(&cfg.ffmpeg, inputs, work_dir, cfg.timeout, video_tag)?
+    } else {
+        tracing::warn!(
+            parts = inputs.len(),
+            "组内分辨率不一致（同编码同画幅），改走 TS 归一化后直拼"
+        );
+        normalize_all_ts(&cfg.ffmpeg, inputs, work_dir, cfg.timeout)?
+    };
     // 直拼推进量：**用归零后每片的真实容器时长**，而非最末帧 PTS 估算。
     //
     // 历史 `seam_duration`（`prev.max_pts - next.min_pts - comp + interval`）想修
@@ -770,6 +836,7 @@ fn try_copy_path(
         &list,
         &out,
         cfg.timeout,
+        video_tag,
     )?;
     if !out.exists() {
         return Err(ConcatError::NoInput);
@@ -820,7 +887,7 @@ fn finalize_concat_copy_inner(
     // `use_copy` 分支）；`true` 走归零 + `-c copy` 直拼，失败仍返回 Err 由调用
     // 方回退原归档路径，不在这里偷偷转码（故 `reencode_on_copy_failure=false`）。
     let (produced, reencoded, expected) =
-        run_concat(cfg, &present, work_dir, expected, !cfg.copy, false)?;
+        run_concat(cfg, &present, work_dir, expected, !cfg.copy, false, true)?;
 
     let sources: Vec<SourcePart> = present
         .iter()
@@ -999,6 +1066,76 @@ mod tests {
             .expect("生成测试 mp4 需要 ffmpeg");
         assert!(st.success(), "ffmpeg 生成测试 mp4 失败");
         std::fs::rename(&out, dest).unwrap();
+    }
+
+    /// 生成指定分辨率的测试 mp4（用于验证同编码不同分辨率的合并路径）。
+    fn write_mp4_size(dest: &Path, w: u32, h: u32, secs: f64) {
+        let out = dest.with_extension("fixture.mp4");
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=black:s={w}x{h}:r=25:d={secs}"),
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=mono",
+                "-t",
+                &format!("{secs}"),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+                out.to_string_lossy().as_ref(),
+            ])
+            .status()
+            .expect("生成测试 mp4 需要 ffmpeg");
+        assert!(st.success(), "ffmpeg 生成测试 mp4 失败");
+        std::fs::rename(&out, dest).unwrap();
+    }
+
+    #[test]
+    fn mixed_resolution_same_orientation_merges_without_reencode() {
+        // 720x1280 / 540x960 这类「同编码、同画幅、不同分辨率」不能二分：
+        // 必须走 TS 归一化直拼，且仍是零转码。
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        write_mp4_size(&a, 320, 240, 0.6);
+        write_mp4_size(&b, 240, 180, 0.6);
+        let parts = vec![part(0, 0, 0.6, &a), part(1, 600, 0.6, &b)];
+        let out = merge_group(
+            &cfg(dir.path()),
+            &parts,
+            &dir.path().join("merged.mp4"),
+            &dir.path().join("work"),
+        )
+        .unwrap();
+        match out {
+            MergeOutcome::Merged {
+                duration_sec,
+                reencoded,
+                ..
+            } => {
+                assert!(!reencoded, "同编码同画幅不同分辨率必须零转码直拼");
+                assert!(
+                    (duration_sec - 1.2).abs() < 0.5,
+                    "成品时长应接近两片之和（TS 归一化后直拼），实得 {duration_sec:.3}s"
+                );
+            }
+            other => panic!("应产出 Merged，实得 {other:?}"),
+        }
     }
 
     fn cfg(dir: &Path) -> MergeConfig {
@@ -1314,5 +1451,15 @@ mod tests {
     #[test]
     fn min_archive_bytes_constant_sanity() {
         const { assert!(MB == 1_048_576) };
+    }
+
+    #[test]
+    fn orientation_only_compares_landscape_vs_portrait() {
+        assert_eq!(orientation(Some(720), Some(1280)), Some(true));
+        assert_eq!(orientation(Some(540), Some(960)), Some(true));
+        assert_eq!(orientation(Some(1280), Some(720)), Some(false));
+        // 宽高缺失/为 0 时无法判定，不参与比较。
+        assert_eq!(orientation(None, Some(720)), None);
+        assert_eq!(orientation(Some(0), Some(0)), None);
     }
 }

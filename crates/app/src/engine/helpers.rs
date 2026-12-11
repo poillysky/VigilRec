@@ -570,9 +570,13 @@ pub(super) fn source_error_code(e: &vigilrec_sources::SourceError) -> String {
 }
 
 /// 判一个路径是不是媒体文件（后处理入队前用）。
+///
+/// 复用 `vigilrec_config::media_ext::MEDIA_ARTIFACTS`（与 staging 恢复扫描同一份
+/// 真相源），不再各写一套：否则清单会漂移，恢复能认的产物后处理不认、或反之。
 pub fn is_media_file(p: &Path) -> bool {
-    matches!(
-        p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase),
-        Some(ref e) if e == "mp4" || e == "flv" || e == "ts" || e == "mkv"
-    )
+    p.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| {
+            vigilrec_config::media_ext::ext_in(vigilrec_config::media_ext::MEDIA_ARTIFACTS, &e)
+        })
 }

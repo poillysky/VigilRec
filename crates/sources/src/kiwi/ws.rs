@@ -1,29 +1,92 @@
-//! 9875 入口：AES-128-CFB 外层 + KCP 变体 + 单字节 XOR + HTTP/WS。
+//! kiwi 入口：AES-128-CFB 外层 + KCP 变体 + 单字节 XOR + HTTP/WS。
 //!
-//! 逐字段对齐 `refs/girlcams/app/internal/kiwi/ws.go`。
+//! 9875 走登录/token，9648 走多彩 `/go/ws/chat` 房间列表；两条入口共用同一套
+//! KCP/Rabbit/protobuf 实现，仅 host/route/握手头不同。
+//!
+//! 逐字段对齐 `refs/girlcams/app/internal/kiwi/ws.go` 与参考项目 `go_ws_client.py`。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use super::crypto::{
-    aes_cfb_decrypt, aes_cfb_encrypt, base64_encode, crc32_ieee, decode_hex, encrypt_path,
-    rabbit_key, rand_bytes, xor_byte, xor_multi,
+    aes_cfb_decrypt, aes_cfb_encrypt, base64_encode, crc32_ieee, encrypt_path, rabbit_key,
+    rand_bytes, xor_byte, xor_multi,
 };
 use super::pb::{parse_proto, pb_bytes, pb_int, pb_string, PbValue};
 use super::rabbit::Rabbit;
+use super::route::{build_route_now, ROUTE_ID_KIWI_CDN, ROUTE_ID_KIWI_GO, ROUTE_ID_LEGACY};
 use super::KiwiError;
 
-const KIWI_HOST: &str = "162.14.199.148";
-const KIWI_PORT: u16 = 9875;
+/// 一条 kiwi WS 入口的固定参数。
+///
+/// 9875 走登录/token 签发，9648 走多彩 `/go/ws/chat` 房间列表；两者 KCP、
+/// AES-CFB、Rabbit、protobuf 完全一致，只有 host/route/握手头不同。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KiwiEndpoint {
+    pub host: &'static str,
+    pub port: u16,
+    /// 服务路由 id（route `[20:24]`）：kiwi_go=0x1a8 / 旧网关=0xe2。
+    pub route_id: u32,
+    /// `GET /go/<encrypt_path>?<query>` 的 query 部分。
+    pub query: &'static str,
+    pub user_agent: &'static str,
+    /// `/login/init` 的 field3 客户端版本号，两个入口不一致。
+    pub login_ver: &'static str,
+    /// 参考实现在 9648 握手时显式带 `host: 127.0.0.1:<port>`，9875 不带。
+    pub host_header: Option<&'static str>,
+}
 
-/// 9875 的 WS 路由模板（56 字节）。
-/// `[32:40]` 每次连接必须替换为本次 bootstrap 的 session，`[18]` 是 XOR key。
-const LOGIN_ROUTE_HEX: &str = "a1b243040000002678c977146afd21090300d1d1000000e200000000\
-000000003edd8ef6d076ad43a1552b13bb88b4d051a7b01d78563411";
+/// 9875：登录 + Agora token 签发。
+pub(crate) const ENDPOINT_9875: KiwiEndpoint = KiwiEndpoint {
+    host: "162.14.199.148",
+    port: 9875,
+    route_id: ROUTE_ID_LEGACY,
+    query: "z=1&nobase64=1",
+    user_agent: "Dart/3.5 (dart:io)",
+    login_ver: "20260226001",
+    host_header: None,
+};
 
-/// 一次 9875 会话。
+/// 9648：多彩 `/go/ws/chat`，房间列表/详情/token 签发（对齐
+/// `refs` 外参考项目 `go_ws_client.py` 的 `WSCHAT_ROUTE`）。
+pub(crate) const ENDPOINT_9648: KiwiEndpoint = KiwiEndpoint {
+    host: "123.207.49.60",
+    port: 9648,
+    route_id: ROUTE_ID_KIWI_GO,
+    query: "z=1&nobase64=1&e=1",
+    user_agent: "Dart/3.13 (dart:io)",
+    login_ver: "20261102001",
+    host_header: Some("127.0.0.1:41277"),
+};
+
+/// 端点 → 节点池里的 dns 名（`kiwi_go` / `kiwi_cdn`）。
+fn node_name(endpoint: &KiwiEndpoint) -> Option<&'static str> {
+    match endpoint.route_id {
+        ROUTE_ID_KIWI_GO => Some("kiwi_go"),
+        ROUTE_ID_KIWI_CDN => Some("kiwi_cdn"),
+        _ => None,
+    }
+}
+
+/// 解析实际连接地址：节点池（10 分钟缓存）优先，缺节点/引导失败回退静态常量。
+pub(crate) fn resolve_addr(endpoint: &KiwiEndpoint, timeout: Duration) -> (String, u16) {
+    if let Some(name) = node_name(endpoint) {
+        if let Ok(pool) = super::bootstrap::pool_cached(timeout) {
+            if let Some((ip, port)) = pool.node_by_name(name) {
+                return (ip, port);
+            }
+        }
+    }
+    (endpoint.host.to_string(), endpoint.port)
+}
+
+/// 一次 kiwi WS 会话。
 pub(crate) struct WsClient {
+    endpoint: KiwiEndpoint,
+    /// 实际连接地址：默认取 `endpoint`，也可由节点池动态指定（`new_at` / `new_auto`）。
+    host: String,
+    port: u16,
     jwt: String,
     route: Vec<u8>,
     key: u8,
@@ -42,14 +105,22 @@ pub(crate) struct WsClient {
 }
 
 impl WsClient {
-    pub(crate) fn new(jwt: &str, session: &[u8]) -> Result<Self, KiwiError> {
+    /// 指定具体 IP/端口（节点池动态节点、调试指定主机）。
+    pub(crate) fn new_at(
+        jwt: &str,
+        session: &[u8],
+        endpoint: KiwiEndpoint,
+        host: impl Into<String>,
+        port: u16,
+    ) -> Result<Self, KiwiError> {
         if session.len() != 8 {
             return Err(KiwiError::msg(format!(
                 "session 长度异常 {}",
                 session.len()
             )));
         }
-        let mut route = decode_hex(LOGIN_ROUTE_HEX)?;
+        // route 凭空生成（零 App / 零抓包 / 零节点池），[32:40] 填本次 bootstrap session。
+        let mut route = build_route_now(endpoint.route_id, 0x12);
         route[32..40].copy_from_slice(session);
 
         let iv = rand_bytes(8);
@@ -60,6 +131,9 @@ impl WsClient {
         let ts = (now_millis() & 0xffff_ffff) as u32;
 
         Ok(Self {
+            endpoint,
+            host: host.into(),
+            port,
             jwt: jwt.to_string(),
             key: route[18],
             route,
@@ -77,25 +151,47 @@ impl WsClient {
         })
     }
 
+    /// 节点池优先：按 dns 名取当次可用节点，取不到回退 `endpoint` 的静态常量。
+    pub(crate) fn new_auto(
+        jwt: &str,
+        session: &[u8],
+        endpoint: KiwiEndpoint,
+        timeout: Duration,
+    ) -> Result<Self, KiwiError> {
+        let (host, port) = resolve_addr(&endpoint, timeout);
+        Self::new_at(jwt, session, endpoint, host, port)
+    }
+
     fn conn(&self) -> Result<&UdpSocket, KiwiError> {
         self.conn
             .as_ref()
-            .ok_or_else(|| KiwiError::msg("9875 连接未建立"))
+            .ok_or_else(|| KiwiError::msg("kiwi 连接未建立"))
     }
 
     /// 完成 WS 握手。
     pub(crate) fn connect(&mut self, timeout: Duration) -> Result<(), KiwiError> {
-        let addr: SocketAddr = format!("{KIWI_HOST}:{KIWI_PORT}")
+        let addr: SocketAddr = format!("{}:{}", self.host, self.port)
             .parse()
-            .map_err(|e| KiwiError::msg(format!("9875 地址解析失败: {e}")))?;
+            .map_err(|e| {
+                KiwiError::msg(format!(
+                    "kiwi 地址解析失败 {}:{}: {e}",
+                    self.host, self.port
+                ))
+            })?;
         let sock = UdpSocket::bind("0.0.0.0:0")?;
         sock.connect(addr)?;
         self.conn = Some(sock);
 
         let path = encrypt_path("/ws/chat");
+        let host_line = self
+            .endpoint
+            .host_header
+            .map(|h| format!("host: {h}\r\n"))
+            .unwrap_or_default();
         let header = format!(
-            "GET /go/{path}?z=1&nobase64=1 HTTP/1.1\r\n\
-             user-agent: Dart/3.5 (dart:io)\r\n\
+            "GET /go/{path}?{} HTTP/1.1\r\n\
+             {host_line}\
+             user-agent: {}\r\n\
              cache-control: no-cache\r\n\
              authorization: Bearer {}\r\n\
              cipher: {}\r\n\
@@ -103,6 +199,8 @@ impl WsClient {
              Connection: Upgrade\r\n\
              Sec-WebSocket-Key: {}\r\n\
              Sec-WebSocket-Version: 13\r\n\r\n",
+            self.endpoint.query,
+            self.endpoint.user_agent,
             self.jwt,
             base64_encode(&self.iv),
             base64_encode(&rand_bytes(16))
@@ -127,7 +225,10 @@ impl WsClient {
                 return Ok(());
             }
         }
-        Err(KiwiError::msg("9875 WebSocket 握手超时"))
+        Err(KiwiError::msg(format!(
+            "{}:{} WebSocket 握手超时",
+            self.host, self.port
+        )))
     }
 
     /// 发一次 HTTP-over-WS 请求并等待同 random_id 的响应。
@@ -136,12 +237,13 @@ impl WsClient {
         path: &str,
         body: &[u8],
         random_id: i32,
+        method: i32,
         timeout: Duration,
     ) -> Result<HashMap<i32, PbValue>, KiwiError> {
         if !self.handshake {
             return Err(KiwiError::msg("WebSocket 握手未完成"));
         }
-        let req = build_request(random_id, 3, path, body);
+        let req = build_request(random_id, method, path, body);
         let encrypted = xor_multi_stream(&req, &mut self.send_enc);
         let body_x = xor_byte(&ws_frame(&encrypted), self.key);
 

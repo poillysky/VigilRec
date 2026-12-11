@@ -30,19 +30,11 @@ pub struct ProbeTarget {
 /// 与能力矩阵里的 `default` 必须一致：矩阵给前端显示「留空用这个」，这里
 /// 真正拿它去发请求——两处漂移会让用户看到 `live.douyin.com` 而实际打的是
 /// 另一个域名。由 [`hosts_match_matrix_defaults`] 守着。
+///
+/// 直接复用 [`crate::capability::platform_home`]（同一份「平台 → 默认入口域名」
+/// 映射，均引用各 adapter 的 `HOST_DEFAULT`），不再手写一份 match 两处维护。
 fn default_host(platform: &str) -> Option<&'static str> {
-    match platform {
-        "douyin" => Some(crate::adapters::douyin::HOST_DEFAULT),
-        "stripchat" => Some(crate::adapters::stripchat::HOST_DEFAULT),
-        "baoyu" => Some(crate::adapters::baoyu::HOST_DEFAULT),
-        "bigo" => Some(crate::adapters::bigo::HOST_DEFAULT),
-        "chaturbate" => Some(crate::adapters::chaturbate::HOST_DEFAULT),
-        "cam4" => Some(crate::adapters::cam4::HOST_DEFAULT),
-        "camsoda" => Some(crate::adapters::camsoda::HOST_DEFAULT),
-        "amateurtv" => Some(crate::adapters::amateurtv::HOST_DEFAULT),
-        "pandatv" => Some(crate::adapters::pandatv::HOST_DEFAULT),
-        _ => None,
-    }
+    crate::capability::platform_home(platform)
 }
 
 /// 取当前生效的入口域名（配置优先，留空回落出厂值）。

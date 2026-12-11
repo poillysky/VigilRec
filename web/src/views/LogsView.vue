@@ -186,6 +186,8 @@ const room = ref('')
 const unreadOnly = ref(false)
 /** 精简模式：把同一房间/类型的连续重复事件合并成一行（默认开，避免刷屏）。 */
 const mergeRepeats = ref(true)
+/** 按房间折叠：一个房间的相邻事件段压成一条（默认开，房间刷屏只留一行）。开启时优先。 */
+const groupByRoom = ref(true)
 const q = ref('')
 
 const categoryOptions = [
@@ -352,11 +354,56 @@ const condensed = computed<CondensedRow[]>(() => {
   return out
 })
 
+/**
+ * 按房间折叠：把**同一房间**的时间相邻事件段压成 1 行，一个房间刷屏只留一条。
+ *
+ * 打破条件（切新行）：房间变了、无房间（system/platform 等全局事件各自保留）、
+ * 跨天。行内展示该段条数与「最新那一条」的 label/详情（新→旧遍历，段首即最新），
+ * 悬停可看该段起止时间与全部条数。开启时优先于「合并重复」。
+ */
+const roomCondensed = computed<CondensedRow[]>(() => {
+  const out: CondensedRow[] = []
+  let cur: CondensedRow | null = null
+  let curRoom: string | null = null
+  for (const { e, n } of filtered.value) {
+    const rid = e.room ? roomIdentity(e) ?? `raw:${e.room}` : null
+    if (
+      cur &&
+      rid !== null &&
+      rid === curRoom &&
+      dayKey(cur.firstMs) === dayKey(e.at_ms)
+    ) {
+      cur.count += 1
+      cur.lastMs = e.at_ms
+      if (n && !n.read) cur.unread = true
+      if (!cur.n) cur.n = n
+      continue
+    }
+    cur = {
+      e,
+      n,
+      unread: !!n && !n.read,
+      count: 1,
+      label: keyLabel(e.message_key),
+      firstMs: e.at_ms,
+      lastMs: e.at_ms,
+    }
+    curRoom = rid
+    out.push(cur)
+  }
+  return out
+})
+
+/** 精简后的行（按房间折叠优先，其次按类型合并重复）。 */
+const displayRows = computed<CondensedRow[]>(() =>
+  groupByRoom.value ? roomCondensed.value : condensed.value,
+)
+
 /** 扁平化成「日期分隔行 + 事件行」，模板只需一层循环。 */
 const timeline = computed<TimelineItem[]>(() => {
   const out: TimelineItem[] = []
   let lastDay = ''
-  for (const row of condensed.value) {
+  for (const row of displayRows.value) {
     const day = dayKey(row.e.at_ms)
     if (day !== lastDay) {
       lastDay = day
@@ -416,7 +463,7 @@ onBeforeUnmount(() => {
         <span class="w-1 h-3.5 rounded-full bg-indigo-500"></span>
         <span class="text-xs font-semibold text-slate-700">日志与通知</span>
         <span class="ml-auto text-[11px] text-slate-400">
-          共 {{ store.events.length }} 条 · 显示 {{ filtered.length }}{{ mergeRepeats ? ` · 精简为 ${condensed.length} 行` : '' }}
+          共 {{ store.events.length }} 条 · 显示 {{ filtered.length }}{{ groupByRoom || mergeRepeats ? ` · 精简为 ${displayRows.length} 行` : '' }}
         </span>
       </div>
       <div class="flex items-center gap-3 flex-wrap p-3">
@@ -429,7 +476,8 @@ onBeforeUnmount(() => {
           class="w-48 px-3 py-1.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200"
         />
         <div class="ml-auto flex items-center gap-3">
-          <SwToggle v-model="mergeRepeats" size="sm" label="合并重复" />
+          <SwToggle v-model="groupByRoom" size="sm" label="按房间合并" />
+          <SwToggle v-model="mergeRepeats" size="sm" label="合并重复" :disabled="groupByRoom" />
           <SwToggle v-model="unreadOnly" size="sm" label="只看未读" />
           <button type="button" class="px-3 py-1.5 rounded-lg border border-blue-200 text-blue-600 text-sm hover:bg-blue-50" @click="markAll">
             全部已读

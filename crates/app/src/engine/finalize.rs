@@ -923,6 +923,19 @@ impl Engine {
                     continue;
                 }
                 Err(e) => {
+                    // `spawn_blocking` 的 JoinError 有两种：任务 panic（真失败）与
+                    // 任务被取消（进程/运行时关闭时 blocking 线程被中止）。后者不是
+                    // 这一组的问题——分片已完整保留，下次启动会重新合并；把它当成
+                    // 不可恢复错误（PermanentError）告警会在每次重启/优雅退出的
+                    // 时候误报「合并任务异常：task N was cancelled」。故取消态安静
+                    // 跳过：保留分片、不计数、不告警。
+                    if e.is_cancelled() {
+                        tracing::info!(
+                            group = i,
+                            "合并任务因运行时关闭取消，保留 staging 分片待下次合并"
+                        );
+                        continue;
+                    }
                     failed += 1;
                     self.record_layer_failure(
                         "merge_failed",
@@ -1121,6 +1134,11 @@ impl Engine {
                 status: PostStatus::Skipped,
                 error: Some(format!("未抢到 claim：{reason}")),
             },
+            Err(e) if e.is_cancelled() => {
+                // 运行时关闭导致 blocking 任务取消，不是后处理失败。
+                tracing::info!(artifact = %ready.artifact_id, "后处理任务因运行时关闭取消");
+                PostOutcome::skipped(&ready.artifact_id)
+            }
             Err(e) => PostOutcome::failed(&ready.artifact_id, format!("后处理任务异常：{e}")),
         };
         let ok = result.status == PostStatus::Completed;

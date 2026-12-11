@@ -141,10 +141,39 @@ export const useAppStore = defineStore('app', () => {
     // 行内 name/live_url 全丢。一律交给紧随其后的 `refreshRooms()` 拉权威列表。
     if (Array.isArray(payload.rooms)) {
       const incoming = payload.rooms as Array<Record<string, unknown>>
+      const isFull = (r: Record<string, unknown>): boolean =>
+        typeof r.id === 'string' && typeof r.live_url === 'string'
       const full =
-        incoming.length > 0 &&
-        incoming.every((r) => typeof r.id === 'string' && typeof r.live_url === 'string')
-      if (full) rooms.value = incoming as unknown as Room[]
+        incoming.length > 0 && incoming.every(isFull)
+      if (full) {
+        rooms.value = incoming as unknown as Room[]
+      } else if (incoming.length > 0 && incoming.every((r) => typeof r.id === 'string')) {
+        // 增量合并：`{id, runtime}` 形态的帧（后端每 50ms 因录制进度变化推的
+        // rooms 帧就是这种——只带 id + runtime，无 live_url/name）。按 id 把
+        // 字段**就地打补丁**到现有完整 room 上，这样「已录制」时长等 runtime
+        // 字段能直接被这帧驱动、每秒刷新，不必依赖随后的 refreshRooms（HTTP）。
+        // 只覆盖帧里真正携带的字段（浅合并 runtime），不动其它列。
+        const byId = new Map(rooms.value.map((r) => [r.id, r]))
+        let changed = false
+        for (const inc of incoming) {
+          const id = inc.id as string
+          const old = byId.get(id)
+          if (!old) continue // 新房间（本端还没有完整对象）：交给 refreshRooms 补全
+          if ('runtime' in inc) {
+            old.runtime = inc.runtime as Room['runtime']
+            changed = true
+          }
+          if (typeof inc.enabled === 'boolean') {
+            old.enabled = inc.enabled
+            changed = true
+          }
+          if (typeof inc.name === 'string') {
+            old.name = inc.name as string
+            changed = true
+          }
+        }
+        if (changed) rooms.value = rooms.value.slice()
+      }
     }
     // `app_state` / SSE 首帧里的 platforms 是**配置投影**（只有 id/enabled/use_proxy/
     // has_credential/preferred_codec），不含 name/protocols/fields 这些能力矩阵字段。

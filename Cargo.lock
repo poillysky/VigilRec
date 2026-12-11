@@ -888,6 +888,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "duocai-biz"
+version = "0.1.0"
+dependencies = [
+ "vigilrec-sources",
+]
+
+[[package]]
+name = "duocai-login"
+version = "0.1.0"
+dependencies = [
+ "vigilrec-sources",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{codes, ApiError, ApiResult};
 use vigilrec_sources::adapters::bigo::{bigo_room_tab_codes, BigoRoom};
 
 /// 房间列表查询参数。
@@ -50,7 +50,7 @@ async fn list_rooms(
     let tab = tab.trim().to_ascii_uppercase();
     if !bigo_room_tab_codes().any(|code| code == tab) {
         return Err(ApiError::bad_request(
-            "bigo.bad_tab",
+            codes::BIGO_BAD_TAB,
             format!("未知 BIGO 地区：{tab}（可用分类以官网地区列表为准）"),
         ));
     }

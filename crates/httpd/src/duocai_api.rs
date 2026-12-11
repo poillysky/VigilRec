@@ -16,7 +16,8 @@ use std::sync::Arc;
 use axum::extract::{Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use vigilrec_sources::adapters::duocai::DuoCai;
 
 use crate::app::AppState;
 use crate::baoyu_api::RoomsQuery;
@@ -50,9 +51,39 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/platforms/duocai/platforms", get(list_platforms))
         .route("/api/platforms/duocai/rooms", get(list_rooms))
+        .route("/api/platforms/duocai/online", get(online))
         .route("/api/platforms/duocai/state", get(state))
         .route("/api/platforms/duocai/login", post(login))
         .route("/api/platforms/duocai/guest", post(guest_login))
+}
+
+/// 在线真值查询（`?ids=1,2,3`）：`f12==2`，供卡片定时刷新。
+#[derive(Debug, Deserialize)]
+struct OnlineQuery {
+    ids: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct OnlineReply {
+    /// `real_room_id -> 是否在播`（BTreeMap 保证输出稳定，便于前端 diff）。
+    online: std::collections::BTreeMap<i64, bool>,
+}
+
+async fn online(Query(q): Query<OnlineQuery>) -> ApiResult<Json<OnlineReply>> {
+    let ids: Vec<i64> = q
+        .ids
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .take(200)
+        .collect();
+    let online = DuoCai::online_status(ids)
+        .await
+        .map_err(|e| ApiError::internal(format!("多彩在线刷新失败: {e}")))?;
+    Ok(Json(OnlineReply {
+        online: online.into_iter().collect(),
+    }))
 }
 
 async fn list_platforms(State(st): State<Arc<AppState>>) -> ApiResult<Json<PlatformsReply>> {
@@ -71,15 +102,24 @@ async fn list_rooms(
     State(st): State<Arc<AppState>>,
     Query(q): Query<RoomsQuery>,
 ) -> ApiResult<Json<RoomsReply>> {
+    // plat=0 是伪子平台「全部（去重）」：六频道合并按 real_room_id 去重。
     let plat = q.plat.unwrap_or(0);
-    if plat <= 0 {
+    if plat < 0 {
         return Err(ApiError::bad_request(
             "bad_request",
-            "缺少子平台 id（?plat=449）",
+            "子平台 id 非法（?plat=6 或 ?plat=0 表示全部去重）",
         ));
     }
     let keyword = q.q.unwrap_or_default();
     let rooms = st.duocai_rooms(plat, &keyword).await?;
+    // 封面自取 + 共享池：多彩封面是 `f20 → duocai-img://`（kiwi 7955 直连解密），
+    // 这里把「主播名 → 多彩封面」写进名字索引，与鲍鱼列表写入的外站封面共用一张表；
+    // 同名主播在两侧互相补图，本地已缓存的图直接命中，不产生外站请求。
+    if st.covers.capture_rooms(&rooms, "duocai") > 0 {
+        if let Err(e) = st.covers.persist_name_index(&st.state_dir) {
+            tracing::warn!(error = %e, "封面名字索引落盘失败");
+        }
+    }
     Ok(Json(RoomsReply { plat, rooms }))
 }
 

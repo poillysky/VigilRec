@@ -77,7 +77,19 @@ fn hint_for(reason: AttemptFailure) -> Option<&'static str> {
 /// 去抖窗口过去再发，风控可能已经记上账了。`give_up` 更严重（该腿完全不可
 /// 用），同样立即发。只有 `backup`（成功换到备用代理）可以走去抖。
 pub fn is_urgent(rec: &ProxyDegradeEvent) -> bool {
-    matches!(rec.step.as_str(), "direct" | "give_up")
+    match rec.step.as_str() {
+        // 直连兜底必须立即告警：真实 IP 已暴露给平台，风控可能已经记账。
+        "direct" => true,
+        // 放弃（该腿当前不可用）默认立即告警，但**链路层瞬时抖动**（connect/timeout）
+        // 不升级：这类失败多半是同一次抖动、下一拍就自愈，一惊一乍地弹红警是误报。
+        // 让它们走进编排循环的去抖窗口（同腿同原因 5 分钟只发一次、且只写流水不推通知）。
+        // 真正的配置/认证错误仍是立即告警（那才是「代理没配好/密码错」，需要人干预）。
+        "give_up" => !matches!(
+            rec.reason,
+            AttemptFailure::Connect | AttemptFailure::Timeout
+        ),
+        _ => false,
+    }
 }
 
 /// 该腿的展示名（含是否配置了代理），用于事件标题去重。

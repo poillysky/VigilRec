@@ -5,10 +5,10 @@
 
      数据全部来自后端 `/api/platforms/baoyu/*`，本组件不硬编码任何子平台名。 -->
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import type { BaoyuRoom, BaoyuSubPlatform, BaoyuTokenState } from '../api/types'
 import { api } from '../api/client'
-import { coverUrl } from '../api/cover'
+import { coverNameUrl, coverUrl } from '../api/cover'
 import { describeError, ui } from '../stores/ui'
 import CheckBox from './CheckBox.vue'
 
@@ -65,9 +65,34 @@ function markRoomCoverBroken(id: number): void {
   brokenRoomCovers.value = next
 }
 
+/** 本房封面取不到时改用「同名跨站封面」的房间 id（多彩/鲍鱼共用一个封面池）。 */
+const nameFallbackRooms = ref<Set<number>>(new Set())
+
 function roomCover(r: BaoyuRoom): string | null {
   if (brokenRoomCovers.value.has(r.room_id)) return null
-  return coverUrl(r.cover, 'baoyu')
+  const plat = props.platformId ?? 'baoyu'
+  // 自己那张优先（多彩是 `duocai-img://` 真封面，f31 作为次选）。
+  if (!nameFallbackRooms.value.has(r.room_id)) {
+    const own = r.cover
+      ? coverUrl(r.cover, plat)
+      : r.cover2
+        ? coverUrl(r.cover2, plat)
+        : null
+    if (own) return own
+  }
+  // 同名兜底：另一个站缓存的同名主播封面（本地命中即读盘，未命中才回源）。
+  return coverNameUrl(r.name, plat)
+}
+
+/** 封面失败：先换同名兜底试一次，再失败才标记碎图。 */
+function onRoomCoverError(r: BaoyuRoom): void {
+  if (!nameFallbackRooms.value.has(r.room_id) && r.name) {
+    const next = new Set(nameFallbackRooms.value)
+    next.add(r.room_id)
+    nameFallbackRooms.value = next
+    return
+  }
+  markRoomCoverBroken(r.room_id)
 }
 
 function markCoverBroken(id: number): void {
@@ -85,6 +110,14 @@ const rooms = ref<BaoyuRoom[]>([])
 /** 当前展开的子平台；0 表示还在第一层。 */
 const plat = ref<BaoyuSubPlatform | null>(null)
 const keyword = ref('')
+/** 房间类型筛选：全部 / 免费 / 付费 / PK。 */
+const kind = ref<'all' | 'free' | 'paid' | 'pk'>('all')
+const roomKinds = [
+  { v: 'all', t: '全部' },
+  { v: 'free', t: '免费' },
+  { v: 'paid', t: '付费' },
+  { v: 'pk', t: 'PK' },
+] as const
 const busy = ref(false)
 const loginBusy = ref<'member' | 'guest' | null>(null)
 const error = ref('')
@@ -93,8 +126,13 @@ const picked = ref<Set<number>>(new Set())
 
 const filteredRooms = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return rooms.value
-  return rooms.value.filter(
+  let list = rooms.value
+  // 免费 / 付费 / PK 来自多彩 f9/f10/f14（§37）；其它子平台这些字段恒为免费。
+  if (kind.value === 'free') list = list.filter((r) => !r.paid)
+  else if (kind.value === 'paid') list = list.filter((r) => r.paid)
+  else if (kind.value === 'pk') list = list.filter((r) => r.in_pk)
+  if (!kw) return list
+  return list.filter(
     (r) => r.name.toLowerCase().includes(kw) || r.title.toLowerCase().includes(kw),
   )
 })
@@ -132,6 +170,35 @@ async function loadState(): Promise<void> {
     tokenState.value = null
   }
 }
+
+/**
+ * 在线真值轮询（多彩 `f12==2`）。
+ *
+ * 列表里的 `live` 只是拉取那一刻的快照；30s 刷一次 `/online`（单次批量请求）
+ * 才能让「未开播」标跟得上主播上下播，且不重新翻页、不重渲染封面。
+ */
+let onlineTimer: ReturnType<typeof setInterval> | null = null
+
+async function refreshOnline(): Promise<void> {
+  if (props.platformId !== 'duocai' || rooms.value.length === 0) return
+  const ids = rooms.value.map((r) => r.room_id).filter((id) => id > 0).slice(0, 200)
+  if (!ids.length) return
+  try {
+    const map = await api.duocaiOnline(ids)
+    rooms.value = rooms.value.map((r) =>
+      r.room_id in map ? { ...r, live: map[String(r.room_id)] } : r,
+    )
+  } catch {
+    // 轮询失败静默：下一轮再试，不打扰用户
+  }
+}
+
+onMounted(() => {
+  onlineTimer = setInterval(refreshOnline, 30_000)
+})
+onUnmounted(() => {
+  if (onlineTimer) clearInterval(onlineTimer)
+})
 
 async function loadPlatforms(): Promise<void> {
   busy.value = true
@@ -211,7 +278,8 @@ function confirm(): void {
   emit(
     'pick',
     list.map((r) => ({
-      url: `${plat.value!.id}/${r.room_id}`,
+      // 合并视图（plat.id=0）用房间自己的频道 id 拼 URL；单频道视图回退当前子平台。
+      url: `${r.menu || plat.value!.id}/${r.room_id}`,
       name: r.name || r.title || String(r.room_id),
     })),
   )
@@ -339,6 +407,22 @@ onMounted(() => {
                 {{ allPicked ? '取消全选' : '全选' }}
               </button>
             </div>
+            <div class="flex items-center gap-1.5">
+              <button
+                v-for="k in roomKinds"
+                :key="k.v"
+                type="button"
+                class="px-2 py-0.5 rounded-full border text-[11px] transition-colors"
+                :class="
+                  kind === k.v
+                    ? 'border-blue-400 bg-blue-50 text-blue-600'
+                    : 'border-slate-200 text-slate-500 hover:border-slate-300'
+                "
+                @click="kind = k.v"
+              >
+                {{ k.t }}
+              </button>
+            </div>
             <div class="max-h-[46vh] overflow-auto flex flex-col">
               <label
                 v-for="r in filteredRooms"
@@ -353,7 +437,7 @@ onMounted(() => {
                   alt=""
                   class="w-6 h-6 rounded object-cover bg-slate-100 shrink-0"
                   referrerpolicy="no-referrer"
-                  @error="markRoomCoverBroken(r.room_id)"
+                  @error="onRoomCoverError(r)"
                 />
                 <span
                   v-else
@@ -362,6 +446,47 @@ onMounted(() => {
                   {{ (r.name || '?').slice(0, 1) }}
                 </span>
                 <span class="text-[13px] text-slate-800 truncate flex-1 min-w-0">{{ r.name }}</span>
+                <span
+                  v-if="r.city"
+                  class="text-[10px] text-slate-400 shrink-0 max-w-[64px] truncate"
+                  :title="r.city"
+                >
+                  {{ r.city }}
+                </span>
+                <span
+                  v-if="r.channels && r.channels.length > 1"
+                  class="text-[10px] text-slate-400 shrink-0"
+                  :title="r.channels.join(' / ')"
+                >
+                  {{ r.channels.length }} 频道
+                </span>
+                <span
+                  v-if="r.live === false"
+                  class="px-1 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] font-semibold shrink-0"
+                  title="未开播或非真人房"
+                >
+                  未开播
+                </span>
+                <span
+                  v-else-if="r.in_pk"
+                  class="px-1 py-0.5 rounded bg-rose-50 text-rose-600 text-[10px] font-semibold shrink-0"
+                  :title="`PK 场次 ${r.pk_id}`"
+                >
+                  PK
+                </span>
+                <span
+                  v-else-if="r.paid"
+                  class="px-1 py-0.5 rounded bg-amber-50 text-amber-600 text-[10px] font-semibold shrink-0 tabular-nums"
+                  title="付费房"
+                >
+                  {{ r.price }}{{ r.pay_unit === 'minute' ? '鑽/分' : r.pay_unit === 'session' ? '鑽/場' : '鑽' }}
+                </span>
+                <span
+                  v-else
+                  class="px-1 py-0.5 rounded bg-emerald-50 text-emerald-600 text-[10px] shrink-0"
+                >
+                  免费
+                </span>
                 <span v-if="r.viewers" class="text-[11px] text-slate-400 tabular-nums shrink-0">{{ r.viewers }}</span>
               </label>
               <p v-if="!filteredRooms.length && !busy" class="text-xs text-slate-400 py-6 text-center">

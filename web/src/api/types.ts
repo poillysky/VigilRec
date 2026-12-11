@@ -652,6 +652,28 @@ export interface BaoyuRoom {
   cover: string
   online: boolean
   viewers: number
+  /** 是否付费房（多彩 livePayType != 0）。 */
+  paid: boolean
+  /** 付费类型：0 免费 / 2 按场 / 4 按分钟。 */
+  pay_type: number
+  /** 展示价（多彩 = liveFee / 2）。 */
+  price: number
+  /** 计价单位：`session`（鑽/场）/ `minute`（鑽/分钟）/ 空。 */
+  pay_unit: string
+  /** 是否正在 PK（多彩 battleId != 0）。 */
+  in_pk: boolean
+  /** PK 场次 id：同一场 PK 的两间房共享。 */
+  pk_id: number
+  /** 命中的频道名（多彩「全部（去重）」视图里可能多个；单频道为空）。 */
+  channels?: string[]
+  /** 是否真人直播房（多彩 f28==2）；搜索结果里未开播/非真人房为 false。 */
+  live?: boolean
+  /** 所属频道 id（多彩 menu_id；合并视图拼房间 URL 用）。 */
+  menu?: number
+  /** 城市（多彩 f5，如「杭州市」）。 */
+  city?: string
+  /** 第二张图（多彩 f31 竖版封面/侧脸），主封面缺失时兜底。 */
+  cover2?: string
 }
 
 export interface BaoyuPlatformsReply {

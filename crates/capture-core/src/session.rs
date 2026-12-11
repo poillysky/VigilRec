@@ -38,6 +38,7 @@ use async_trait::async_trait;
 use tokio::task::JoinSet;
 use vigilrec_media::ingest::IngestError;
 use vigilrec_media::m3u8::{HlsKey, HlsSegment, MediaPlaylist};
+use vigilrec_media::sniff::{check_head, is_init_segment, sniff_head, HeadContext, HeadVerdict};
 
 use crate::concurrency::ConcurrencyGate;
 use crate::gap::GapLedger;
@@ -125,6 +126,18 @@ pub trait PlaylistSource: Send + Sync {
     /// 返回是否真的变了。
     fn set_url(&self, _url: &str) -> bool {
         false
+    }
+
+    /// 当前清单**基址**（`re_resolve` 解析所依据的 URL，通常是 master 地址）。
+    ///
+    /// 会话用它判断 `re_resolve` 返回的 URL 是否与**当前在用的基址**相同——
+    /// 这才是「换源与否」的正确判据。不能用上一轮 `fetch()` 的 `FetchedPlaylist.url`
+    /// 来比：那个是**选档后的变体地址**（如 `/20/playlist`），与 master 基址必然
+    /// 不同，否则每次 CDN 抖动都会被误判成「换到新清单」，陷入
+    /// fetch→失败→re_resolve(同一 master)→判为新 URL→再 fetch 的无限空转。
+    /// 默认 `None` 表示该源不支持判源（回退到历史比较行为）。
+    fn current_url(&self) -> Option<String> {
+        None
     }
 }
 
@@ -268,6 +281,23 @@ async fn sleep_or_cancel(cancel: &CancelFlag, ms: u64) -> bool {
         _ = tokio::time::sleep(Duration::from_millis(ms)) => false,
         _ = cancel.cancelled() => true,
     }
+}
+
+/// part 的第一份媒体是否可以当作「片首」落盘。
+///
+/// `has_init == true` 表示本 part 已经写过 `EXT-X-MAP` init，媒体必须是 ISO
+/// BMFF；无 init 的 HLS 只可能是经典 TS 或自初始化 MP4。两个分支都要排除
+/// 「只有容器头」的残片——否则整片从第一帧就不可播，还会把整组合并拖死。
+fn part_head_playable(data: &[u8], has_init: bool) -> bool {
+    // 统一判定口径在 `vigilrec_media::sniff::check_head`：已写过 init 只能是
+    // ISO BMFF；无 init 放行 TS（含 ID3 前导）或自初始化 MP4。两者都排除
+    // 「只有容器头/元数据」的残片。
+    let ctx = if has_init {
+        HeadContext::Fmp4
+    } else {
+        HeadContext::Auto
+    };
+    check_head(data, ctx) == HeadVerdict::Playable
 }
 
 /// 一个下载任务的完整生命周期：媒体 → init → 回报。
@@ -979,9 +1009,7 @@ impl SessionRunner {
             if self.warm_task.as_ref().is_some_and(|h| h.is_finished()) {
                 if let Some(handle) = self.warm_task.take() {
                     match handle.await {
-                        Ok(PlaylistRefresh::Swapped(url))
-                            if self.last_playlist_url.as_deref() != Some(url.as_str()) =>
-                        {
+                        Ok(PlaylistRefresh::Swapped(url)) if self.is_new_source_url(&url) => {
                             tracing::info!(url = %url, "预热刷新：清单 URL 已换新");
                             if let Some(handle) = prefetch.take() {
                                 handle.abort();
@@ -1085,9 +1113,7 @@ impl SessionRunner {
                 }
                 self.stops.reset_cdn_failures();
                 match self.source.re_resolve().await {
-                    PlaylistRefresh::Swapped(url)
-                        if self.last_playlist_url.as_deref() != Some(url.as_str()) =>
-                    {
+                    PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
                         tracing::info!(url = %url, "重新解析到新清单 URL");
                         self.apply_playlist_swap(&url, clock, true);
                         continue;
@@ -1167,9 +1193,7 @@ impl SessionRunner {
                     // 对齐参考：拉取失败先清零分片失败线，再走响应式重解析。
                     self.stops.reset_cdn_failures();
                     match self.source.re_resolve().await {
-                        PlaylistRefresh::Swapped(url)
-                            if self.last_playlist_url.as_deref() != Some(url.as_str()) =>
-                        {
+                        PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
                             tracing::info!(url = %url, "清单拉取失败后重新解析到新 URL");
                             self.apply_playlist_swap(&url, clock, true);
                             continue;
@@ -1329,9 +1353,7 @@ impl SessionRunner {
                         "清单空闲/ENDLIST：重解析播放地址确认是否换源或换场"
                     );
                     match self.source.re_resolve().await {
-                        PlaylistRefresh::Swapped(url)
-                            if self.last_playlist_url.as_deref() != Some(url.as_str()) =>
-                        {
+                        PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
                             tracing::info!(url = %url, "重新解析到新清单 URL，继续录制");
                             self.apply_playlist_swap(&url, clock, true);
                             continue;
@@ -1467,6 +1489,22 @@ impl SessionRunner {
         }
     }
 
+    /// `re_resolve` 返回的 `url` 是否代表**真的换源**。
+    ///
+    /// 判据优先级：
+    /// 1. 源提供 `current_url()`（master 基址）时，比它——这才是 `re_resolve`
+    ///    解析所依据的地址。**不能用 `last_playlist_url`**：那个每轮 `fetch()`
+    ///    之后会被写成选档后的**变体地址**（如 `/20/playlist`），与 master 基址
+    ///    必然不同，否则每次 CDN 抖动都会被误判成「换到新清单」，陷入
+    ///    fetch→失败→re_resolve(同一 master)→判为新 URL→再 fetch 的无限空转。
+    /// 2. 源不提供时，回退到历史行为（与 `last_playlist_url` 比）。
+    fn is_new_source_url(&self, url: &str) -> bool {
+        match self.source.current_url() {
+            Some(cur) => cur != url,
+            None => self.last_playlist_url.as_deref() != Some(url),
+        }
+    }
+
     /// 落地一次「换清单 URL」。
     ///
     /// 对齐参考：换 URL 后缺口覆盖端点作废（新清单可能换基线），序号时间轴
@@ -1502,9 +1540,29 @@ impl SessionRunner {
             SegmentOutcome::Downloaded { data, .. } => {
                 if let Some((url, bytes)) = report.init {
                     match bytes {
-                        Some(bytes) => {
+                        Some(bytes) if is_init_segment(&bytes) => {
                             self.init_cache.put(url.clone(), bytes);
                             self.seg_init.insert(seq, Some(url));
+                        }
+                        Some(bytes) => {
+                            // init 字节必须是 ISO BMFF；错误页/媒体片被当 init
+                            // 写进片首会直接产出不可播的 part，比丢一片更糟。
+                            tracing::warn!(
+                                seq,
+                                url = %url,
+                                len = bytes.len(),
+                                "init 段不是合法 ISO BMFF，按获取失败处理"
+                            );
+                            self.failures.record_failure(seq);
+                            if self
+                                .ordered
+                                .skip_permanent(seq, duration_ms as f64 / 1000.0)
+                            {
+                                self.gaps.note_loss(1);
+                            }
+                            self.reorder.skip(seq);
+                            stats.cdn_failures = stats.cdn_failures.saturating_add(1);
+                            return stats;
                         }
                         None => {
                             // 没有 moov 的媒体片写不进去：按普通下载失败处理，
@@ -1572,6 +1630,9 @@ impl SessionRunner {
                         self.gaps.note_loss(1);
                     }
                     self.reorder.skip(seq);
+                } else {
+                    // 普通下载失败（非永久）：降级为 debug，避免 403/重试风暴刷屏。
+                    tracing::debug!(seq, reason = %reason, tail = report.is_tail, "分片下载失败(可重试)");
                 }
                 stats.cdn_failures = stats.cdn_failures.saturating_add(1);
             }
@@ -1651,6 +1712,24 @@ impl SessionRunner {
                     }
                     self.sent_init = Some(url);
                 }
+            }
+            // 片首闸门：part 的第一份媒体决定整片可播性。坏片首（错误页、
+            // 只有容器头、init 段误当媒体）不落盘，推水位线占住时长后等下一片
+            // 作为新片首；不中断会话，也不给整组合并留下坏开头。
+            if self.written == 0 && !part_head_playable(&data, self.sent_init.is_some()) {
+                tracing::warn!(
+                    seq,
+                    bytes = data.len(),
+                    kind = ?sniff_head(&data),
+                    has_init = self.sent_init.is_some(),
+                    "片首容器不可播，丢弃等待下一片作为新片首"
+                );
+                self.ordered.commit(seq);
+                self.seg_durations.remove(&seq);
+                self.gaps.note_loss(1);
+                // 不喂 CDN 失败线：单片坏片首不该触发换源。若源持续给垃圾，
+                // 「45s 没有分片写盘」的 idle 停录线会兜住，不会静默空转。
+                continue;
             }
             // 优先用分片下载时记下的 EXTINF；清单兜底只覆盖「当拍就写完」的快路径。
             let duration_ms = self
@@ -1843,6 +1922,73 @@ mod tests {
 
     fn playlist(text: &str) -> MediaPlaylist {
         parse_media_playlist(text, BASE, None).unwrap()
+    }
+
+    /// 合法最小 TS 片首：0/188/376 三处 `0x47`，尾部补零到指定长度。
+    ///
+    /// 片首闸门会拒掉非 TS/MP4 或只有容器头的假数据，测试分片必须结构合法，
+    /// 否则一片也写不出来。长度下限 377 由第三个同步字节决定。
+    fn ts_payload(len: usize) -> Vec<u8> {
+        let mut v = vec![0u8; len.max(377)];
+        v[0] = 0x47;
+        v[188] = 0x47;
+        v[376] = 0x47;
+        v
+    }
+
+    #[test]
+    fn part_head_gate_blocks_garbage_but_keeps_real_heads() {
+        fn ts() -> Vec<u8> {
+            let mut v = vec![0u8; 576];
+            v[0] = 0x47;
+            v[188] = 0x47;
+            v[376] = 0x47;
+            v
+        }
+        fn mp4(boxes: &[(&[u8; 4], usize)]) -> Vec<u8> {
+            let mut v = Vec::new();
+            for (ty, payload) in boxes {
+                v.extend_from_slice(&((8 + payload) as u32).to_be_bytes());
+                v.extend_from_slice(*ty);
+                v.extend(std::iter::repeat_n(0u8, *payload));
+            }
+            v
+        }
+
+        // 无 init 的经典 TS 合法；带 ID3 前导也不能误杀。
+        let ts_bytes = ts();
+        assert!(part_head_playable(&ts_bytes, false));
+        let mut id3_ts = b"\x49\x44\x33\x04\x00\x00\x00\x00\x00\x00\x0a".to_vec();
+        id3_ts.extend_from_slice(&ts_bytes);
+        assert!(part_head_playable(&id3_ts, false));
+        // 有 init 时 TS 不属于本 part 的容器。
+        assert!(!part_head_playable(&ts_bytes, true));
+        // sidx/emsg 打头的 fMP4 媒体片仍应放行。
+        assert!(part_head_playable(
+            &mp4(&[(b"styp", 4), (b"sidx", 4), (b"moof", 8)]),
+            true
+        ));
+        // 只有 init/moov 的「空媒体片」不能当片首。
+        assert!(!part_head_playable(
+            &mp4(&[(b"ftyp", 4), (b"moov", 8)]),
+            true
+        ));
+        // 错误页 / 未知容器 / HLS 里混进 FLV 一律拒绝。
+        assert!(!part_head_playable(b"<html>502 bad gateway</html>", false));
+        assert!(!part_head_playable(b"FLV\x01\x05\x00\x00\x00\x09", false));
+    }
+
+    #[test]
+    fn part_head_gate_rejects_bad_first_fragments() {
+        fn ts() -> Vec<u8> {
+            let mut v = vec![0u8; 576];
+            v[0] = 0x47;
+            v[188] = 0x47;
+            v[376] = 0x47;
+            v
+        }
+        assert!(part_head_playable(&ts(), false));
+        assert!(!part_head_playable(&ts(), true));
     }
 
     const THREE: &str = "#EXTM3U\n\
@@ -2183,6 +2329,7 @@ seg_102.ts\n";
         // 首轮只有一片（直播边缘即起点），第二轮再追加一片，验证跨轮顺序写。
         let first = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
 #EXTINF:2.0,\nseg_0.ts\n";
+        let payload = ts_payload(400);
         let mut r = runner(
             dir.path(),
             vec![
@@ -2195,22 +2342,22 @@ seg_102.ts\n";
                     playlist(text),
                 )),
             ],
-            b"0123456789",
+            &payload,
         );
         let outcome = r.run(0).await;
         assert!(outcome.is_ended(), "应正常结束：{outcome:?}");
         assert_eq!(outcome.fragments(), 2);
-        assert_eq!(outcome.bytes(), 20);
+        assert_eq!(outcome.bytes(), 800);
         let summary = r.finish().unwrap();
-        assert_eq!(summary.bytes, 20);
+        assert_eq!(summary.bytes, 800);
         assert_eq!(summary.fragments, 2);
     }
 
     #[tokio::test]
     async fn session_seals_part_when_size_threshold_reached() {
-        // 每片 10 字节；阈值 15 字节 → 写出第 2 片后（累计 20）即封口。
+        // 每片 400 字节；阈值 700 字节 → 写出第 2 片后（累计 800）即封口。
         // 清单给 3 片但阈值在第 2 片后触发，故 outcome 应为 SplitSealed，
-        // 且 last_seq 指向第 2 片（seq=1），fragments=2、bytes=20。
+        // 且 last_seq 指向第 2 片（seq=1），fragments=2、bytes=800。
         let dir = tempfile::tempdir().unwrap();
         let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
 #EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n#EXTINF:2.0,\nseg_2.ts\n";
@@ -2225,7 +2372,7 @@ seg_102.ts\n";
             0,
             crate::run::SplitLimits {
                 max_duration_sec: 0.0,
-                max_size_bytes: 15,
+                max_size_bytes: 700,
             },
         );
         let mut r = SessionRunner::new(
@@ -2243,7 +2390,7 @@ seg_102.ts\n";
                 ]),
             }),
             Arc::new(FakeFetcher {
-                payload: b"0123456789".to_vec(),
+                payload: ts_payload(400),
             }),
             writer,
             work,
@@ -2258,7 +2405,7 @@ seg_102.ts\n";
                 last_seq,
             } => {
                 assert_eq!(*fragments, 2, "应在第 2 片后封口");
-                assert_eq!(*bytes, 20);
+                assert_eq!(*bytes, 800);
                 assert_eq!(*last_seq, 1, "last_seq 应为第 2 片的序号");
             }
             other => panic!("应因达阈值封口：{other:?}"),
@@ -2303,7 +2450,7 @@ seg_102.ts\n";
                 ]),
             }),
             Arc::new(FakeFetcher {
-                payload: b"0123456789".to_vec(),
+                payload: ts_payload(400),
             }),
             writer,
             work,
@@ -2328,7 +2475,7 @@ seg_102.ts\n";
                 "https://cdn.example.com/hls/index.m3u8",
                 playlist(text),
             ))],
-            b"0123456789",
+            &ts_payload(400),
         );
         let outcome = r.run(0).await;
         assert_eq!(
@@ -2353,7 +2500,7 @@ seg_102.ts\n";
                 "https://cdn.example.com/hls/index.m3u8",
                 playlist(text),
             ))],
-            b"0123456789",
+            &ts_payload(400),
         )
         .resume_from(Some(0), 0.0);
         let outcome = r.run(0).await;
@@ -2399,7 +2546,7 @@ seg_102.ts\n";
                 rounds: Mutex::new(rounds),
             }),
             Arc::new(FakeFetcher {
-                payload: b"xx".to_vec(),
+                payload: ts_payload(400),
             }),
             writer,
             work,
@@ -2568,7 +2715,7 @@ seg_102.ts\n";
             SessionConfig::default().with_permits(2),
             src.clone(),
             Arc::new(FakeFetcher {
-                payload: b"xx".to_vec(),
+                payload: ts_payload(400),
             }),
             writer,
             work,
@@ -2588,6 +2735,189 @@ seg_102.ts\n";
             src.re_resolves.load(Ordering::SeqCst) >= 2,
             "ENDLIST 后必须真实重解析一次，之后才确认换场（实际 {} 次）",
             src.re_resolves.load(Ordering::SeqCst),
+        );
+    }
+
+    /// 回归：master→变体的源，`fetch()` 的 `url` 是变体（≠master），
+    /// `re_resolve` 反复返回**同一** master。旧逻辑拿 `last_playlist_url`（变体）
+    /// 与 master 比，恒判「换到新清单」，陷入 fetch→失败→re_resolve→再 fetch
+    /// 的无限空转（FC2 偶发 0 字节真因）。修好后靠 `current_url()`（master 基址）
+    /// 判定为**同源**，走刷新失败线，有限次后以 `PlaylistErrors` 收尾。
+    #[tokio::test]
+    async fn re_resolve_same_master_is_not_mistaken_for_new_url() {
+        struct VariantProbe {
+            re_resolves: AtomicUsize,
+        }
+        #[async_trait]
+        impl PlaylistSource for VariantProbe {
+            async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+                // 返回选档后的**变体**地址，故意与 master 基址不同。
+                Ok(FetchedPlaylist::new(
+                    "https://cdn.example.com/hls/20/playlist.m3u8",
+                    playlist(
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n",
+                    ),
+                ))
+            }
+            async fn re_resolve(&self) -> PlaylistRefresh {
+                self.re_resolves.fetch_add(1, Ordering::SeqCst);
+                // 永远返回同一 master（模拟死 token：解析成功但分片全失败）。
+                PlaylistRefresh::Swapped("https://cdn.example.com/hls/master.m3u8".to_string())
+            }
+            fn set_url(&self, _url: &str) -> bool {
+                false
+            }
+            fn current_url(&self) -> Option<String> {
+                Some("https://cdn.example.com/hls/master.m3u8".to_string())
+            }
+        }
+        struct FailFetcher;
+        #[async_trait]
+        impl SegmentFetcher for FailFetcher {
+            async fn fetch(
+                &self,
+                _job: &DownloadJob,
+                _limiter: &DownloadRateLimiter,
+                _cancel: &CancelFlag,
+            ) -> SegmentOutcome {
+                SegmentOutcome::Skipped {
+                    reason: "cdn 403".into(),
+                    attempts: 3,
+                    evicted: false,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = Arc::new(VariantProbe {
+            re_resolves: AtomicUsize::new(0),
+        });
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let writer = SessionWriter::spawn(
+            WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch(),
+        )
+        .unwrap();
+        let mut r = SessionRunner::new(
+            SessionConfig::default().with_permits(2),
+            src.clone(),
+            Arc::new(FailFetcher),
+            writer,
+            work,
+            0,
+        );
+
+        let outcome = r.run(0).await;
+        assert!(
+            matches!(outcome, SessionOutcome::Stopped { .. }),
+            "同 master 反复失败应有限次后判停，而非无限空转：{outcome:?}"
+        );
+        // 关键：re_resolve 次数必须有上界（判停线），不能无限增长。
+        assert!(
+            src.re_resolves.load(Ordering::SeqCst) < 200,
+            "同 master 不应被反复当成新 URL 无限重解析（实际 {} 次）",
+            src.re_resolves.load(Ordering::SeqCst)
+        );
+    }
+
+    /// `re_resolve` 返回**不同** master（真换源，如 FC2 每次下发新 token 的
+    /// master）时，务必判为换源并继续录，不能被误判成「同一清单 URL」判停。
+    ///
+    /// 回归背景：`HttpPlaylistSource::re_resolve` 曾先 `set_url(新址)` 再返回，
+    /// 导致 session 侧 `current_url()==新址` → `is_new_source_url` 恒假 → 每次
+    /// 重解析都按失败计数 → 连续 5 次 `PlaylistErrors` 停录（0 分片）。本测试用
+    /// 一个会随 `set_url` 改变 `current_url` 的源，锁死「解析前基址用于比较」的
+    /// 语义：只要 `re_resolve` 在比较前没改基址，换源就应被识别。
+    #[tokio::test]
+    async fn re_resolve_new_master_is_recognized_as_swap() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        struct SwapProbe {
+            re_resolves: AtomicUsize,
+            cur: Mutex<String>,
+            fetches: AtomicUsize,
+        }
+        #[async_trait]
+        impl PlaylistSource for SwapProbe {
+            async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+                let n = self.fetches.fetch_add(1, Ordering::SeqCst);
+                // 前两次（首轮+首次失败轮）给含分片的正常清单，之后给空清单让测试自然收尾。
+                let text = if n < 2 {
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n"
+                        .to_string()
+                } else {
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_1.ts\n"
+                        .to_string()
+                };
+                Ok(FetchedPlaylist::new(
+                    self.cur.lock().unwrap().clone(),
+                    playlist(&text),
+                ))
+            }
+            async fn re_resolve(&self) -> PlaylistRefresh {
+                self.re_resolves.fetch_add(1, Ordering::SeqCst);
+                // 模拟 FC2：每次下发的新 master 地址（token 不同）。
+                // 注意本实现**不**改 self.cur —— 模拟修复后的 hls.rs（解析不落地）。
+                PlaylistRefresh::Swapped("https://cdn.example.com/hls/master_v2.m3u8".to_string())
+            }
+            fn set_url(&self, url: &str) -> bool {
+                *self.cur.lock().unwrap() = url.to_string();
+                true
+            }
+            fn current_url(&self) -> Option<String> {
+                Some(self.cur.lock().unwrap().clone())
+            }
+        }
+        // 分片一律失败，逼出 need_refresh → re_resolve。
+        struct FailFetcher;
+        #[async_trait]
+        impl SegmentFetcher for FailFetcher {
+            async fn fetch(
+                &self,
+                _job: &DownloadJob,
+                _limiter: &DownloadRateLimiter,
+                _cancel: &CancelFlag,
+            ) -> SegmentOutcome {
+                SegmentOutcome::Skipped {
+                    reason: "cdn 403".into(),
+                    attempts: 3,
+                    evicted: false,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = Arc::new(SwapProbe {
+            re_resolves: AtomicUsize::new(0),
+            cur: Mutex::new("https://cdn.example.com/hls/master_v1.m3u8".to_string()),
+            fetches: AtomicUsize::new(0),
+        });
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let writer = SessionWriter::spawn(
+            WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch(),
+        )
+        .unwrap();
+        let mut r = SessionRunner::new(
+            SessionConfig::default().with_permits(2),
+            src.clone(),
+            Arc::new(FailFetcher),
+            writer,
+            work,
+            0,
+        );
+
+        let _ = r.run(0).await;
+        // 换源被识别 → set_url 把基址改成新 master。若被误判同 URL（旧 bug），
+        // 基址永远停留在旧 master_v1，re_resolve 也被判失败而非触发 swap 落地。
+        assert_eq!(
+            src.current_url().as_deref(),
+            Some("https://cdn.example.com/hls/master_v2.m3u8"),
+            "re_resolve 返回不同 master 必须被识别为换源并落地新址",
         );
     }
 

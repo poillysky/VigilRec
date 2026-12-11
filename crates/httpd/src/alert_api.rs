@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::app::AppState;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{codes, ApiError, ApiResult};
 
 /// 测试消息正文（刻意带时间戳：用户收到后能确认「就是刚才那一次」）。
 pub const TEST_DETAIL_PREFIX: &str = "这是一条测试消息，收到说明渠道配置正确";
@@ -98,7 +98,7 @@ async fn alert_update(
     let value = serde_json::to_value(&body).map_err(|e| {
         ApiError::new(
             axum::http::StatusCode::BAD_REQUEST,
-            "alert.bad_config",
+            codes::ALERT_BAD_CONFIG,
             format!("告警配置序列化失败：{e}"),
         )
     })?;
@@ -165,7 +165,7 @@ async fn alert_test(
         if !labels.iter().any(|l| l == only) {
             return Err(ApiError::new(
                 axum::http::StatusCode::NOT_FOUND,
-                "alert.unknown_channel",
+                codes::ALERT_UNKNOWN_CHANNEL,
                 format!("没有名为 `{only}` 的渠道"),
             ));
         }
@@ -189,7 +189,7 @@ async fn alert_test(
         Err(_) => {
             return Err(ApiError::new(
                 axum::http::StatusCode::GATEWAY_TIMEOUT,
-                "alert.test_timeout",
+                codes::ALERT_TEST_TIMEOUT,
                 format!("测试消息在 {TEST_TOTAL_TIMEOUT_SECS}s 内未完成"),
             ))
         }

@@ -14,13 +14,16 @@
 //! 3. **序号由视频侧统一切**，音频跟随（`setSegSeq`）。各切各的会让音视频分片
 //!    数量对不上，合并时按序号配对的逻辑直接错位。
 //!
-//! ## 换轨（rejoin）的判定
+//! ## 参数变化不再触发重进房
 //!
-//! 连麦/上麦会让推流分辨率变化，旧轨不可用。判定靠 `checkSPS`——比对 SPS 里解出的
-//! 宽高，变了就请求重进房。**用户主动停止时不能置 rejoin**，否则普通停止会被当成
-//! 续录自动重开，表现为「点了停止又自己开始录」。
+//! 分辨率/参数变化只用于观测与告警（`vigilrec_media::stability`），**不切分片、
+//! 不重进房**。源头由信令锁定高流（`switch_video_stream 0`、`set_fallback_option 0`、
+//! `default_video_stream 0`），参数真的变了也继续写同一条 Annex-B 流；归档侧按
+//! 「同编码同画幅 → TS 归一化直拼」处理。
 
-use crate::rtp::{H264Depacketizer, NAL_SPS};
+use vigilrec_contract::SplitReason;
+
+pub use vigilrec_media::h264::{parse_sps_size, PictureSize};
 
 /// 分片检查间隔（`11§6.5.6`「ticker 每 5s 检查」）。
 pub const SEGMENT_CHECK_MS: u64 = 5_000;
@@ -53,6 +56,20 @@ impl SplitTrigger {
             Self::MaxSize => "max_size",
             Self::Ending => "ending",
             Self::Rejoin => "rejoin",
+        }
+    }
+
+    /// 落台账用的切分动因。
+    ///
+    /// 只有阈值切分（`MaxDuration`/`MaxSize`）的两片时间轴连续；换轨重连
+    /// （`Rejoin`）的新连接自带新 SPS/PPS，时间轴接不上，必须记 `discontinuity`
+    /// 让合并侧切断分组；收尾（`Ending`）是 run 结束，记 `interrupted`。
+    #[must_use]
+    pub fn split_reason(self) -> SplitReason {
+        match self {
+            Self::MaxDuration | Self::MaxSize => SplitReason::Threshold,
+            Self::Rejoin => SplitReason::Discontinuity,
+            Self::Ending => SplitReason::Interrupted,
         }
     }
 
@@ -225,8 +242,13 @@ impl SegmentPlanner {
     }
 
     fn seal(&mut self) {
-        self.index = self.index.saturating_add(1);
-        self.sealed = self.sealed.saturating_add(1);
+        // 空片不占编号：rejoin/收尾可能在当前片还没有任何 VCL 时就要求封片，
+        // 若照样 `index += 1`，第一个真正有内容的分片会从 `_p2` 起（编号空档）。
+        // 与 FLV/RTMP「首个有效片 = 01」同一口径。
+        if self.bytes > 0 {
+            self.index = self.index.saturating_add(1);
+            self.sealed = self.sealed.saturating_add(1);
+        }
         self.elapsed_ms = 0;
         self.bytes = 0;
     }
@@ -307,353 +329,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// SPS 里解出的画面尺寸。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PictureSize {
-    /// 宽（像素）。
-    pub width: u32,
-    /// 高（像素）。
-    pub height: u32,
-}
-
-impl PictureSize {
-    /// 新建。
-    #[must_use]
-    pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height }
-    }
-}
-
-/// 从 SPS 字节（含 NAL 头）解出画面尺寸。
-///
-/// 只解析到 `pic_height_in_map_units_minus1` 为止，不做完整 SPS 解析——我们只需要
-/// 宽高来判断换轨，多解析一个字段就多一处可能与编码器版本不兼容的地方。
-///
-/// 失败返 `None`（截断的 SPS 在直播里很常见，不能因此中断录制）。
-#[must_use]
-pub fn parse_sps_size(sps: &[u8]) -> Option<PictureSize> {
-    if sps.len() < 4 || sps[0] & 0x1f != NAL_SPS {
-        return None;
-    }
-    // 跳过 NAL 头 + profile_idc + constraint flags + level_idc，再做 emulation prevention。
-    let mut rbsp = Vec::with_capacity(sps.len());
-    let mut zeros = 0usize;
-    for &b in &sps[1..] {
-        if zeros >= 2 && b == 0x03 {
-            // 0x03 是防竞争字节，丢掉。
-            zeros = 0;
-            continue;
-        }
-        if b == 0 {
-            zeros += 1;
-        } else {
-            zeros = 0;
-        }
-        rbsp.push(b);
-    }
-    if rbsp.len() < 4 {
-        return None;
-    }
-
-    let mut r = BitReader::new(&rbsp[3..]);
-    let profile_idc = rbsp[0];
-    let _seq_parameter_set_id = r.read_ue()?;
-
-    let mut chroma_format_idc = 1u32;
-    if matches!(
-        profile_idc,
-        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
-    ) {
-        chroma_format_idc = r.read_ue()?;
-        if chroma_format_idc == 3 {
-            let _separate_colour_plane = r.read_bit()?;
-        }
-        let _bit_depth_luma_minus8 = r.read_ue()?;
-        let _bit_depth_chroma_minus8 = r.read_ue()?;
-        let _qpprime_y_zero_transform_bypass = r.read_bit()?;
-        let seq_scaling_matrix_present = r.read_bit()? != 0;
-        if seq_scaling_matrix_present {
-            let count = if chroma_format_idc == 3 { 12 } else { 8 };
-            for i in 0..count {
-                if r.read_bit()? != 0 {
-                    skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
-                }
-            }
-        }
-    }
-
-    let _log2_max_frame_num_minus4 = r.read_ue()?;
-    let pic_order_cnt_type = r.read_ue()?;
-    if pic_order_cnt_type == 0 {
-        let _log2_max_pic_order_cnt_lsb_minus4 = r.read_ue()?;
-    } else if pic_order_cnt_type == 1 {
-        let _delta_pic_order_always_zero = r.read_bit()?;
-        let _offset_for_non_ref_pic = r.read_se()?;
-        let _offset_for_top_to_bottom_field = r.read_se()?;
-        let n = r.read_ue()?;
-        for _ in 0..n.min(256) {
-            let _offset = r.read_se()?;
-        }
-    }
-    let _max_num_ref_frames = r.read_ue()?;
-    let _gaps_in_frame_num_allowed = r.read_bit()?;
-    let width_in_mbs_minus1 = r.read_ue()?;
-    let height_in_map_units_minus1 = r.read_ue()?;
-    let frame_mbs_only = r.read_bit()?;
-
-    // frame_cropping 在 map_units 之后；不读它会得到 1920x1088 这类 16 对齐尺寸，
-    // 与实际画面（1920x1080）差 8 行，换轨判定会把「同一路流」误判成换轨。
-    if frame_mbs_only == 0 {
-        let _mb_adaptive_frame_field = r.read_bit()?;
-    }
-    let _direct_8x8_inference = r.read_bit()?;
-    let cropping = r.read_bit()? != 0;
-
-    let mut crop_l = 0u32;
-    let mut crop_r = 0u32;
-    let mut crop_t = 0u32;
-    let mut crop_b = 0u32;
-    if cropping {
-        crop_l = r.read_ue()?;
-        crop_r = r.read_ue()?;
-        crop_t = r.read_ue()?;
-        crop_b = r.read_ue()?;
-    }
-
-    let width = (width_in_mbs_minus1 + 1) * 16;
-    let height_map = (height_in_map_units_minus1 + 1) * 16;
-    let height = height_map * if frame_mbs_only == 1 { 1 } else { 2 };
-
-    let (sub_w, sub_h) = match chroma_format_idc {
-        1 => (2, 2),
-        2 => (2, 1),
-        _ => (1, 1),
-    };
-    let crop_unit_x = if chroma_format_idc == 0 { 1 } else { sub_w };
-    let crop_unit_y = if chroma_format_idc == 0 {
-        1
-    } else {
-        sub_h * if frame_mbs_only == 1 { 1 } else { 2 }
-    };
-
-    let w = width.saturating_sub((crop_l + crop_r) * crop_unit_x);
-    let h = height.saturating_sub((crop_t + crop_b) * crop_unit_y);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    Some(PictureSize::new(w, h))
-}
-
-fn skip_scaling_list(r: &mut BitReader<'_>, size: usize) -> Option<()> {
-    let mut last = 8i64;
-    let mut next = 8i64;
-    for _ in 0..size {
-        if next != 0 {
-            let delta = r.read_se()?;
-            next = (last + delta + 256).rem_euclid(256);
-        }
-        if next != 0 {
-            last = next;
-        }
-    }
-    Some(())
-}
-
-/// 极简 bit reader（只服务 SPS 解析）。
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, bit: 0 }
-    }
-
-    fn read_bit(&mut self) -> Option<u32> {
-        let byte = *self.data.get(self.bit / 8)?;
-        let shift = 7 - (self.bit % 8);
-        self.bit += 1;
-        Some(u32::from((byte >> shift) & 1))
-    }
-
-    fn read_ue(&mut self) -> Option<u32> {
-        let mut zeros = 0u32;
-        while self.read_bit()? == 0 {
-            zeros += 1;
-            if zeros > 31 {
-                return None;
-            }
-        }
-        let mut value = 0u32;
-        for _ in 0..zeros {
-            value = (value << 1) | self.read_bit()?;
-        }
-        Some((1u32 << zeros) - 1 + value)
-    }
-
-    fn read_se(&mut self) -> Option<i64> {
-        let ue = i64::from(self.read_ue()?);
-        Some(if ue % 2 == 1 { (ue + 1) / 2 } else { -(ue / 2) })
-    }
-}
-
-/// 换轨判定结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackChange {
-    /// 尺寸未变，继续录。
-    Unchanged,
-    /// 尺寸变了，需要 rejoin。
-    Resolution {
-        /// 旧尺寸。
-        from: PictureSize,
-        /// 新尺寸。
-        to: PictureSize,
-    },
-    /// 首个 SPS，只记录不判定。
-    First,
-    /// SPS 解析不出来（截断），保持现状。
-    Unknown,
-}
-
-impl TrackChange {
-    /// 是否需要重进房。
-    #[must_use]
-    pub fn needs_rejoin(self) -> bool {
-        matches!(self, Self::Resolution { .. })
-    }
-}
-
-/// 换轨探测器：记住上一次的尺寸，比对新的 SPS。
-#[derive(Debug, Clone, Default)]
-pub struct TrackWatcher {
-    current: Option<PictureSize>,
-    changes: u32,
-}
-
-impl TrackWatcher {
-    /// 新建。
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 当前尺寸。
-    #[must_use]
-    pub fn current(&self) -> Option<PictureSize> {
-        self.current
-    }
-
-    /// 累计检测到的换轨次数。
-    #[must_use]
-    pub fn changes(&self) -> u32 {
-        self.changes
-    }
-
-    /// 喂一个 SPS。
-    pub fn observe(&mut self, sps: &[u8]) -> TrackChange {
-        let Some(size) = parse_sps_size(sps) else {
-            return TrackChange::Unknown;
-        };
-        match self.current {
-            None => {
-                self.current = Some(size);
-                TrackChange::First
-            }
-            Some(old) if old == size => TrackChange::Unchanged,
-            Some(old) => {
-                self.current = Some(size);
-                self.changes = self.changes.saturating_add(1);
-                TrackChange::Resolution {
-                    from: old,
-                    to: size,
-                }
-            }
-        }
-    }
-
-    /// 直接从解包器取缓存的 SPS 观察一次。
-    pub fn observe_depacketizer(&mut self, d: &H264Depacketizer) -> TrackChange {
-        let (sps, _) = d.param_sets();
-        if sps.is_empty() {
-            return TrackChange::Unknown;
-        }
-        let owned = sps.to_vec();
-        self.observe(&owned)
-    }
-}
-
-/// rejoin 决策（`11§6.5.7`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RejoinPlan {
-    /// 是否重进房。
-    pub rejoin: bool,
-    /// 是否续录（新场次接着旧场次的序号与目录）。
-    pub segment_continue: bool,
-    /// 触发原因。
-    pub reason: RejoinReason,
-}
-
-/// rejoin 触发原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RejoinReason {
-    /// 分辨率变化。
-    Resolution,
-    /// 视频轨长时间无帧（`videoStallSec`）。
-    Stall,
-    /// 不需要重连。
-    None,
-    /// 用户主动停止——**绝不能置 rejoin**。
-    UserStop,
-}
-
-impl RejoinReason {
-    /// 字面量。
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Resolution => "resolution",
-            Self::Stall => "stall",
-            Self::None => "none",
-            Self::UserStop => "user_stop",
-        }
-    }
-}
-
-/// 判定是否该 rejoin。
-///
-/// `user_stop` 是**第一判据**：用户点了停止就返回 `rejoin: false`，无论分辨率
-/// 是否变化。这一条反了会表现为「点了停止又自己开始录」——最难解释的 bug。
-#[must_use]
-pub fn decide_rejoin(change: TrackChange, stalled: bool, user_stop: bool) -> RejoinPlan {
-    if user_stop {
-        return RejoinPlan {
-            rejoin: false,
-            segment_continue: false,
-            reason: RejoinReason::UserStop,
-        };
-    }
-    if change.needs_rejoin() {
-        return RejoinPlan {
-            rejoin: true,
-            segment_continue: true,
-            reason: RejoinReason::Resolution,
-        };
-    }
-    if stalled {
-        return RejoinPlan {
-            rejoin: true,
-            segment_continue: true,
-            reason: RejoinReason::Stall,
-        };
-    }
-    RejoinPlan {
-        rejoin: false,
-        segment_continue: false,
-        reason: RejoinReason::None,
-    }
-}
-
 /// 末片是否值得封（`11§6.5.8` 的「>1024B 才封」）。
 ///
 /// 小于这个体积的裸流封出来是一个 0 帧 mp4，ffprobe 报 `Invalid data`，
@@ -694,6 +369,23 @@ mod tests {
     }
 
     #[test]
+    fn split_trigger_maps_to_ledger_reason() {
+        assert_eq!(
+            SplitTrigger::MaxDuration.split_reason(),
+            SplitReason::Threshold
+        );
+        assert_eq!(SplitTrigger::MaxSize.split_reason(), SplitReason::Threshold);
+        assert_eq!(
+            SplitTrigger::Rejoin.split_reason(),
+            SplitReason::Discontinuity
+        );
+        assert_eq!(
+            SplitTrigger::Ending.split_reason(),
+            SplitReason::Interrupted
+        );
+    }
+
+    #[test]
     fn unlimited_limits_never_trigger() {
         let l = SegmentLimits::unlimited();
         assert!(l.is_unlimited());
@@ -724,11 +416,30 @@ mod tests {
     #[test]
     fn force_seal_works_without_idr() {
         let mut p = SegmentPlanner::new(SegmentLimits::new(60, 0));
+        p.advance(1_000, 4_096, true);
         p.request(SplitTrigger::Ending);
         assert_eq!(p.force_seal(), Some(SplitTrigger::Ending));
         assert_eq!(p.sealed(), 1);
+        assert_eq!(p.index(), 2);
         // 没有 pending 时再 force 什么都不做。
         assert_eq!(p.force_seal(), None);
+    }
+
+    #[test]
+    fn empty_seal_does_not_consume_index() {
+        // 换轨/收尾可能在还没有任何 VCL 时就请求封片：空片不得占号，
+        // 否则第一个有内容的分片会从 `_p2` 起。
+        let mut p = SegmentPlanner::new(SegmentLimits::new(60, 0));
+        p.request(SplitTrigger::Rejoin);
+        assert_eq!(p.force_seal(), Some(SplitTrigger::Rejoin));
+        assert_eq!(p.sealed(), 0);
+        assert_eq!(p.index(), 1);
+        // 真正写入媒体后封片才推进编号。
+        p.advance(1_000, 4_096, true);
+        p.request(SplitTrigger::Ending);
+        assert_eq!(p.force_seal(), Some(SplitTrigger::Ending));
+        assert_eq!(p.sealed(), 1);
+        assert_eq!(p.index(), 2);
     }
 
     #[test]
@@ -765,94 +476,6 @@ mod tests {
         assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
         // 2024-02-29T12:34:56Z = 1709210096
         assert_eq!(civil_from_unix(1_709_210_096), (2024, 2, 29, 12, 34, 56));
-    }
-
-    #[test]
-    fn sps_parses_1080p_with_cropping() {
-        // 真实 SPS：1920x1080（coded 1920x1088，底部裁 4 行）。
-        let sps = [
-            0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0x00, 0x00,
-            0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c, 0x60, 0xc6, 0x58,
-        ];
-        let size = parse_sps_size(&sps).expect("必须能解出尺寸");
-        assert_eq!(size.width, 1920);
-        assert_eq!(size.height, 1080);
-    }
-
-    #[test]
-    fn sps_rejects_non_sps_and_truncated() {
-        assert_eq!(parse_sps_size(&[0x68, 0xCE, 0x3C, 0x80]), None);
-        assert_eq!(parse_sps_size(&[0x67, 0x64]), None);
-        assert_eq!(parse_sps_size(&[]), None);
-    }
-
-    #[test]
-    fn watcher_detects_resolution_change() {
-        let mut w = TrackWatcher::new();
-        let a = [
-            0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0x00, 0x00,
-            0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c, 0x60, 0xc6, 0x58,
-        ];
-        assert_eq!(w.observe(&a), TrackChange::First);
-        assert_eq!(w.observe(&a), TrackChange::Unchanged);
-        assert_eq!(w.changes(), 0);
-        // 换一个不同尺寸的 SPS（720p）。
-        let b = [
-            0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb, 0x01, 0x6c, 0x80,
-        ];
-        match w.observe(&b) {
-            TrackChange::Resolution { from, to } => {
-                assert_eq!(from.width, 1920);
-                assert_eq!(to.width, 1280);
-            }
-            other => panic!("应判定为换轨，实得 {other:?}"),
-        }
-        assert_eq!(w.changes(), 1);
-    }
-
-    #[test]
-    fn watcher_ignores_unknown_sps() {
-        let mut w = TrackWatcher::new();
-        assert_eq!(w.observe(&[0x67, 0x64]), TrackChange::Unknown);
-        assert!(w.current().is_none());
-    }
-
-    #[test]
-    fn user_stop_never_rejoins() {
-        let change = TrackChange::Resolution {
-            from: PictureSize::new(1920, 1080),
-            to: PictureSize::new(1280, 720),
-        };
-        let plan = decide_rejoin(change, true, true);
-        assert!(!plan.rejoin);
-        assert!(!plan.segment_continue);
-        assert_eq!(plan.reason, RejoinReason::UserStop);
-    }
-
-    #[test]
-    fn resolution_change_rejoins_with_continue() {
-        let change = TrackChange::Resolution {
-            from: PictureSize::new(1920, 1080),
-            to: PictureSize::new(1280, 720),
-        };
-        let plan = decide_rejoin(change, false, false);
-        assert!(plan.rejoin);
-        assert!(plan.segment_continue);
-        assert_eq!(plan.reason, RejoinReason::Resolution);
-    }
-
-    #[test]
-    fn stall_rejoins_even_without_resolution_change() {
-        let plan = decide_rejoin(TrackChange::Unchanged, true, false);
-        assert!(plan.rejoin);
-        assert_eq!(plan.reason, RejoinReason::Stall);
-    }
-
-    #[test]
-    fn no_change_no_stall_means_no_rejoin() {
-        let plan = decide_rejoin(TrackChange::Unchanged, false, false);
-        assert!(!plan.rejoin);
-        assert_eq!(plan.reason, RejoinReason::None);
     }
 
     #[test]

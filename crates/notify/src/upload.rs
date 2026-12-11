@@ -83,26 +83,7 @@ impl Attachment {
 /// `application/octet-stream`——猜错 MIME 会让 Telegram 拒绝该文件，
 /// 而 octet-stream 它接受。
 pub fn mime_for(name: &str) -> String {
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "mp4" => "video/mp4",
-        "mkv" => "video/x-matroska",
-        "flv" => "video/x-flv",
-        "ts" => "video/mp2t",
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "srt" => "application/x-subrip",
-        "vtt" => "text/vtt",
-        "json" => "application/json",
-        "txt" => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
-    .to_string()
+    vigilrec_config::media_ext::mime_for_name(name).to_string()
 }
 
 /// 生成边界。

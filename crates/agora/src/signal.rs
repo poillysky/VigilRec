@@ -461,11 +461,76 @@ pub fn switch_video_json(stream_id: &StreamId) -> String {
     format!(
         concat!(
             "{{\"_id\":\"{}\",\"_type\":\"switch_video_stream\",",
-            "\"_message\":{{\"stream_id\":{},\"stream_type\":0}}}}"
+            "\"_message\":{{\"stream_id\":{},\"stream_type\":{}}}}}"
         ),
         rand_hex(3),
-        stream_id.json()
+        stream_id.json(),
+        STREAM_TYPE_HIGH
     )
+}
+
+/// 高流。
+///
+/// Agora 大流/小流用 `0/1` 区分（Web SDK `setRemoteVideoStreamType(type)`，
+/// `0` = 高流）。录制只要高流：低流会带来分辨率自动降档。
+pub const STREAM_TYPE_HIGH: u8 = 0;
+/// 低流。
+pub const STREAM_TYPE_LOW: u8 = 1;
+
+/// 关闭降级（`set_fallback_option` 的 `fallback_type`）。
+///
+/// 参考 `refs/girlcams/.../AgoraRTC_N-4.20.0.js`：
+/// `setStreamFallbackOption(stream, fallbackType)`，`fallbackType ∈ {0,1,2}`，
+/// 语义为 `0=关闭降级 / 1=降级低流 / 2=纯音频`。
+///
+/// **必须显式发 0**：不发时网关默认会在高流不可用时降级（低流分辨率更低），
+/// 表现为录制中画面在 720x1280 / 540x960 间来回跳。
+pub const FALLBACK_DISABLE: u8 = 0;
+/// 降级到低流。
+pub const FALLBACK_LOW_STREAM: u8 = 1;
+/// 降级到纯音频。
+pub const FALLBACK_AUDIO_ONLY: u8 = 2;
+
+/// 关闭（或设置）某路视频流的降级策略。
+#[must_use]
+pub fn set_fallback_option_json(stream_id: &StreamId, fallback_type: u8) -> String {
+    format!(
+        concat!(
+            "{{\"_id\":\"{}\",\"_type\":\"set_fallback_option\",",
+            "\"_message\":{{\"stream_id\":{},\"fallback_type\":{}}}}}"
+        ),
+        rand_hex(3),
+        stream_id.json(),
+        fallback_type
+    )
+}
+
+/// 设置默认订阅的视频流档位（`default_video_stream`）。
+///
+/// 每次 join 后发一次 `stream_type=0`（高流），让网关对后续所有视频订阅
+/// 默认给高流，而不是按带宽自适应降档。
+#[must_use]
+pub fn default_video_stream_json(stream_type: u8) -> String {
+    format!(
+        concat!(
+            "{{\"_id\":\"{}\",\"_type\":\"default_video_stream\",",
+            "\"_message\":{{\"stream_type\":{}}}}}"
+        ),
+        rand_hex(3),
+        stream_type
+    )
+}
+
+/// 视频订阅后必须补的「锁高流」三连：切高流 + 关闭降级。
+///
+/// `default_video_stream` 是**每连接一次**的全局设置，由调用方在 join 后单独发，
+/// 不放进这里——重复发虽然无害，但会让每条日志多一条噪声。
+#[must_use]
+pub fn video_high_stream_json(stream_id: &StreamId) -> Vec<String> {
+    vec![
+        switch_video_json(stream_id),
+        set_fallback_option_json(stream_id, FALLBACK_DISABLE),
+    ]
 }
 
 /// 续期报文（Web SDK `Client.renewToken` 内部的 `renew_token`）。
@@ -1364,6 +1429,19 @@ mod tests {
         let a = SubscribeRequest::audio(StreamId::Num(11), 333);
         assert!(a.to_json().contains("\"stream_type\":\"audio\""));
         assert!(switch_video_json(&StreamId::Num(11)).contains("switch_video_stream"));
+        // 锁高流：切流固定 stream_type=0，降级必须显式关闭。
+        assert!(switch_video_json(&StreamId::Num(11)).contains("\"stream_type\":0"));
+        let fb = set_fallback_option_json(&StreamId::Num(11), FALLBACK_DISABLE);
+        assert!(fb.contains("\"_type\":\"set_fallback_option\""), "{fb}");
+        assert!(fb.contains("\"stream_id\":11"), "{fb}");
+        assert!(fb.contains("\"fallback_type\":0"), "{fb}");
+        let dv = default_video_stream_json(STREAM_TYPE_HIGH);
+        assert!(dv.contains("\"_type\":\"default_video_stream\""), "{dv}");
+        assert!(dv.contains("\"stream_type\":0"), "{dv}");
+        let lock = video_high_stream_json(&StreamId::Num(11));
+        assert_eq!(lock.len(), 2, "switch + fallback");
+        assert!(lock.iter().any(|m| m.contains("switch_video_stream")));
+        assert!(lock.iter().any(|m| m.contains("set_fallback_option")));
         // Swag 的字符串 uid 必须原样作为 stream_id 发出（Web SDK subscribe(e.uid)）。
         let s = SubscribeRequest::video(StreamId::Text("gz2F5s4zBvJkx94p".into()), 40000);
         assert!(s.to_json().contains("\"stream_id\":\"gz2F5s4zBvJkx94p\""));

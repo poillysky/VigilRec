@@ -25,8 +25,9 @@ use std::time::Duration;
 use vigilrec_config::NsfwGuardConfig;
 use vigilrec_media_ffmpeg::proc::{run_with_timeout, NoWindowExt};
 
-/// 默认 `boxblur` 半径（像素）。
-pub const DEFAULT_BLUR_RADIUS: u32 = 12;
+/// 默认 `boxblur` 半径（像素）。复用 `config` 的同一默认值（打码半径是同一
+/// 业务事实，config 存 `i64`、这里用 `u32`，值必须一致，统一到 config）。
+pub const DEFAULT_BLUR_RADIUS: u32 = vigilrec_config::profile::DEFAULT_BLUR_RADIUS as u32;
 /// 打码超时。
 pub const BLUR_TIMEOUT_SECS: u64 = 120;
 /// 打码产物后缀（`{stem}.blurred.{ext}`）。

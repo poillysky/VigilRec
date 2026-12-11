@@ -278,17 +278,14 @@ impl FlvPreambleCache {
                     self.script_tag = Some(chunk[tag.offset..tag.offset + tag.total_len].to_vec());
                 }
             }
-            TagType::Video
-                if self.video_seq_header.is_none()
-                    && parse_video_tag(tag.data).is_some_and(|v| v.is_sequence_header()) =>
-            {
+            // 视频/音频 sequence header **以最新一份为准**：分辨率换档后新分片
+            // 必须写新的参数集，否则「旧头 + 新分辨率」的续片会被播放器当成
+            // 坏流。文件头与 script tag 仍保留首份（容器级信息不随流变化）。
+            TagType::Video if parse_video_tag(tag.data).is_some_and(|v| v.is_sequence_header()) => {
                 self.video_seq_header =
                     Some(chunk[tag.offset..tag.offset + tag.total_len].to_vec());
             }
-            TagType::Audio
-                if self.audio_seq_header.is_none()
-                    && parse_audio_tag(tag.data).is_some_and(|a| a.is_sequence_header()) =>
-            {
+            TagType::Audio if parse_audio_tag(tag.data).is_some_and(|a| a.is_sequence_header()) => {
                 self.audio_seq_header =
                     Some(chunk[tag.offset..tag.offset + tag.total_len].to_vec());
             }
@@ -349,8 +346,8 @@ pub enum FlvRotate {
 /// 的流会一直不切，文件无限长大。
 #[derive(Debug, Clone)]
 pub struct FlvSplitRuntime {
-    max_duration_ms: u64,
-    max_bytes: u64,
+    /// 轮转策略：只有时长/体积，**不含分辨率**。
+    policy: vigilrec_media::stability::RotationPolicy,
     /// 本段**媒体时间戳**基准（毫秒）。必须是媒体时间轴上的值（如 0 或切分点的 tag
     /// timestamp），不能是墙钟 `now_ms()`。曾误用墙钟作基准，`saturating_sub(墙钟)`
     /// 恒为 0，永远达不到阈值、永不切分。
@@ -364,8 +361,7 @@ impl FlvSplitRuntime {
     /// 新建。`max_duration_ms == 0 && max_bytes == 0` 表示不切。
     pub fn new(max_duration_ms: u64, max_bytes: u64, started_ms: u64) -> Self {
         Self {
-            max_duration_ms,
-            max_bytes,
+            policy: vigilrec_media::stability::RotationPolicy::new(max_duration_ms, max_bytes),
             started_ms,
             bytes: 0,
             has_video: false,
@@ -423,18 +419,11 @@ impl FlvSplitRuntime {
     }
 
     fn over_threshold(&self, ts: u32) -> bool {
-        let over_time = self.max_duration_ms > 0 && self.elapsed_ms(ts) >= self.max_duration_ms;
-        let over_size = self.max_bytes > 0 && self.bytes >= self.max_bytes;
-        over_time || over_size
+        self.policy.over(self.elapsed_ms(ts), self.bytes)
     }
 
     fn way_over_threshold(&self, ts: u32) -> bool {
-        let margin = FLV_SPLIT_FORCE_MARGIN_DIVISOR;
-        let over_time = self.max_duration_ms > 0
-            && self.elapsed_ms(ts) >= self.max_duration_ms + self.max_duration_ms / margin;
-        let over_size =
-            self.max_bytes > 0 && self.bytes >= self.max_bytes + self.max_bytes / margin;
-        over_time || over_size
+        self.policy.way_over(self.elapsed_ms(ts), self.bytes)
     }
 }
 
@@ -658,7 +647,8 @@ mod tests {
     }
 
     #[test]
-    fn preamble_keeps_first_occurrence() {
+    fn preamble_updates_sequence_header_to_latest() {
+        // 分辨率换档后新分片必须写新的参数集：sequence header 以最新一份为准。
         let mut p = FlvPreambleCache::new();
         p.observe_chunk(&concat(&[flv_header_bytes(), video_seq()]));
         let first = p.video_seq_header.clone().unwrap();
@@ -666,7 +656,11 @@ mod tests {
             flv_header_bytes(),
             tag_bytes(9, 0, &[0x17, 0, 1, 2, 3]),
         ]));
-        assert_eq!(p.video_seq_header.unwrap(), first, "不覆盖已有前导");
+        assert_ne!(
+            p.video_seq_header.unwrap(),
+            first,
+            "新的 sequence header 必须覆盖旧的"
+        );
     }
 
     #[test]

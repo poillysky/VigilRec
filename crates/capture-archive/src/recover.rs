@@ -32,8 +32,12 @@ use vigilrec_capture_core::writer::{count_intact, read_index, FragmentMeta};
 /// 扫描 staging 时的最大目录深度（platform / room / date 三层）。
 pub const STAGING_DEPTH: usize = 3;
 
-/// 媒体扩展名白名单。只认这两种：其它后缀出现只可能是人工放进来的东西。
-pub const MEDIA_EXTENSIONS: [&str; 2] = ["mp4", "flv"];
+/// 媒体扩展名白名单（staging 产物全集：成品容器 + 裸流音视频）。
+///
+/// 直接从 `vigilrec_config::media_ext::MEDIA_ARTIFACTS` 派生，是「项目产出媒体
+/// 后缀」的唯一真相源。历史上这里手写 `mp4,flv,h264,ogg` 漏了 `ts`，导致 HLS
+/// 源产出的 `.ts` 在恢复扫描时被当垃圾无视。
+pub const MEDIA_EXTENSIONS: &[&str] = vigilrec_config::media_ext::MEDIA_ARTIFACTS;
 
 /// 索引文件扩展名。
 pub const INDEX_EXTENSION: &str = "idx";
@@ -536,7 +540,12 @@ mod tests {
     fn media_detection_is_case_insensitive() {
         assert!(is_media(Path::new("a.MP4")));
         assert!(is_media(Path::new("a.Flv")));
-        assert!(!is_media(Path::new("a.ts")));
+        // ts 是容器产物（sources::Container::Ts / ContainerKind::as_str），恢复扫描
+        // 必须认它——历史上这里被漏掉，.ts 孤儿被当垃圾无视。
+        assert!(is_media(Path::new("a.ts")));
+        assert!(is_media(Path::new("a.H264")));
+        assert!(is_media(Path::new("a.OGG")));
+        assert!(!is_media(Path::new("a.txt")));
         assert!(!is_media(Path::new("a")));
     }
 
