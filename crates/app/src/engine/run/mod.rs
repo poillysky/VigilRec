@@ -1,0 +1,710 @@
+//! 录制主链：启动 / 探测 / 解析 / 取流编排 / 收尾。
+//!
+//! 本模块只做**阶段编排**，各协议的取流实现拆在同级子模块：
+//!
+//! - [`playlist`]：HLS / DASH 的清单轮询 + 分片下载 + 切分续录；
+//! - [`drivers`]：FLV / RTMP / BIGO 原生三条「驱动 + 片回调」链；
+//! - [`webrtc`]：Agora 信令取流与 token 续期；
+//! - [`direct`]：直链分块下载；
+//! - [`merge`]：part 边界记账与滚动合并；
+//! - [`progress`]：录制进度采样。
+//!
+//! 阶段之间只传不可变上下文（[`RunCtx`]）与阶段结果（[`Recorded`] /
+//! `(code, message)`），不共享 `Engine` 的可变字段；房间运行态仍在 `RoomState`。
+
+use super::helpers::*;
+use super::*;
+
+use vigilrec_task::TaskSet;
+
+mod direct;
+mod drivers;
+mod merge;
+mod playlist;
+mod progress;
+mod webrtc;
+
+/// 一次 run 的阶段上下文：全部是不可变引用或按需克隆的句柄。
+///
+/// 阶段函数拿它 + `&Engine` 就够，不再各自拉十来个位置参数；后续加字段
+/// （例如自定义 Hook 表）只改这一处。
+pub(super) struct RunCtx<'a> {
+    pub(super) cfg: &'a Arc<Config>,
+    pub(super) room: &'a vigilrec_config::RoomConfig,
+    pub(super) paths: &'a vigilrec_state::SessionPaths,
+    pub(super) layout: &'a vigilrec_state::Layout,
+    pub(super) client: Arc<dyn HttpClient>,
+    pub(super) room_id: &'a str,
+    pub(super) host: &'a str,
+    pub(super) started_ms: i64,
+    pub(super) cancel: CancelFlag,
+}
+
+impl Engine {
+    // ---------------------------------------------------------- 录制主链
+
+    /// 启动一个房间。立刻返回，真正的工作在后台任务里。
+    ///
+    /// `force` = 用户手动点「录制」：探测到离线也继续解析并尝试进房，由
+    /// Agora 的「无发布者/首帧超时」给出真实结论。调度器自动开录传 `false`，
+    /// 仍按探测结果提前跳过离线房间，避免每轮白开任务。
+    pub(crate) async fn start_room(
+        self: &Arc<Self>,
+        room_id: &str,
+        force: bool,
+    ) -> Result<(), ApiError> {
+        let cfg = self.store.load_full();
+        let room = self
+            .room_cfg(&cfg, room_id)
+            .ok_or_else(|| ApiError::not_found(format!("房间不存在：{room_id}")))?;
+        if !room.is_enabled() {
+            return Err(ApiError::conflict(
+                "room_disabled",
+                format!("房间已禁用：{room_id}"),
+            ));
+        }
+        // 手动开始 = 用户明确要录：武装该房间（探测到在播会继续自动录）。
+        self.set_armed(room_id, true);
+        let cancel = CancelFlag::new();
+        let token = self.next_job_token();
+        {
+            let mut jobs = self.rooms.jobs.lock();
+            if jobs.contains_key(room_id) {
+                return Err(ApiError::conflict(
+                    "room_busy",
+                    format!("房间已在录制中：{room_id}"),
+                ));
+            }
+            let max = (cfg.recorder.max_concurrent.max(1) as usize).min(crate::GLOBAL_QUOTA);
+            if jobs.len() >= max {
+                return Err(ApiError::conflict(
+                    "too_many_recordings",
+                    format!("并发已达上限 {max}（recorder.max_concurrent）"),
+                ));
+            }
+            // 平台公平配额：活跃平台均分全局名额；某平台已占满自己的份额时，
+            // 只有在**其它平台未用份额也留够**的前提下才允许借用空闲名额，
+            // 避免一个平台把所有名额吃光、新平台永远排不进来。
+            let mut per: BTreeMap<&str, usize> = BTreeMap::new();
+            for job in jobs.values() {
+                *per.entry(job.platform.as_str()).or_default() += 1;
+            }
+            let (allowed, share) = quota_allows(
+                max,
+                platform_quota(&cfg, &room.platform, max),
+                &per,
+                room.platform.as_str(),
+            );
+            if !allowed {
+                return Err(ApiError::conflict(
+                    "platform_quota",
+                    format!(
+                        "平台 {} 已达公平配额 {share}（全局 {}/{max}）",
+                        room.platform,
+                        jobs.len()
+                    ),
+                ));
+            }
+            jobs.insert(
+                room_id.to_string(),
+                JobHandle {
+                    cancel: cancel.clone(),
+                    platform: room.platform.clone(),
+                    token,
+                },
+            );
+        }
+        let engine = self.clone();
+        let id = room_id.to_string();
+        TaskSet::process_global().spawn(format!("room-run:{id}"), async move {
+            let stop_check = cancel.clone();
+            let result = engine.clone().run_room(&id, cancel, force, token).await;
+            // 无论成功/失败/取消，都要释放同平台启动许可（正常路径已在
+            // 进入 Recording 时提前释放；按 token 只释放本场的，幂等兜底）。
+            engine.rooms.release_start_if(&id, token);
+            // 记录本场结束时刻：平台下播状态常滞后数十秒，若不冷却，调度会
+            // 把同一场直播反复重开成一堆碎文件。用户主动 stop 不算。
+            if !stop_check.is_cancelled() {
+                engine.rooms.note_session_end(&id);
+            }
+            // 只摘自己的句柄：stop 后立刻重开时，旧任务仍在收尾，不能把新任务的
+            // 句柄删掉（否则 is_running 变假 → 调度再开一场，且 stop 取消不了）。
+            {
+                let mut jobs = engine.rooms.jobs.lock();
+                if jobs.get(&id).map(|h| h.token) == Some(token) {
+                    jobs.remove(&id);
+                }
+            }
+            engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
+                v.state = "Idle".to_string();
+                v.current_session = None;
+            });
+            engine.push_event(
+                EventLevel::Info,
+                NotifyCategory::Recording,
+                "room.stopped",
+                &id,
+            );
+            if let Err((code, message)) = result {
+                if code == "agora.no_media_live" {
+                    // 平台在播但拿不到视频：第一场报错 + 告警，后续只留 WARN
+                    // 和错误快照（供调度器 5 分钟冷却）。主播下播后平台状态
+                    // 常滞后，不能把这种不一致无限刷成 PermanentError。
+                    let streak = engine.rooms.bump_no_media(&id);
+                    if streak == 1 {
+                        engine.set_error(&id, &code, &message);
+                        engine.record_layer_failure(&code, &message);
+                        let host = engine.runtime.get(&id).host_name;
+                        engine
+                            .alert(
+                                AlertKind::PermanentError,
+                                &id,
+                                &format!("{host} 在线但取不到视频流：{message}"),
+                            )
+                            .await;
+                    } else {
+                        engine.set_error_quiet(&id, &code, &message);
+                        tracing::warn!(
+                            streak,
+                            code = %code,
+                            "主播在线但无视频流，继续重试（不重复报警）"
+                        );
+                    }
+                } else if matches!(
+                    code.as_str(),
+                    "upstream"
+                        | "network"
+                        | "probe_failed"
+                        | "agora.ap_unreachable"
+                        | "agora.ap_empty_body"
+                        | "agora.ap_bad_json"
+                        | "agora.no_edge"
+                        | "agora.join_timeout"
+                        | "agora.ws"
+                        | "agora.read_timeout"
+                        | "agora.rejoin"
+                        | "agora.join_rejected"
+                        // FC2 死 token：起录撞并发 control WS 的陪跑死 token，子清单
+                        // /分片全 403、0 字节收尾；退避后再起录通常即拿到活 token
+                        // 成功，属自愈型瞬时错误。走软失败（Backoff + WARN，不写面板
+                        // 红字、不 5 分钟冷却），避免闪红 PermanentError。
+                        | "fc2.dead_token"
+                ) {
+                    // 平台接口偶发失败 / AP 临时不给节点：这些会自愈，**不写
+                    // 面板错误**（否则一条过期红字会一直挂着），只记 WARN 和
+                    // 软失败时刻，由调度器按连续次数指数退避。
+                    let streak = engine.rooms.bump_resolve_fail(&id);
+                    engine.rooms.note_soft_error(&id);
+                    // 软失败不写面板红字（避免过期错误一直挂着），但运行态必须
+                    // 如实标成 Backoff：否则「在线 + 已武装」的房间在退避期间
+                    // 会一直显示「等待开播」，看起来像卡死。
+                    engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
+                        v.state = "Backoff".to_string();
+                    });
+                    tracing::warn!(
+                        streak,
+                        code = %code,
+                        context = %message,
+                        "上游/AP 暂时不可用，退避重试（不写面板错误）"
+                    );
+                } else {
+                    engine.set_error(&id, &code, &message);
+                    engine.record_layer_failure(&code, &message);
+                }
+                engine.metrics.room_stopped();
+            } else {
+                // 正常录到媒体：连续异常计数清零（错误已在 run_room 内清）。
+                engine.rooms.reset_no_media(&id);
+                engine.rooms.reset_resolve_fail(&id);
+            }
+        });
+        Ok(())
+    }
+
+    /// 后台任务主体：探测 → 解析 → 取流 → 收尾 → 归档 → 后处理。
+    ///
+    /// `force` 语义见 [`Self::start_room`]：手动开录时探测离线也继续尝试。
+    async fn run_room(
+        self: Arc<Self>,
+        room_id: &str,
+        cancel: CancelFlag,
+        force: bool,
+        token: u64,
+    ) -> Result<(), (String, String)> {
+        let cfg = self.store.load_full();
+        let room = self
+            .room_cfg(&cfg, room_id)
+            .ok_or_else(|| ("room_missing".to_string(), format!("房间不存在：{room_id}")))?;
+        let adapter = self.adapters.for_platform(&room.platform).ok_or_else(|| {
+            (
+                "unknown_platform".to_string(),
+                format!("未知平台：{}", room.platform),
+            )
+        })?;
+        // 同平台启动串行：每平台一把容量 1 的许可，不同平台天然并行。
+        // 许可在本场进入 `Recording` 时释放（见 `set_state`），因此下一场一定
+        // 等上一场真正开始录制；失败/取消/超时由收尾与看门狗释放，避免卡死。
+        let platform = room.platform.clone();
+        self.set_state(room_id, "Starting");
+        let sem = self.rooms.platform_start_sem(&platform);
+        let permit = tokio::select! {
+            p = sem.acquire_owned() => p.map_err(|e| {
+                ("start_queue_closed".to_string(), format!("启动队列已关闭：{e}"))
+            })?,
+            _ = cancel.cancelled() => return Ok(()),
+        };
+        // 同平台最小间隔（`recorder.start_gate_seconds`）：上一场进入录制后
+        // 至少隔这么久再开下一场。不同平台各自计时，互不影响。
+        //
+        // FC2 单 Cookie 并发 control WS 有上限（超限者拿「陪跑死 token」→ 子清单/
+        // 分片全 403，见 `fc2_ws_keepalive` 模块注释）。即便闸门把那场挡进排队，
+        // 冷启时若多场在本处「加载」阶段挤在一起、几乎同时逼近 `Recording`，
+        // 排队者紧接着获准、再同时进入，仍会短时超上限产生头几秒 403 瞬态。
+        // 故对 fc2 额外抬高启动间隔到 `FC2_MIN_START_GAP_MS`，让各房像真实观战
+        // 一样「一个一个」拉开进入录制——逐个拿到活 token，一起录不打架。
+        if !self.rooms.is_split_continue(room_id) {
+            let mut gate_ms = cfg.recorder.start_gate_seconds.max(0).saturating_mul(1_000);
+            if platform == "fc2" {
+                gate_ms =
+                    gate_ms.max(vigilrec_sources::adapters::fc2_ws_keepalive::FC2_MIN_START_GAP_MS);
+            }
+            loop {
+                let waited =
+                    Self::ts_ms().saturating_sub(self.rooms.last_platform_release(&platform));
+                let wait = gate_ms.saturating_sub(waited);
+                if wait <= 0 {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(
+                        u64::try_from(wait).unwrap_or(0),
+                    )) => {}
+                    _ = cancel.cancelled() => return Ok(()),
+                }
+            }
+        }
+        self.rooms
+            .stash_start_permit(room_id, &platform, permit, token);
+        {
+            // 兜底：启动阶段异常卡住时强制放行同平台下一场。
+            let eng = self.clone();
+            let id = room_id.to_string();
+            TaskSet::process_global().spawn("start-permit-release", async move {
+                tokio::time::sleep(Duration::from_millis(START_HANDOFF_TIMEOUT_MS)).await;
+                eng.rooms.release_start_if(&id, token);
+            });
+        }
+        let client = self.client_for(&room, &cfg);
+        let profile = self.profile_for(&room, &cfg);
+        let ctx = self.adapter_ctx(&cfg, &room, &profile, client.clone());
+        let roomref = RoomRef {
+            platform: &room.platform,
+            url: &room.url,
+            name: &room.name,
+        };
+
+        // FC2：control WS 守护必须在**探测之前**建立。
+        // probe 内部（`stream_missing`→`fetch_playlist`）若此时无守护会自开一条短
+        // control WS、拿到即关；紧接着 resolve/acquire 再开第二条 WS，两条同 cookie
+        // 的 control WS 并发重叠 → 服务端按多连接（4512）互踢，或给后来者「陪跑死
+        // token」（master 200、子清单/分片全 403）。先 acquire 守护，probe/resolve
+        // 全程复用守护独占的 WS，从探测起就不打架。非 fc2 平台返回 None，零成本。
+        let _fc2_keepalive =
+            vigilrec_sources::adapters::fc2_ws_keepalive::Fc2Keepalive::acquire_for_url(
+                &ctx, &room.url,
+            )
+            .await;
+
+        self.set_state(room_id, "Probing");
+        let probe = match adapter.probe(&ctx, &roomref).await {
+            Ok(p) => p,
+            Err(e) => {
+                let code = source_error_code(&e);
+                return Err((code, format!("探测失败：{e}")));
+            }
+        };
+        // 手动开录不要把「探测离线」直接写回面板：平台状态可能滞后，真实结论
+        // 交给下面的解析/进房。自动开录（force=false）仍按探测状态即时显示。
+        if !force || probe.live() {
+            self.set_live(
+                room_id,
+                probe.status,
+                probe.flags.contains(vigilrec_sources::ProbeFlags::POINT),
+            );
+        }
+        let host = if probe.streamer.is_empty() {
+            room.name.clone()
+        } else {
+            probe.streamer.clone()
+        };
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            v.host_name = host.clone();
+            v.room_name = probe.title.clone();
+            // 封面只在探测**成功拿到**时覆盖：平台偶尔一次返回空封面不该把
+            // 上一次的好图抹掉（列表里会闪一下又变回首字母）。
+            if probe.cover.is_some() {
+                v.cover = probe.cover.clone();
+            }
+        });
+        if !probe.live() {
+            if force {
+                // 用户手动点了「录制」：必须真的试一次。平台探测说离线也继续
+                // 解析并进房，由 Agora 的「频道内没有发布者/首帧超时」给出结论。
+                tracing::info!(room_id, "手动开录：平台探测离线，仍尝试解析并进房");
+            } else {
+                let wait = probe.status.backoff().unwrap_or(Duration::ZERO);
+                self.push_event(
+                    EventLevel::Info,
+                    NotifyCategory::Recording,
+                    "room.offline",
+                    room_id,
+                );
+                // 已确认离线：清掉空频道冷却，主播真正上线时不必再等。
+                self.rooms.clear_no_publisher(room_id);
+                // 上一次会话的错误快照也清掉：面板不该在「已离线」时还挂着旧报警。
+                self.clear_error(room_id);
+                // 未开播不是错误：`ApiError` 会让前端弹红条，而「没在播」是常态。
+                let _ = wait;
+                return Ok(());
+            }
+        }
+
+        // 确认在播 → 记一次开播规律样本（L2-15 schedule 侧）。
+        //
+        // 放在「确认在播」之后而不是探测一开始：编排层每轮都会探测离线房间，
+        // 在那里记样本等于把「每 20 秒一次的空探测」全标成开播事件。
+        if probe.live() {
+            if let Some(learning) = self.schedule.get() {
+                learning.record(room_id, Self::ts_ms());
+            }
+        }
+
+        self.set_state(room_id, "Resolving");
+        // FC2 守护已在探测前建立（见上方 acquire_for_url），resolve 的清单请求
+        // 直接走守护常开的 WS，不再自开第二条把 token 弄死。
+        let plan = match adapter.resolve(&ctx, &probe).await {
+            Ok(p) => p,
+            // 探测与解析之间主播正好下播 / 房间被平台回收：这是正常下线，
+            // 不是错误。按离线收尾，避免每轮开始录制都刷一次「分层错误」。
+            Err(SourceError::Offline) => {
+                self.set_live(room_id, LiveStatus::Offline, false);
+                self.push_event(
+                    EventLevel::Info,
+                    NotifyCategory::Recording,
+                    "room.offline",
+                    room_id,
+                );
+                self.rooms.clear_no_publisher(room_id);
+                self.clear_error(room_id);
+                self.rooms.reset_resolve_fail(room_id);
+                return Ok(());
+            }
+            Err(e) => {
+                let code = source_error_code(&e);
+                return Err((code, format!("解析失败：{e}")));
+            }
+        };
+        // 解析成功：上游连续失败计数清零（后续若会话失败是另一类问题）。
+        self.rooms.reset_resolve_fail(room_id);
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            v.stream_plan = Some(plan_tag(&plan));
+        });
+
+        // 域策略在这里落地：profile 决定出口腿、落盘根、留存与打码。
+        // 现算不缓存（07§4.2）：改 profile 只影响这一次及之后的会话。
+        let profile = self.profile_for(&room, &cfg);
+        // 录制出口按**计划声明的腿**走（06§3：适配器声明 `plan.proxy`），
+        // 而不是恒走 api 腿——CDN 分片与平台接口本来就不该共用一条出口。
+        let client = match plan_leg(&plan) {
+            Some(leg) => self.client_for_leg(&profile, &room.platform, leg),
+            // `Direct`：显式直连，不借用任何全局腿（全局腿可能配了代理）。
+            None => self.direct_client(),
+        };
+        // 域隔离落盘根：profile 配了 `storage_root` 就落到 `<root>/staging`、
+        // `<root>/archive`，否则沿用全局 `output.*`（`with_roots` 空串不覆盖）。
+        //
+        // 平台级覆盖优先（07§4.2）：`platform_overrides.<平台>.storage_root`
+        // 非空时落到 `<root>/staging`、`<root>/archive`，空则回退通用根。
+        // 展开规则与通用根同一套，所以在 `storage_roots_for` 里算完再交给
+        // `with_roots`，这里不再判空。
+        let (staging_root, archive_root) = profile.storage_roots_for(&room.platform);
+        let layout = self.layout.clone().with_roots(&staging_root, &archive_root);
+        // 该房间实际落根（多 staging 根按 `<platform>/<host>` 稳定哈希）。
+        // 水位按**根**判：一根满只停落在这根上的房间；archive 单根共享，满了才全局停。
+        let disk_root = layout.root_for(&room.platform, &host).to_path_buf();
+
+        if self.rooms.disk_low_archive() || self.rooms.disk_low_at(&disk_root) {
+            let why = if self.rooms.disk_low_archive() {
+                "archive 根磁盘低水位".to_string()
+            } else {
+                format!("staging 根 {} 磁盘低水位", disk_root.display())
+            };
+            self.alert(
+                AlertKind::PermanentError,
+                room_id,
+                &format!("{why}，暂停新录制"),
+            )
+            .await;
+            return Err(("disk_low".to_string(), why));
+        }
+        // 录制中周期复查：**只**看本房间落根的 staging 是否到 Stop。
+        // archive 是全局单根、满了只由调度侧停新会话，绝不在这里掐在录会话——
+        // 那会在 archive 短暂低水位时把全机在录房间集体 cancel（见
+        // `disk_guard.rs` 模块注释「为什么不在这里停录制」）。
+        // staging 根满了则本房间已写不进去，此时受控收尾比裸写错误更稳。
+        let wd_cancel = cancel.clone();
+        let wd_engine = Arc::clone(&self);
+        let wd_root = disk_root.clone();
+        let _disk_wd = DiskWatchdog(
+            TaskSet::process_global().spawn("disk-watchdog", async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(10));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    if wd_cancel.is_cancelled() {
+                        return;
+                    }
+                    if wd_engine.rooms.disk_low_at(&wd_root) {
+                        tracing::error!(
+                            root = %wd_root.display(),
+                            "staging 磁盘低水位，取消本房间录制以安全收尾"
+                        );
+                        wd_cancel.cancel();
+                        return;
+                    }
+                }
+            }),
+        );
+
+        self.set_state(room_id, "Starting");
+        let started_ms = Self::ts_ms();
+        // 落盘后缀按协议定：FLV 直链写 `.flv`，TS 直链写 `.ts`，
+        // HLS 与 MP4 直链写 `.mp4`。HLS 的真实字节可能是经典 TS 分片也可能
+        // 是 fMP4 分片（同一平台不同线路会变），启动时无从得知，收尾时用
+        // `sniff_file` 判真实容器再决定要不要 `-c copy` 换封装（见
+        // `finalize_and_post`）。staging 名字只是临时中转，归档名才是给用户看的。
+        let staging_container = match &plan {
+            StreamPlan::Flv(_) => "flv",
+            StreamPlan::Direct(direct) => match direct.container {
+                vigilrec_sources::Container::Ts => "ts",
+                _ => "mp4",
+            },
+            StreamPlan::Hls(_) | StreamPlan::Dash(_) | StreamPlan::WebRtc(_) => "mp4",
+            // RTMP 由 ffmpeg 产出 mpegts，落盘为 `.ts`（收尾 -c copy 换 mp4）。
+            StreamPlan::Rtmp(_) => "ts",
+            // BIGO 原生直接封装 MPEG-TS，天然就是 `.ts`。
+            StreamPlan::Native(_) => "ts",
+        };
+        // 文件名口径对齐参考实现 `layout.rs session_stem`：
+        // - `archive_merge_enabled=true` → `<host>_<stamp>-P01`（part 从 1 起补零两位）；
+        // - 关闭合并 → 单片模板口径（`staging_template`，默认不带 `-P`）。
+        // 这样从第一秒起 staging 里就是 `-P01`，切分时自然续 `-P02…`，无需
+        // 「录到一半再改名」。
+        let paths = if cfg.output.archive_merge_enabled {
+            layout.session_with(
+                &room.platform,
+                &host,
+                started_ms,
+                Some(1),
+                staging_container,
+            )
+        } else {
+            let room_seq = self
+                .repo
+                .sessions_of_room(room_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.seq)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            layout.session_single_with(
+                &room.platform,
+                &host,
+                started_ms,
+                room_seq,
+                staging_container,
+            )
+        };
+        if let Err(e) = std::fs::create_dir_all(&paths.dir) {
+            return Err((
+                "io_failed".to_string(),
+                format!("创建会话目录失败 {}: {e}", paths.dir.display()),
+            ));
+        }
+
+        self.metrics.room_started();
+        self.alert(
+            AlertKind::RecordStart,
+            room_id,
+            &format!("{host} 开始录制（{}）", plan.protocol()),
+        )
+        .await;
+        self.push_event(
+            EventLevel::Info,
+            NotifyCategory::Recording,
+            "room.recording.start",
+            room_id,
+        );
+
+        // FC2 control WS 守护已在上面 `resolve` 之前 acquire（`_fc2_keepalive`），
+        // 此处 guard 仍在作用域内、存活到本场录制结束，无需重复获取。
+        let run_ctx = RunCtx {
+            cfg: &cfg,
+            room: &room,
+            paths: &paths,
+            layout: &layout,
+            client,
+            room_id,
+            host: &host,
+            started_ms,
+            cancel: cancel.clone(),
+        };
+        let outcome = match &plan {
+            StreamPlan::Hls(hls) => {
+                let resolver = playlist::adapter_resolver(&adapter, &ctx, &room, &probe);
+                self.record_hls(&run_ctx, hls, Some(resolver)).await
+            }
+            StreamPlan::Dash(dash) => self.record_dash(&run_ctx, dash).await,
+            StreamPlan::Direct(direct) => self.record_direct(&run_ctx, direct).await,
+            StreamPlan::Flv(flv) => self.record_flv(&run_ctx, flv).await,
+            StreamPlan::Rtmp(rtmp) => self.record_rtmp(&run_ctx, rtmp, &profile).await,
+            StreamPlan::Native(native) => self.record_native(&run_ctx, native, &profile).await,
+            StreamPlan::WebRtc(rtc_plan) => {
+                self.record_webrtc(&run_ctx, rtc_plan, &adapter, &ctx, &probe)
+                    .await
+            }
+        };
+
+        self.metrics.room_stopped();
+        let recorded = match outcome {
+            Ok(r) => r,
+            Err((code, message)) => {
+                // 0 字节 / 0 分片的会话（典型 FC2 死 token）：根本没有素材可归档，
+                // 直接跳过 finalize——否则 0 字节空文件进 finalize 会被判
+                // `unplayable` 并弹一条红色「不可恢复错误」（finalize.rs 的空容器
+                // 兜底），把一次本可自愈的退避刷成用户可见的硬错误红条。
+                let had_any_media = paths.media.exists()
+                    && std::fs::metadata(&paths.media)
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false);
+                if had_any_media {
+                    // 已落盘的部分仍然要归档：中途断流的素材不能因为最后一段失败就丢掉。
+                    let _ = self
+                        .finalize_and_post(
+                            &SessionRef {
+                                cfg: &cfg,
+                                room: &room,
+                                host: &host,
+                                room_id,
+                                started_ms,
+                                protocol: plan.protocol(),
+                            },
+                            &paths,
+                            &layout,
+                        )
+                        .await;
+                } else {
+                    tracing::debug!(room_id, context = %message, "0 字节会话，跳过 finalize 直接退避");
+                }
+                if code == "agora.no_publisher" {
+                    // 频道里连发布者都没有：主播没开播/刚下播，属于正常情况。
+                    // 不打错误、不报警，只做 5 分钟冷却，避免对空频道反复进房。
+                    self.push_event(
+                        EventLevel::Info,
+                        NotifyCategory::Recording,
+                        "room.offline",
+                        room_id,
+                    );
+                    // 媒体事实优先：立刻把面板翻成离线，不等下一轮平台探测
+                    // 把滞后的「在线」再写回来（覆盖窗口见 NO_PUBLISHER_RETRY_MS）。
+                    self.set_live(room_id, LiveStatus::Offline, false);
+                    self.rooms.reset_no_media(room_id);
+                    self.clear_error(room_id);
+                    self.rooms.note_no_publisher(room_id);
+                    tracing::info!(code = %code, "频道内没有发布者，按未开播处理");
+                    return Ok(());
+                }
+                if is_no_media_end(&code) {
+                    // 会话以「没有媒体」结束：主播可能刚下播，也可能平台状态
+                    // 滞后（比如 449 频道还在但没人推流）。再探一次才能定性。
+                    let still_live = match self.probe_status(room_id).await {
+                        // 大厅/群秀在开录前是允许的，这里同样算「本该有流」。
+                        Ok(s) => s.is_live() || s == LiveStatus::GroupShow,
+                        Err((_, e)) => {
+                            // 探测不通时按「下线」处理：宁可漏报一次真故障，
+                            // 也不要把正常下播刷成 PermanentError。
+                            tracing::warn!(error = %e, "会话结束但探测失败，按离线处理");
+                            false
+                        }
+                    };
+                    if !still_live {
+                        self.push_event(
+                            EventLevel::Info,
+                            NotifyCategory::Recording,
+                            "room.offline",
+                            room_id,
+                        );
+                        self.rooms.reset_no_media(room_id);
+                        self.clear_error(room_id);
+                        tracing::info!(code = %code, "主播已下线/不可录，结束本次录制");
+                        return Ok(());
+                    }
+                    // 平台说在播却拿不到视频：交给任务层按连续次数决定是否报警。
+                    return Err(("agora.no_media_live".to_string(), message));
+                }
+                self.alert(
+                    AlertKind::PermanentError,
+                    room_id,
+                    &format!("{host} 录制失败：{message}"),
+                )
+                .await;
+                return Err((code, message));
+            }
+        };
+
+        self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+            v.current_session = Some(recorded.session_id);
+        });
+        self.alert(
+            AlertKind::RecordStop,
+            room_id,
+            &format!(
+                "{host} 录制结束：{} 片 / {:.1} MB",
+                recorded.fragments,
+                recorded.bytes as f64 / (1024.0 * 1024.0)
+            ),
+        )
+        .await;
+        self.set_state(room_id, "Finalizing");
+        // 归档用 part0 的**最终**路径（切分时 part0 已被改名为 `-P01`，
+        // 入口 `paths.media` 的旧名已不存在）。索引名随媒体名走。
+        let final_paths = vigilrec_state::SessionPaths {
+            dir: paths.dir.clone(),
+            media: recorded.final_media.clone(),
+            index: recorded.final_media.with_extension("idx"),
+        };
+        self.finalize_and_post(
+            &SessionRef {
+                cfg: &cfg,
+                room: &room,
+                host: &host,
+                room_id,
+                started_ms,
+                protocol: plan.protocol(),
+            },
+            &final_paths,
+            &layout,
+        )
+        .await?;
+        // 正常结束（主播下播/用户停止）：清零连续异常，并立刻刷新在线状态，
+        // 面板不用等下一轮 30 秒探测就能从「在播」翻到「离线」。
+        self.rooms.reset_no_media(room_id);
+        self.clear_error(room_id);
+        self.rooms.clear_no_publisher(room_id);
+        if let Ok(status) = self.probe_status(room_id).await {
+            tracing::debug!(status = status.as_str(), "会话结束后刷新在线状态");
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,352 @@
+//! part 边界记账与滚动合并：把「驱动封口/开写某片」折成台账 + 成品。
+
+use super::super::helpers::*;
+use super::super::*;
+
+use vigilrec_task::TaskSet;
+
+impl Engine {
+    pub(crate) fn run_sessions(
+        &self,
+        room_id: &str,
+        paths: &vigilrec_state::SessionPaths,
+    ) -> Option<Vec<vigilrec_state::models::SessionRecord>> {
+        let sessions = self.repo.sessions_of_room(room_id).unwrap_or_default();
+        let key = paths.media.to_string_lossy();
+        let run_id = sessions
+            .iter()
+            .find(|s| s.media_path == key)
+            .map(|s| s.run_id)?;
+        self.repo.sessions_of_run(run_id).ok()
+    }
+
+    /// 本 run 尚未合并、已封口的 part 数（只查台账，不跑 ffprobe）。
+    pub(crate) fn run_part_count(
+        &self,
+        room_id: &str,
+        paths: &vigilrec_state::SessionPaths,
+    ) -> usize {
+        match self.run_sessions(room_id, paths) {
+            Some(recs) => recs
+                .iter()
+                .filter(|s| {
+                    s.merged_into.is_none()
+                        && !matches!(s.status, SessionStatus::Recording | SessionStatus::Failed)
+                })
+                .count(),
+            None => collect_run_parts(&paths.media).len(),
+        }
+    }
+
+    /// 把一个 run 尚未合并的 part 组装成合并输入（对齐参考 `collect_parts`）。
+    ///
+    /// 以**会话台账**为准逐个取 `media_path` 并确认文件仍在：part0 可能已被
+    /// 滚动合并消费删除，此时不能靠扫目录反推（扫目录以 part0 是否存在为前提）。
+    /// 已 `merged_into` 的分片与仍在 `Recording` 的那片统统不进输入，重复收尾
+    /// 不会产出重复成品。时长以 ffprobe 为准（历史会话可能把 CDN 绝对时间戳写进
+    /// `duration_ms`），探测失败才回退会话墙钟时长。
+    ///
+    /// 台账完全缺失（历史 staging / 手工文件）时才退回目录扫描兜底。
+    pub(crate) fn build_run_part_files(
+        &self,
+        cfg: &Config,
+        room_id: &str,
+        paths: &vigilrec_state::SessionPaths,
+    ) -> Vec<vigilrec_capture::PartFile> {
+        let mut out = Vec::new();
+        let mut last_end_ms = 0i64;
+        if let Some(recs) = self.run_sessions(room_id, paths) {
+            // 同 run 内未合并、已封口的会话，按分片号排序。`Failed` 是已判
+            // 「无可归档内容」的会话，不再参与合并。
+            let mut recs: Vec<vigilrec_state::models::SessionRecord> = recs
+                .into_iter()
+                .filter(|s| {
+                    s.merged_into.is_none()
+                        && !matches!(s.status, SessionStatus::Recording | SessionStatus::Failed)
+                        // 没有 `ended_at` 的已收尾片是异常，但那一片可能**还在写**
+                        // （FLV 续录片的 `ended_at` 要等收尾才补）。此时把它拉进
+                        // merge / remove_session 就会删掉正在录的分片。
+                        && s.ended_at.is_some()
+                })
+                .collect();
+            recs.sort_by_key(|s| (s.part_no, s.id));
+            for s in recs {
+                let media = PathBuf::from(&s.media_path);
+                if !media.is_file() {
+                    continue;
+                }
+                let bytes = std::fs::metadata(&media).map(|m| m.len()).unwrap_or(0);
+                // 0 字节 part：阈值把前一片封口后流立刻结束，就会留下一个没
+                // 写过任何数据的新 part。它没有任何内容，还会让整组 concat
+                // 直接失败，必须在这里清掉并判 Failed（对齐参考「未归档:
+                // 0 字节」的丢弃语义）。
+                if bytes == 0 {
+                    tracing::warn!(
+                        media = %media.display(),
+                        part_no = s.part_no,
+                        "空分片（0 字节）不参与合并，已清理"
+                    );
+                    let _ = std::fs::remove_file(&media);
+                    let _ = std::fs::remove_file(&s.index_path);
+                    let _ = self.repo.set_session_status(s.id, SessionStatus::Failed);
+                    continue;
+                }
+                let end = s.ended_at.unwrap_or(s.started_at);
+                let recorded = ((end - s.started_at).max(0) as f64) / 1000.0;
+                // 时长口径与协议无关：优先用容器探测值；但平台把**绝对时间戳**
+                // 写进 FLV tag 时 ffprobe 会报 15175s / 30406s 这类整场绝对秒数，
+                // 远超本片墙钟跨度。超过「墙钟 × 2 + 60s」的一律判为不可信，
+                // 回退墙钟。HLS 因重试导致的墙钟偏大仍以探测值为准。
+                let probed = probe_duration(&cfg.recorder.ffprobe_path, &media)
+                    .filter(|d| d.is_finite() && *d > 0.0);
+                let duration_sec = match probed {
+                    Some(p) if recorded <= 0.0 => p,
+                    Some(p) if p <= recorded * 2.0 + 60.0 => p,
+                    _ => recorded,
+                };
+                // rollover 表示「这一片自己的时间轴相对前一发动了跳变」，合并时
+                // 必须切组（HLS 的 `EXT-X-DISCONTINUITY`/`EXT-X-MAP` 变化）。
+                let rollover = matches!(
+                    s.split_reason.as_deref(),
+                    Some("discontinuity" | "interrupted")
+                );
+                out.push(vigilrec_capture::PartFile {
+                    part_no: s.part_no,
+                    media,
+                    index: PathBuf::from(&s.index_path),
+                    session_id: s.id,
+                    started_ms: s.started_at,
+                    duration_sec,
+                    bytes,
+                    // 真实墙钟结束时刻（对齐 girlscam 用 session.ended_ms 算分组 gap）。
+                    ended_ms: s.ended_at,
+                    rollover,
+                });
+            }
+        } else {
+            // 台账缺失：扫目录兜底。part0 每多一片都视为连续（阈值切分产生），
+            // 时间轴用前一片结束时刻接续，仅用于分组判定。
+            for media in collect_run_parts(&paths.media) {
+                if !media.is_file() {
+                    continue;
+                }
+                let duration_sec =
+                    probe_duration(&cfg.recorder.ffprobe_path, &media).unwrap_or(0.0);
+                let bytes = std::fs::metadata(&media).map(|m| m.len()).unwrap_or(0);
+                let started_ms = last_end_ms;
+                last_end_ms = started_ms.saturating_add((duration_sec * 1000.0) as i64);
+                let index = media.with_extension("idx");
+                out.push(vigilrec_capture::PartFile {
+                    part_no: parse_part_no(&media).unwrap_or(out.len() as u32),
+                    media,
+                    index,
+                    session_id: 0,
+                    started_ms,
+                    duration_sec,
+                    bytes,
+                    ended_ms: Some(last_end_ms),
+                    rollover: false,
+                });
+            }
+        }
+        out.sort_by_key(|p| (p.part_no, p.started_ms));
+        out
+    }
+
+    /// 录制中滚动合并：某个 part 封口后异步把**已满组**产出成品。
+    ///
+    /// 与 run 结束合并共用房间级 `merge_gate`；`sealed_only=true` 保证末尾
+    /// 未满组留给后续 part。运行时已关闭时 spawn 失败只丢一次合并机会，
+    /// 下一片封口或最终收尾会再试。
+    pub(super) fn spawn_rolling_merge(
+        self: &Arc<Self>,
+        cfg: &Arc<Config>,
+        room: &vigilrec_config::RoomConfig,
+        host: &str,
+        room_id: &str,
+        layout: &vigilrec_state::Layout,
+        part0_media: &std::path::Path,
+    ) {
+        let job = MergeJob {
+            cfg: cfg.clone(),
+            room: room.clone(),
+            host: host.to_string(),
+            layout: layout.clone(),
+            part0_media: part0_media.to_path_buf(),
+        };
+        let mut workers = self.rooms.merge_workers.lock();
+        let st = workers.entry(room_id.to_string()).or_default();
+        // 只保留最新上下文：同一房间的合并目标始终是「当前全部已封口片」，
+        // 旧上下文被覆盖不会丢片。
+        st.pending = Some(job);
+        if st.running {
+            return;
+        }
+        st.running = true;
+        drop(workers);
+        let engine = Arc::clone(self);
+        let rid = room_id.to_string();
+        TaskSet::process_global().spawn(format!("merge-worker:{rid}"), async move {
+            engine.run_merge_worker(rid).await;
+        });
+    }
+
+    /// 每房间合并 worker：最多一个，循环消费 pending，空闲即退出。
+    async fn run_merge_worker(self: Arc<Self>, room_id: String) {
+        enum Step {
+            Run(Box<MergeJob>),
+            Stop,
+        }
+        loop {
+            let step = {
+                let mut workers = self.rooms.merge_workers.lock();
+                match workers.get_mut(&room_id) {
+                    None => Step::Stop,
+                    Some(st) => match st.pending.take() {
+                        Some(job) => Step::Run(Box::new(job)),
+                        None => {
+                            // 与 schedule 共用同一把锁：这里移除后，下一次
+                            // schedule 会重新建状态并拉起新 worker，不会漏。
+                            workers.remove(&room_id);
+                            Step::Stop
+                        }
+                    },
+                }
+            };
+            let MergeJob {
+                cfg,
+                room,
+                host,
+                layout,
+                part0_media,
+            } = match step {
+                Step::Run(job) => *job,
+                Step::Stop => return,
+            };
+            // 先排队再读台账：run 结束合并也可能正在回填/删源。
+            let gate = self.rooms.merge_gate(&room_id);
+            let _guard = gate.lock().await;
+            let paths = vigilrec_state::SessionPaths {
+                dir: part0_media
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_default(),
+                media: part0_media.clone(),
+                index: part0_media.with_extension("idx"),
+            };
+            let parts = self.build_run_part_files(&cfg, &room_id, &paths);
+            if parts.is_empty() {
+                continue;
+            }
+            self.merge_and_commit_groups(
+                &cfg, &room, &host, &room_id, &layout, &paths, &parts, true,
+            )
+            .await;
+        }
+    }
+
+    /// 消费一次 part 边界事件（L2 → L3a/L3b）：封口上一片、登记下一片、触发滚动合并。
+    ///
+    /// 驱动只报「哪片封口、哪片开写」，台账/合并策略都由装配层决定。事件里
+    /// 的 `sealed` 带了真实结束时刻与字节数，不再靠 `part_no` 差一推断上一片。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_part_boundary(
+        self: &Arc<Self>,
+        cfg: &Arc<Config>,
+        room: &vigilrec_config::RoomConfig,
+        host: &str,
+        room_id: &str,
+        layout: &vigilrec_state::Layout,
+        protocol: &str,
+        run_id: u64,
+        boundary: &PartBoundary,
+        part0_media: &std::path::Path,
+    ) {
+        // 1. 封口上一片（part0 的行在 run 开始时已建；续录片的行在开写时建）。
+        if let Some(sealed) = &boundary.sealed {
+            let existing = self.repo.sessions_of_run(run_id).ok().and_then(|v| {
+                v.into_iter()
+                    .find(|r| r.part_no == sealed.part_no && r.ended_at.is_none())
+            });
+            let id = match existing {
+                Some(rec) => Some(rec.id),
+                None => self
+                    .repo
+                    .open_session(
+                        room_id,
+                        &room.platform,
+                        host,
+                        room.profile.as_deref(),
+                        protocol,
+                        &sealed.media_path.to_string_lossy(),
+                        &sealed.index_path.to_string_lossy(),
+                        sealed.started_ms,
+                        sealed.part_no,
+                        Some(run_id),
+                        Some(sealed.split_reason.as_str()),
+                    )
+                    .map(|r| r.id)
+                    .map_err(|e| {
+                        tracing::warn!(
+                            error = %e,
+                            part_no = sealed.part_no,
+                            protocol,
+                            "封口分片补建会话失败（该片文件仍在，合并扫描可兜底）"
+                        );
+                    })
+                    .ok(),
+            };
+            if let Some(id) = id {
+                // 续录片的会话行在「开写」时就建好了，当时只能先写 provisional
+                // 的 threshold；真正封口时才知道它自己的 split_reason。这里必须
+                // 回写，否则 rollover 会落到**下一片**上，分组在错误的位置切开。
+                // 同时同步 media/index 路径：关闭合并时驱动会在首次切分前把
+                // part0 改名成 `-P01`，台账必须跟着走，否则清理/合并找不到文件。
+                let sealed_media = sealed.media_path.to_string_lossy().to_string();
+                let sealed_index = sealed.index_path.to_string_lossy().to_string();
+                let _ = self.repo.update_session(id, |s| {
+                    s.split_reason = Some(sealed.split_reason.as_str().to_string());
+                    s.media_path = sealed_media;
+                    s.index_path = sealed_index;
+                });
+                let _ = self.repo.finish_session(
+                    id,
+                    sealed.ended_ms,
+                    sealed.bytes,
+                    0,
+                    SessionStatus::Completed,
+                );
+            }
+        }
+        // 2. 登记刚开写的新片（此刻还没写完，保持 Recording）。
+        //    split_reason 描述的是「这一片为什么结束」；刚开写的新片还没结束，
+        //    先记 threshold，等它真正被封口时再回写。
+        if let Some(opened) = &boundary.opened {
+            match self.repo.open_session(
+                room_id,
+                &room.platform,
+                host,
+                room.profile.as_deref(),
+                protocol,
+                &opened.media_path.to_string_lossy(),
+                &opened.index_path.to_string_lossy(),
+                opened.started_ms,
+                opened.part_no,
+                Some(run_id),
+                Some("threshold"),
+            ) {
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    part_no = opened.part_no,
+                    protocol,
+                    "续录分片登记会话失败（该片仍会写盘，但不在台账）"
+                ),
+            }
+        }
+        // 3. 只合并已封口的片。
+        if cfg.output.archive_merge_enabled {
+            self.spawn_rolling_merge(cfg, room, host, room_id, layout, part0_media);
+        }
+    }
+}

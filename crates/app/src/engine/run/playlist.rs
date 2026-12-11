@@ -1,0 +1,701 @@
+//! 分片类协议（HLS / DASH）的清单轮询 + 分片下载 + 切分续录。
+
+use super::super::helpers::*;
+use super::super::*;
+use super::RunCtx;
+
+use vigilrec_task::TaskSet;
+
+/// 给单文件切分阈值加 ±10% 的稳定抖动（按房间 id）。
+///
+/// `max_duration` 对所有房间相同，若不动，同平台多房间会在同一秒一起切分/
+/// 重解析，形成一次集中请求；按房间散开可削平这个尖峰。同一房间的各个 part
+/// 用同一个值，不会在接缝处放大差异。
+fn jittered_split_secs(base: i64, room_id: &str) -> i64 {
+    if base <= 0 {
+        return base;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    room_id.hash(&mut h);
+    let pct = (h.finish() % 21) as i64 - 10;
+    (base + base.saturating_mul(pct) / 100).max(1)
+}
+
+/// 构造平台重新解析器：把「重新探活 → resolve」包成 HLS 会话可用的
+/// [`vigilrec_capture::hls::PlaylistResolver`]。
+pub(super) fn adapter_resolver(
+    adapter: &Arc<dyn SourceAdapter>,
+    ctx: &AdapterCtx,
+    room: &vigilrec_config::RoomConfig,
+    probe: &vigilrec_sources::Probe,
+) -> Arc<dyn vigilrec_capture::hls::PlaylistResolver> {
+    Arc::new(AdapterPlaylistResolver {
+        adapter: adapter.clone(),
+        ctx: ctx.clone(),
+        platform: room.platform.clone(),
+        url: room.url.clone(),
+        name: room.name.clone(),
+        room_id: probe
+            .opaque
+            .as_ref()
+            .and_then(|d| d.0.get("room_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    })
+}
+
+impl Engine {
+    /// HLS 全链：清单轮询 + 分片下载 + 解密 + 写盘。
+    pub(super) async fn record_hls(
+        &self,
+        c: &RunCtx<'_>,
+        hls: &vigilrec_sources::HlsPlan,
+        resolver: Option<Arc<dyn vigilrec_capture::hls::PlaylistResolver>>,
+    ) -> Result<Recorded, (String, String)> {
+        let headers = hls.headers.clone();
+        // 密钥表是共享的：内置 4 条 + Worker 同步补的，每轮轮询都查同一张表。
+        // 每次现建一张只会得到内置 4 条，同步结果永远用不上。
+        let keys = Arc::new(self.mouflon.read().clone());
+        if let Some(spec) = &hls.keys.mouflon {
+            if !keys.contains(&spec.pkey) {
+                // 未知 pkey：`parse_playlist` 会把该分片 URI 当明文处理并 404，
+                // 与其静默失败不如把「缺哪把钥匙」写进事件，运维才知道要同步。
+                self.push_event(
+                    EventLevel::Warn,
+                    NotifyCategory::Platform,
+                    "mouflon.unknown_pkey",
+                    c.room_id,
+                );
+                tracing::warn!(pkey = %spec.pkey, room = %c.room_id, "MOUFLON 未知 pkey，分片可能解不开");
+            }
+        }
+        // 清单与分片共用同一个竞速器：首选 TLD 记忆跨两类请求生效。
+        let racer = Arc::new(vigilrec_net::CdnRacer::new(
+            vigilrec_net::CdnHttp::Shared(c.client.clone()),
+            Some((*self.ech).clone()),
+            Vec::new(),
+        ));
+        let mut source = HttpPlaylistSource::new(
+            c.client.clone(),
+            hls.url.clone(),
+            headers.clone(),
+            media_variant(hls.variant),
+        )
+        .with_mouflon(keys)
+        .with_cdn(
+            std::sync::Arc::new(vigilrec_sources::cdn::cdn_candidates_for),
+            racer.clone(),
+        )
+        .with_alternates(hls.alternates.clone());
+        if let Some(resolver) = resolver {
+            source = source.with_resolver(resolver);
+        }
+        let source = Arc::new(source);
+        let fetcher = Arc::new(
+            HttpSegmentFetcher::new(c.client.clone(), headers.clone(), hls.keys.decoder)
+                .with_downloader(segment_downloader_for(c.cfg, c.room))
+                .with_racer(racer),
+        );
+        self.run_playlist_session(c, "hls", source, fetcher, headers)
+            .await
+    }
+
+    /// DASH（MPD）全链：清单展开 + 分片下载 + 写盘。
+    ///
+    /// 与 [`Self::record_hls`] 共用 [`Self::run_playlist_session`]：MPD 展开成
+    /// 同形清单之后，两种协议在下载层没有区别（21§7「复用 §09-6.5 分片下载
+    /// 引擎」）。差别只有三处：清单源换成 [`HttpDashSource`]、没有 MOUFLON
+    /// 密钥表、没有 `EXT-X-KEY`（`keys.decoder: None` 下 `key_spec` 恒 `None`）。
+    pub(super) async fn record_dash(
+        &self,
+        c: &RunCtx<'_>,
+        dash: &vigilrec_sources::DashPlan,
+    ) -> Result<Recorded, (String, String)> {
+        let headers = dash.headers.clone();
+        let source = Arc::new(HttpDashSource::new(
+            c.client.clone(),
+            dash.url.clone(),
+            headers.clone(),
+            media_variant(dash.variant),
+        ));
+        let fetcher = Arc::new(
+            HttpSegmentFetcher::new(c.client.clone(), headers.clone(), None)
+                .with_downloader(segment_downloader_for(c.cfg, c.room)),
+        );
+        self.run_playlist_session(c, "dash", source, fetcher, headers)
+            .await
+    }
+
+    /// 分片类协议（HLS / DASH）的公共录制主循环。
+    ///
+    /// 两者只在「清单怎么来」上不同：HLS 是解析 `m3u8`，DASH 是把 MPD 展开成
+    /// 同形清单。下载、重排、保序写盘、缺口记账、会话记账全部相同，所以这段
+    /// 必须是同一个函数——复制一份出来只会让以后修 bug 修一处漏一处。
+    async fn run_playlist_session(
+        &self,
+        c: &RunCtx<'_>,
+        protocol: &str,
+        source: Arc<dyn vigilrec_capture::PlaylistSource>,
+        fetcher: Arc<dyn vigilrec_capture::SegmentFetcher>,
+        headers: Vec<(String, String)>,
+    ) -> Result<Recorded, (String, String)> {
+        let room_id = c.room_id;
+        let session_cfg = SessionConfig {
+            seg_job_permits: c.cfg.recorder.segment_concurrency.max(1) as usize,
+            write_queue: c.cfg.record.write_queue.max(1) as usize,
+            patch_tfdt: true,
+            limit_kbps: 0,
+            // 停滞判死（`recorder.stall_timeout`，秒）与清单轮询间隔
+            // （`record.poll_interval_ms`）都只作用于原生 HLS/DASH 会话。
+            stall_timeout_ms: u64::try_from(c.cfg.recorder.stall_timeout.max(1))
+                .unwrap_or(45)
+                .saturating_mul(1000),
+            // CDN 持续报错时提前判死重连（`recorder.stall_err_divisor`，0/1 关闭）。
+            stall_err_divisor: u32::try_from(c.cfg.recorder.stall_err_divisor.max(0))
+                .unwrap_or(u32::MAX),
+            poll_interval_ms: u64::try_from(c.cfg.record.poll_interval_ms.max(1)).unwrap_or(1200),
+            empty_round_limit: u32::try_from(c.cfg.record.empty_round_limit.max(1))
+                .unwrap_or(u32::MAX),
+            pending_limit: u32::try_from(c.cfg.record.pending_limit.max(1)).unwrap_or(u32::MAX),
+            segment_fail_limit: u32::try_from(c.cfg.record.segment_fail_limit.max(1))
+                .unwrap_or(u32::MAX),
+        };
+        // 单文件切分阈值（§18-3）：`recorder.max_duration`/`max_size_mb`。
+        // 两项都为 0 时 `SplitLimits::unlimited()` 为真，tracker 永不封口，
+        // 行为与旧版单文件完全一致——切分是「按配置开启」而非默认改变。
+        let limits = vigilrec_capture::SplitLimits::from_config(
+            jittered_split_secs(c.cfg.recorder.max_duration, room_id),
+            c.cfg.recorder.max_size_mb,
+        );
+
+        // part 0 沿用入口传进来的 `paths`（无 `-P` 后缀，兼容旧归档命名与
+        // `finalize_and_post` 的 `paths.media` 判定）；后续 part 用
+        // `<stem>-P<nn>` 口径（`layout.rs` §「开合并且会切分」）。所有 part
+        // 共用同一个会话目录 `paths.dir`，容器后缀沿用 part 0 的扩展名。
+        let container = c
+            .paths
+            .media
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp4")
+            .to_string();
+        // 本会话实际落根：多 staging 根下按 `<platform>/<host>` 稳定哈希。
+        let disk_root = c.layout.root_for(&c.room.platform, c.host).to_path_buf();
+        let mut tracker = vigilrec_capture::RunTracker::new(
+            // run_id 先用 0 占位，首次 `open_session` 拿到真实 id 后再回填。
+            0,
+            c.started_ms,
+            limits,
+        );
+
+        // 首轮取消转发任务在每次 part 重建 runner 时重挂（runner 的 cancel
+        // flag 由自身创建，故每 part 单独 bridge）。
+        let mut part_no: u32 = 0;
+        // 跨 part 累计的秒数，续录时用于让 `OrderedSegments` 的时长基线连续。
+        let mut accumulated_sec: f64 = 0.0;
+        // 各 part 已写出的最后 seq，作为下一 part 的 `resume_from`。
+        let mut resume_after: Option<u64> = None;
+        // 本次 run 的会话 id（首个 part 的 id），也是 `run_id`。
+        let mut run_id: Option<u64> = None;
+        // 用于最终返回的聚合统计与「是否有非取消中断」的原因。
+        let mut total_fragments: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        // HLS 每片一个写线程账本；跨片累计后给 UI 的「正在录制」用。
+        let finished_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut total_missing: u64 = 0;
+        let mut total_gaps: u64 = 0;
+        let mut interrupt_reason: Option<String> = None;
+        let mut session_id_first: u64 = 0;
+        // 切分时预先生成「下一 part 的开录时刻」，同时用于文件名与台账，
+        // 保证 `-Pnn` 前面的时间戳就是这个 part 自己的开始时间。
+        let mut pending_started_ms: Option<i64> = None;
+
+        // part0 直接用入口传进来的 `paths`。开启合并时入口已按 `-P01` 命名，
+        // 关闭合并时是单片模板名；两种情况下 `-P` 序号都从这里起算。
+        let mut cur_paths = c.paths.clone();
+        // part0 文件名的 stem 基名（去掉可能已有的 `-P01` 后缀）。切分后的
+        // 续录 part 都在此基名上追加 `-P<nn>`，保证同一 run 前缀完全一致。
+        let raw_stem: String = c
+            .paths
+            .media
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let part_base: String = strip_part_suffix(&raw_stem).to_string();
+        // 「是否已经因为切分把 part0 改名成 `-P01`」——入口已带 `-P01` 时为真，
+        // 首次 seal 就无需再改名。
+        let mut part0_renamed = raw_stem.len() != part_base.len();
+        // part0 的会话 id（改名后要回写它的 media_path/index_path）。
+        let mut part0_session_id: Option<u64> = None;
+        // part0 的最终媒体路径（改名后指向 `-P01`），供 finalize 归集。
+        let mut part0_final: std::path::PathBuf = cur_paths.media.clone();
+        // 跨 part 继承最近一次生效的 init URL：清单滑窗不保证每份快照都重复
+        // `EXT-X-MAP`，不继承会让续录 part 缺 moov（归档合并整组失败）。
+        let mut last_init_url: Option<String> = None;
+
+        loop {
+            // —— 新开一个 part：建会话台账 ——
+            // 每个 part 的墙钟起点：part0 = 入口时间，续录 part = 切分时预生成的
+            // 时刻（与文件名时间戳严格一致）。判停基线与合并分组都依赖它。
+            let part_started_ms = if part_no == 0 {
+                c.started_ms
+            } else {
+                pending_started_ms.take().unwrap_or_else(Self::ts_ms)
+            };
+            let split_reason = if part_no == 0 {
+                None
+            } else {
+                // 续录 part 的成因固定为阈值切分（后续可扩展 discontinuity）。
+                Some("threshold")
+            };
+            let session = self
+                .repo
+                .open_session(
+                    room_id,
+                    &c.room.platform,
+                    c.host,
+                    c.room.profile.as_deref(),
+                    protocol,
+                    &cur_paths.media.to_string_lossy(),
+                    &cur_paths.index.to_string_lossy(),
+                    part_started_ms,
+                    part_no,
+                    run_id,
+                    split_reason,
+                )
+                .map_err(|e| ("store_failed".to_string(), format!("建会话失败：{e}")))?;
+            if run_id.is_none() {
+                run_id = Some(session.id);
+                session_id_first = session.id;
+                part0_session_id = Some(session.id);
+                tracker = vigilrec_capture::RunTracker::new(session.id, c.started_ms, limits);
+                self.set_state(room_id, "Recording");
+                self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
+                    v.current_session = Some(session.id);
+                });
+            }
+
+            // —— 组装本 part 的写线程与 runner ——
+            let writer_cfg = writer_config(&session_cfg, &cur_paths.media);
+            let writer = SessionWriter::spawn(writer_cfg).map_err(|e| {
+                (
+                    "io_failed".to_string(),
+                    format!("打开写线程失败 {}: {e}", cur_paths.media.display()),
+                )
+            })?;
+            let runner = SessionRunner::new(
+                session_cfg.clone(),
+                // 每个 part 都重新拉清单/下载：source/fetcher 是 `Arc`，克隆共享。
+                source.clone(),
+                fetcher.clone(),
+                writer,
+                cur_paths.dir.clone(),
+                // 判停线（Stall）的起点必须是**本 part 的开录时刻**：续录 part 若
+                // 沿用整个 run 的 `started_ms`，新 runner 一创建就已经「静止」了
+                // 一整个 part 的时长（如 30s），首个结算轮会立刻判 Stall 收工。
+                u64::try_from(part_started_ms).unwrap_or(0),
+            );
+            let mut runner = runner
+                .with_headers(headers.clone())
+                .with_init_url(last_init_url.clone())
+                .with_tracker(tracker.clone());
+            tracing::debug!(
+                room_id,
+                part_no,
+                inherited_init = last_init_url.is_some(),
+                "part 启动 init 继承"
+            );
+            // 录制进度采样：写线程的账本每秒快照一次到运行态，
+            // 前端「正在录制 / 已录制」两列靠它实时刷新。
+            let progress_tick = self.arc().map(|arc| {
+                super::progress::spawn_recorder_progress(
+                    arc,
+                    room_id.to_string(),
+                    ProgressMedia::Fixed(cur_paths.media.clone()),
+                    c.started_ms,
+                    session.id,
+                    Some(Arc::new(std::sync::Mutex::new(Some(
+                        runner.progress_handle(),
+                    )))),
+                    Some(finished_bytes.clone()),
+                )
+            });
+            // part ≥1：从上一 part 的 `last_seq` 之后续录，并让时长基线接续
+            // （`accumulated_sec` 是本次 run 至此累计时长），避免新 part 的
+            // `OrderedSegments` 误判「起点无内容」或时长归零。
+            if part_no > 0 {
+                runner = runner.resume_from(resume_after, accumulated_sec);
+            }
+
+            // —— 每个 part 单独挂取消 bridge ——
+            let handle = runner.cancel_flag();
+            let bridge = {
+                let inner = handle.clone();
+                let outer = c.cancel.clone();
+                TaskSet::process_global().spawn(
+                    format!("part-cancel-bridge:{room_id}"),
+                    async move {
+                        outer.cancelled().await;
+                        inner.cancel();
+                    },
+                )
+            };
+
+            let outcome = {
+                // part 期间周期检查：①磁盘低水位 → 优雅收尾（对齐参考
+                // `shared.disk_low() → break`）②录中刷新标题/在线元数据（对齐参考
+                // `sleep_until(next_probe) → refresh_probe`，仅更新元数据不强停）。
+                // 用 select 而非在 SessionRunner 内插钩子：不动 capture 内循环，
+                // 语义与参考「round vs sleep_until」结构一致。
+                let tick = Duration::from_millis(
+                    u64::try_from(c.cfg.record.poll_interval_ms.max(1))
+                        .unwrap_or(1200)
+                        .max(3_000),
+                );
+                let mut next_meta_probe = tokio::time::Instant::now() + Duration::from_secs(30);
+                let run_fut = runner.run(part_started_ms);
+                tokio::pin!(run_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        out = &mut run_fut => break out,
+                        _ = tokio::time::sleep(tick) => {
+                            // staging 根到 Stop：本轮不再等 run 自然结束，直接取消让它
+                            // 把手里剩下的写完再收工（Cancelled 走 Completed 落库）。
+                            // archive 低水位不在这里处理：那是全局单根，只由调度侧
+                            // 停新会话，掐在录会话会在低水位抖动时误杀全机录制。
+                            if self.rooms.disk_low_at(&disk_root)
+                            {
+                                tracing::warn!(
+                                    room_id,
+                                    part_no,
+                                    "staging 磁盘低水位，优雅收尾当前 part"
+                                );
+                                // 用提前克隆的取消句柄（run_fut 已借用 runner 可变引用）。
+                                handle.cancel();
+                                // 再等一小会写完残余分片；随后 run_fut 会返回。
+                            }
+                            // 录中周期刷新元数据（标题/主播/在线），失败忽略。
+                            if tokio::time::Instant::now() >= next_meta_probe {
+                                next_meta_probe =
+                                    tokio::time::Instant::now() + Duration::from_secs(30);
+                                if let Some(engine) = self.arc() {
+                                    let rid = room_id.to_string();
+                                    TaskSet::process_global().spawn(
+                                        format!("meta-refresh:{rid}"),
+                                        async move {
+                                            if let Err((code, msg)) =
+                                                engine.refresh_room_meta(&rid).await
+                                            {
+                                                tracing::debug!(room_id = %rid, %code, error = %msg, "录制期刷新元数据失败");
+                                            }
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            tracing::info!(
+                part_no,
+                outcome = ?outcome,
+                "part 收工，判断是切分续录还是 run 结束"
+            );
+            if let Some(t) = progress_tick {
+                t.abort();
+            }
+            let part_missing = runner.gaps().total_missing();
+            let part_gaps = runner.gaps().total_gaps();
+            let ended_init = runner.init_url().is_some();
+            if let Some(url) = runner.init_url() {
+                last_init_url = Some(url.to_string());
+            }
+            tracing::debug!(room_id, part_no, ended_init, "part 收工 init 继承记录");
+            let summary = runner.finish();
+            bridge.abort();
+
+            total_missing += part_missing;
+            total_gaps += u64::from(part_gaps);
+
+            let (fragments, bytes, last_seq, sealed) = match &outcome {
+                vigilrec_capture::SessionOutcome::Ended { fragments, bytes } => {
+                    (*fragments, *bytes, None, false)
+                }
+                vigilrec_capture::SessionOutcome::Stopped {
+                    reason,
+                    fragments,
+                    bytes,
+                } => {
+                    interrupt_reason = Some(reason.as_str().to_string());
+                    (*fragments, *bytes, None, false)
+                }
+                vigilrec_capture::SessionOutcome::Cancelled { fragments, bytes } => {
+                    interrupt_reason = Some("cancelled".to_string());
+                    (*fragments, *bytes, None, false)
+                }
+                vigilrec_capture::SessionOutcome::SplitSealed {
+                    fragments,
+                    bytes,
+                    last_seq,
+                } => (*fragments, *bytes, Some(*last_seq), true),
+            };
+            let bytes = summary.as_ref().map(|s| s.bytes).unwrap_or(bytes);
+            total_fragments += fragments;
+            total_bytes += bytes;
+            finished_bytes.store(total_bytes, std::sync::atomic::Ordering::Relaxed);
+
+            // —— 结算本 part 的会话台账 ——
+            let ended_at = Self::ts_ms();
+            let _ = self.repo.finish_session(
+                session.id,
+                ended_at,
+                bytes,
+                fragments,
+                SessionStatus::Completed,
+            );
+            let _ = self.repo.update_session(session.id, |s| {
+                s.missing_seqs = part_missing;
+                s.gap_count = u64::from(part_gaps);
+            });
+
+            // —— 判断是否封口续录 ——
+            if sealed {
+                let last_seq = last_seq.unwrap_or(0);
+                // 先取本 part 已录时长（seal 会清零），累计给下一 part 续录基线。
+                accumulated_sec += tracker.part_duration_sec();
+                tracker.seal(Self::ts_ms());
+
+                // 首次切分：part0 之前按「单片」口径 `<host>_<ts>_<seq:06>` 落盘，
+                // 一旦确认发生切分，就把 part0 就地改名为 `-P01`（文档 §18 表
+                // 「开启合并 + 发生切分」口径），并同步会话台账的 media/index 路径。
+                if !part0_renamed {
+                    part0_renamed = true;
+                    // part0 已按 staging 模板渲染，直接在此基名上追加 `-P01`。
+                    let stem = vigilrec_state::layout::session_stem_from(&part_base, Some(1));
+                    let media = cur_paths.dir.join(format!("{stem}.{container}"));
+                    let index = cur_paths.dir.join(format!("{stem}.idx"));
+                    if let Err(e) = std::fs::rename(&cur_paths.media, &media) {
+                        return Err((
+                            "io_failed".to_string(),
+                            format!(
+                                "part0 改名为 -P01 失败 {} -> {}: {e}",
+                                cur_paths.media.display(),
+                                media.display()
+                            ),
+                        ));
+                    }
+                    // 索引跟着媒体一起改；缺失（异常断流）时忽略。
+                    let old_index = cur_paths.index.clone();
+                    if old_index.exists() {
+                        let _ = std::fs::rename(&old_index, &index);
+                    }
+                    // 回写 part0 会话台账，使 DB 里的 media_path/index_path 指向新名。
+                    if let Some(pid) = part0_session_id {
+                        let media_s = media.to_string_lossy().to_string();
+                        let index_s = index.to_string_lossy().to_string();
+                        let _ = self.repo.update_session(pid, |s| {
+                            s.media_path = media_s;
+                            s.index_path = index_s;
+                        });
+                    }
+                    cur_paths = vigilrec_state::SessionPaths {
+                        dir: cur_paths.dir.clone(),
+                        media,
+                        index,
+                    };
+                    part0_final = cur_paths.media.clone();
+                }
+
+                resume_after = Some(last_seq);
+                part_no += 1;
+                // 续录 part 的路径：文件名里的时间戳换成**这个 part 自己的开录
+                // 时刻**（不能沿用 part0 的 run 起点），后缀仍是 `-P<part:02>`；
+                // 同一时刻同时写进会话台账，保证文件名与 `started_at` 严格一致。
+                let next_started_ms = Self::ts_ms();
+                pending_started_ms = Some(next_started_ms);
+                let next_base = vigilrec_state::layout::restamp_stem(&part_base, next_started_ms)
+                    .unwrap_or_else(|| {
+                        vigilrec_state::layout::session_stem(c.host, next_started_ms, None)
+                    });
+                let stem = vigilrec_state::layout::session_stem_from(&next_base, Some(part_no + 1));
+                let media = cur_paths.dir.join(format!("{stem}.{container}"));
+                let index = cur_paths.dir.join(format!("{stem}.idx"));
+                cur_paths = vigilrec_state::SessionPaths {
+                    dir: cur_paths.dir.clone(),
+                    media,
+                    index,
+                };
+                if let Err(e) = std::fs::create_dir_all(&cur_paths.dir) {
+                    return Err((
+                        "io_failed".to_string(),
+                        format!("创建 part 目录失败 {}: {e}", cur_paths.dir.display()),
+                    ));
+                }
+                // —— 滚动合并：已满组立即产出成品，不阻塞下一分片录制 ——
+                //
+                // 与 run 结束合并共用房间级串行锁（`merge_gates`），避免同批
+                // 分片被并发读取/删源。只处理已满组，末尾未满组留待后续
+                // （对齐参考 `sealed_only=true`）。
+                if c.cfg.output.archive_merge_enabled && run_id.is_some() {
+                    if let Some(engine) = self.arc() {
+                        engine.spawn_rolling_merge(
+                            c.cfg,
+                            c.room,
+                            c.host,
+                            room_id,
+                            c.layout,
+                            &part0_final,
+                        );
+                    }
+                }
+                // 标记本次续录：下一 part 的 `open_session` 前，编排器若需再
+                // 走 `try_start`（例如 part 间发生重建），跳过 `start_gate`。
+                self.rooms.set_split_continue(room_id, true);
+                continue;
+            }
+            // 非切分：run 真正结束，跳出循环。
+            break;
+        }
+        // run 结束：清掉续录标记（此后再开录必须重新排队等闸门）。
+        self.rooms.set_split_continue(room_id, false);
+
+        self.metrics.record_bytes(total_bytes);
+
+        if let Some(reason) = &interrupt_reason {
+            // 非主动取消的中断都会由调度器在下一轮重新拉起录制任务；这里
+            // 记一次 task_restart，stall 单独再记一份便于告警按原因聚合。
+            if reason != "cancelled" {
+                self.metrics.record_task_restart();
+                if reason == "stall" {
+                    self.metrics.record_stall();
+                }
+            }
+            self.push_event(
+                EventLevel::Warn,
+                NotifyCategory::Recording,
+                "room.recording.interrupted",
+                room_id,
+            );
+        }
+        if total_gaps > 0 {
+            self.alert(
+                AlertKind::RecordingGapsGrowing,
+                room_id,
+                &format!(
+                    "{} 本轮出现 {} 处空洞（缺 {} 片）",
+                    c.room.name, total_gaps, total_missing
+                ),
+            )
+            .await;
+        }
+        // —— 起录 0 分片退避 ——
+        // 全程一帧没录到（`total_fragments == 0` 且 `total_bytes == 0`）：典型是
+        // FC2「死 token」——起录撞上并发 control WS 拿到的陪跑死 token，master
+        // 壳能解析（甚至能看到 from_seq），但其下发的子清单/分片全部 403，重解析
+        // 又拿回同一 URL，最终以 PlaylistErrors 收尾。此时若返回 Ok(Recorded{0})，
+        // 外层把它当"正常录到媒体"清零所有计数，30s 冷却后立刻重开 → 又撞死 token
+        // → 无限 0 字节循环（每轮都刷一条 unplayable）。改为走错误通道让外层按
+        // `no_media_live` 指数退避，把"秒停重试"变成"退避重试"。
+        // 仅在非主动取消时触发（用户 stop / 磁盘低水位优雅收尾不算）。
+        let cancelled = interrupt_reason.as_deref() == Some("cancelled");
+        if total_fragments == 0 && total_bytes == 0 && !cancelled {
+            let reason = interrupt_reason.as_deref().unwrap_or("no_fragments");
+            // FC2 死 token 是**自愈型瞬时错误**：起录撞上并发 control WS 的陪跑死
+            // token，子清单/分片全 403，但退避后再起录通常就拿到活 token 成功。
+            // 用独立码 `fc2.dead_token` 走软失败通道（面板只显示 Backoff、只打 WARN、
+            // 不写红字 PermanentError、不触发 5 分钟离线冷却），避免退避那一瞬在面板
+            // 闪一条红条。非 fc2 平台沿用 `no_media_live`（可能是主播真下播）。
+            let code = if c.room.platform == "fc2" {
+                "fc2.dead_token".to_string()
+            } else {
+                "no_media_live".to_string()
+            };
+            return Err((
+                code,
+                format!("起录一帧未录到（{reason}），疑似死 token，退避重试"),
+            ));
+        }
+        Ok(Recorded {
+            session_id: session_id_first,
+            bytes: total_bytes,
+            fragments: total_fragments,
+            final_media: part0_final,
+        })
+    }
+}
+
+/// 平台重新解析器：把「重新探活 → resolve」包成 HLS 会话可用的
+/// [`vigilrec_capture::hls::PlaylistResolver`]。
+///
+/// 对齐参考实现 `refresh_playlist_target` 的慢路径：先重取一次直播信息
+/// （`probe`），不可播就返回 `NotRecordable`（会话正常收尾）；可播再解析出
+/// 播放地址。拿到与当前相同的 URL 时由会话按「刷新失败」计数。
+struct AdapterPlaylistResolver {
+    adapter: Arc<dyn SourceAdapter>,
+    ctx: AdapterCtx,
+    platform: String,
+    url: String,
+    name: String,
+    /// 本次录制开始时的直播房间号（BIGO `roomId`）；用于检测主播换场。
+    room_id: Option<String>,
+}
+
+#[async_trait]
+impl vigilrec_capture::hls::PlaylistResolver for AdapterPlaylistResolver {
+    async fn re_resolve(&self) -> vigilrec_capture::PlaylistRefresh {
+        let roomref = RoomRef {
+            platform: &self.platform,
+            url: &self.url,
+            name: &self.name,
+        };
+        match self.adapter.probe(&self.ctx, &roomref).await {
+            Ok(p) if p.live() => {
+                let current_room = p
+                    .opaque
+                    .as_ref()
+                    .and_then(|d| d.0.get("room_id"))
+                    .and_then(|v| v.as_str());
+                if let (Some(old), Some(new)) = (self.room_id.as_deref(), current_room) {
+                    if old != new {
+                        return vigilrec_capture::PlaylistRefresh::RoomChanged;
+                    }
+                }
+                match self.adapter.resolve(&self.ctx, &p).await {
+                    Ok(StreamPlan::Hls(h)) => vigilrec_capture::PlaylistRefresh::Swapped(h.url),
+                    Ok(other) => {
+                        vigilrec_capture::PlaylistRefresh::NoUrl(other.protocol().to_string())
+                    }
+                    Err(e) => vigilrec_capture::PlaylistRefresh::Failed(e.to_string()),
+                }
+            }
+            Ok(p) => {
+                vigilrec_capture::PlaylistRefresh::NotRecordable(p.status.as_str().to_string())
+            }
+            Err(e) => vigilrec_capture::PlaylistRefresh::Failed(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod split_jitter_tests {
+    use super::jittered_split_secs;
+
+    #[test]
+    fn jitter_is_stable_per_room_and_within_ten_percent() {
+        let base = 600;
+        for room in ["a", "b", "c", "room-123"] {
+            let v = jittered_split_secs(base, room);
+            assert!((540..=660).contains(&v), "{room} 抖动越界：{v}");
+            assert_eq!(v, jittered_split_secs(base, room), "同房间必须稳定");
+        }
+        assert_ne!(
+            jittered_split_secs(base, "a"),
+            jittered_split_secs(base, "b"),
+            "不同房间应错开切分点"
+        );
+        assert_eq!(jittered_split_secs(0, "a"), 0, "0 表示不切分，不能抖动成 1");
+    }
+}
