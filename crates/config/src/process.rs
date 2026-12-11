@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -344,11 +344,11 @@ impl ProcessSampler {
         std::thread::Builder::new()
             .name("vigilrec-proc-sampler".into())
             .spawn(move || {
-                let mut next = Instant::now();
+                let mut next = crate::clock::mono();
                 while !stop_for_thread.load(Ordering::Relaxed) {
                     me.sample(clock());
                     next += window;
-                    let now = Instant::now();
+                    let now = crate::clock::mono();
                     if next > now {
                         std::thread::sleep(next - now);
                     } else {

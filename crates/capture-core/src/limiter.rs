@@ -122,7 +122,7 @@ impl DownloadRateLimiter {
         Self {
             state: Arc::new(Mutex::new(LimitState {
                 limit_kbps,
-                next_available_at: Instant::now(),
+                next_available_at: vigilrec_config::clock::mono(),
             })),
             notify: Arc::new(Notify::new()),
         }
@@ -132,7 +132,7 @@ impl DownloadRateLimiter {
     pub async fn set_limit_kbps(&self, limit_kbps: u64) {
         let mut st = self.state.lock().await;
         st.limit_kbps = limit_kbps;
-        st.next_available_at = Instant::now();
+        st.next_available_at = vigilrec_config::clock::mono();
         drop(st);
         self.notify.notify_waiters();
     }
@@ -153,7 +153,7 @@ impl DownloadRateLimiter {
             let notified = self.notify.notified();
             let wait = {
                 let mut st = self.state.lock().await;
-                reserve_delay(&mut st, byte_count, Instant::now())
+                reserve_delay(&mut st, byte_count, vigilrec_config::clock::mono())
             };
             if wait.is_zero() {
                 return true;

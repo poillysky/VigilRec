@@ -583,7 +583,9 @@ impl PlaylistSource for HttpPlaylistSource {
                 }
                 Err(err) => {
                     tracing::warn!(url = %short_url(&url), error = %err, "HLS 清单源失败，尝试备用源");
-                    self.failed_sources.lock().insert(url, Instant::now());
+                    self.failed_sources
+                        .lock()
+                        .insert(url, vigilrec_config::clock::mono());
                     last_err = Some(err);
                 }
             }
@@ -853,7 +855,7 @@ impl SegmentFetcher for HttpSegmentFetcher {
                 }
             }
         }
-        let started = std::time::Instant::now();
+        let started = vigilrec_config::clock::mono();
         let outcome = self
             .downloader
             .download_to_memory(self.client.as_ref(), &req, limiter, cancel, None)

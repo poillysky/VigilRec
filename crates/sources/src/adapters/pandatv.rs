@@ -372,7 +372,7 @@ async fn fetch_all_rooms(ctx: &AdapterCtx) -> Result<Vec<PdRoom>, SourceError> {
             break;
         }
     }
-    *cache.lock().await = Some((Instant::now(), out.clone()));
+    *cache.lock().await = Some((vigilrec_config::clock::mono(), out.clone()));
     Ok(out)
 }
 

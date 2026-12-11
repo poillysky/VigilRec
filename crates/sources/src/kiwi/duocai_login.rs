@@ -18,7 +18,7 @@
 //! ```
 
 use std::net::UdpSocket;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::bootstrap::bootstrap_session;
 use super::crypto::{
@@ -42,8 +42,8 @@ pub const DEVICE_UUID: &str = "dcd5e94b-6584-35b6-8eb9-8c1c31de1e77";
 /// 该 deviceUUID 对应的 apns 确定性密文（跨次抓包实测稳定）。
 pub const APNS_CONST: &str = "Xh1SHmBE8wbSwk+1VbDJk6upMv5C0W1CzL7+AsBYcQJ12/lrl72aEMPiT6R3ZL3/";
 
-/// 多彩登录的 route 已改为 `route::build_route_now` 动态生成（§34.6），
-/// 不再依赖抓包模板。
+// 多彩登录的 route 已改为 `route::build_route_now` 动态生成（§34.6），
+// 不再依赖抓包模板。
 
 /// 一次游客登录拿到的身份（可直接喂给 `Signer` 签 Agora token）。
 #[derive(Debug, Clone)]
@@ -385,9 +385,9 @@ fn wire_send(
     sock.send(&wire)?;
 
     let mut resp: std::collections::BTreeMap<u32, Vec<u8>> = std::collections::BTreeMap::new();
-    let deadline = Instant::now() + timeout;
+    let deadline = vigilrec_config::clock::mono() + timeout;
     let mut buf = vec![0u8; 65535];
-    while Instant::now() < deadline {
+    while vigilrec_config::clock::mono() < deadline {
         let n = match sock.recv(&mut buf) {
             Ok(n) => n,
             Err(_) => continue,
@@ -457,7 +457,7 @@ fn login_exchange(path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>,
     let iv = rand_bytes(8);
     let mut rb = Rabbit::new(&rabbit_key(""), &iv);
     let ks = rb.key_stream(body.len());
-    let body_enc = xor_multi(&body, &ks);
+    let body_enc = xor_multi(body, &ks);
 
     // HTTP 头（PATH 用 encrypt_path("login/quick")）
     let path = encrypt_path(path.trim_start_matches('/'));
@@ -508,9 +508,9 @@ fn login_exchange(path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>,
 
     // 收响应：按 sn 归并 5703 数据段
     let mut resp: std::collections::BTreeMap<u32, Vec<u8>> = std::collections::BTreeMap::new();
-    let deadline = Instant::now() + timeout;
+    let deadline = vigilrec_config::clock::mono() + timeout;
     let mut buf = vec![0u8; 65535];
-    while Instant::now() < deadline {
+    while vigilrec_config::clock::mono() < deadline {
         let n = match sock.recv(&mut buf) {
             Ok(n) => n,
             Err(_) => continue,

@@ -168,7 +168,7 @@ impl Readiness {
     pub fn new() -> Self {
         Self {
             probes: Vec::new(),
-            started: Instant::now(),
+            started: crate::clock::mono(),
         }
     }
 
@@ -200,10 +200,10 @@ impl Readiness {
 
     /// 跑一遍全部探针。
     pub fn check(&self) -> HealthReport {
-        let t0 = Instant::now();
+        let t0 = crate::clock::mono();
         let mut probes = Vec::with_capacity(self.probes.len());
         for (name, f) in &self.probes {
-            let s = Instant::now();
+            let s = crate::clock::mono();
             let outcome = match f() {
                 Ok(()) => ProbeOutcome::pass(name.clone(), s.elapsed().as_millis() as u64),
                 Err(e) => ProbeOutcome::fail(name.clone(), s.elapsed().as_millis() as u64, e),
@@ -240,13 +240,13 @@ pub struct Liveness {
 impl Liveness {
     pub fn new() -> Self {
         Self {
-            last_beat: parking_lot::Mutex::new(Instant::now()),
+            last_beat: parking_lot::Mutex::new(crate::clock::mono()),
         }
     }
 
     /// 打一次心跳（主循环每轮调用）。
     pub fn beat(&self) {
-        *self.last_beat.lock() = Instant::now();
+        *self.last_beat.lock() = crate::clock::mono();
     }
 
     /// 距上次心跳多久。

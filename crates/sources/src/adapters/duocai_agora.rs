@@ -152,7 +152,7 @@ pub fn relogin() -> Result<DuocaiIdentity, SourceError> {
         *g = Some(id.clone());
     }
     let mut at = LAST_RELOGIN.lock().unwrap_or_else(|e| e.into_inner());
-    *at = Some(std::time::Instant::now());
+    *at = Some(vigilrec_config::clock::mono());
     Ok(id)
 }
 

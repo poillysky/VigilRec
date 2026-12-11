@@ -92,7 +92,7 @@ fn cover2_url_of(r: &RoomInfo) -> Option<String> {
 
 /// 房列表按热度（`f21/2`）降序，与 App 卡片热度榜同序。
 fn sort_by_heat(rooms: &mut [RoomInfo]) {
-    rooms.sort_by(|a, b| b.heat.cmp(&a.heat));
+    rooms.sort_by_key(|a| std::cmp::Reverse(a.heat));
 }
 
 fn room_to_baoyu(r: &RoomInfo) -> BaoyuRoom {
@@ -242,7 +242,7 @@ fn merge_channels(per_menu: Vec<(i64, Vec<RoomInfo>)>) -> Vec<(RoomInfo, Vec<Str
             }
         }
     }
-    merged.sort_by(|a, b| b.0.heat.cmp(&a.0.heat));
+    merged.sort_by_key(|a| std::cmp::Reverse(a.0.heat));
     merged
 }
 

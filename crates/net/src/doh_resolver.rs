@@ -90,7 +90,10 @@ impl DohResolver {
             return;
         }
         let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.insert(host.to_string(), (Instant::now(), ips.to_vec()));
+        guard.insert(
+            host.to_string(),
+            (vigilrec_config::clock::mono(), ips.to_vec()),
+        );
     }
 
     /// 依次尝试 DoH 端点；全部失败返回空。

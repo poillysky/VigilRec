@@ -117,7 +117,7 @@ impl Signer {
         uid: &str,
     ) -> Result<String, KiwiError> {
         let timeout = self.timeout;
-        let t0 = std::time::Instant::now();
+        let t0 = vigilrec_config::clock::mono();
         let session = bootstrap_session(timeout)?;
         let t_boot = t0.elapsed();
         // 9648 走节点池动态节点（dns 名 kiwi_go），9875 无对应 dns 名则回退静态地址。

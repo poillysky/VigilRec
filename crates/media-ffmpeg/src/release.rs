@@ -526,7 +526,7 @@ pub fn wait_until_idle(
     poll: Duration,
     sleep: &dyn Fn(Duration),
 ) -> Result<(), ReleaseError> {
-    let started = std::time::Instant::now();
+    let started = vigilrec_config::clock::mono();
     loop {
         if !is_busy() {
             return Ok(());

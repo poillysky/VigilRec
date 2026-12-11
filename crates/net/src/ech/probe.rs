@@ -7,7 +7,7 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use btls::ssl::{Ssl, SslConnector, SslMethod, SslVerifyMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -130,7 +130,7 @@ const RACE_DOWN_BYTES: usize = 1024 * 1024;
 /// 降级为握手延迟样本。
 pub async fn probe_addr_speed(ech_list: &[u8], addr: SocketAddr) -> Option<(Duration, usize)> {
     let ssl = ech_ssl(ech_list, RACE_PROBE_HOST)?;
-    let t0 = Instant::now();
+    let t0 = vigilrec_config::clock::mono();
     tokio::time::timeout(RACE_TIMEOUT, async {
         let tcp = TcpStream::connect(addr).await?;
         let mut stream = SslStream::new(ssl, tcp)?;

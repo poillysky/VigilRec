@@ -15,7 +15,7 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// stderr 保留的尾部行数。
 pub const STDERR_TAIL_LINES: usize = 12;
@@ -160,7 +160,7 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<ProcOutpu
         }
     })?;
 
-    let start = Instant::now();
+    let start = vigilrec_config::clock::mono();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -269,7 +269,7 @@ mod tests {
     fn timeout_kills_child() {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 5");
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let err = run_with_timeout(cmd, Duration::from_millis(120)).unwrap_err();
         assert!(matches!(err, ProcError::Timeout { .. }), "{err}");
         assert!(

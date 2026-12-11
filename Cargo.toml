@@ -29,9 +29,11 @@ unsafe_code = "forbid"
 unused_must_use = "deny"
 
 [workspace.lints.clippy]
-all = "warn"
-# 关键正确性 lint 升级为 deny
-unwrap_used = "warn"
+# 组必须低于单条 lint 的 priority，否则 `all` 与 `unwrap_used` 同优先级会冲突。
+all = { level = "warn", priority = -1 }
+# 关键正确性 lint 升级为 deny：生产代码 unwrap 已清零（全部 unwrap 只存在于
+# `#[cfg(test)]` 模块，并已在模块级 `#[allow(clippy::unwrap_used)]` 声明）。
+unwrap_used = "deny"
 
 # 骨架期：空壳 crate 尚在按架构文档 §1 预声明下层依赖、未到真正使用阶段，
 # 暂将 cargo 的 unused_dependencies 降为 allow（非掩盖真问题——真实实现落地后

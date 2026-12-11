@@ -342,7 +342,7 @@ fn drive(
     let mut stderr_tail: Vec<String> = Vec::new();
     let mut panic_msg: Option<String> = None;
     let mut killed = false;
-    let started = std::time::Instant::now();
+    let started = vigilrec_config::clock::mono();
     let mut eofs = 0u8;
 
     loop {

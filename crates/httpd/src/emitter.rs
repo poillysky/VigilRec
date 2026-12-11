@@ -132,8 +132,8 @@ impl Mailbox {
     ///
     /// 返回 `None` 表示：超时且无货，或信箱已关闭。
     pub fn pop(&self, timeout_ms: u64) -> Option<Command> {
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.min(3_600_000));
+        let deadline = vigilrec_config::clock::mono()
+            + std::time::Duration::from_millis(timeout_ms.min(3_600_000));
         let mut q = self.inner.lock();
         loop {
             if let Some(cmd) = q.pop_front() {
@@ -142,7 +142,7 @@ impl Mailbox {
             if *self.closed.lock() {
                 return None;
             }
-            let now = std::time::Instant::now();
+            let now = vigilrec_config::clock::mono();
             if now >= deadline {
                 return None;
             }
@@ -548,8 +548,8 @@ impl<T> DataChannel<T> {
 
     /// 取一条（`timeout_ms` 为 0 表示不等待）。
     pub fn recv(&self, timeout_ms: u64) -> Option<T> {
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.min(3_600_000));
+        let deadline = vigilrec_config::clock::mono()
+            + std::time::Duration::from_millis(timeout_ms.min(3_600_000));
         let mut q = self.inner.lock();
         loop {
             if let Some(item) = q.pop_front() {
@@ -558,7 +558,7 @@ impl<T> DataChannel<T> {
             if *self.closed.lock() {
                 return None;
             }
-            let now = std::time::Instant::now();
+            let now = vigilrec_config::clock::mono();
             if now >= deadline {
                 return None;
             }

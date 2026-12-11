@@ -169,7 +169,7 @@ impl Engine {
             url: &room.url,
             name: &room.name,
         };
-        let started = Instant::now();
+        let started = vigilrec_config::clock::mono();
         // 单次探测最多等 6 秒：wreq 客户端级超时是 30 秒，叠加 3 次重试会让
         // 「检查中…」白等半分钟；这里整体截断，超时按不可达处理。
         let probe =
@@ -351,7 +351,7 @@ impl Engine {
             url: &room.url,
             name: &room.name,
         };
-        let started = Instant::now();
+        let started = vigilrec_config::clock::mono();
         // 房间探测给 20s 硬预算：底层 GET 单请求 30s、最多重试 3 次，直接放任
         // 会占用探测许可 90s，拖死同平台其它房间的调度。20s 后取消并按传输
         // 错误退避重试（阶段总上限 30s）。

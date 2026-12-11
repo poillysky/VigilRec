@@ -73,7 +73,7 @@ pub fn retry_delay(attempt: u32, remaining: Duration) -> Duration {
 /// 剩余时间（已过期返回 `None`）。
 pub fn remaining_until(deadline: Instant) -> Option<Duration> {
     deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(vigilrec_config::clock::mono())
         .filter(|d| !d.is_zero())
 }
 
@@ -149,7 +149,7 @@ impl Mp4Downloader {
                 .map_err(|e| NetError::Request(format!("创建目录失败: {e}")))?;
         }
 
-        let deadline = Instant::now() + self.deadline;
+        let deadline = vigilrec_config::clock::mono() + self.deadline;
         let mut attempt = 0u32;
         let mut last_err = String::new();
 

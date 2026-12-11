@@ -311,13 +311,13 @@ impl SessionWriter {
         let Some(tx) = &self.tx else {
             return false;
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        let deadline = vigilrec_config::clock::mono() + std::time::Duration::from_millis(wait_ms);
         let mut frag = frag;
         loop {
             match tx.try_send(frag) {
                 Ok(()) => return true,
                 Err(tokio::sync::mpsc::error::TrySendError::Full(f)) => {
-                    if std::time::Instant::now() >= deadline {
+                    if vigilrec_config::clock::mono() >= deadline {
                         return false;
                     }
                     frag = f;

@@ -1105,12 +1105,12 @@ where
 
 /// 可被取消打断的 sleep：分段轮询，取消后立即返回。
 fn sleep_cancellable(duration: std::time::Duration, cancel: &CancelFlag) {
-    let deadline = std::time::Instant::now() + duration;
+    let deadline = vigilrec_config::clock::mono() + duration;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return;
         }
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.saturating_duration_since(vigilrec_config::clock::mono());
         if left.is_zero() {
             return;
         }

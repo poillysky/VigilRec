@@ -12,7 +12,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rand::rngs::OsRng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -663,7 +663,7 @@ fn login_body(session: &Session) -> WireWriter {
 }
 
 async fn reader_loop<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(shared: Arc<Shared<T>>) {
-    let mut last_received = Instant::now();
+    let mut last_received = vigilrec_config::clock::mono();
     let mut next_ping = last_received + LINKD_PING_EVERY;
     loop {
         if shared.closed.load(Ordering::SeqCst) {
@@ -672,7 +672,7 @@ async fn reader_loop<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(shared:
         // 1s 读超时：既响应用户关闭，也驱动心跳与空闲检测。
         match timeout(Duration::from_secs(1), shared.read_frame()).await {
             Ok(Ok(frame)) => {
-                last_received = Instant::now();
+                last_received = vigilrec_config::clock::mono();
                 shared.route_frame(frame);
             }
             Ok(Err(_error)) => {
@@ -684,7 +684,7 @@ async fn reader_loop<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(shared:
                     shared.mark_closed();
                     break;
                 }
-                if Instant::now() >= next_ping {
+                if vigilrec_config::clock::mono() >= next_ping {
                     let mut body = WireWriter::new();
                     body.i16(0);
                     body.u32(shared.next_sequence());
@@ -692,7 +692,7 @@ async fn reader_loop<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(shared:
                         shared.mark_closed();
                         break;
                     }
-                    next_ping = Instant::now() + LINKD_PING_EVERY;
+                    next_ping = vigilrec_config::clock::mono() + LINKD_PING_EVERY;
                 }
             }
         }

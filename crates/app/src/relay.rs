@@ -157,7 +157,7 @@ impl RelayManager {
         let mut sessions = self.sessions.write();
         if let Some(s) = sessions.get_mut(room) {
             s.connections += 1;
-            s.last_active = Instant::now();
+            s.last_active = vigilrec_config::clock::mono();
             return Subscription {
                 session_id: s.id,
                 rx: s.tx.subscribe(),
@@ -176,7 +176,7 @@ impl RelayManager {
                 tx: tx.clone(),
                 buffer: RelayBuffer::new(),
                 connections: 1,
-                last_active: Instant::now(),
+                last_active: vigilrec_config::clock::mono(),
                 stop,
                 state: RelayState::Connecting,
             },
@@ -198,7 +198,7 @@ impl RelayManager {
             }
             s.connections = s.connections.saturating_sub(1);
             if s.connections == 0 {
-                s.last_active = Instant::now();
+                s.last_active = vigilrec_config::clock::mono();
             }
         }
     }
@@ -383,7 +383,7 @@ pub async fn run(manager: Arc<RelayManager>, job: RelayJob, cancel: CancelFlag) 
     let mut chunker_task: Option<tokio::task::JoinHandle<(u64, u64)>> = None;
 
     let mut downloaded: HashSet<u64> = HashSet::new();
-    let mut last_feed = Instant::now();
+    let mut last_feed = vigilrec_config::clock::mono();
     let mut stall_refreshes = 0u32;
 
     loop {
@@ -406,7 +406,7 @@ pub async fn run(manager: Arc<RelayManager>, job: RelayJob, cancel: CancelFlag) 
             }
             stall_refreshes += 1;
             tracing::warn!(room = %room, "转推喂流停滞，重建上游");
-            last_feed = Instant::now();
+            last_feed = vigilrec_config::clock::mono();
         }
 
         let fetched = match source.fetch().await {
@@ -482,7 +482,7 @@ pub async fn run(manager: Arc<RelayManager>, job: RelayJob, cancel: CancelFlag) 
             break;
         }
         if fresh > 0 {
-            last_feed = Instant::now();
+            last_feed = vigilrec_config::clock::mono();
             stall_refreshes = 0;
             if converter.is_some() {
                 manager.set_state(&room, session_id, RelayState::Live);

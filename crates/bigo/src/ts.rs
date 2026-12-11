@@ -492,7 +492,7 @@ impl<W: Write> NativeTsMux<W> {
         }
 
         let mut dts = pts;
-        let now = Instant::now();
+        let now = vigilrec_config::clock::mono();
         if frame.video {
             if codec != self.codec {
                 return Err(NativeTsError::VideoCodecChanged);

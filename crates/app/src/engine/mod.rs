@@ -26,7 +26,7 @@ pub(super) use std::collections::BTreeMap;
 pub(super) use std::collections::BTreeSet;
 pub(super) use std::path::{Path, PathBuf};
 pub(super) use std::sync::{Arc, OnceLock, Weak};
-pub(super) use std::time::{Duration, Instant};
+pub(super) use std::time::Duration;
 
 pub(super) use async_trait::async_trait;
 pub(super) use parking_lot::Mutex;

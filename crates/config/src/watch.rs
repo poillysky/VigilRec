@@ -51,7 +51,7 @@ impl ConfigWatcher {
                     match rx.recv_timeout(window) {
                         Ok(()) => {
                             // 收到事件：刷新时间戳，等窗口静默
-                            last = Some(Instant::now());
+                            last = Some(crate::clock::mono());
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if let Some(t) = last.take() {

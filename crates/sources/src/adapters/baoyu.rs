@@ -834,7 +834,7 @@ impl Baoyu {
             match fetch_plat_rooms(ctx, PLAT_BANTANG).await {
                 Ok((items, complete)) => {
                     *guard = Some(PlatListCache {
-                        at: Instant::now(),
+                        at: vigilrec_config::clock::mono(),
                         items,
                         complete,
                     });
@@ -1142,7 +1142,7 @@ fn plat_slot(plat: i64) -> PlatSlot {
 async fn store_plat_cache(plat: i64, items: Vec<PlatRoomItem>, complete: bool) {
     let slot = plat_slot(plat);
     *slot.lock().await = Some(PlatListCache {
-        at: Instant::now(),
+        at: vigilrec_config::clock::mono(),
         items,
         complete,
     });
@@ -1172,7 +1172,7 @@ async fn plat_room_cached(ctx: &AdapterCtx, plat: i64, rid: &str) -> CachedRoom 
         match fetch_plat_rooms(ctx, plat).await {
             Ok((items, complete)) => {
                 *guard = Some(PlatListCache {
-                    at: Instant::now(),
+                    at: vigilrec_config::clock::mono(),
                     items,
                     complete,
                 });

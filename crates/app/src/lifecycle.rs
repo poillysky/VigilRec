@@ -10,7 +10,7 @@
 //! 让后面的 flush/finalize 至少有机会跑完自己能跑的部分。
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use vigilrec_config::status::Liveness;
 
@@ -191,13 +191,13 @@ impl ShutdownCoordinator {
     /// 执行关闭。**消耗 self**：关闭只能跑一次，允许重入等于允许把已经
     /// flush 过的写线程再 join 一遍。
     pub fn run(mut self, reason: ShutdownReason) -> ShutdownReport {
-        let started = Instant::now();
+        let started = vigilrec_config::clock::mono();
         // 按阶段顺序稳定排序，保证「先停探测再停取流」。
         self.phases.sort_by_key(|(p, _)| *p);
 
         let mut outcomes = Vec::with_capacity(self.phases.len());
         for (phase, f) in self.phases {
-            let t0 = Instant::now();
+            let t0 = vigilrec_config::clock::mono();
             // 打一次心跳：让外部 liveness 在长阶段（finalize 可能 10s）里
             // 仍看到进程活着。
             if let Some(l) = &self.liveness {
@@ -322,7 +322,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(3));
             Ok(())
         });
-        let t0 = Instant::now();
+        let t0 = std::time::Instant::now();
         let rep = c.run(ShutdownReason::Signal);
         // 不能等满 3 秒。
         assert!(t0.elapsed() < Duration::from_millis(2_900));

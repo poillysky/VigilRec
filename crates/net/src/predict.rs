@@ -693,7 +693,7 @@ impl PredictionEngine {
 
     /// 训练两个模型（样本不够就跳过，返回原因）。
     pub fn train_all(&self, now_ms: i64) -> TrainReport {
-        let started = std::time::Instant::now();
+        let started = vigilrec_config::clock::mono();
         self.store.prune_old(now_ms);
 
         let (cdn_trained, cdn_skip) = self.train_cdn();

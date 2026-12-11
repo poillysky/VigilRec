@@ -533,7 +533,7 @@ async fn fetch_ap_ticket_with_retry(
     http: &dyn HttpClient,
     req: &TicketReq<'_>,
 ) -> (Result<String, String>, u32) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(TICKET_RETRY_WINDOW_SECS);
+    let deadline = vigilrec_config::clock::mono() + Duration::from_secs(TICKET_RETRY_WINDOW_SECS);
     let mut attempt = 0u32;
     loop {
         attempt += 1;
@@ -541,7 +541,9 @@ async fn fetch_ap_ticket_with_retry(
         let one = tokio::time::timeout(Duration::from_secs(3), fetch_ap_ticket(http, req)).await;
         match one {
             Ok(Ok(ticket)) => return (Ok(ticket), attempt),
-            Ok(Err(e)) if e.contains("code=2010009") && std::time::Instant::now() < deadline => {
+            Ok(Err(e))
+                if e.contains("code=2010009") && vigilrec_config::clock::mono() < deadline =>
+            {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             Ok(Err(e)) => return (Err(e), attempt),
@@ -1376,7 +1378,7 @@ impl VideoSink {
     /// `AUD+SPS+PPS`，**再**把本包的 IDR 写进新片。反过来（先写 IDR 再换文件）
     /// 会让新片以 P 帧起头，独立播放或合并都花屏，而 ffprobe 完全看不出来。
     fn push(&mut self, pkt: RtpPacket) -> Option<SplitTrigger> {
-        let now = std::time::Instant::now();
+        let now = vigilrec_config::clock::mono();
         if self.wall_first.is_none() {
             self.wall_first = Some(now);
         }
@@ -1509,7 +1511,7 @@ impl VideoSink {
         self.pending.clear();
         // 新连接建立时旧轨时间已无意义：不重置会让静默判定在首个 RTP 到达前
         // 就触发「重新订阅」甚至再次 rejoin。
-        self.last_packet_at = Some(std::time::Instant::now());
+        self.last_packet_at = Some(vigilrec_config::clock::mono());
     }
 
     /// 双连接热备切换：换连接但**不换分片**。
@@ -1521,7 +1523,7 @@ impl VideoSink {
         self.depack.reset_for_new_stream();
         self.reorder = RtpReorder::new(DEFAULT_REORDER_WINDOW);
         self.pending.clear();
-        self.last_packet_at = Some(std::time::Instant::now());
+        self.last_packet_at = Some(vigilrec_config::clock::mono());
     }
 
     /// 重进房前把旧轨封片并开新片，返回新片序号。
@@ -1726,7 +1728,7 @@ impl AudioSink {
     }
 
     fn push(&mut self, pkt: &RtpPacket) {
-        let now = std::time::Instant::now();
+        let now = vigilrec_config::clock::mono();
         self.last_packet_at = Some(now);
         // 懒开：第一个真正要写的音频包到达时才建文件，避免"开了文件却一帧没写"的空壳。
         if !self.opened {
@@ -3164,7 +3166,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 if !split_seen {
                                     clamp_audio_drift(
                                         &mut audio,
-                                        std::time::Instant::now(),
+                                        vigilrec_config::clock::mono(),
                                         &mut skip_audio_packets,
                                     );
                                 }
@@ -3291,7 +3293,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                         if let Some(at) = video_change_at {
                             if now >= at {
                                 video_change_at = None;
-                                let now_std = std::time::Instant::now();
+                                let now_std = vigilrec_config::clock::mono();
                                 let silent = video.last_seen().is_none_or(|t| {
                                     now_std.duration_since(t) > Duration::from_secs(2)
                                 });
@@ -3310,7 +3312,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                         if let Some(at) = audio_change_at {
                             if now >= at {
                                 audio_change_at = None;
-                                let now_std = std::time::Instant::now();
+                                let now_std = vigilrec_config::clock::mono();
                                 let silent = audio.last_seen().is_none_or(|t| {
                                     now_std.duration_since(t) > Duration::from_secs(2)
                                 });
@@ -3374,7 +3376,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 let report = sess
                                     .pc
                                     .get_stats(
-                                        std::time::Instant::now(),
+                                        vigilrec_config::clock::mono(),
                                         rtc::statistics::StatsSelector::None,
                                     )
                                     .await;
@@ -3404,8 +3406,9 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 ));
                             }
                             if let Some(at) = video.last_seen() {
-                                let idle =
-                                    std::time::Instant::now().duration_since(at).as_secs_f64();
+                                let idle = vigilrec_config::clock::mono()
+                                    .duration_since(at)
+                                    .as_secs_f64();
                                 if idle >= VIDEO_STALL_SEC {
                                     if resub_count >= MAX_STALL_RESUB {
                                         // 重订阅救不回来：换一整条连接。与换轨同一条

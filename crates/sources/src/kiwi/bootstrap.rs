@@ -60,8 +60,10 @@ impl NodePool {
     }
 }
 
-fn pool_cache() -> &'static Mutex<Option<(Arc<NodePool>, Instant)>> {
-    static C: OnceLock<Mutex<Option<(Arc<NodePool>, Instant)>>> = OnceLock::new();
+type PoolCache = Mutex<Option<(Arc<NodePool>, Instant)>>;
+
+fn pool_cache() -> &'static PoolCache {
+    static C: OnceLock<PoolCache> = OnceLock::new();
     C.get_or_init(|| Mutex::new(None))
 }
 
@@ -77,7 +79,7 @@ pub(crate) fn pool_cached(timeout: Duration) -> Result<Arc<NodePool>, KiwiError>
     }
     let pool = Arc::new(fetch_pool(timeout)?);
     let mut g = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
-    *g = Some((Arc::clone(&pool), Instant::now()));
+    *g = Some((Arc::clone(&pool), vigilrec_config::clock::mono()));
     Ok(pool)
 }
 
@@ -117,7 +119,7 @@ fn bootstrap_once(timeout: Duration) -> Result<NodePool, KiwiError> {
     sock.connect(addr)?;
     sock.send(&pkt)?;
 
-    let start = Instant::now();
+    let start = vigilrec_config::clock::mono();
     let deadline = start + timeout;
     let mut next_send = start + RESEND_INTERVAL;
     let mut segs: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -128,7 +130,7 @@ fn bootstrap_once(timeout: Duration) -> Result<NodePool, KiwiError> {
         if let Ok(pool) = extract_pool(&segs) {
             return Ok(pool);
         }
-        let now = Instant::now();
+        let now = vigilrec_config::clock::mono();
         if now >= deadline {
             break;
         }

@@ -240,7 +240,7 @@ pub(crate) fn store_menus(batch: Vec<(i64, Vec<RoomInfo>)>) {
     }
     let snapshot = {
         let mut g = menu_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
+        let now = vigilrec_config::clock::mono();
         for (menu, rooms) in batch {
             g.insert(
                 menu,
@@ -267,7 +267,7 @@ pub(crate) fn cached_detail(id: i64) -> Option<Option<RoomInfo>> {
 
 pub(crate) fn store_detail(id: i64, room: Option<RoomInfo>) {
     let mut g = detail_cache().lock().unwrap_or_else(|e| e.into_inner());
-    g.insert(id, (room, Instant::now()));
+    g.insert(id, (room, vigilrec_config::clock::mono()));
 }
 
 /// 拉一个频道当前全部真人房（列表翻页 + 批量详情）。

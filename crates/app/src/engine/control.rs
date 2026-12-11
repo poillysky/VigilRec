@@ -80,7 +80,7 @@ impl RoomControl for Engine {
         let sign_uid = uid.trim().to_string();
         // kiwi 签名是同步阻塞的网络往返（8003 UDP + 9875 KCP），必须丢到阻塞池，
         // 否则会卡住整个 tokio worker，把面板与录制一起拖死。
-        let started = Instant::now();
+        let started = vigilrec_config::clock::mono();
         let cred = tokio::task::spawn_blocking(move || {
             vigilrec_sources::kiwi::sign_cached(&identity_file, timeout, &ch, &sign_uid)
         })
@@ -351,7 +351,7 @@ impl Engine {
             url: &room_cfg.url,
             name: &room_cfg.name,
         };
-        let started = Instant::now();
+        let started = vigilrec_config::clock::mono();
         let probe = adapter
             .probe(&actx, &roomref)
             .await

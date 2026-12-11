@@ -319,7 +319,7 @@ const BIGO_REQUEST_SPACING: Duration = if cfg!(test) {
 
 static BIGO_GATE: LazyLock<tokio::sync::Mutex<BigoGate>> = LazyLock::new(|| {
     tokio::sync::Mutex::new(BigoGate {
-        next: Instant::now(),
+        next: vigilrec_config::clock::mono(),
         cooldown_until: None,
     })
 });
@@ -328,7 +328,7 @@ async fn wait_turn() {
     loop {
         let wait = {
             let mut gate = BIGO_GATE.lock().await;
-            let now = Instant::now();
+            let now = vigilrec_config::clock::mono();
             let until = gate.cooldown_until.unwrap_or(now).max(gate.next);
             if until <= now {
                 gate.next = now + BIGO_REQUEST_SPACING;
@@ -348,7 +348,7 @@ async fn penalize(delay: Duration) {
         delay
     };
     let mut gate = BIGO_GATE.lock().await;
-    let until = Instant::now() + delay;
+    let until = vigilrec_config::clock::mono() + delay;
     gate.cooldown_until = Some(gate.cooldown_until.map_or(until, |old| old.max(until)));
     gate.next = gate.next.max(until);
 }

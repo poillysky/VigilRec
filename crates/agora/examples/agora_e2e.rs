@@ -55,7 +55,7 @@ async fn main() {
                     ap.uid, ap.edges
                 );
                 for (i, url) in ap.edge_urls().iter().enumerate() {
-                    let t0 = std::time::Instant::now();
+                    let t0 = vigilrec_config::clock::mono();
                     let r = tokio::time::timeout(
                         Duration::from_secs(8),
                         tokio_tungstenite::connect_async(url.clone()),

@@ -287,7 +287,7 @@ async fn fetch_all_rooms(ctx: &AdapterCtx) -> Result<Vec<CbRoom>, SourceError> {
             },
         });
     }
-    *cache.lock().await = Some((std::time::Instant::now(), rooms.clone()));
+    *cache.lock().await = Some((vigilrec_config::clock::mono(), rooms.clone()));
     Ok(rooms)
 }
 

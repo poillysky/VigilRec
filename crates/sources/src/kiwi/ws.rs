@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{SocketAddr, UdpSocket};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::crypto::{
     aes_cfb_decrypt, aes_cfb_encrypt, base64_encode, crc32_ieee, encrypt_path, rabbit_key,
@@ -217,8 +217,8 @@ impl WsClient {
             (4, header_x),
         ])?;
 
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
+        let deadline = vigilrec_config::clock::mono() + timeout;
+        while vigilrec_config::clock::mono() < deadline {
             self.receive(Duration::from_millis(500));
             if contains(&self.joined(), b"HTTP/1.1 101 Switching Protocols") {
                 self.handshake = true;
@@ -253,8 +253,8 @@ impl WsClient {
         self.send_segments(&[(sn, len_prefix), (sn + 1, body_x)])?;
         self.next_sn += 2;
 
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
+        let deadline = vigilrec_config::clock::mono() + timeout;
+        while vigilrec_config::clock::mono() < deadline {
             self.receive(Duration::from_millis(500));
             let raw = self.joined();
             let Some(marker) = find_sub(&raw, b"HTTP/1.1 101 Switching Protocols") else {
@@ -335,10 +335,10 @@ impl WsClient {
         let Some(sock) = self.conn.as_ref() else {
             return;
         };
-        let deadline = Instant::now() + d;
+        let deadline = vigilrec_config::clock::mono() + d;
         let mut buf = vec![0u8; 65535];
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+        while vigilrec_config::clock::mono() < deadline {
+            let remaining = deadline.saturating_duration_since(vigilrec_config::clock::mono());
             if remaining.is_zero() {
                 return;
             }

@@ -231,10 +231,10 @@ async fn fetch_rooms(ctx: &AdapterCtx, tab: &str) -> Result<Vec<RoomSummary>, So
     }
     // 人气降序，和参考列表的默认观感一致。
     rooms.sort_by_key(|r| std::cmp::Reverse(r.viewers));
-    cache
-        .lock()
-        .await
-        .insert(tab.to_string(), (std::time::Instant::now(), rooms.clone()));
+    cache.lock().await.insert(
+        tab.to_string(),
+        (vigilrec_config::clock::mono(), rooms.clone()),
+    );
     Ok(rooms)
 }
 

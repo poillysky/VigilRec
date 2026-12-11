@@ -75,7 +75,7 @@ impl WarmupCredential {
             return None;
         }
         st.value = fetched.to_string();
-        st.expires_at = Some(Instant::now() + self.ttl);
+        st.expires_at = Some(vigilrec_config::clock::mono() + self.ttl);
         Some(st.value.clone())
     }
 
@@ -92,7 +92,7 @@ fn usable(st: &State) -> Option<&str> {
         return None;
     }
     match st.expires_at {
-        Some(exp) if Instant::now() < exp => Some(&st.value),
+        Some(exp) if vigilrec_config::clock::mono() < exp => Some(&st.value),
         _ => None,
     }
 }

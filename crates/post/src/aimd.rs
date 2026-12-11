@@ -19,7 +19,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
@@ -304,7 +304,7 @@ impl SyncSemaphore {
 
     /// 抢许可（不可取消），内部用 1 小时兜底超时防止永久挂死。
     pub fn acquire(self: &Arc<Self>) -> Option<SemGuard> {
-        let start = Instant::now();
+        let start = vigilrec_config::clock::mono();
         let mut g = self.state.lock();
         loop {
             if g.in_use < g.permits {

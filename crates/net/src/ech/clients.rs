@@ -191,7 +191,7 @@ impl EchClients {
         {
             let map = self.map.lock().await;
             if let Some(e) = map.get(&host) {
-                if e.expires > Instant::now() {
+                if e.expires > vigilrec_config::clock::mono() {
                     return e.client.clone();
                 }
             }
@@ -212,7 +212,7 @@ impl EchClients {
                     let cached: Option<Option<wreq::Client>> = {
                         let map = this.map.lock().await;
                         map.get(&h)
-                            .filter(|e| e.expires > Instant::now())
+                            .filter(|e| e.expires > vigilrec_config::clock::mono())
                             .map(|e| e.client.clone())
                     };
                     let r = match cached {
@@ -240,7 +240,7 @@ impl EchClients {
                 host.to_string(),
                 Entry {
                     client: None,
-                    expires: Instant::now() + ENTRY_NEG_TTL,
+                    expires: vigilrec_config::clock::mono() + ENTRY_NEG_TTL,
                 },
             );
             return None;
@@ -302,9 +302,9 @@ impl EchClients {
         // 探活通过的条目走固定长寿 ENTRY_TTL，与借用 TTL 解耦；失败条目走固定
         // 负缓存。密钥轮换经 Rejected/驱逐路径自愈。
         let expires = if entry_client.is_some() {
-            Instant::now() + ENTRY_TTL
+            vigilrec_config::clock::mono() + ENTRY_TTL
         } else {
-            Instant::now() + ENTRY_NEG_TTL
+            vigilrec_config::clock::mono() + ENTRY_NEG_TTL
         };
         self.map.lock().await.insert(
             host.to_string(),
@@ -323,11 +323,13 @@ impl EchClients {
         {
             let slot = borrowed_slot().lock().await;
             match &*slot {
-                BorrowSlot::Ready(b) if b.expires > Instant::now() => {
+                BorrowSlot::Ready(b) if b.expires > vigilrec_config::clock::mono() => {
                     return Some(b.clone());
                 }
                 // 密钥轮换冷却：无任何可服务配置
-                BorrowSlot::Failed(until) if *until > Instant::now() => return None,
+                BorrowSlot::Failed(until) if *until > vigilrec_config::clock::mono() => {
+                    return None
+                }
                 // 过期旧配置：立即续用并踢后台刷新；旧配置即便密钥已轮换，
                 // per-host 探活也能用 retry_configs 就地换新
                 BorrowSlot::Ready(b) => {
@@ -343,8 +345,10 @@ impl EchClients {
         // 其他实例/后台刷新写入了就绪配置——先复查。
         let mut slot = borrowed_slot().lock().await;
         match &*slot {
-            BorrowSlot::Ready(b) if b.expires > Instant::now() => return Some(b.clone()),
-            BorrowSlot::Failed(until) if *until > Instant::now() => return None,
+            BorrowSlot::Ready(b) if b.expires > vigilrec_config::clock::mono() => {
+                return Some(b.clone())
+            }
+            BorrowSlot::Failed(until) if *until > vigilrec_config::clock::mono() => return None,
             _ => {}
         }
         let Some(b) = resolve_borrowed(&self.base).await else {
@@ -352,7 +356,7 @@ impl EchClients {
                 secs = BORROWED_FAIL_TTL.as_secs(),
                 "ech.borrowedResolveFailed"
             );
-            *slot = BorrowSlot::Failed(Instant::now() + BORROWED_FAIL_TTL);
+            *slot = BorrowSlot::Failed(vigilrec_config::clock::mono() + BORROWED_FAIL_TTL);
             return None;
         };
         *slot = BorrowSlot::Ready(b.clone());
@@ -376,12 +380,14 @@ impl EchClients {
                     match &*slot {
                         BorrowSlot::Ready(old) => {
                             *slot = BorrowSlot::Ready(Borrowed {
-                                expires: Instant::now() + BORROWED_REFRESH_RETRY,
+                                expires: vigilrec_config::clock::mono() + BORROWED_REFRESH_RETRY,
                                 ..old.clone()
                             });
                         }
                         _ => {
-                            *slot = BorrowSlot::Failed(Instant::now() + BORROWED_FAIL_TTL);
+                            *slot = BorrowSlot::Failed(
+                                vigilrec_config::clock::mono() + BORROWED_FAIL_TTL,
+                            );
                         }
                     }
                 }
@@ -405,7 +411,7 @@ impl EchClients {
     /// 同时踢后台刷新——刷新一旦成功会提前把槽位换回 Ready，ECH 通道不用干等
     /// 满冷却。
     async fn expire_borrowed(&self, ttl: Duration) {
-        *borrowed_slot().lock().await = BorrowSlot::Failed(Instant::now() + ttl);
+        *borrowed_slot().lock().await = BorrowSlot::Failed(vigilrec_config::clock::mono() + ttl);
         Self::spawn_borrowed_refresh(self.base.clone());
     }
 
@@ -433,7 +439,7 @@ impl EchClients {
                 host,
                 Entry {
                     client: None,
-                    expires: Instant::now() + ENTRY_NEG_TTL,
+                    expires: vigilrec_config::clock::mono() + ENTRY_NEG_TTL,
                 },
             );
         }
@@ -555,7 +561,7 @@ async fn resolve_borrowed(doh_client: &wreq::Client) -> Option<Borrowed> {
     Some(Borrowed {
         ech_list: ech_cfg,
         addrs,
-        expires: Instant::now() + ttl,
+        expires: vigilrec_config::clock::mono() + ttl,
     })
 }
 

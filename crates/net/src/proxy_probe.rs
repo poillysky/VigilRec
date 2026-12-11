@@ -18,7 +18,7 @@
 //! 代理的作用是**建立连接**。目标站回 403/503 说明链路是通的（是站点在
 //! 拒绝，不是代理在拒绝）。只有 `407` 是代理自身拒绝——必须单独报出来。
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::profile::ClientProfile;
 use crate::NetError;
@@ -156,7 +156,7 @@ pub async fn probe_proxy(
         }
     };
 
-    let started = Instant::now();
+    let started = vigilrec_config::clock::mono();
     let fut = client
         .get(target)
         .header("User-Agent", profile.user_agent())

@@ -105,7 +105,7 @@ impl Bucket {
             capacity,
             state: Mutex::new(BucketState {
                 tokens: capacity,
-                last: Instant::now(),
+                last: vigilrec_config::clock::mono(),
             }),
         }
     }
@@ -115,7 +115,7 @@ impl Bucket {
         loop {
             let wait = {
                 let mut st = self.state.lock().await;
-                let now = Instant::now();
+                let now = vigilrec_config::clock::mono();
                 let elapsed = now.saturating_duration_since(st.last).as_secs_f64();
                 st.last = now;
                 st.tokens = (st.tokens + elapsed * self.rate).min(self.capacity);

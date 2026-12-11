@@ -28,7 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -415,7 +415,7 @@ impl CdnRacer {
             let cand = candidates[idx].clone();
             let leg = leg.clone();
             first.spawn(async move {
-                let started = Instant::now();
+                let started = vigilrec_config::clock::mono();
                 let got = leg.get(&cand.url).await;
                 (cand.tld, got, started.elapsed().as_millis() as u64, idx)
             });
@@ -459,7 +459,7 @@ impl CdnRacer {
             let leg = leg.clone();
             let cand = cand.clone();
             tasks.spawn(async move {
-                let started = Instant::now();
+                let started = vigilrec_config::clock::mono();
                 let got = leg.get(&cand.url).await;
                 (cand.tld, Some(got), started.elapsed().as_millis() as u64)
             });
@@ -476,7 +476,7 @@ impl CdnRacer {
                 let label = format!("{}+ech", cand.tld);
                 let target = cand.url.clone();
                 tasks.spawn(async move {
-                    let started = Instant::now();
+                    let started = vigilrec_config::clock::mono();
                     tokio::time::sleep(ECH_LEG_DELAY).await;
                     let Some(client) = ech.ech_client_for(&host).await else {
                         return (label, None, 0);

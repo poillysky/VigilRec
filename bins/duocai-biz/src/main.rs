@@ -108,10 +108,7 @@ fn run() -> Result<(), String> {
             other => parse_u32(other)?,
         });
     }
-    let addr = match host {
-        Some(h) => Some((h, port)),
-        None => None,
-    };
+    let addr = host.map(|h| (h, port));
 
     let identity = duocai_agora::identity()
         .map_err(|e| format!("读取多彩身份失败（先点一次「游客登录」）: {e}"))?;
@@ -152,7 +149,7 @@ fn parse_u32(s: &str) -> Result<u32, String> {
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if clean.len() % 2 != 0 {
+    if !clean.len().is_multiple_of(2) {
         return Err("--body-hex 长度必须是偶数".to_string());
     }
     let mut out = Vec::with_capacity(clean.len() / 2);

@@ -397,7 +397,7 @@ impl CoverCache {
     }
 
     fn get(&self, key: &str) -> Option<Entry> {
-        let now = Instant::now();
+        let now = vigilrec_config::clock::mono();
         let mut map = self.entries.lock();
         match map.get(key) {
             Some(e) if e.expires_at() > now => Some(e.clone()),
@@ -416,7 +416,7 @@ impl CoverCache {
             Entry::Hit {
                 mime,
                 bytes,
-                expires: Instant::now() + POSITIVE_TTL,
+                expires: vigilrec_config::clock::mono() + POSITIVE_TTL,
             },
         );
     }
@@ -426,7 +426,7 @@ impl CoverCache {
             key.to_string(),
             Entry::Miss {
                 reason: reason.into(),
-                expires: Instant::now() + ttl,
+                expires: vigilrec_config::clock::mono() + ttl,
             },
         );
     }
@@ -966,7 +966,7 @@ fn outcome_response(out: CoverOutcome) -> Response {
             bytes,
             from_cache,
         } => image_response(mime, bytes, from_cache),
-        CoverOutcome::Failed { reason, source } => placeholder_response(&reason, &source),
+        CoverOutcome::Failed { reason, source } => placeholder_response(&reason, source),
     }
 }
 
