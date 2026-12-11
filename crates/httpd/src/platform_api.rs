@@ -33,7 +33,8 @@ mod tests {
     /// 装配层不得绕过本模块直连平台路由，否则「加平台只改一处」立刻失效。
     #[test]
     fn app_never_merges_platform_routers_directly() {
-        let src = include_str!("app.rs");
+        // 装配代码在 `app/router.rs`（审计 C-01 把 `app.rs` 拆成目录后路径变了）。
+        let src = include_str!("app/router.rs");
         for name in [
             "baoyu_api",
             "bigo_api",

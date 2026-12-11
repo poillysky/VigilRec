@@ -12,6 +12,8 @@
 //! 「std 时钟」——`std::time::Instant::now()` 与裸 `Instant::now()` 都算违规。
 //!
 //! 扫描时剥掉注释与字符串字面量，并跳过 `#[cfg(test)]` 模块——测试里造时间戳是合理的。
+//! 整份文件以 `#![cfg(test)]` 开头（如 `httpd/src/app/tests.rs`，拆出去的测试模块）
+//! 也跳过：文件级 cfg 与被内联的 `#[cfg(test)] mod` 是同一种语义。
 
 use std::path::{Path, PathBuf};
 
@@ -187,6 +189,25 @@ fn clock_violations(text: &str) -> Vec<usize> {
     hits
 }
 
+/// 整份文件是否只作为测试编译（首部含 `#![cfg(test)]`）。
+///
+/// 拆出去的测试模块（`mod tests;` 指向独立 `.rs`）没有内联 `#[cfg(test)] mod {`
+/// 可供扫描器识别，只能靠文件级 cfg 属性判定。只检查文件头部的注释/属性块，
+/// 正文里出现同名文本不会误判。
+fn is_test_only_file(text: &str) -> bool {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with("#!") {
+            if t == "#![cfg(test)]" {
+                return true;
+            }
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
 #[test]
 fn std_clock_only_in_clock_module() {
     let root = crates_root();
@@ -201,6 +222,9 @@ fn std_clock_only_in_clock_module() {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("源码可读");
+        if is_test_only_file(&text) {
+            continue;
+        }
         for line in clock_violations(&text) {
             violations.push(format!("{}:{line}", rel.display()));
         }
@@ -234,4 +258,15 @@ let c = tokio::time::Instant::now();
 let d = SystemTime::now();
 "#;
     assert_eq!(clock_violations(text), vec![2, 3, 5]);
+}
+
+#[test]
+fn file_level_cfg_test_is_recognised() {
+    assert!(is_test_only_file(
+        "//! 测试模块\n#![cfg(test)]\n#![allow(clippy::unwrap_used)]\nuse super::*;\n"
+    ));
+    // 生产文件里出现同名文本（且在正文之后）不算。
+    assert!(!is_test_only_file(
+        "use std::time::SystemTime;\nconst S: &str = \"#![cfg(test)]\";\n"
+    ));
 }
