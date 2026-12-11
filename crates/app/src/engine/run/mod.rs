@@ -22,7 +22,23 @@ mod drivers;
 mod merge;
 mod playlist;
 mod progress;
+#[cfg(test)]
+mod stage_tests;
 mod webrtc;
+
+/// 阶段边界上的「起录 0 分片」判定只看错误码；完整错误串见
+/// [`playlist::zero_fragment_error`]。
+#[cfg(test)]
+fn playlist_zero_fragment_code(
+    platform: &str,
+    fragments: u64,
+    bytes: u64,
+    cancelled: bool,
+    reason: Option<&str>,
+) -> Option<String> {
+    playlist::zero_fragment_error(platform, fragments, bytes, cancelled, reason)
+        .map(|(code, _)| code)
+}
 
 /// 一次 run 的阶段上下文：全部是不可变引用或按需克隆的句柄。
 ///
@@ -38,6 +54,25 @@ pub(super) struct RunCtx<'a> {
     pub(super) host: &'a str,
     pub(super) started_ms: i64,
     pub(super) cancel: CancelFlag,
+}
+
+/// 本阶段（取流）产出的 staging 容器后缀。
+///
+/// 只决定**临时文件**的扩展名；归档容器的最终判定在 finalize（嗅探真实字节）。
+/// 纯函数，单测覆盖全部 `StreamPlan` 变体。
+fn staging_container_for(plan: &StreamPlan) -> &'static str {
+    match plan {
+        StreamPlan::Flv(_) => "flv",
+        StreamPlan::Direct(direct) => match direct.container {
+            vigilrec_sources::Container::Ts => "ts",
+            _ => "mp4",
+        },
+        StreamPlan::Hls(_) | StreamPlan::Dash(_) | StreamPlan::WebRtc(_) => "mp4",
+        // RTMP 由 ffmpeg 产出 mpegts，落盘为 `.ts`（收尾 -c copy 换 mp4）。
+        StreamPlan::Rtmp(_) => "ts",
+        // BIGO 原生直接封装 MPEG-TS，天然就是 `.ts`。
+        StreamPlan::Native(_) => "ts",
+    }
 }
 
 impl Engine {
@@ -483,18 +518,7 @@ impl Engine {
         // 是 fMP4 分片（同一平台不同线路会变），启动时无从得知，收尾时用
         // `sniff_file` 判真实容器再决定要不要 `-c copy` 换封装（见
         // `finalize_and_post`）。staging 名字只是临时中转，归档名才是给用户看的。
-        let staging_container = match &plan {
-            StreamPlan::Flv(_) => "flv",
-            StreamPlan::Direct(direct) => match direct.container {
-                vigilrec_sources::Container::Ts => "ts",
-                _ => "mp4",
-            },
-            StreamPlan::Hls(_) | StreamPlan::Dash(_) | StreamPlan::WebRtc(_) => "mp4",
-            // RTMP 由 ffmpeg 产出 mpegts，落盘为 `.ts`（收尾 -c copy 换 mp4）。
-            StreamPlan::Rtmp(_) => "ts",
-            // BIGO 原生直接封装 MPEG-TS，天然就是 `.ts`。
-            StreamPlan::Native(_) => "ts",
-        };
+        let staging_container = staging_container_for(&plan);
         // 文件名口径对齐参考实现 `layout.rs session_stem`：
         // - `archive_merge_enabled=true` → `<host>_<stamp>-P01`（part 从 1 起补零两位）；
         // - 关闭合并 → 单片模板口径（`staging_template`，默认不带 `-P`）。

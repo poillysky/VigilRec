@@ -601,22 +601,14 @@ impl Engine {
         // `no_media_live` 指数退避，把"秒停重试"变成"退避重试"。
         // 仅在非主动取消时触发（用户 stop / 磁盘低水位优雅收尾不算）。
         let cancelled = interrupt_reason.as_deref() == Some("cancelled");
-        if total_fragments == 0 && total_bytes == 0 && !cancelled {
-            let reason = interrupt_reason.as_deref().unwrap_or("no_fragments");
-            // FC2 死 token 是**自愈型瞬时错误**：起录撞上并发 control WS 的陪跑死
-            // token，子清单/分片全 403，但退避后再起录通常就拿到活 token 成功。
-            // 用独立码 `fc2.dead_token` 走软失败通道（面板只显示 Backoff、只打 WARN、
-            // 不写红字 PermanentError、不触发 5 分钟离线冷却），避免退避那一瞬在面板
-            // 闪一条红条。非 fc2 平台沿用 `no_media_live`（可能是主播真下播）。
-            let code = if c.room.platform == "fc2" {
-                "fc2.dead_token".to_string()
-            } else {
-                "no_media_live".to_string()
-            };
-            return Err((
-                code,
-                format!("起录一帧未录到（{reason}），疑似死 token，退避重试"),
-            ));
+        if let Some(err) = zero_fragment_error(
+            &c.room.platform,
+            total_fragments,
+            total_bytes,
+            cancelled,
+            interrupt_reason.as_deref(),
+        ) {
+            return Err(err);
         }
         Ok(Recorded {
             session_id: session_id_first,
@@ -625,6 +617,43 @@ impl Engine {
             final_media: part0_final,
         })
     }
+}
+
+/// 「起录 0 分片」判定：全程一帧没录到且不是主动取消 → 折成错误码交给外层退避。
+///
+/// 全程一帧没录到（`fragments == 0` 且 `bytes == 0`）：典型是
+/// FC2「死 token」——起录撞上并发 control WS 拿到的陪跑死 token，master
+/// 壳能解析（甚至能看到 from_seq），但其下发的子清单/分片全部 403，重解析
+/// 又拿回同一 URL，最终以 PlaylistErrors 收尾。此时若返回 Ok(Recorded{0})，
+/// 外层把它当"正常录到媒体"清零所有计数，30s 冷却后立刻重开 → 又撞死 token
+/// → 无限 0 字节循环（每轮都刷一条 unplayable）。改为走错误通道让外层按
+/// `no_media_live` 指数退避，把"秒停重试"变成"退避重试"。
+/// 仅在非主动取消时触发（用户 stop / 磁盘低水位优雅收尾不算）。
+pub(super) fn zero_fragment_error(
+    platform: &str,
+    fragments: u64,
+    bytes: u64,
+    cancelled: bool,
+    reason: Option<&str>,
+) -> Option<(String, String)> {
+    if cancelled || fragments > 0 || bytes > 0 {
+        return None;
+    }
+    let reason = reason.unwrap_or("no_fragments");
+    // FC2 死 token 是**自愈型瞬时错误**：起录撞上并发 control WS 的陪跑死
+    // token，子清单/分片全 403，但退避后再起录通常就拿到活 token 成功。
+    // 用独立码 `fc2.dead_token` 走软失败通道（面板只显示 Backoff、只打 WARN、
+    // 不写红字 PermanentError、不触发 5 分钟离线冷却），避免退避那一瞬在面板
+    // 闪一条红条。非 fc2 平台沿用 `no_media_live`（可能是主播真下播）。
+    let code = if platform == "fc2" {
+        "fc2.dead_token".to_string()
+    } else {
+        "no_media_live".to_string()
+    };
+    Some((
+        code,
+        format!("起录一帧未录到（{reason}），疑似死 token，退避重试"),
+    ))
 }
 
 /// 平台重新解析器：把「重新探活 → resolve」包成 HLS 会话可用的
