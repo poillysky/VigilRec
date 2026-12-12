@@ -54,6 +54,11 @@ fn no_bare_spawn_in_production_code() {
         let Ok(src) = fs::read_to_string(&path) else {
             continue;
         };
+        // 拆出去的测试模块（`mod tests;` 指向独立 `.rs`）没有内联
+        // `#[cfg(test)]` 可剥离，只能靠文件级 `#![cfg(test)]` 判定。
+        if is_test_only_file(&src) {
+            continue;
+        }
         let prod = strip_cfg_test(&src);
         for (no, line) in prod.lines().enumerate() {
             if strip_strings_and_comments(line).contains("tokio::spawn") {
@@ -67,6 +72,24 @@ fn no_bare_spawn_in_production_code() {
         "生产代码出现裸 tokio::spawn，请改用 vigilrec_task::TaskSet::process_global().spawn(name, fut)：\n{}",
         violations.join("\n")
     );
+}
+
+/// 整份文件是否只作为测试编译（首部含 `#![cfg(test)]`）。
+///
+/// 与 `crates/config/tests/clock_singleton.rs` 同一判据：只看文件头部的
+/// 注释/属性块，正文出现同名文本不会误判。
+fn is_test_only_file(src: &str) -> bool {
+    for line in src.lines() {
+        let t = line.trim();
+        if t == "#![cfg(test)]" {
+            return true;
+        }
+        if t.is_empty() || t.starts_with("//") || t.starts_with("#!") {
+            continue;
+        }
+        return false;
+    }
+    false
 }
 
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {

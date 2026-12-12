@@ -1,0 +1,865 @@
+//! 写入协调：轮询节拍、非阻塞收割、判停线结算与派发（`run` 主循环）。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::task::JoinSet;
+use vigilrec_media::ingest::IngestError;
+use vigilrec_media::m3u8::HlsSegment;
+use vigilrec_media::sniff::is_init_segment;
+
+use crate::limiter::{CancelFlag, DownloadRateLimiter};
+use crate::ordered::{judge_tail_404, TailVerdict, WriteDecision};
+use crate::segment::{ByteRange, SegmentOutcome};
+use crate::stopline::{
+    RoundKind, StopReason, StopVerdict, MAX_STALL_REFRESHES, STALL_REFRESH_AFTER_MS,
+    STALL_REFRESH_INTERVAL_MS, WARM_REFRESH_INTERVAL_MS,
+};
+
+use super::{
+    now_ms, DownloadJob, FetchedPlaylist, PlaylistRefresh, SegmentFetcher, SessionOutcome,
+    SessionRunner, ACTIVE_DOWNLOAD_POLL_MS,
+};
+
+/// 一个分片任务的回报（含 init 世代快照）。
+#[derive(Debug)]
+struct JobReport {
+    seq: u64,
+    duration_ms: u64,
+    is_tail: bool,
+    generation: u64,
+    /// `(init URL, 取回的字节；`None` = 取回失败)`。
+    init: Option<(String, Option<Vec<u8>>)>,
+    outcome: SegmentOutcome,
+}
+
+/// 单拍收割统计。
+#[derive(Debug, Default)]
+struct HarvestStats {
+    /// 写盘成功片数。
+    progressed: u32,
+    /// 写盘字节数。
+    bytes: u64,
+    /// 普通下载失败片数（喂连续 CDN 失败线）。
+    cdn_failures: u32,
+    /// 尾片 404 等待发布（不喂 CDN 失败线）。
+    tail_waiting: u32,
+    /// 被取消。
+    cancelled: bool,
+}
+
+/// 可被取消打断的等待；返回 `true` 表示等待期间收到取消。
+///
+/// 对齐 `refs/screc` 的 `interruptible_sleep`：停止录制时不必等满一个轮询
+/// 节拍，关闭延迟从「最多 1.2s」降到「立即」。
+pub(super) async fn sleep_or_cancel(cancel: &CancelFlag, ms: u64) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(ms)) => false,
+        _ = cancel.cancelled() => true,
+    }
+}
+
+/// 一个下载任务的完整生命周期：媒体 → init → 回报。
+///
+/// init 取回放在任务内（而不是轮询线程）正是参考实现的做法：轮询节拍不受
+/// init 网络耗时影响；同一 URL 的 init 由取回器内部缓存去重，实际只下一次。
+/// init 取不回时该片按普通下载失败处理（没有 moov 的媒体片写不进去）。
+async fn run_job(
+    fetcher: Arc<dyn SegmentFetcher>,
+    job: DownloadJob,
+    limiter: Arc<DownloadRateLimiter>,
+    cancel: CancelFlag,
+) -> JobReport {
+    let seq = job.seq;
+    let duration_ms = job.duration_ms;
+    let is_tail = job.is_tail;
+    let generation = job.generation;
+    let init_url = job.init_url.clone();
+    let outcome = fetcher.fetch(&job, &limiter, &cancel).await;
+    let init = match (&outcome, init_url) {
+        (SegmentOutcome::Downloaded { .. }, Some(url)) => {
+            let got = fetcher.fetch_init(&url, &limiter, &cancel).await;
+            let bytes = match got {
+                SegmentOutcome::Downloaded { data, .. } if !data.is_empty() => Some(data),
+                SegmentOutcome::Cancelled => {
+                    return JobReport {
+                        seq,
+                        duration_ms,
+                        is_tail,
+                        generation,
+                        init: None,
+                        outcome: SegmentOutcome::Cancelled,
+                    };
+                }
+                _ => None,
+            };
+            Some((url, bytes))
+        }
+        _ => None,
+    };
+    JobReport {
+        seq,
+        duration_ms,
+        is_tail,
+        generation,
+        init,
+        outcome,
+    }
+}
+
+impl SessionRunner {
+    /// 真实录制轮次结算：L2 六类语义 → L1 三态 → 判停线。
+    ///
+    /// `into_outcome` 把本轮分片数/字节数带进 `Progress`，把三类失败带进
+    /// `Retry{reason,after}`；随后由三态的 `is_progress` / `is_retry` 裁定
+    /// 该刷写盘时钟还是该喂失败线。`RoundKind` 只在三态内部细分计数落点，
+    /// 不再各自维护一套「算不算进展」的判定——那是 L1/L2 语义分叉的根源。
+    fn settle_round(
+        &mut self,
+        kind: RoundKind,
+        segments: u32,
+        bytes: u64,
+        now_ms: u64,
+    ) -> StopVerdict {
+        let outcome = kind.into_outcome(segments, bytes);
+        let mut verdict = self.stops.observe_outcome(&outcome, kind, now_ms);
+        if outcome.is_progress() {
+            tracing::debug!(segments, bytes, "轮次结算：Progress（已刷写盘时钟）");
+        } else if outcome.is_retry() {
+            tracing::debug!(?kind, "轮次结算：Retry（失败计数已更新）");
+        }
+
+        // CDN 失败线：`PendingRetry` 是「有新片但一个都没下下来」的 DownloadFailed
+        // 终判，才喂这条线。`Evicted`（尾片被逐出）走 skip_permanent 不经过
+        // settle_round，天然不喂；`PlaylistSwapped`/`PlaylistSameUrl` 走清单线，也不喂。
+        if kind == RoundKind::PendingRetry {
+            match self.stops.observe_cdn_failure() {
+                StopVerdict::RefreshPlaylist if !verdict.is_stop() => {
+                    verdict = StopVerdict::RefreshPlaylist;
+                }
+                _ => {}
+            }
+        }
+        verdict
+    }
+
+    /// 把 `settle_round` 的动作翻成「停录原因 / 待重拉」。
+    ///
+    /// `Stop` 直接停；`RefreshPlaylist` 记入 `need_refresh`，由主循环顶部
+    /// **真的调用 `source.refresh()`** 重拉一次清单（不是打日志）。
+    fn take_verdict(verdict: StopVerdict, need_refresh: &mut bool) -> Option<StopReason> {
+        match verdict {
+            StopVerdict::Stop(reason) => Some(reason),
+            StopVerdict::RefreshPlaylist => {
+                *need_refresh = true;
+                None
+            }
+            StopVerdict::Continue => None,
+        }
+    }
+
+    /// 跑完整条会话直到结束/判停/取消。
+    ///
+    /// `now_ms` 是开录墙钟。判停线全程用墙钟毫秒（不是 `Instant`）——「暂停两
+    /// 小时再恢复」这种场景必须能判出超时。
+    pub async fn run(&mut self, start_ms: i64) -> SessionOutcome {
+        // `start_ms <= 0` 视为「现在」——判停线用墙钟，用 0 会立刻判 Stall
+        let mut clock = if start_ms > 0 {
+            start_ms as u64
+        } else {
+            now_ms().max(0) as u64
+        };
+        // 预取下一轮清单：本轮派发完立刻开始拉，省一个 RTT
+        let mut prefetch: Option<tokio::task::JoinHandle<Result<FetchedPlaylist, IngestError>>> =
+            None;
+        // 上一轮 settle 给出 `RefreshPlaylist` 时置位：下一轮顶部真的重拉一次清单。
+        let mut need_refresh = false;
+        // 预热刷新按墙钟 30s 一次；基线取会话开始时刻，避免一启动就重解析。
+        self.last_warm_refresh_ms = clock;
+        // 跨拍存活的在飞下载任务：轮询**不再等它们**，每拍只非阻塞收割已完成的。
+        //
+        // 这是「清单节拍不被下载耗时拖住」的关键（对齐参考
+        // `refs/StripchatRecorder` `fetch_loop`：1.2s 固定节拍拉清单 + report
+        // 通道异步收结果）。旧实现 `join_next().await` 要等本轮 8 片全下完，
+        // 实测一拍 8–19s，而 live 清单窗口只有 ~3 片（6s）——下载期间整段
+        // 窗口滑过，每轮稳定丢 1–2 片，日志就是 `清单出现缺口`。
+        let mut in_flight: JoinSet<JobReport> = JoinSet::new();
+        // 已建任务但尚未收尾的 seq（在飞 + 等并发许可），防同一片跨拍重复派发。
+        let mut queued: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        // 已建任务但没抢到并发许可，留到下一拍继续派发。
+        let mut pending_jobs: std::collections::VecDeque<DownloadJob> =
+            std::collections::VecDeque::new();
+
+        loop {
+            if self.cancel.is_cancelled() {
+                return self.outcome_cancelled();
+            }
+            // 每拍以当前墙钟为准：清单/init 等 await 可能耗时，沿用上一拍时钟
+            // 会把停滞窗口判短（参考实现同样每轮取一次 now）。
+            clock = now_ms().max(0) as u64;
+            if let Some(err) = self.writer.take_error() {
+                tracing::error!(error = %err, "写线程报错，录制中止");
+                return self.outcome_stopped(StopReason::Stall);
+            }
+            // 本拍有入队/缺口/换 URL 时跳过轮间 sleep，立刻追下一拍。
+            let mut skip_sleep = false;
+
+            // ---- 段 0：预热刷新（每 30s 后台重取清单 URL） ----
+            // 对齐参考 `fetch_loop`：周期重取让在用 URL 的年龄有上界；只有拿到
+            // **不同的** URL 才换。失败静默（debug），旧 URL 继续服役。
+            if self.warm_task.as_ref().is_some_and(|h| h.is_finished()) {
+                if let Some(handle) = self.warm_task.take() {
+                    match handle.await {
+                        Ok(PlaylistRefresh::Swapped(url)) if self.is_new_source_url(&url) => {
+                            tracing::info!(url = %url, "预热刷新：清单 URL 已换新");
+                            if let Some(handle) = prefetch.take() {
+                                handle.abort();
+                            }
+                            self.apply_playlist_swap(&url, clock, false);
+                        }
+                        Ok(PlaylistRefresh::NotRecordable(status)) => {
+                            tracing::warn!(%status, "预热刷新：流已不可录制，结束会话");
+                            if let Some(out) = self
+                                .drain_in_flight(&mut in_flight, &mut queued, &mut pending_jobs)
+                                .await
+                            {
+                                return out;
+                            }
+                            return self.outcome_ended();
+                        }
+                        Ok(PlaylistRefresh::RoomChanged) => {
+                            tracing::info!("预热刷新：主播已换场次，结束当前会话");
+                            if let Some(out) = self
+                                .drain_in_flight(&mut in_flight, &mut queued, &mut pending_jobs)
+                                .await
+                            {
+                                return out;
+                            }
+                            return self.outcome_ended();
+                        }
+                        Ok(PlaylistRefresh::NoUrl(status)) => {
+                            tracing::debug!(%status, "预热刷新：暂无可录制 URL");
+                        }
+                        Ok(PlaylistRefresh::Failed(e)) => {
+                            tracing::debug!(%e, "预热刷新失败（旧 URL 继续服役）");
+                        }
+                        Ok(PlaylistRefresh::Swapped(_)) | Ok(PlaylistRefresh::Unsupported) => {}
+                        Err(e) => tracing::debug!(%e, "预热刷新任务异常"),
+                    }
+                }
+            }
+            if self.warm_task.is_none()
+                && clock.saturating_sub(self.last_warm_refresh_ms) >= WARM_REFRESH_INTERVAL_MS
+            {
+                self.last_warm_refresh_ms = clock;
+                let src = self.source.clone();
+                self.warm_task = Some(vigilrec_task::TaskSet::process_global().spawn(
+                    "capture-warm-re-resolve",
+                    async move { src.re_resolve().await },
+                ));
+            }
+
+            // ---- 段 0：非阻塞收割已完成分片 ----
+            // 只取「已经回来的」，没回来的继续飞——轮询节拍因此恒定，
+            // 不会随下载耗时漂移，清单窗口不再整段滑过。
+            let mut stats = HarvestStats::default();
+            while let Some(joined) = in_flight.try_join_next() {
+                let Ok(report) = joined else { continue };
+                queued.remove(&report.seq);
+                let one = self.handle_report(report);
+                stats.progressed = stats.progressed.saturating_add(one.progressed);
+                stats.bytes = stats.bytes.saturating_add(one.bytes);
+                stats.cdn_failures = stats.cdn_failures.saturating_add(one.cdn_failures);
+                stats.tail_waiting = stats.tail_waiting.saturating_add(one.tail_waiting);
+                stats.cancelled |= one.cancelled;
+            }
+            if stats.cancelled {
+                return self.outcome_cancelled();
+            }
+            // 同拍既有写盘又有个别失败时，按「有进展」结算——CDN 活着，不该被
+            // 抖动期的零星失败推进判停线。
+            if stats.progressed > 0 {
+                if let Some(reason) = Self::take_verdict(
+                    self.settle_round(RoundKind::Downloaded, stats.progressed, stats.bytes, clock),
+                    &mut need_refresh,
+                ) {
+                    let _ = self.flush_ready(&[]);
+                    return self.outcome_stopped(reason);
+                }
+            } else {
+                // 对齐参考：没有「连续空轮 / 连续 pending」提前判死，只有
+                // 「45s 没有任何分片写盘」这一条兜底线。
+                if let StopVerdict::Stop(reason) = self.stops.check_idle(clock) {
+                    let _ = self.flush_ready(&[]);
+                    return self.outcome_stopped(reason);
+                }
+                // 每个普通失败喂一次连续 CDN 失败线；达阈值即响应式重解析。
+                for _ in 0..stats.cdn_failures {
+                    if self.stops.on_cdn_failure() {
+                        need_refresh = true;
+                    }
+                }
+                if stats.tail_waiting > 0 {
+                    tracing::debug!(
+                        count = stats.tail_waiting,
+                        "尾片尚未发布，下轮重试（不喂 CDN 失败线）"
+                    );
+                }
+            }
+
+            // ---- 段 0：响应式重解析 ----
+            // 参考实现：CDN 连续失败时重新解析播放地址；拿到**不同** URL 才算命中，
+            // 同 URL 按刷新失败计数，不回退到「拿死 URL 做热循环」。
+            if need_refresh {
+                need_refresh = false;
+                if let Some(handle) = prefetch.take() {
+                    handle.abort();
+                }
+                self.stops.reset_cdn_failures();
+                match self.source.re_resolve().await {
+                    PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
+                        tracing::info!(url = %url, "重新解析到新清单 URL");
+                        self.apply_playlist_swap(&url, clock, true);
+                        continue;
+                    }
+                    PlaylistRefresh::Swapped(_) => {
+                        tracing::warn!("重解析仍返回同一清单 URL，按刷新失败计数");
+                        if self.stops.on_playlist_refresh_failure() {
+                            let _ = self.flush_ready(&[]);
+                            return self.outcome_stopped(StopReason::PlaylistErrors);
+                        }
+                    }
+                    PlaylistRefresh::RoomChanged => {
+                        tracing::info!("主播已换到新直播，结束当前场次");
+                        if let Some(out) = self
+                            .drain_in_flight(&mut in_flight, &mut queued, &mut pending_jobs)
+                            .await
+                        {
+                            return out;
+                        }
+                        return self.outcome_ended();
+                    }
+                    PlaylistRefresh::NotRecordable(status) => {
+                        tracing::warn!(%status, "流当前不可录制，结束会话");
+                        if let Some(out) = self
+                            .drain_in_flight(&mut in_flight, &mut queued, &mut pending_jobs)
+                            .await
+                        {
+                            return out;
+                        }
+                        return self.outcome_ended();
+                    }
+                    PlaylistRefresh::NoUrl(status) => {
+                        tracing::warn!(%status, "可录制但未返回播放地址");
+                        if self.stops.on_playlist_refresh_failure() {
+                            return self.outcome_stopped(StopReason::PlaylistErrors);
+                        }
+                    }
+                    PlaylistRefresh::Failed(e) => {
+                        tracing::warn!(%e, "重新解析清单 URL 失败");
+                        if self.stops.on_playlist_refresh_failure() {
+                            return self.outcome_stopped(StopReason::PlaylistErrors);
+                        }
+                    }
+                    PlaylistRefresh::Unsupported => {}
+                }
+            }
+
+            // ---- 段 1：轮询 ----
+            let fetched = match prefetch.take() {
+                Some(handle) => match handle.await {
+                    Ok(r) => r,
+                    Err(_) => self.source.fetch().await,
+                },
+                None => self.source.fetch().await,
+            };
+
+            let fetched = match fetched {
+                Ok(f) => {
+                    // 常规轮询才更新基线；重拉的比较在上面单独做。
+                    self.last_playlist_url = Some(f.url.clone());
+                    f
+                }
+                Err(e) if e.is_normal_end() => {
+                    // 源已下播：把待派发/在飞分片全部收完、剩余连续前缀写完再收工。
+                    // 直接返回会把拆解后仍在下载的最后几片整段丢掉。
+                    tracing::info!(error = %e, "清单返回正常结束，等待在飞分片收尾");
+                    if let Some(out) = self
+                        .drain_in_flight(&mut in_flight, &mut queued, &mut pending_jobs)
+                        .await
+                    {
+                        return out;
+                    }
+                    return self.outcome_ended();
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "清单拉取失败");
+                    // 对齐参考：拉取失败先清零分片失败线，再走响应式重解析。
+                    self.stops.reset_cdn_failures();
+                    match self.source.re_resolve().await {
+                        PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
+                            tracing::info!(url = %url, "清单拉取失败后重新解析到新 URL");
+                            self.apply_playlist_swap(&url, clock, true);
+                            continue;
+                        }
+                        PlaylistRefresh::Swapped(_)
+                        | PlaylistRefresh::NoUrl(_)
+                        | PlaylistRefresh::Failed(_)
+                        | PlaylistRefresh::Unsupported => {
+                            if self.stops.on_playlist_refresh_failure() {
+                                return self.outcome_stopped(StopReason::PlaylistErrors);
+                            }
+                        }
+                        PlaylistRefresh::RoomChanged => {
+                            tracing::info!("主播已换到新直播，结束当前场次");
+                            if let Some(out) = self
+                                .drain_in_flight(&mut in_flight, &mut queued, &mut pending_jobs)
+                                .await
+                            {
+                                return out;
+                            }
+                            return self.outcome_ended();
+                        }
+                        PlaylistRefresh::NotRecordable(status) => {
+                            tracing::warn!(%status, "流已不可录制，结束会话");
+                            if let Some(out) = self
+                                .drain_in_flight(&mut in_flight, &mut queued, &mut pending_jobs)
+                                .await
+                            {
+                                return out;
+                            }
+                            return self.outcome_ended();
+                        }
+                    }
+                    if sleep_or_cancel(&self.cancel, self.cfg.poll_interval_ms).await {
+                        return self.outcome_cancelled();
+                    }
+                    continue;
+                }
+            };
+
+            // 换 URL 后若清单编号真的回退（源侧重基线），重置序号水位线；
+            // 这里只在新清单最大 seq 小于当前水位线时动手，正常换 URL 不触发。
+            if self.renumber_pending {
+                self.renumber_pending = false;
+                let first = fetched.playlist.segments.first().map(|s| s.seq);
+                let last = fetched.playlist.segments.last().map(|s| s.seq);
+                if let (Some(first), Some(last), Some(next)) =
+                    (first, last, self.reorder.next_seq())
+                {
+                    if last < next {
+                        tracing::info!(first, last, next, "清单编号回退，重置序号水位线");
+                        self.generation = self.generation.wrapping_add(1);
+                        self.reorder.rebaseline(first);
+                        self.ordered.rebaseline(first);
+                        queued.clear();
+                        pending_jobs.clear();
+                    }
+                }
+            }
+
+            // 解析清单 → 缺口账本
+            let all: Vec<u64> = fetched.playlist.segments.iter().map(|s| s.seq).collect();
+            let report = self
+                .gaps
+                .observe(Some(fetched.playlist.media_sequence), &all);
+            if report.has_gap() {
+                tracing::warn!(gap = %report.render(), missing = report.missing, "清单出现缺口");
+            }
+
+            // 期望校准：清单里已消失、且不在飞/待派的序号永远不会再来。不顶掉
+            // 的话水位线会死等它（尾片 404 滑出窗口是典型），后面所有片只进内存
+            // 不写盘，最后 45s 判 Stall。
+            let live: std::collections::HashSet<u64> = all.iter().copied().collect();
+            let dropped = self
+                .reorder
+                .retain_expected(|seq| live.contains(&seq) || queued.contains(&seq));
+            if dropped > 0 {
+                tracing::debug!(dropped, "清单滑窗：顶掉已不会再到的期望序号");
+            }
+
+            // init 变更点按**整份清单**推进（含已处理过的条目），并立即后台预热。
+            // 参考实现同样在扫描时更新 `cur_init_url` 并 spawn 预取，等任务真正
+            // 写盘时缓存基本已就绪，不占轮询节拍。
+            for seg in &fetched.playlist.segments {
+                if let Some(init) = &seg.init {
+                    self.cur_init_url = Some(init.clone());
+                    self.fetcher.prefetch_init(init);
+                }
+            }
+
+            // 首份非空清单只从直播边缘（最后一片）开始：窗口里的前几片是
+            // **开录之前**就已经播完的内容。全量下载会让「正在录制」在头两秒
+            // 跳到整窗大小、首个分片时长被拉长，也白白多写几 MB 回看。
+            // 缺口账本仍用**整份清单**做首轮基线（见上面的 `gaps.observe`），
+            // 所以跳过的前缀不会被误报成录制缺口；重排缓冲也会从首个真正
+            // 入队的序号起步，不会死等前面那些片。
+            let edge_skip = if self.first_playlist && !fetched.playlist.segments.is_empty() {
+                self.first_playlist = false;
+                let last = fetched.playlist.segments.last().map(|s| s.seq);
+                if let Some(seq) = last {
+                    tracing::info!(
+                        skipped = fetched.playlist.segments.len().saturating_sub(1),
+                        from_seq = seq,
+                        "首轮清单：跳过已播回看窗口，从直播边缘开始"
+                    );
+                }
+                last
+            } else {
+                None
+            };
+
+            let new_segments: Vec<HlsSegment> = fetched
+                .playlist
+                .segments
+                .iter()
+                .filter(|s| {
+                    // 已在飞/等许可的片不能再建一次任务：它们还没写进 dedupe
+                    // 水位线，下一拍清单里仍在窗口内，只靠 `should_write` 会重复派发。
+                    edge_skip.is_none_or(|edge| s.seq >= edge)
+                        && self.ordered.dedupe().should_write(s.seq)
+                        && !queued.contains(&s.seq)
+                })
+                .cloned()
+                .collect();
+
+            // 只有「清单没新片 + 没有在飞/待派发」才算空闲拍。空闲不判死：
+            // 每拍只查 45s 无写盘兜底线（对齐参考 fetch_loop）。
+            if new_segments.is_empty() && pending_jobs.is_empty() && in_flight.is_empty() {
+                if let StopVerdict::Stop(reason) = self.stops.check_idle(clock) {
+                    let _ = self.flush_ready(&[]);
+                    return self.outcome_stopped(reason);
+                }
+                if self.written != self.last_progress_written {
+                    self.last_progress_written = self.written;
+                    self.stall_refreshes = 0;
+                }
+                // ENDLIST 或长静默（>=20s）都先自救一次：重解析播放地址，
+                // 确认是换 CDN / 换场次 / 真下播。参考 `hls_recovery.go`：
+                // ENDLIST ≠ 立刻收工；每段最多 3 次刷新，失败后退回收尾。
+                let end_list = fetched.playlist.end_list;
+                if end_list && self.stall_refreshes >= MAX_STALL_REFRESHES {
+                    tracing::info!("ENDLIST 后刷新次数用尽，确认直播结束");
+                    let _ = self.flush_ready(&[]);
+                    return self.outcome_ended();
+                }
+                let idle_ms = self.stops.idle_ms(clock);
+                let want_refresh = end_list || idle_ms >= STALL_REFRESH_AFTER_MS;
+                let throttle_ok =
+                    clock.saturating_sub(self.last_stall_refresh_ms) >= STALL_REFRESH_INTERVAL_MS;
+                if want_refresh && throttle_ok && self.stall_refreshes < MAX_STALL_REFRESHES {
+                    self.last_stall_refresh_ms = clock;
+                    self.stall_refreshes = self.stall_refreshes.saturating_add(1);
+                    tracing::info!(
+                        attempt = self.stall_refreshes,
+                        idle_ms,
+                        end_list,
+                        "清单空闲/ENDLIST：重解析播放地址确认是否换源或换场"
+                    );
+                    match self.source.re_resolve().await {
+                        PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
+                            tracing::info!(url = %url, "重新解析到新清单 URL，继续录制");
+                            self.apply_playlist_swap(&url, clock, true);
+                            continue;
+                        }
+                        PlaylistRefresh::RoomChanged => {
+                            tracing::info!("确认主播已换场，结束当前场次");
+                            return self.outcome_ended();
+                        }
+                        PlaylistRefresh::NotRecordable(status) => {
+                            tracing::info!(%status, "确认直播已结束");
+                            return self.outcome_ended();
+                        }
+                        PlaylistRefresh::Swapped(_)
+                        | PlaylistRefresh::NoUrl(_)
+                        | PlaylistRefresh::Failed(_)
+                        | PlaylistRefresh::Unsupported => {}
+                    }
+                    // 刷不到新源：ENDLIST 已经是终态，没有等待意义，直接收尾；
+                    // 普通静默则继续等下一拍/判死线，给 CDN 抖动留恢复窗口。
+                    if end_list {
+                        tracing::info!("ENDLIST 后无可用新源，收尾当前录制");
+                        let _ = self.flush_ready(&[]);
+                        return self.outcome_ended();
+                    }
+                }
+                self.spawn_prefetch(&mut prefetch);
+                if !skip_sleep && sleep_or_cancel(&self.cancel, self.cfg.poll_interval_ms).await {
+                    return self.outcome_cancelled();
+                }
+                continue;
+            }
+
+            // ---- 段 2：下载 ----
+            let playlist_last = fetched.playlist.segments.last().map(|s| s.seq);
+            let mut jobs: Vec<DownloadJob> = Vec::new();
+            for seg in &new_segments {
+                let duration_secs = seg.duration_ms as f64 / 1000.0;
+                if self.ordered.admit(seg.seq, duration_secs) == WriteDecision::Skip {
+                    continue;
+                }
+                let mut job = DownloadJob::new(seg.seq, seg.url.clone(), seg.duration_ms);
+                job.byte_range = seg
+                    .byte_range
+                    .map(|r| ByteRange::new(r.offset.unwrap_or(0), r.length));
+                // 加密清单的密钥地址必须一路带到 fetcher，否则分片会以密文落盘
+                // （解密后的时长、tfdt 全对不上，播放器直接黑屏）。
+                job.key_spec = seg.key.clone();
+                // BIGO 保护头是分片级属性，必须随任务带给 fetcher 还原。
+                job.bigo_web_protection = seg.bigo_web_protection;
+                // init / 尾片 / 世代都在入队时快照；跨拍收割后仍然准确。
+                job.init_url = self.cur_init_url.clone();
+                job.generation = self.generation;
+                // 对齐参考：尾片是**整份清单的最后一条**，不是本拍最后一条新任务。
+                job.is_tail = playlist_last == Some(seg.seq);
+                jobs.push(job);
+            }
+
+            // 先声明本轮会到的序号，重排缓冲才能分清「还没到」和「不会来」
+            let admitted: Vec<u64> = jobs.iter().map(|j| j.seq).collect();
+            if self.reorder.next_seq().is_none() {
+                if let Some(first) = admitted.first() {
+                    self.reorder.start_at(*first);
+                }
+            }
+            self.reorder.expect_all(&admitted);
+            for seq in &admitted {
+                queued.insert(*seq);
+            }
+            pending_jobs.extend(jobs);
+            // 有入队或有缺口：不睡，立刻追下一拍（对齐参考 skip_sleep）。
+            if !admitted.is_empty() || report.has_gap() {
+                skip_sleep = true;
+            }
+
+            // ---- 段 2：非阻塞派发 ----
+            // 抢到并发许可就飞，抢不到留到下一拍继续——**绝不能在这里 await
+            // 许可**，否则又把轮询节拍拖死在下载上，回到 8–19s 一拍的老路。
+            let mut still_pending: std::collections::VecDeque<DownloadJob> =
+                std::collections::VecDeque::new();
+            while let Some(job) = pending_jobs.pop_front() {
+                let Some(permit) = self.gate.try_acquire() else {
+                    still_pending.push_back(job);
+                    // 许可已满：后面的也派不出去，整体留到下一拍
+                    still_pending.extend(pending_jobs.drain(..));
+                    break;
+                };
+                let fetcher = self.fetcher.clone();
+                let limiter = self.limiter.clone();
+                let cancel = self.cancel.clone();
+                in_flight.spawn(async move {
+                    let report = run_job(fetcher, job, limiter, cancel).await;
+                    drop(permit);
+                    report
+                });
+            }
+            pending_jobs = still_pending;
+
+            // ---- 段 3：保序写出 ----
+            // 排空可写的连续前缀
+            let durations: Vec<(u64, u64)> = fetched
+                .playlist
+                .segments
+                .iter()
+                .map(|s| (s.seq, s.duration_ms))
+                .collect();
+            if self.flush_ready(&durations) {
+                // 达切分阈值：封口当前 part，交上层开新 part 续录。
+                return self.outcome_split_sealed();
+            }
+
+            // ENDLIST 表示源不再发布新片，但**不等于立刻收工**（参考实现
+            // `hls_recovery.go`：先确认是换 CDN、换场次还是真下播）。本拍已
+            // 派发的片继续收；不预取死清单，下一拍空闲时走 ENDLIST 分支做一次
+            // 真实 `re_resolve` 再决定换源继续还是收尾。
+            //
+            // 这里不能 `skip_sleep`：清单已是 ENDLIST 且分片仍在飞时，立即重进
+            // 循环会在 current-thread runtime 上忙等，下载任务拿不到调度，
+            // 表现就是永远收不齐（Stall）。
+            if !fetched.playlist.end_list {
+                self.spawn_prefetch(&mut prefetch);
+            }
+            // 有分片在飞时用短轮询：既不让当前线程空转（下载任务拿不到调度），
+            // 也不能按 `poll_interval` 睡满——否则下载早就完成了，主循环还没
+            // 收割/落盘，取消时就只能丢在飞片的成果。
+            let sleep_ms = if in_flight.is_empty() {
+                self.cfg.poll_interval_ms
+            } else {
+                ACTIVE_DOWNLOAD_POLL_MS
+            };
+            if !skip_sleep && sleep_or_cancel(&self.cancel, sleep_ms).await {
+                return self.outcome_cancelled();
+            }
+        }
+    }
+
+    /// 收割一个任务回报，更新账本并给出本拍统计。
+    fn handle_report(&mut self, report: JobReport) -> HarvestStats {
+        let mut stats = HarvestStats::default();
+        if report.generation != self.generation {
+            tracing::debug!(
+                seq = report.seq,
+                report_gen = report.generation,
+                current_gen = self.generation,
+                "丢弃旧编号世代的分片回报"
+            );
+            return stats;
+        }
+        let seq = report.seq;
+        let duration_ms = report.duration_ms;
+        match report.outcome {
+            SegmentOutcome::Downloaded { data, .. } => {
+                if let Some((url, bytes)) = report.init {
+                    match bytes {
+                        Some(bytes) if is_init_segment(&bytes) => {
+                            self.init_cache.put(url.clone(), bytes);
+                            self.seg_init.insert(seq, Some(url));
+                        }
+                        Some(bytes) => {
+                            // init 字节必须是 ISO BMFF；错误页/媒体片被当 init
+                            // 写进片首会直接产出不可播的 part，比丢一片更糟。
+                            tracing::warn!(
+                                seq,
+                                url = %url,
+                                len = bytes.len(),
+                                "init 段不是合法 ISO BMFF，按获取失败处理"
+                            );
+                            self.failures.record_failure(seq);
+                            if self
+                                .ordered
+                                .skip_permanent(seq, duration_ms as f64 / 1000.0)
+                            {
+                                self.gaps.note_loss(1);
+                            }
+                            self.reorder.skip(seq);
+                            stats.cdn_failures = stats.cdn_failures.saturating_add(1);
+                            return stats;
+                        }
+                        None => {
+                            // 没有 moov 的媒体片写不进去：按普通下载失败处理，
+                            // 喂 CDN 失败线（参考 init 失败同样是 DownloadFailed）。
+                            tracing::warn!(seq, url = %url, "init 段获取失败，分片按下载失败处理");
+                            self.failures.record_failure(seq);
+                            if self
+                                .ordered
+                                .skip_permanent(seq, duration_ms as f64 / 1000.0)
+                            {
+                                self.gaps.note_loss(1);
+                            }
+                            self.reorder.skip(seq);
+                            stats.cdn_failures = stats.cdn_failures.saturating_add(1);
+                            return stats;
+                        }
+                    }
+                } else {
+                    self.seg_init.insert(seq, None);
+                }
+                self.failures.record_success(seq);
+                let bytes = data.len() as u64;
+                // 记下分片自己的 EXTINF：写盘时按它累计切分时长。
+                self.seg_durations.insert(seq, duration_ms);
+                self.reorder.push(seq, data);
+                stats.progressed = stats.progressed.saturating_add(1);
+                stats.bytes = stats.bytes.saturating_add(bytes);
+            }
+            SegmentOutcome::Skipped {
+                reason, evicted, ..
+            } => {
+                if evicted {
+                    let attempt = self.failures.count(seq) + 1;
+                    if report.is_tail && judge_tail_404(true, attempt) == TailVerdict::NotReadyYet {
+                        // 尾片 404 只等发布，不喂 CDN 失败线（清单健康）。
+                        self.failures.record_failure(seq);
+                        tracing::debug!(seq, attempt, "尾片尚未发布，下轮重试");
+                        stats.tail_waiting = stats.tail_waiting.saturating_add(1);
+                        return stats;
+                    }
+                    // 终判逐出：立即记缺口，不喂 CDN 失败线（刷 URL 也没用）。
+                    tracing::warn!(
+                        seq,
+                        reason = %reason,
+                        tail = report.is_tail,
+                        "分片被 CDN 逐出，记缺口继续"
+                    );
+                    self.failures.record_failure(seq);
+                    if self
+                        .ordered
+                        .skip_permanent(seq, duration_ms as f64 / 1000.0)
+                    {
+                        self.gaps.note_loss(1);
+                    }
+                    self.reorder.skip(seq);
+                    return stats;
+                }
+                if self.failures.record_failure(seq) {
+                    // 永久失效：不写数据但占住时长，缺口记一笔，后续片才能继续
+                    tracing::warn!(seq, reason = %reason, "分片永久失效，记缺口继续");
+                    if self
+                        .ordered
+                        .skip_permanent(seq, duration_ms as f64 / 1000.0)
+                    {
+                        self.gaps.note_loss(1);
+                    }
+                    self.reorder.skip(seq);
+                } else {
+                    // 普通下载失败（非永久）：降级为 debug，避免 403/重试风暴刷屏。
+                    tracing::debug!(seq, reason = %reason, tail = report.is_tail, "分片下载失败(可重试)");
+                }
+                stats.cdn_failures = stats.cdn_failures.saturating_add(1);
+            }
+            SegmentOutcome::Cancelled => stats.cancelled = true,
+        }
+        stats
+    }
+
+    /// 收尾：把还没派发的分片全部派出去、等它们落地，再写出剩余连续前缀。
+    ///
+    /// 正常结束（源下播/ENDLIST）时调用。**必须先派完 `pending_jobs`**——解耦后
+    /// 下载不再阻塞轮询，并发许可紧张时会有分片停在待派发队列里，直接
+    /// `return` 会把它们整段丢掉（旧实现靠 `acquire().await` 阻塞派完全部，
+    /// 不存在这个队列）。
+    ///
+    /// 返回 `Some(outcome)` 表示封口（切分）或被取消；`None` 表示已正常收尾。
+    async fn drain_in_flight(
+        &mut self,
+        in_flight: &mut JoinSet<JobReport>,
+        queued: &mut std::collections::HashSet<u64>,
+        pending_jobs: &mut std::collections::VecDeque<DownloadJob>,
+    ) -> Option<SessionOutcome> {
+        while let Some(job) = pending_jobs.pop_front() {
+            let Some(permit) = self.gate.acquire().await else {
+                break;
+            };
+            let fetcher = self.fetcher.clone();
+            let limiter = self.limiter.clone();
+            let cancel = self.cancel.clone();
+            in_flight.spawn(async move {
+                let report = run_job(fetcher, job, limiter, cancel).await;
+                drop(permit);
+                report
+            });
+        }
+        while let Some(joined) = in_flight.join_next().await {
+            let Ok(report) = joined else { continue };
+            queued.remove(&report.seq);
+            if self.handle_report(report).cancelled {
+                return Some(self.outcome_cancelled());
+            }
+        }
+        if self.flush_ready(&[]) {
+            return Some(self.outcome_split_sealed());
+        }
+        None
+    }
+
+    fn spawn_prefetch(
+        &self,
+        slot: &mut Option<tokio::task::JoinHandle<Result<FetchedPlaylist, IngestError>>>,
+    ) {
+        let src = self.source.clone();
+        *slot = Some(
+            vigilrec_task::TaskSet::process_global()
+                .spawn("capture-fetch", async move { src.fetch().await }),
+        );
+    }
+}

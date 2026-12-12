@@ -1,0 +1,1120 @@
+//! `session` 的单测：重排缓冲、片首闸门、判停结算、续录与换源等。
+
+#![cfg(test)]
+#![allow(clippy::unwrap_used)]
+
+fn hash_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+use super::*;
+use async_trait::async_trait;
+use vigilrec_media::m3u8::MediaPlaylist;
+
+use std::path::Path;
+use std::time::Duration;
+
+use vigilrec_media::ingest::IngestError;
+
+use super::run::sleep_or_cancel;
+use super::seal::part_head_playable;
+use crate::limiter::{CancelFlag, DownloadRateLimiter};
+use crate::segment::SegmentOutcome;
+use crate::stopline::{
+    StopReason, MAX_CONSECUTIVE_PENDING_RETRIES, MAX_EMPTY_PLAYLISTS, MAX_SEGMENT_FAILURES,
+    SEG_JOB_PERMITS, STALL_ERR_DIVISOR,
+};
+use crate::writer::{SessionWriter, WriterConfig, WRITE_QUEUE_CAP};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use vigilrec_media::m3u8::parse_media_playlist;
+
+const BASE: &str = "https://cdn.example.com/hls/";
+
+fn playlist(text: &str) -> MediaPlaylist {
+    parse_media_playlist(text, BASE, None).unwrap()
+}
+
+/// 合法最小 TS 片首：0/188/376 三处 `0x47`，尾部补零到指定长度。
+///
+/// 片首闸门会拒掉非 TS/MP4 或只有容器头的假数据，测试分片必须结构合法，
+/// 否则一片也写不出来。长度下限 377 由第三个同步字节决定。
+fn ts_payload(len: usize) -> Vec<u8> {
+    let mut v = vec![0u8; len.max(377)];
+    v[0] = 0x47;
+    v[188] = 0x47;
+    v[376] = 0x47;
+    v
+}
+
+#[test]
+fn part_head_gate_blocks_garbage_but_keeps_real_heads() {
+    fn ts() -> Vec<u8> {
+        let mut v = vec![0u8; 576];
+        v[0] = 0x47;
+        v[188] = 0x47;
+        v[376] = 0x47;
+        v
+    }
+    fn mp4(boxes: &[(&[u8; 4], usize)]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for (ty, payload) in boxes {
+            v.extend_from_slice(&((8 + payload) as u32).to_be_bytes());
+            v.extend_from_slice(*ty);
+            v.extend(std::iter::repeat_n(0u8, *payload));
+        }
+        v
+    }
+
+    // 无 init 的经典 TS 合法；带 ID3 前导也不能误杀。
+    let ts_bytes = ts();
+    assert!(part_head_playable(&ts_bytes, false));
+    let mut id3_ts = b"\x49\x44\x33\x04\x00\x00\x00\x00\x00\x00\x0a".to_vec();
+    id3_ts.extend_from_slice(&ts_bytes);
+    assert!(part_head_playable(&id3_ts, false));
+    // 有 init 时 TS 不属于本 part 的容器。
+    assert!(!part_head_playable(&ts_bytes, true));
+    // sidx/emsg 打头的 fMP4 媒体片仍应放行。
+    assert!(part_head_playable(
+        &mp4(&[(b"styp", 4), (b"sidx", 4), (b"moof", 8)]),
+        true
+    ));
+    // 只有 init/moov 的「空媒体片」不能当片首。
+    assert!(!part_head_playable(
+        &mp4(&[(b"ftyp", 4), (b"moov", 8)]),
+        true
+    ));
+    // 错误页 / 未知容器 / HLS 里混进 FLV 一律拒绝。
+    assert!(!part_head_playable(b"<html>502 bad gateway</html>", false));
+    assert!(!part_head_playable(b"FLV\x01\x05\x00\x00\x00\x09", false));
+}
+
+#[test]
+fn part_head_gate_rejects_bad_first_fragments() {
+    fn ts() -> Vec<u8> {
+        let mut v = vec![0u8; 576];
+        v[0] = 0x47;
+        v[188] = 0x47;
+        v[376] = 0x47;
+        v
+    }
+    assert!(part_head_playable(&ts(), false));
+    assert!(!part_head_playable(&ts(), true));
+}
+
+const THREE: &str = "#EXTM3U\n\
+#EXT-X-TARGETDURATION:2\n\
+#EXT-X-MEDIA-SEQUENCE:100\n\
+#EXTINF:2.0,\n\
+seg_100.ts\n\
+#EXTINF:2.0,\n\
+seg_101.ts\n\
+#EXTINF:2.0,\n\
+seg_102.ts\n";
+
+#[test]
+fn session_config_round_limits_default_to_stopline_constants() {
+    let c = SessionConfig::default();
+    assert_eq!(c.empty_round_limit, MAX_EMPTY_PLAYLISTS);
+    assert_eq!(c.pending_limit, MAX_CONSECUTIVE_PENDING_RETRIES);
+    assert_eq!(c.segment_fail_limit, MAX_SEGMENT_FAILURES);
+    assert_eq!(c.stall_err_divisor, STALL_ERR_DIVISOR);
+}
+
+#[test]
+fn reorder_releases_in_sequence() {
+    let mut buf = ReorderBuffer::new();
+    buf.start_at(100);
+    buf.expect_all(&[100, 101, 102]);
+    buf.push(102, b"c".to_vec());
+    buf.push(101, b"b".to_vec());
+    assert!(buf.drain_ready().is_empty(), "前一片没到，不该写出任何东西");
+    buf.push(100, b"a".to_vec());
+    let out = buf.drain_ready();
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0], (100, b"a".to_vec()));
+    assert_eq!(out[2], (102, b"c".to_vec()));
+    assert_eq!(buf.next_seq(), Some(103));
+}
+
+#[test]
+fn reorder_drops_old_segments() {
+    let mut buf = ReorderBuffer::new();
+    buf.push(10, b"x".to_vec());
+    let _ = buf.drain_ready();
+    buf.push(9, b"old".to_vec());
+    assert!(buf.drain_ready().is_empty(), "回退的旧片必须丢弃");
+    assert_eq!(buf.waiting(), 0);
+    assert_eq!(buf.dropped_old(), 1);
+}
+
+#[test]
+fn reorder_skip_unblocks_watermark() {
+    let mut buf = ReorderBuffer::new();
+    buf.expect_all(&[5, 6, 7]);
+    buf.push(5, b"a".to_vec());
+    buf.push(7, b"c".to_vec());
+    buf.skip(6);
+    let out = buf.drain_ready();
+    assert_eq!(out.len(), 2, "跳过 6 后 7 应该能写出");
+    assert_eq!(out[1].0, 7);
+}
+
+#[test]
+fn reorder_skip_jump_advances() {
+    let mut buf = ReorderBuffer::new();
+    buf.push(20, b"a".to_vec());
+    let _ = buf.drain_ready();
+    assert_eq!(buf.next_seq(), Some(21));
+    // 21..25 源上都不存在：不声明就不会被等，drain 直接推过 25
+    buf.skip(25);
+    assert!(buf.drain_ready().is_empty());
+    assert_eq!(buf.next_seq(), Some(26));
+}
+
+#[test]
+fn reorder_waits_for_expected_segment() {
+    let mut buf = ReorderBuffer::new();
+    buf.expect_all(&[1, 2]);
+    buf.push(1, b"a".to_vec());
+    assert_eq!(buf.drain_ready().len(), 1);
+    // 2 已声明会到 → 必须等，不能跳
+    assert_eq!(buf.next_seq(), Some(2));
+    assert!(buf.drain_ready().is_empty());
+    buf.push(2, b"b".to_vec());
+    assert_eq!(buf.drain_ready().len(), 1);
+}
+
+#[test]
+fn reorder_empty_does_not_spin() {
+    let mut buf = ReorderBuffer::new();
+    buf.start_at(0);
+    // 没有任何 ready/expected/skipped：必须立刻返回，不能一路推到 u64::MAX
+    assert!(buf.drain_ready().is_empty());
+    assert_eq!(buf.next_seq(), Some(0));
+}
+
+#[test]
+fn reorder_skip_below_watermark_is_noop() {
+    let mut buf = ReorderBuffer::new();
+    buf.start_at(100);
+    buf.skip(50);
+    assert_eq!(buf.next_seq(), Some(100));
+}
+
+#[test]
+fn reorder_requeue_rewinds_watermark() {
+    let mut buf = ReorderBuffer::new();
+    buf.push(1, b"a".to_vec());
+    let out = buf.drain_ready();
+    assert_eq!(out.len(), 1);
+    let (seq, data) = out.into_iter().next().unwrap();
+    buf.requeue(seq, data);
+    assert_eq!(buf.next_seq(), Some(1));
+    assert_eq!(buf.drain_ready().len(), 1);
+}
+
+#[test]
+fn reorder_start_at_resumes() {
+    let mut buf = ReorderBuffer::new();
+    buf.start_at(500);
+    buf.push(499, b"old".to_vec());
+    assert!(buf.drain_ready().is_empty());
+    buf.push(500, b"new".to_vec());
+    assert_eq!(buf.drain_ready().len(), 1);
+}
+
+#[test]
+fn plan_jobs_marks_tail_and_filters_written() {
+    let p = playlist(THREE);
+    let jobs = plan_jobs(&p, Some(100));
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].seq, 101);
+    assert!(!jobs[0].is_tail);
+    assert!(jobs[1].is_tail, "最后一片必须标尾片");
+}
+
+#[test]
+fn plan_jobs_carries_byte_range() {
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n\
+#EXT-X-BYTERANGE:1024@0\nseg.ts\n";
+    let p = playlist(text);
+    let jobs = plan_jobs(&p, None);
+    let r = jobs[0].byte_range.as_ref().unwrap();
+    assert_eq!(r.offset, 0);
+    assert_eq!(r.length, 1024);
+}
+
+#[test]
+fn job_duration_and_request() {
+    let job = DownloadJob::new(7, "https://x/y.ts", 1500);
+    assert!((job.duration_secs() - 1.5).abs() < 1e-9);
+    let req = job.to_request(&[("Referer".into(), "r".into())]);
+    assert_eq!(req.seq, 7);
+    assert_eq!(req.headers.len(), 1);
+}
+
+#[test]
+fn session_config_defaults_match_doc() {
+    let c = SessionConfig::default();
+    assert_eq!(c.seg_job_permits, SEG_JOB_PERMITS);
+    assert_eq!(c.write_queue, WRITE_QUEUE_CAP);
+    assert_eq!(c.clone().with_permits(0).seg_job_permits, 1, "并发下限是 1");
+    assert!(!c.without_tfdt_patch().patch_tfdt);
+}
+
+#[test]
+fn writer_config_honours_session_settings() {
+    let c = SessionConfig::new().without_tfdt_patch();
+    let wc = writer_config(&c, "/tmp/x.mp4");
+    assert!(!wc.patch_tfdt);
+    assert_eq!(wc.queue_cap, WRITE_QUEUE_CAP);
+    assert!(SessionConfig::new().patch_tfdt);
+}
+
+#[test]
+fn outcome_accessors() {
+    let o = SessionOutcome::Ended {
+        fragments: 3,
+        bytes: 99,
+    };
+    assert_eq!(o.bytes(), 99);
+    assert_eq!(o.fragments(), 3);
+    assert!(o.is_ended());
+    let s = SessionOutcome::Stopped {
+        reason: StopReason::Stall,
+        fragments: 0,
+        bytes: 0,
+    };
+    assert!(!s.is_ended());
+    assert!(!s.is_cancelled());
+    let c = SessionOutcome::Cancelled {
+        fragments: 1,
+        bytes: 2,
+    };
+    assert!(c.is_cancelled());
+}
+
+#[test]
+fn gap_ledger_reads_media_sequence() {
+    let p = playlist(THREE);
+    assert_eq!(p.media_sequence, 100);
+}
+
+// ---- 端到端：假源 + 假取回器 ----
+
+struct FakeSource {
+    rounds: Mutex<Vec<Result<FetchedPlaylist, IngestError>>>,
+}
+
+#[async_trait]
+impl PlaylistSource for FakeSource {
+    async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+        let mut g = self.rounds.lock().unwrap();
+        if g.is_empty() {
+            return Err(IngestError::Ended);
+        }
+        g.remove(0)
+    }
+}
+
+struct FakeFetcher {
+    payload: Vec<u8>,
+}
+
+#[async_trait]
+impl SegmentFetcher for FakeFetcher {
+    async fn fetch(
+        &self,
+        _job: &DownloadJob,
+        _limiter: &DownloadRateLimiter,
+        _cancel: &CancelFlag,
+    ) -> SegmentOutcome {
+        SegmentOutcome::Downloaded {
+            bytes: self.payload.len() as u64,
+            attempts: 1,
+            data: self.payload.clone(),
+        }
+    }
+}
+
+fn runner(
+    dir: &Path,
+    rounds: Vec<Result<FetchedPlaylist, IngestError>>,
+    payload: &[u8],
+) -> SessionRunner {
+    let media = dir.join("out.mp4");
+    let writer = SessionWriter::spawn(WriterConfig::new(&media).without_tfdt_patch()).unwrap();
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    SessionRunner::new(
+        SessionConfig::default().with_permits(2),
+        Arc::new(FakeSource {
+            rounds: Mutex::new(rounds),
+        }),
+        Arc::new(FakeFetcher {
+            payload: payload.to_vec(),
+        }),
+        writer,
+        work,
+        0,
+    )
+}
+
+/// 尾片 404 滑出窗口后，期望集合必须能顶掉它，后续分片才能继续写出。
+///
+/// 复现：seq 0 声明会到但实际没来（404 且已滑出清单），seq 1 已到内存；
+/// 不校准的话 `drain_ready` 会在 0 处 break，1 永远写不出去，45s 后 Stall。
+#[test]
+fn retain_expected_drops_vanished_seq_and_unblocks_later_segments() {
+    let mut r = ReorderBuffer::new();
+    r.start_at(0);
+    r.expect_all(&[0, 1, 2]);
+    r.push(1, vec![0xA1]);
+    // 本拍清单只剩 1、2，0 已滑出且不在飞/待派
+    let dropped = r.retain_expected(|seq| seq == 1 || seq == 2);
+    assert_eq!(dropped, 1, "只顶掉不会再到的 0");
+    assert_eq!(
+        r.drain_ready(),
+        vec![(1, vec![0xA1])],
+        "顶掉 0 后，1 必须立刻可写"
+    );
+}
+
+#[test]
+fn reorder_rebaseline_drops_old_numbering() {
+    let mut r = ReorderBuffer::new();
+    r.start_at(500);
+    r.expect_all(&[500, 501]);
+    r.push(499, vec![0x01]);
+    // 源重编号回退到 0：旧期望/旧片全部作废，从 0 起重新排空。
+    r.rebaseline(0);
+    assert_eq!(r.next_seq(), Some(0));
+    r.expect(0);
+    r.push(0, vec![0xAA]);
+    assert_eq!(r.drain_ready(), vec![(0, vec![0xAA])]);
+}
+
+#[tokio::test]
+async fn sleep_is_interrupted_by_cancel() {
+    use std::time::Instant;
+    let cancel = CancelFlag::new();
+    let hit = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        hit.cancel();
+    });
+    let started = Instant::now();
+    assert!(sleep_or_cancel(&cancel, 10_000).await, "应被取消唤醒");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "关闭不应等满轮询节拍"
+    );
+}
+
+#[test]
+fn plan_jobs_carries_init_snapshot() {
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXTINF:2.0,\nseg_0.m4s\n#EXTINF:2.0,\nseg_1.m4s\n";
+    let p = playlist(text);
+    let jobs = plan_jobs(&p, None);
+    assert_eq!(
+        jobs[0].init_url.as_deref(),
+        Some("https://cdn.example.com/hls/init.mp4")
+    );
+    assert_eq!(
+        jobs[1].init_url.as_deref(),
+        Some("https://cdn.example.com/hls/init.mp4"),
+        "后续分片沿用最近一次 EXT-X-MAP"
+    );
+    assert!(jobs[1].is_tail);
+    assert!(!jobs[0].is_tail);
+}
+
+#[tokio::test]
+async fn session_writes_segments_in_order_then_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n#EXT-X-ENDLIST\n";
+    // 首轮只有一片（直播边缘即起点），第二轮再追加一片，验证跨轮顺序写。
+    let first = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n";
+    let payload = ts_payload(400);
+    let mut r = runner(
+        dir.path(),
+        vec![
+            Ok(FetchedPlaylist::new(
+                "https://cdn.example.com/hls/index.m3u8",
+                playlist(first),
+            )),
+            Ok(FetchedPlaylist::new(
+                "https://cdn.example.com/hls/index.m3u8",
+                playlist(text),
+            )),
+        ],
+        &payload,
+    );
+    let outcome = r.run(0).await;
+    assert!(outcome.is_ended(), "应正常结束：{outcome:?}");
+    assert_eq!(outcome.fragments(), 2);
+    assert_eq!(outcome.bytes(), 800);
+    let summary = r.finish().unwrap();
+    assert_eq!(summary.bytes, 800);
+    assert_eq!(summary.fragments, 2);
+}
+
+#[tokio::test]
+async fn session_seals_part_when_size_threshold_reached() {
+    // 每片 400 字节；阈值 700 字节 → 写出第 2 片后（累计 800）即封口。
+    // 清单给 3 片但阈值在第 2 片后触发，故 outcome 应为 SplitSealed，
+    // 且 last_seq 指向第 2 片（seq=1），fragments=2、bytes=800。
+    let dir = tempfile::tempdir().unwrap();
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n#EXTINF:2.0,\nseg_2.ts\n";
+    let first = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n";
+    let media = dir.path().join("out.mp4");
+    let writer = SessionWriter::spawn(WriterConfig::new(&media).without_tfdt_patch()).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let tracker = crate::run::RunTracker::new(
+        1,
+        0,
+        crate::run::SplitLimits {
+            max_duration_sec: 0.0,
+            max_size_bytes: 700,
+        },
+    );
+    let mut r = SessionRunner::new(
+        SessionConfig::default().with_permits(2),
+        Arc::new(FakeSource {
+            rounds: Mutex::new(vec![
+                Ok(FetchedPlaylist::new(
+                    "https://cdn.example.com/hls/index.m3u8",
+                    playlist(first),
+                )),
+                Ok(FetchedPlaylist::new(
+                    "https://cdn.example.com/hls/index.m3u8",
+                    playlist(text),
+                )),
+            ]),
+        }),
+        Arc::new(FakeFetcher {
+            payload: ts_payload(400),
+        }),
+        writer,
+        work,
+        0,
+    )
+    .with_tracker(tracker);
+    let outcome = r.run(0).await;
+    match &outcome {
+        crate::SessionOutcome::SplitSealed {
+            fragments,
+            bytes,
+            last_seq,
+        } => {
+            assert_eq!(*fragments, 2, "应在第 2 片后封口");
+            assert_eq!(*bytes, 800);
+            assert_eq!(*last_seq, 1, "last_seq 应为第 2 片的序号");
+        }
+        other => panic!("应因达阈值封口：{other:?}"),
+    }
+    // 封口后 finish 应把已写分片落盘。
+    let summary = r.finish().unwrap();
+    assert_eq!(summary.fragments, 2);
+}
+
+#[tokio::test]
+async fn session_no_split_when_threshold_not_reached() {
+    // 阈值远超实际数据 → 不封口，正常按 ENDLIST 结束（行为与旧版一致）。
+    let dir = tempfile::tempdir().unwrap();
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n#EXT-X-ENDLIST\n";
+    let first = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n";
+    let media = dir.path().join("out.mp4");
+    let writer = SessionWriter::spawn(WriterConfig::new(&media).without_tfdt_patch()).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let tracker = crate::run::RunTracker::new(
+        1,
+        0,
+        crate::run::SplitLimits {
+            max_duration_sec: 0.0,
+            max_size_bytes: 1_000_000,
+        },
+    );
+    let mut r = SessionRunner::new(
+        SessionConfig::default().with_permits(2),
+        Arc::new(FakeSource {
+            rounds: Mutex::new(vec![
+                Ok(FetchedPlaylist::new(
+                    "https://cdn.example.com/hls/index.m3u8",
+                    playlist(first),
+                )),
+                Ok(FetchedPlaylist::new(
+                    "https://cdn.example.com/hls/index.m3u8",
+                    playlist(text),
+                )),
+            ]),
+        }),
+        Arc::new(FakeFetcher {
+            payload: ts_payload(400),
+        }),
+        writer,
+        work,
+        0,
+    )
+    .with_tracker(tracker);
+    let outcome = r.run(0).await;
+    assert!(outcome.is_ended(), "未达阈值应正常结束：{outcome:?}");
+    assert_eq!(outcome.fragments(), 2);
+}
+
+/// 首份清单只从直播边缘起录：窗口里的前三片是开录前已播完的回看，
+/// 不能一开录就先写出几十秒旧内容。
+#[tokio::test]
+async fn first_playlist_starts_at_live_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n#EXTINF:2.0,\nseg_2.ts\n#EXT-X-ENDLIST\n";
+    let mut r = runner(
+        dir.path(),
+        vec![Ok(FetchedPlaylist::new(
+            "https://cdn.example.com/hls/index.m3u8",
+            playlist(text),
+        ))],
+        &ts_payload(400),
+    );
+    let outcome = r.run(0).await;
+    assert_eq!(
+        outcome.fragments(),
+        1,
+        "首轮应只从最后一片（seq=2）开始：{outcome:?}"
+    );
+    let summary = r.finish().unwrap();
+    assert_eq!(summary.fragments, 1, "落盘分片数必须与下载数一致");
+}
+
+/// 续录不能套用「跳边缘」：那是同一场里接着 `last_seq` 往后写，
+/// 跳边缘会漏掉中间尚未下载的片。
+#[tokio::test]
+async fn resumed_part_does_not_skip_to_live_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n#EXTINF:2.0,\nseg_2.ts\n#EXT-X-ENDLIST\n";
+    let mut r = runner(
+        dir.path(),
+        vec![Ok(FetchedPlaylist::new(
+            "https://cdn.example.com/hls/index.m3u8",
+            playlist(text),
+        ))],
+        &ts_payload(400),
+    )
+    .resume_from(Some(0), 0.0);
+    let outcome = r.run(0).await;
+    assert_eq!(
+        outcome.fragments(),
+        2,
+        "续录应从 last_seq 之后继续（seq=1、2）：{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_stops_when_nothing_written_for_stall_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n";
+    let first = Ok(FetchedPlaylist::new(
+        "https://cdn.example.com/hls/index.m3u8",
+        playlist(text),
+    ));
+    let more = Ok(FetchedPlaylist::new(
+        "https://cdn.example.com/hls/index.m3u8",
+        playlist(text),
+    ));
+    let mut rounds = vec![first];
+    for _ in 0..12 {
+        rounds.push(more.clone());
+    }
+    let writer =
+        SessionWriter::spawn(WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch())
+            .unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    // 对齐参考：没有「连续空轮」提前判死，只有 45s 无写盘；测试把窗口压小。
+    let cfg = SessionConfig {
+        stall_timeout_ms: 100,
+        ..Default::default()
+    }
+    .with_permits(2);
+    let mut r = SessionRunner::new(
+        cfg,
+        Arc::new(FakeSource {
+            rounds: Mutex::new(rounds),
+        }),
+        Arc::new(FakeFetcher {
+            payload: ts_payload(400),
+        }),
+        writer,
+        work,
+        0,
+    );
+    match r.run(0).await {
+        SessionOutcome::Stopped { reason, .. } => {
+            assert_eq!(reason, StopReason::Stall);
+        }
+        other => panic!("应判停而非 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn session_ends_when_source_signals_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = runner(dir.path(), vec![Err(IngestError::Ended)], b"x");
+    assert!(r.run(0).await.is_ended());
+}
+
+/// C-3：CDN 连续失败给出的刷新动作必须驱动一次真实的**重新解析**，
+/// 拿到新 URL 后下一拍拉新清单；而不是只打日志。
+#[tokio::test]
+async fn cdn_failures_trigger_real_re_resolve() {
+    struct RefreshProbe {
+        re_resolves: AtomicUsize,
+        media: MediaPlaylist,
+        swapped: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl PlaylistSource for RefreshProbe {
+        async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+            if self.swapped.load(Ordering::SeqCst) {
+                return Err(IngestError::Ended);
+            }
+            Ok(FetchedPlaylist::new(
+                "https://cdn.example.com/hls/index.m3u8",
+                self.media.clone(),
+            ))
+        }
+
+        async fn re_resolve(&self) -> PlaylistRefresh {
+            self.re_resolves.fetch_add(1, Ordering::SeqCst);
+            self.swapped.store(true, Ordering::SeqCst);
+            PlaylistRefresh::Swapped("https://cdn2.example.com/hls/index.m3u8".to_string())
+        }
+    }
+
+    struct FailFetcher;
+
+    #[async_trait]
+    impl SegmentFetcher for FailFetcher {
+        async fn fetch(
+            &self,
+            _job: &DownloadJob,
+            _limiter: &DownloadRateLimiter,
+            _cancel: &CancelFlag,
+        ) -> SegmentOutcome {
+            SegmentOutcome::Skipped {
+                reason: "cdn 503".into(),
+                attempts: 3,
+                evicted: false,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n#EXTINF:2.0,\nseg_2.ts\n";
+    let src = Arc::new(RefreshProbe {
+        re_resolves: AtomicUsize::new(0),
+        media: playlist(text),
+        swapped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let writer =
+        SessionWriter::spawn(WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch())
+            .unwrap();
+    let mut r = SessionRunner::new(
+        SessionConfig::default().with_permits(3),
+        src.clone(),
+        Arc::new(FailFetcher),
+        writer,
+        work,
+        0,
+    );
+
+    let outcome = r.run(0).await;
+    assert!(
+        outcome.is_ended(),
+        "换 URL 后清单结束应正常收尾：{outcome:?}"
+    );
+    assert!(
+        src.re_resolves.load(Ordering::SeqCst) >= 1,
+        "CDN 连续失败必须真的调用一次 source.re_resolve()"
+    );
+}
+
+/// ENDLIST 不等于结束：同一场次换源后继续录，直到确认场次结束。
+///
+/// 对齐参考 `hls_recovery.go`：带 ENDLIST 的空闲拍先 `re_resolve`，
+/// 拿到新 URL 就换源继续；只有 `RoomChanged`（主播换了一场）才收尾。
+#[tokio::test]
+async fn endlist_swap_continues_then_ends_on_room_changed() {
+    struct EndlistProbe {
+        swapped: std::sync::atomic::AtomicBool,
+        post_swap: AtomicUsize,
+        re_resolves: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PlaylistSource for EndlistProbe {
+        async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+            if !self.swapped.load(Ordering::SeqCst) {
+                let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n#EXT-X-ENDLIST\n";
+                return Ok(FetchedPlaylist::new(
+                    "https://cdn.example.com/hls/a.m3u8",
+                    playlist(text),
+                ));
+            }
+            let n = self.post_swap.fetch_add(1, Ordering::SeqCst);
+            let text = if n == 0 {
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n"
+            } else {
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n#EXT-X-ENDLIST\n"
+            };
+            Ok(FetchedPlaylist::new(
+                "https://cdn.example.com/hls/c.m3u8",
+                playlist(text),
+            ))
+        }
+
+        async fn re_resolve(&self) -> PlaylistRefresh {
+            self.re_resolves.fetch_add(1, Ordering::SeqCst);
+            if !self.swapped.swap(true, Ordering::SeqCst) {
+                PlaylistRefresh::Swapped("https://cdn.example.com/hls/c.m3u8".to_string())
+            } else {
+                PlaylistRefresh::RoomChanged
+            }
+        }
+
+        fn set_url(&self, _url: &str) -> bool {
+            true
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = Arc::new(EndlistProbe {
+        swapped: std::sync::atomic::AtomicBool::new(false),
+        post_swap: AtomicUsize::new(0),
+        re_resolves: AtomicUsize::new(0),
+    });
+    let writer =
+        SessionWriter::spawn(WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch())
+            .unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut r = SessionRunner::new(
+        SessionConfig::default().with_permits(2),
+        src.clone(),
+        Arc::new(FakeFetcher {
+            payload: ts_payload(400),
+        }),
+        writer,
+        work,
+        0,
+    );
+
+    let outcome = r.run(0).await;
+    let fragments = match outcome {
+        SessionOutcome::Ended { fragments, .. } => fragments,
+        other => panic!("换源续录后确认换场应正常收尾：{other:?}"),
+    };
+    assert!(
+        fragments > 0,
+        "换源后应继续写出媒体，而不是空手收尾（实际 {fragments} 片）"
+    );
+    assert!(
+        src.re_resolves.load(Ordering::SeqCst) >= 2,
+        "ENDLIST 后必须真实重解析一次，之后才确认换场（实际 {} 次）",
+        src.re_resolves.load(Ordering::SeqCst),
+    );
+}
+
+/// 回归：master→变体的源，`fetch()` 的 `url` 是变体（≠master），
+/// `re_resolve` 反复返回**同一** master。旧逻辑拿 `last_playlist_url`（变体）
+/// 与 master 比，恒判「换到新清单」，陷入 fetch→失败→re_resolve→再 fetch
+/// 的无限空转（FC2 偶发 0 字节真因）。修好后靠 `current_url()`（master 基址）
+/// 判定为**同源**，走刷新失败线，有限次后以 `PlaylistErrors` 收尾。
+#[tokio::test]
+async fn re_resolve_same_master_is_not_mistaken_for_new_url() {
+    struct VariantProbe {
+        re_resolves: AtomicUsize,
+    }
+    #[async_trait]
+    impl PlaylistSource for VariantProbe {
+        async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+            // 返回选档后的**变体**地址，故意与 master 基址不同。
+            Ok(FetchedPlaylist::new(
+                "https://cdn.example.com/hls/20/playlist.m3u8",
+                playlist(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n",
+                ),
+            ))
+        }
+        async fn re_resolve(&self) -> PlaylistRefresh {
+            self.re_resolves.fetch_add(1, Ordering::SeqCst);
+            // 永远返回同一 master（模拟死 token：解析成功但分片全失败）。
+            PlaylistRefresh::Swapped("https://cdn.example.com/hls/master.m3u8".to_string())
+        }
+        fn set_url(&self, _url: &str) -> bool {
+            false
+        }
+        fn current_url(&self) -> Option<String> {
+            Some("https://cdn.example.com/hls/master.m3u8".to_string())
+        }
+    }
+    struct FailFetcher;
+    #[async_trait]
+    impl SegmentFetcher for FailFetcher {
+        async fn fetch(
+            &self,
+            _job: &DownloadJob,
+            _limiter: &DownloadRateLimiter,
+            _cancel: &CancelFlag,
+        ) -> SegmentOutcome {
+            SegmentOutcome::Skipped {
+                reason: "cdn 403".into(),
+                attempts: 3,
+                evicted: false,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = Arc::new(VariantProbe {
+        re_resolves: AtomicUsize::new(0),
+    });
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let writer =
+        SessionWriter::spawn(WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch())
+            .unwrap();
+    let mut r = SessionRunner::new(
+        SessionConfig::default().with_permits(2),
+        src.clone(),
+        Arc::new(FailFetcher),
+        writer,
+        work,
+        0,
+    );
+
+    let outcome = r.run(0).await;
+    assert!(
+        matches!(outcome, SessionOutcome::Stopped { .. }),
+        "同 master 反复失败应有限次后判停，而非无限空转：{outcome:?}"
+    );
+    // 关键：re_resolve 次数必须有上界（判停线），不能无限增长。
+    assert!(
+        src.re_resolves.load(Ordering::SeqCst) < 200,
+        "同 master 不应被反复当成新 URL 无限重解析（实际 {} 次）",
+        src.re_resolves.load(Ordering::SeqCst)
+    );
+}
+
+/// `re_resolve` 返回**不同** master（真换源，如 FC2 每次下发新 token 的
+/// master）时，务必判为换源并继续录，不能被误判成「同一清单 URL」判停。
+///
+/// 回归背景：`HttpPlaylistSource::re_resolve` 曾先 `set_url(新址)` 再返回，
+/// 导致 session 侧 `current_url()==新址` → `is_new_source_url` 恒假 → 每次
+/// 重解析都按失败计数 → 连续 5 次 `PlaylistErrors` 停录（0 分片）。本测试用
+/// 一个会随 `set_url` 改变 `current_url` 的源，锁死「解析前基址用于比较」的
+/// 语义：只要 `re_resolve` 在比较前没改基址，换源就应被识别。
+#[tokio::test]
+async fn re_resolve_new_master_is_recognized_as_swap() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    struct SwapProbe {
+        re_resolves: AtomicUsize,
+        cur: Mutex<String>,
+        fetches: AtomicUsize,
+    }
+    #[async_trait]
+    impl PlaylistSource for SwapProbe {
+        async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+            let n = self.fetches.fetch_add(1, Ordering::SeqCst);
+            // 前两次（首轮+首次失败轮）给含分片的正常清单，之后给空清单让测试自然收尾。
+            let text = if n < 2 {
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n"
+                    .to_string()
+            } else {
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_1.ts\n"
+                    .to_string()
+            };
+            Ok(FetchedPlaylist::new(
+                self.cur.lock().unwrap().clone(),
+                playlist(&text),
+            ))
+        }
+        async fn re_resolve(&self) -> PlaylistRefresh {
+            self.re_resolves.fetch_add(1, Ordering::SeqCst);
+            // 模拟 FC2：每次下发的新 master 地址（token 不同）。
+            // 注意本实现**不**改 self.cur —— 模拟修复后的 hls.rs（解析不落地）。
+            PlaylistRefresh::Swapped("https://cdn.example.com/hls/master_v2.m3u8".to_string())
+        }
+        fn set_url(&self, url: &str) -> bool {
+            *self.cur.lock().unwrap() = url.to_string();
+            true
+        }
+        fn current_url(&self) -> Option<String> {
+            Some(self.cur.lock().unwrap().clone())
+        }
+    }
+    // 分片一律失败，逼出 need_refresh → re_resolve。
+    struct FailFetcher;
+    #[async_trait]
+    impl SegmentFetcher for FailFetcher {
+        async fn fetch(
+            &self,
+            _job: &DownloadJob,
+            _limiter: &DownloadRateLimiter,
+            _cancel: &CancelFlag,
+        ) -> SegmentOutcome {
+            SegmentOutcome::Skipped {
+                reason: "cdn 403".into(),
+                attempts: 3,
+                evicted: false,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = Arc::new(SwapProbe {
+        re_resolves: AtomicUsize::new(0),
+        cur: Mutex::new("https://cdn.example.com/hls/master_v1.m3u8".to_string()),
+        fetches: AtomicUsize::new(0),
+    });
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let writer =
+        SessionWriter::spawn(WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch())
+            .unwrap();
+    let mut r = SessionRunner::new(
+        SessionConfig::default().with_permits(2),
+        src.clone(),
+        Arc::new(FailFetcher),
+        writer,
+        work,
+        0,
+    );
+
+    let _ = r.run(0).await;
+    // 换源被识别 → set_url 把基址改成新 master。若被误判同 URL（旧 bug），
+    // 基址永远停留在旧 master_v1，re_resolve 也被判失败而非触发 swap 落地。
+    assert_eq!(
+        src.current_url().as_deref(),
+        Some("https://cdn.example.com/hls/master_v2.m3u8"),
+        "re_resolve 返回不同 master 必须被识别为换源并落地新址",
+    );
+}
+
+/// ENDLIST 后确认主播换场（RoomChanged）应正常结束当前场次。
+#[tokio::test]
+async fn endlist_room_changed_ends_session() {
+    struct RoomChange;
+    #[async_trait]
+    impl PlaylistSource for RoomChange {
+        async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+            let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXT-X-ENDLIST\n";
+            Ok(FetchedPlaylist::new(
+                "https://cdn.example.com/hls/a.m3u8",
+                playlist(text),
+            ))
+        }
+        async fn re_resolve(&self) -> PlaylistRefresh {
+            PlaylistRefresh::RoomChanged
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let writer =
+        SessionWriter::spawn(WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch())
+            .unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut r = SessionRunner::new(
+        SessionConfig::default().with_permits(2),
+        Arc::new(RoomChange),
+        Arc::new(FakeFetcher {
+            payload: b"x".to_vec(),
+        }),
+        writer,
+        work,
+        0,
+    );
+    assert!(r.run(0).await.is_ended());
+}
+
+#[tokio::test]
+async fn session_cancel_is_observed() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n";
+    let mut rounds = Vec::new();
+    for _ in 0..20 {
+        rounds.push(Ok(FetchedPlaylist::new(
+            "https://cdn.example.com/hls/index.m3u8",
+            playlist(text),
+        )));
+    }
+    let mut r = runner(dir.path(), rounds, b"x");
+    r.cancel_flag().cancel();
+    assert!(r.run(0).await.is_cancelled());
+}
+
+#[test]
+fn hash_is_stable() {
+    assert_eq!(hash_str("abc"), hash_str("abc"));
+    assert_ne!(hash_str("abc"), hash_str("abd"));
+}
+
+#[test]
+fn cleanup_removes_only_segment_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::write(p.join("seg-00000000.bin"), b"a").unwrap();
+    std::fs::write(p.join("seg-00000001.bin.part"), b"b").unwrap();
+    std::fs::write(p.join("init-0123456789abcdef.bin"), b"c").unwrap();
+    // 录制本体与索引必须留下：清错就等于把这一场录没了
+    std::fs::write(p.join("stream_20261205_010101.mp4"), b"d").unwrap();
+    std::fs::write(p.join("stream_20261205_010101.idx"), b"e").unwrap();
+
+    assert_eq!(cleanup_work_dir(p), 3);
+    assert!(p.join("stream_20261205_010101.mp4").exists());
+    assert!(p.join("stream_20261205_010101.idx").exists());
+    assert!(!p.join("seg-00000000.bin").exists());
+    // 幂等：再清一次没有可删的
+    assert_eq!(cleanup_work_dir(p), 0);
+}
+
+#[test]
+fn cleanup_on_missing_dir_is_not_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("nope");
+    assert_eq!(cleanup_work_dir(&gone), 0);
+}
