@@ -4,12 +4,15 @@
      正在录制 / 已录制 / 操作。
      平台凭据 / 域 Profile / 录制节奏 / 网络 / 落盘 / 后处理全部收进「系统设置」。 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
+import { useRoomRuntime } from '../composables/useRoomRuntime'
 import { api } from '../api/client'
 import { coverNameUrl, coverUrl } from '../api/cover'
 import SelDropdown from '../components/SelDropdown.vue'
-import SwToggle from '../components/SwToggle.vue'
+import MonitorFilterBar from '../components/MonitorFilterBar.vue'
+import MonitorRoomTable from '../components/MonitorRoomTable.vue'
+import type { RoomRowApi } from './monitor/roomRowApi'
 import { describeError, ui } from '../stores/ui'
 import {
   PLATFORM_CATEGORY_LABELS,
@@ -20,6 +23,16 @@ import {
 import type { LiveStatusMeta, NsfwRoom, Room } from '../api/types'
 
 const store = useAppStore()
+// 运行态读取与乐观态对账统一走组合式函数（E-03）：视图不再直接碰 `runtimeOf`。
+const {
+  overrides,
+  runtimeOf,
+  gapsOf: roomGaps,
+  setOverride,
+  overrideOf,
+  reconcileOverride,
+  displayNameOf,
+} = useRoomRuntime()
 
 const newUrl = ref('')
 const newPlatform = ref('')
@@ -28,60 +41,6 @@ const newName = ref('')
 const creating = ref(false)
 const refreshing = ref(false)
 const filterPlatform = ref('')
-
-// 本地乐观态（对齐 girlscam `overrides`）：点「开始/停止」后，后端状态要等
-// 一两次 SSE `rooms` 帧才回来，期间 `rt.state` 还是旧值，状态列会「闪一下」。
-// 这里先本地置 `starting`/`stopping`，让按钮那一刻就显示「连接中…/封装转移中…」；
-// 一旦后端 SSE 状态真的切换到目标态（或超时兜底），就把 override 清掉。
-//   starting：等到 rt.state 变成 Recording/Starting/Resolving/Backoff/Failed 或超时即清；
-//   stopping：等到 rt.state 变成 Finalizing/Idle 且未在录，或超时即清。
-type Override = 'starting' | 'stopping' | 'checking'
-const overrides = reactive<Record<string, { kind: Override; until: number }>>({})
-const OVERRIDE_TIMEOUT_MS = 20000
-
-function setOverride(roomId: string, kind: Override): void {
-  overrides[roomId] = { kind, until: Date.now() + OVERRIDE_TIMEOUT_MS }
-}
-function overrideOf(roomId: string): Override | '' {
-  const o = overrides[roomId]
-  if (!o) return ''
-  if (Date.now() > o.until) {
-    delete overrides[roomId]
-    return ''
-  }
-  return o.kind
-}
-/// 后端状态已切换到目标态 → 清掉对应 override（watcher 与渲染时都会调）。
-function reconcileOverride(roomId: string): void {
-  const o = overrides[roomId]
-  if (!o) return
-  // checking 是「点录制后先即时探测房间状态」的中间态，由 start() 自己切换，
-  // 不跟后端状态对账（此时后端还没开始跑）。
-  if (o.kind === 'checking') return
-  const rt = store.runtimeOf(roomId)
-  if (o.kind === 'starting') {
-    // 注意 **Probing 不能清**：手动开录时后端第一帧就是 Probing，若此时清掉
-    // 乐观态，按钮会闪回「开始录制」（Probing 不在 isConnecting 口径里），
-    // 看起来就像点了没反应、要等一阵才变。等真正进入 Starting/Resolving/
-    // Recording，或失败/退避，再交给后端状态。
-    if (
-      rt.state === 'Starting' ||
-      rt.state === 'Resolving' ||
-      rt.state === 'Recording' ||
-      rt.state === 'Finalizing' ||
-      rt.state === 'Backoff' ||
-      rt.state === 'Failed'
-    ) {
-      delete overrides[roomId]
-    }
-  } else {
-    // stopping：等后端进入 Finalizing（封装转移）或彻底 Idle 且未在录
-    if (rt.state === 'Finalizing') delete overrides[roomId]
-    else if ((rt.state === 'Idle' || rt.state === 'Paused') && !rt.recorder) {
-      delete overrides[roomId]
-    }
-  }
-}
 
 /**
  * 添加房间时可选平台：只列真正的直播平台，顺序固定为
@@ -1004,7 +963,7 @@ const nameCoverFallback = ref<Set<string>>(new Set())
 function coverOf(room: Room): string | null {
   const raw = room.runtime.cover
   const key = coverKey(room.id, raw)
-  const name = room.name || room.runtime.host_name
+  const name = displayNameOf(room)
   // 自己那张优先；它加载失败过一次后改用同名兜底（可能是另一个站缓存的图）。
   const own = coverUrl(raw, room.platform)
   const url =
@@ -1021,7 +980,7 @@ function coverOf(room: Room): string | null {
 function onRoomCoverError(room: Room): void {
   const raw = room.runtime.cover
   const key = coverKey(room.id, raw)
-  const name = room.name || room.runtime.host_name
+  const name = displayNameOf(room)
   if (raw && name && !nameCoverFallback.value.has(key)) {
     const next = new Set(nameCoverFallback.value)
     next.add(key)
@@ -1122,13 +1081,13 @@ function fmtDur(ms: number): string {
 
 /** 正在录制：本次会话已写字节（只显示字节数，状态已由上方「正在录制」表达）。 */
 function statusLine2(room: Room): string {
-  const rt = store.runtimeOf(room.id)
+  const rt = runtimeOf(room.id)
   if (rt.state !== 'Recording' || !rt.recorder) return ''
   return fmtBytes(rt.recorder.bytes || 0)
 }
 /** 已录制：本次会话录制时长（与参考实现 `已录制 {duration}` 同格式）。 */
 function statusLine3(room: Room): string {
-  const rt = store.runtimeOf(room.id)
+  const rt = runtimeOf(room.id)
   if (rt.state !== 'Recording' || !rt.recorder) return ''
   // 后端每秒因录制进度变化推 `rooms` 增量帧（id+runtime），前端按 id 就地合并
   // 进 runtime，所以这里是纯被动渲染：duration_ms 每秒由后端权威驱动，走秒。
@@ -1137,7 +1096,28 @@ function statusLine3(room: Room): string {
 }
 /** 丢片数（CDN 跳号），0 表示不显示告警。 */
 function gapsOf(room: Room): number {
-  return store.runtimeOf(room.id).recorder?.gaps ?? 0
+  return roomGaps(room.id)
+}
+
+/// 表格组件要用的行内读函数（E-02）：一次性传入，表格不反向依赖页面状态。
+const rowApi: RoomRowApi = {
+  coverOf,
+  onRoomCoverError,
+  errLabel,
+  roomPlatformLabel,
+  statusClass,
+  isLive,
+  showKind,
+  statusDotClass,
+  statusText,
+  monitorClass,
+  monitorText,
+  isRec,
+  isMonitored,
+  isStopping,
+  gapsOf,
+  statusLine2,
+  statusLine3,
 }
 
 // ------------------------------------------------------- 动作
@@ -1148,7 +1128,7 @@ async function probeEnabledRooms(): Promise<number> {
   // 录制中的房间已经有实时状态，跳过避免重复打平台。
   const targets = store.rooms.filter((r) => {
     if (!r.enabled) return false
-    const st = store.runtimeOf(r.id).state
+    const st = runtimeOf(r.id).state
     return st !== 'Starting' && st !== 'Recording' && st !== 'Stopping'
   })
   if (!targets.length) return 0
@@ -1264,7 +1244,7 @@ async function stop(room: Room): Promise<void> {
 async function remove(room: Room): Promise<void> {
   const ok = await ui.confirmModal({
     title: '删除房间',
-    message: `将从配置中移除「${room.name || room.runtime.host_name || room.live_url}」。\n已录制的会话与成品不会被删除。`,
+    message: `将从配置中移除「${displayNameOf(room) || room.live_url}」。\n已录制的会话与成品不会被删除。`,
     confirmText: '删除',
     danger: true,
   })
@@ -1280,12 +1260,12 @@ async function remove(room: Room): Promise<void> {
 // ------------------------------------------------------- 状态渲染
 
 function isRec(room: Room): boolean {
-  return store.runtimeOf(room.id).state === 'Recording'
+  return runtimeOf(room.id).state === 'Recording'
 }
 /** 已点停止、后端还没进入 Finalizing：按钮立刻转圈，避免看起来没点上。 */
 function isStopping(room: Room): boolean {
   if (overrideOf(room.id) === 'stopping') return true
-  return store.runtimeOf(room.id).state === 'Finalizing'
+  return runtimeOf(room.id).state === 'Finalizing'
 }
 function isLive(room: Room): boolean {
   // 只有公开大厅算「在播」；私秀/门票/P2P/群秀走各自的二级样式。
@@ -1294,7 +1274,7 @@ function isLive(room: Room): boolean {
 /** 在线二级形态；优先读后端 `online_kind`，旧后端回落到 `live_status`。 */
 type ShowKind = 'lobby' | 'private' | 'ticket' | 'point' | 'p2p' | 'group_show' | ''
 function showKind(room: Room): ShowKind {
-  const rt = store.runtimeOf(room.id)
+  const rt = runtimeOf(room.id)
   const k = String(rt.online_kind ?? '')
   if (
     k === 'lobby' ||
@@ -1320,7 +1300,7 @@ function showLabel(room: Room): string {
   if (k === 'ticket') return '门票' // 单场买票的门票房
   if (k === 'p2p') return 'P2P'
   if (k === 'group_show') {
-    const t = store.runtimeOf(room.id).room_name || ''
+    const t = runtimeOf(room.id).room_name || ''
     if (t.includes('票务') || /ticket/i.test(t)) return '群秀·门票'
     if (t.includes('计时') || /perminute/i.test(t)) return '群秀·计时'
     return '群秀'
@@ -1338,7 +1318,7 @@ function statusDotClass(room: Room): string {
 }
 /** 房间状态：只描述上游直播事实（在线/私秀/离线/需登录…），不掺录制与监控。 */
 function statusText(room: Room): string {
-  const rt = store.runtimeOf(room.id)
+  const rt = runtimeOf(room.id)
   // 先对账本地乐观态（后端状态已到位就自动清掉），再读 override。
   reconcileOverride(room.id)
   const ov = overrideOf(room.id)
@@ -1377,7 +1357,7 @@ function statusText(room: Room): string {
   return '离线'
 }
 function statusClass(room: Room): string {
-  const rt = store.runtimeOf(room.id)
+  const rt = runtimeOf(room.id)
   if (overrideOf(room.id) === 'checking') return 'text-amber-500'
   if (rt.last_error) {
     const code = String(rt.last_error.code ?? '').toUpperCase()
@@ -1403,7 +1383,7 @@ function statusClass(room: Room): string {
 
 /** 是否已开启监控（武装）。旧后端没有 `armed` 字段时按「有录制/连接态」推断。 */
 function isMonitored(room: Room): boolean {
-  const rt = store.runtimeOf(room.id)
+  const rt = runtimeOf(room.id)
   if (typeof rt.armed === 'boolean') return rt.armed
   const s = rt.state
   return (
@@ -1419,7 +1399,7 @@ function monitorText(room: Room): string {
   if (!room.enabled) return '未启用'
   reconcileOverride(room.id)
   if (overrideOf(room.id) === 'stopping') return '停止中…'
-  const rt = store.runtimeOf(room.id)
+  const rt = runtimeOf(room.id)
   if (rt.state === 'Recording') return '正在录制'
   if (rt.state === 'Finalizing') return '封装中…'
   if (rt.state === 'Starting' || rt.state === 'Resolving') return '连接中…'
@@ -1456,7 +1436,7 @@ const ERR_LABELS: Record<string, string> = {
   unknown: '未知错误',
 }
 function errLabel(room: Room): string {
-  const e = store.runtimeOf(room.id).last_error
+  const e = runtimeOf(room.id).last_error
   if (!e) return ''
   const code = String(e.code ?? '').toLowerCase()
   if (ERR_LABELS[code]) return ERR_LABELS[code]
@@ -1603,199 +1583,24 @@ onBeforeUnmount(() => {
 
     <!-- 列表 -->
     <div class="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
-      <!-- 工具栏 -->
-      <div class="flex items-center gap-3 px-4 py-3 border-b border-slate-100 flex-wrap">
-        <SelDropdown v-model="filterPlatform" :options="filterOptions" class="w-40 shrink-0" />
-        <span class="text-sm text-slate-500">共 <b class="text-slate-800">{{ filteredRooms.length }}</b> 个房间</span>
-        <div class="ml-auto flex items-center gap-3">
-          <span class="text-xs text-slate-400">每 {{ pollInterval }}s 轮询 · 并发上限 {{ maxConcurrent }}</span>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-sm transition-all duration-150 hover:bg-blue-700 active:scale-[.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-300 disabled:cursor-not-allowed disabled:opacity-50"
-            :disabled="refreshing"
-            @click="refreshAll"
-          >
-            <span v-if="refreshing" class="inline-block animate-spin">⟳</span>
-            {{ refreshing ? '探测中' : '刷新状态' }}
-          </button>
-        </div>
-      </div>
+      <MonitorFilterBar
+        v-model="filterPlatform"
+        :options="filterOptions"
+        :count="filteredRooms.length"
+        :poll-interval="pollInterval"
+        :max-concurrent="maxConcurrent"
+        :refreshing="refreshing"
+        @refresh="refreshAll"
+      />
 
-      <table class="w-full text-sm">
-        <thead class="bg-slate-50 text-slate-500">
-          <tr>
-            <th class="px-4 py-2.5 font-medium text-center">启用</th>
-            <th class="px-4 py-2.5 font-medium text-left">主播</th>
-            <th class="px-4 py-2.5 font-medium text-left">直播间</th>
-            <th class="px-4 py-2.5 font-medium text-center">平台</th>
-            <th class="px-4 py-2.5 font-medium text-center">房间状态</th>
-            <th class="px-4 py-2.5 font-medium text-center">监控状态</th>
-            <th class="px-4 py-2.5 font-medium text-center">已录制</th>
-            <th class="px-4 py-2.5 font-medium text-center">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr
-            v-for="room in filteredRooms"
-            :key="room.id"
-            class="border-t border-slate-100 hover:bg-slate-50/60 transition-colors"
-          >
-            <!-- 启用 -->
-            <td class="px-4 py-2.5 text-center align-middle whitespace-nowrap">
-              <SwToggle :model-value="room.enabled" @update:model-value="(v) => toggle(room, v)" />
-            </td>
-            <!-- 主播 -->
-            <td class="px-4 py-2.5">
-              <div class="flex items-center gap-2">
-                <img
-                  v-if="coverOf(room)"
-                  :src="coverOf(room) ?? ''"
-                  alt=""
-                  class="w-7 h-7 rounded-md object-cover bg-slate-100 shrink-0"
-                  referrerpolicy="no-referrer"
-                  @error="onRoomCoverError(room)"
-                />
-                <span
-                  v-else
-                  class="w-7 h-7 rounded-md bg-slate-100 text-slate-400 text-[11px] font-semibold flex items-center justify-center shrink-0"
-                >
-                  {{ (room.name || room.runtime.host_name || '?').slice(0, 1) }}
-                </span>
-                <a
-                  :href="room.live_url"
-                  target="_blank"
-                  rel="noreferrer"
-                  class="font-medium text-slate-800 hover:text-blue-600 truncate max-w-[160px] block"
-                  :title="room.name || room.runtime.host_name || room.live_url"
-                >
-                  {{ room.name || room.runtime.host_name || room.id.slice(0, 8) }}
-                </a>
-                <!-- 最近一次探测失败的易懂提示（原始 code 放 title，便于排查） -->
-                <span
-                  v-if="errLabel(room)"
-                  class="text-[11px] text-red-500 shrink-0"
-                  :title="`${room.runtime.last_error?.code ?? ''} ${room.runtime.last_error?.message ?? ''}`"
-                >
-                  {{ errLabel(room) }}
-                </span>
-              </div>
-            </td>
-            <!-- 直播间标题：探测拿到标题前别直接甩 URL（首屏闪一串链接），
-                 空态显示「检测中…」，完整 URL 留在悬浮提示里便于核对。 -->
-            <td
-              class="px-4 py-2.5 text-slate-600 max-w-[280px] truncate"
-              :title="room.runtime.room_name || room.live_url"
-            >
-              <span v-if="room.runtime.room_name">{{ room.runtime.room_name }}</span>
-              <span v-else class="text-slate-400">检测中…</span>
-            </td>
-            <!-- 平台 -->
-            <td class="px-4 py-2.5 text-center">
-              <span class="inline-block px-2 py-0.5 rounded border border-slate-200 text-xs text-slate-500">
-                {{ roomPlatformLabel(room) }}
-              </span>
-            </td>
-            <!-- 房间状态：上游直播事实（在线/私秀/离线/需登录…） -->
-            <td class="px-4 py-2.5 text-center align-middle whitespace-nowrap">
-              <span class="text-xs font-medium inline-flex items-center gap-1.5" :class="statusClass(room)">
-                <span v-if="isLive(room)" class="w-1.5 h-1.5 rounded-full bg-green-500"></span>
-                <span v-else-if="showKind(room)" class="w-1.5 h-1.5 rounded-full" :class="statusDotClass(room)"></span>
-                {{ statusText(room) }}
-              </span>
-            </td>
-            <!-- 监控状态：正在录制 / 重试中 / 等待开播 / 停止监控（录制字节挂在下面）。
-                 两行内容用 py-1 + leading-4/leading-3 压到与单行单元格同高（36px），
-                 避免出现字节那行时把整行表格撑高。 -->
-            <td class="px-4 py-1 text-center align-middle whitespace-nowrap">
-              <div class="inline-flex items-center gap-1.5 leading-4">
-                <span class="text-xs font-medium" :class="monitorClass(room)">{{ monitorText(room) }}</span>
-                <span
-                  v-if="isRec(room) && gapsOf(room) > 0"
-                  class="text-[11px] text-amber-500 font-mono"
-                  :title="`已丢 ${gapsOf(room)} 片（CDN 跳号）`"
-                >
-                  ⚠{{ gapsOf(room) }}片
-                </span>
-              </div>
-              <div
-                v-if="isRec(room) && statusLine2(room)"
-                class="text-[11px] font-mono leading-3 text-red-400/80"
-              >
-                {{ statusLine2(room) }}
-              </div>
-            </td>
-            <!-- 已录制：本次会话录制时长 -->
-            <td class="px-4 py-2.5 text-center align-middle whitespace-nowrap">
-              <span v-if="statusLine3(room)" class="text-xs font-mono text-red-400/80">{{ statusLine3(room) }}</span>
-              <span v-else class="text-xs text-slate-300">-</span>
-            </td>
-            <!-- 操作 -->
-            <td class="px-4 py-2.5 text-center whitespace-nowrap">
-              <button
-                :title="room.important ? '重要（点击取消）' : '标记为重要'"
-                class="inline-flex items-center justify-center w-7 h-7 rounded-md align-middle transition-colors"
-                :class="
-                  room.important
-                    ? 'text-amber-400 hover:bg-amber-50'
-                    : 'text-slate-300 hover:text-amber-300 hover:bg-amber-50'
-                "
-                @click="toggleImportant(room)"
-              >
-                <svg viewBox="0 0 24 24" class="w-4 h-4" :fill="room.important ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="1.6">
-                  <path d="M12 3.2l2.8 5.7 6.3.9-4.6 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.8l6.2-.9z" stroke-linejoin="round" />
-                </svg>
-              </button>
-              <button
-                v-if="isStopping(room)"
-                title="封装转移中…"
-                disabled
-                class="inline-flex items-center justify-center w-7 h-7 rounded-md text-orange-500 cursor-default align-middle"
-              >
-                <svg viewBox="0 0 24 24" class="w-4 h-4 animate-spin" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
-                  <path d="M21 12a9 9 0 1 1-6.2-8.56" />
-                </svg>
-              </button>
-              <button
-                v-else
-                :disabled="!room.enabled"
-                :title="
-                  !room.enabled
-                    ? '请先开启「启用」'
-                    : isMonitored(room)
-                      ? '停止监控：立即结束当前录制'
-                      : '开启监控：立即尝试录制，之后开播自动录'
-                "
-                class="inline-flex items-center justify-center w-7 h-7 rounded-md align-middle transition-colors"
-                :class="
-                  !room.enabled
-                    ? 'text-slate-300 cursor-not-allowed'
-                    : isMonitored(room)
-                      ? 'text-red-600 bg-red-50 hover:bg-red-100'
-                      : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
-                "
-                @click="toggleMonitor(room)"
-              >
-                <!-- 监控开关：图形随状态切换（■ 停止 / ▶ 监控），点击即有明确形态变化 -->
-                <svg v-if="isMonitored(room)" viewBox="0 0 24 24" class="w-4 h-4" fill="currentColor">
-                  <rect x="6" y="6" width="12" height="12" rx="1.5" />
-                </svg>
-                <svg v-else viewBox="0 0 24 24" class="w-4 h-4" fill="currentColor">
-                  <path d="M8 5.4v13.2a1 1 0 0 0 1.53.85l10.2-6.6a1 1 0 0 0 0-1.7L9.53 4.55A1 1 0 0 0 8 5.4z" />
-                </svg>
-              </button>
-              <button
-                title="删除"
-                class="inline-flex items-center justify-center w-7 h-7 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 align-middle ml-1"
-                @click="remove(room)"
-              >
-                <svg viewBox="0 0 24 24" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6" />
-                </svg>
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <MonitorRoomTable
+        :rooms="filteredRooms"
+        :api="rowApi"
+        @toggle="(room, enabled) => toggle(room, enabled)"
+        @toggle-important="toggleImportant"
+        @toggle-monitor="toggleMonitor"
+        @remove="remove"
+      />
       <div v-if="!filteredRooms.length" class="py-16 text-center text-slate-400 text-sm">
         {{ store.rooms.length ? '该平台下暂无房间' : '还没有房间，先添加一个直播间' }}
       </div>
@@ -1900,6 +1705,7 @@ onBeforeUnmount(() => {
                       v-if="browseCover(r.room_id, r.cover, candidatePlatform, r.name)"
                       :src="browseCover(r.room_id, r.cover, candidatePlatform, r.name) ?? ''"
                       class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                      :class="candidatePlatform === 'duocai' && r.live === false ? 'grayscale opacity-60' : ''"
                       loading="lazy"
                       @error="onBrowseCoverError(r.room_id, r.cover, r.name)"
                     />
@@ -1940,7 +1746,7 @@ onBeforeUnmount(() => {
                     <span
                       v-if="r.in_pk"
                       class="px-1 py-0.5 rounded bg-rose-500/95 text-white text-[9px] font-bold shadow-sm"
-                      :title="r.pk_id ? `PK 场次 ${r.pk_id}` : 'PK 中'"
+                      title="PK 中"
                     >
                       PK
                     </span>

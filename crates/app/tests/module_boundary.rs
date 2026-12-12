@@ -12,6 +12,9 @@
 //! 判据故意用「源码文本 + 结构化片段」，不用 rustdoc/AST：守卫要在最便宜的
 //! `cargo test` 里跑，且失败信息能直接指到文件与行。
 
+// 守卫自身读取源码：读不到就 panic 正是期望行为（与其它守卫测试同一约定）。
+#![allow(clippy::unwrap_used)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
