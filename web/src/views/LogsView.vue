@@ -5,7 +5,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
 import SelDropdown from '../components/SelDropdown.vue'
-import SwToggle from '../components/SwToggle.vue'
 import { describeError, ui } from '../stores/ui'
 import { notifyMessageKey } from '../i18n/notify'
 import type { BusEvent, Notification, Room } from '../api/types'
@@ -186,11 +185,74 @@ const category = ref('')
 const level = ref('')
 const room = ref('')
 const unreadOnly = ref(false)
-/** 精简模式：把同一房间/类型的连续重复事件合并成一行（默认开，避免刷屏）。 */
-const mergeRepeats = ref(true)
-/** 按房间折叠：一个房间的相邻事件段压成一条（默认开，房间刷屏只留一行）。开启时优先。 */
+/** 按类型合并：同一类型的事件在窗口内折叠成「×N」（room 视图下不生效）。 */
+const mergeRepeats = ref(false)
+/** 按房间合并：一个房间的相邻事件段压成一条（默认开，房间刷屏只留一行）。 */
 const groupByRoom = ref(true)
 const q = ref('')
+
+/**
+ * 视图模式 = 三选一，互斥，不存在「叠加」。
+ *
+ * 之前把它做成「按房间合并 × 去重」的组合，两者其实互斥（按房间折叠会盖掉按类型
+ * 合并，见 `displayRows`），于是「按房间合并」和「按房间合并 · 去重」点了效果一样，
+ * 看着像没反应。现在改成三种结果明确不同的视图：
+ *
+ * - 按房间合并：同房间连续事件 → 一行（默认，刷屏房间只占一行）；
+ * - 按类型合并：同类事件（category|level|room|message_key）→ ×N 一行；
+ * - 平铺：每条事件一行。
+ */
+const viewMode = computed<'room' | 'type' | 'flat'>({
+  get: () => (groupByRoom.value ? 'room' : mergeRepeats.value ? 'type' : 'flat'),
+  set: (v) => {
+    groupByRoom.value = v === 'room'
+    mergeRepeats.value = v === 'type'
+  },
+})
+const viewOptions: { value: 'room' | 'type' | 'flat'; label: string; hint: string }[] = [
+  { value: 'room', label: '按房间合并', hint: '同房间连续事件一行' },
+  { value: 'type', label: '按类型合并', hint: '同类事件折叠 ×N' },
+  { value: 'flat', label: '平铺', hint: '每条事件一行' },
+]
+/** 工具条按钮上的当前视图名。 */
+const viewLabel = computed(
+  () => viewOptions.find((o) => o.value === viewMode.value)?.label ?? '视图',
+)
+
+/** 菜单里点选视图（模板不写联合类型断言）。 */
+function setView(v: string): void {
+  if (v === 'room' || v === 'type' || v === 'flat') viewMode.value = v
+}
+
+/** 「更多」菜单：视图 / 未读 / 已读都收进一个入口，工具栏只露一个删除按钮。 */
+const moreOpen = ref(false)
+const moreRef = ref<HTMLElement | null>(null)
+const menuEl = ref<HTMLElement | null>(null)
+/** 菜单挂到 body 上（`Teleport` + `position: fixed`），避免被卡片的 overflow-hidden 裁掉。 */
+const menuStyle = ref<Record<string, string>>({})
+
+function toggleMenu(): void {
+  moreOpen.value = !moreOpen.value
+  if (!moreOpen.value) return
+  const r = moreRef.value?.getBoundingClientRect()
+  if (!r) return
+  menuStyle.value = {
+    top: `${Math.round(r.bottom + 4)}px`,
+    right: `${Math.max(8, Math.round(window.innerWidth - r.right))}px`,
+  }
+}
+
+function onDocClick(e: MouseEvent): void {
+  if (!moreOpen.value) return
+  const t = e.target as Node
+  if (moreRef.value?.contains(t) || menuEl.value?.contains(t)) return
+  moreOpen.value = false
+}
+
+/** 滚动/缩放后按 fixed 定位的菜单会飘走，直接收起。 */
+function onViewportChange(): void {
+  if (moreOpen.value) moreOpen.value = false
+}
 
 const categoryOptions = [
   { value: '', label: '全部类型' },
@@ -396,7 +458,7 @@ const roomCondensed = computed<CondensedRow[]>(() => {
   return out
 })
 
-/** 精简后的行（按房间折叠优先，其次按类型合并重复）。 */
+/** 精简后的行：房间视图按房间折叠，类型视图按类型折叠，平铺保持原样。 */
 const displayRows = computed<CondensedRow[]>(() =>
   groupByRoom.value ? roomCondensed.value : condensed.value,
 )
@@ -451,9 +513,15 @@ onMounted(async () => {
   // 通知只为拿「已读/未读」态，跟铃铛同节奏刷新即可。
   await store.refreshNotifications().catch((e) => ui.err(describeError(e)))
   timer = setInterval(() => void store.refreshNotifications().catch(() => {}), 5000)
+  document.addEventListener('mousedown', onDocClick)
+  document.addEventListener('scroll', onViewportChange, true)
+  window.addEventListener('resize', onViewportChange)
 })
 onBeforeUnmount(() => {
   if (timer) clearInterval(timer)
+  document.removeEventListener('mousedown', onDocClick)
+  document.removeEventListener('scroll', onViewportChange, true)
+  window.removeEventListener('resize', onViewportChange)
 })
 </script>
 
@@ -477,14 +545,64 @@ onBeforeUnmount(() => {
           placeholder="搜索事件 / 房间"
           class="w-48 px-3 py-1.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200"
         />
-        <div class="ml-auto flex items-center gap-3">
-          <SwToggle v-model="groupByRoom" size="sm" label="按房间合并" />
-          <SwToggle v-model="mergeRepeats" size="sm" label="合并重复" :disabled="groupByRoom" />
-          <SwToggle v-model="unreadOnly" size="sm" label="只看未读" />
-          <button type="button" class="px-3 py-1.5 rounded-lg border border-blue-200 text-blue-600 text-sm hover:bg-blue-50" @click="markAll">
-            全部已读
-          </button>
-          <button type="button" class="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 text-sm hover:bg-red-50" @click="clearAll">
+        <div class="ml-auto flex items-center gap-2">
+          <div ref="moreRef" class="relative">
+            <button
+              type="button"
+              class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 text-sm hover:bg-slate-50"
+              @click="toggleMenu"
+            >
+              <span>{{ viewLabel }}</span>
+              <span v-if="unreadOnly" class="text-[10px] px-1 py-[1px] rounded-full bg-blue-50 text-blue-600">未读</span>
+              <span class="text-slate-400 text-xs">▾</span>
+            </button>
+            <!-- 菜单 Teleport 到 body：工具栏卡片是 overflow-hidden，绝对定位会被裁掉。 -->
+            <Teleport to="body">
+              <div
+                v-if="moreOpen"
+                ref="menuEl"
+                :style="menuStyle"
+                class="fixed z-[60] w-60 rounded-xl border border-slate-200 bg-white shadow-lg py-1"
+              >
+                <!-- 视图项：左 ✓ 是唯一选中标记，右灰字是该项的差异说明，避免三项看起来一样。 -->
+                <button
+                  v-for="opt in viewOptions"
+                  :key="opt.value"
+                  type="button"
+                  class="w-full text-left px-3 py-1.5 text-sm hover:bg-slate-50 flex items-center gap-2"
+                  :class="viewMode === opt.value ? 'text-blue-600 font-medium' : 'text-slate-700'"
+                  @click="setView(opt.value)"
+                >
+                  <span class="w-3 text-xs shrink-0">{{ viewMode === opt.value ? '✓' : '' }}</span>
+                  <span class="flex-1 truncate">{{ opt.label }}</span>
+                  <span class="text-[10px] text-slate-400 shrink-0">{{ opt.hint }}</span>
+                </button>
+                <div class="my-1 border-t border-slate-100"></div>
+                <button
+                  type="button"
+                  class="w-full text-left px-3 py-1.5 text-sm hover:bg-slate-50 flex items-center gap-2"
+                  :class="unreadOnly ? 'text-blue-600 font-medium' : 'text-slate-700'"
+                  @click="unreadOnly = !unreadOnly"
+                >
+                  <span class="w-3 text-xs">{{ unreadOnly ? '✓' : '' }}</span>
+                  只看未读
+                </button>
+                <button
+                  type="button"
+                  class="w-full text-left px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                  @click="moreOpen = false; void markAll()"
+                >
+                  <span class="w-3"></span>
+                  全部已读
+                </button>
+              </div>
+            </Teleport>
+          </div>
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 text-sm hover:bg-red-50"
+            @click="clearAll"
+          >
             清空
           </button>
         </div>
