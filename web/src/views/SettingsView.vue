@@ -7,6 +7,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useAppStore } from '../stores/app'
 import { api } from '../api/client'
 import SelDropdown from '../components/SelDropdown.vue'
+import RuntimeTopology from '../components/RuntimeTopology.vue'
 import SwToggle from '../components/SwToggle.vue'
 import FieldRow from '../components/FieldRow.vue'
 import PlatformConfigModal from '../components/PlatformConfigModal.vue'
@@ -1277,7 +1278,10 @@ const groups = computed<SecGroup[]>(() => [
   {
     id: 'overview',
     label: '概览',
-    items: [{ id: 'overview', label: '运行概览' }],
+    items: [
+      { id: 'overview', label: '运行概览' },
+      { id: 'topology', label: '运行拓扑' },
+    ],
   },
   {
     id: 'platform',
@@ -1812,6 +1816,11 @@ async function setSharedProxy(v: string): Promise<void> {
             </div>
           </div>
 
+        </div>
+
+        <!-- 运行拓扑：L1–L5 主链路 + Infra 横切面 -->
+        <div v-show="sec === 'topology'" data-sec="topology" class="space-y-5">
+          <RuntimeTopology />
         </div>
 
         <!-- 全局参数（所有协议共用） -->
