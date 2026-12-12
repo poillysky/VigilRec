@@ -164,6 +164,12 @@ fn writer_cfg(path: &Path) -> WriterConfig {
         .with_queue_cap(WRITE_QUEUE_CAP)
 }
 
+/// 连续 HTTP 404/410 上限：CDN 明确回答「没有这个流」= 主播下播/流已撤下。
+///
+/// 比 [`MAX_IDLE_RECONNECTS`]（30 次 ≈ 5 分钟）短得多：404 不是网络抖动，
+/// 拖着只会让面板「还在录」多挂几分钟，还把每轮重连刷成 WARN。
+const NOT_FOUND_LIMIT: u32 = 3;
+
 /// 连续零字节重连上限：配置为正数时按配置，`0` 沿用内置兜底。
 fn idle_reconnect_limit(max_retries: i64) -> u32 {
     if max_retries > 0 {
@@ -242,6 +248,7 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
 
     let mut backoff = RECONNECT_BACKOFF_MIN_MS.min(max_backoff_ms);
     let mut idle_rounds = 0u32;
+    let mut not_found_rounds = 0u32;
     let idle_limit = idle_reconnect_limit(job.max_retries);
 
     loop {
@@ -273,6 +280,7 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
         }
         match outcome {
             Ok(head) if head.status == 200 => {
+                not_found_rounds = 0;
                 // 正常收尾（服务器关闭连接）：直播流只有下播才会走到这里。
                 if sink.written_this_connection == 0 {
                     idle_rounds += 1;
@@ -280,6 +288,23 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
                     idle_rounds = 0;
                 }
                 sink.end_connection();
+            }
+            Ok(head) if matches!(head.status, 404 | 410) => {
+                // CDN 明确回答「没有这个流」= 主播下播/流已被撤下（抖音下播后
+                // 原 FLV 地址立刻回 404）。这是**正常结束**而不是错误，也不该
+                // 刷 WARN 重连：连续 [`NOT_FOUND_LIMIT`] 次仍是 404 就按流结束
+                // 收尾，交给编排层重探一次定性（[`is_no_media_end`]）。
+                sink.end_connection();
+                not_found_rounds += 1;
+                if not_found_rounds >= NOT_FOUND_LIMIT {
+                    let (bytes, fragments) = sink.close();
+                    return Err((
+                        "stream_ended".to_string(),
+                        format!(
+                            "连续 {not_found_rounds} 次 HTTP 404，流已撤下（已落盘 {bytes} 字节 / {fragments} 片）"
+                        ),
+                    ));
+                }
             }
             Ok(head) => {
                 sink.close();
@@ -289,6 +314,7 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
                 ));
             }
             Err(e) => {
+                not_found_rounds = 0;
                 if job.cancel.is_cancelled() {
                     break;
                 }
@@ -306,7 +332,10 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
         if idle_rounds >= idle_limit {
             let (bytes, fragments) = sink.close();
             return Err((
-                "flv_dead".to_string(),
+                // 统一结束码：所有「媒体层没有流了」的收尾都用 `stream_ended`
+                // （与 HLS 会话一致），编排层据此重探区分下播与真故障；
+                // 自造码（旧 `flv_dead`）会被归成「未知事件」刷成房间错误。
+                "stream_ended".to_string(),
                 format!(
                     "连续 {idle_rounds} 次重连都没有数据，判定流已结束（已落盘 {bytes} 字节 / {fragments} 片）"
                 ),
@@ -965,6 +994,74 @@ mod tests {
             cancel: CancelFlag::new(),
         };
         let (code, _msg) = record_flv(job).await.unwrap_err();
-        assert_eq!(code, "flv_dead");
+        assert_eq!(code, "stream_ended");
+    }
+
+    /// 一个永远回 404 的客户端：验证「CDN 已撤流」走统一结束码，且不必等满
+    /// 零字节重连上限（否则主播下播后面板要多挂 5 分钟，日志还会刷 WARN）。
+    struct GoneClient;
+
+    #[async_trait::async_trait]
+    impl HttpClient for GoneClient {
+        async fn get(
+            &self,
+            _url: &str,
+            _headers: &vigilrec_net::Headers,
+        ) -> Result<vigilrec_net::HttpResponse, NetError> {
+            Err(NetError::Request("测试未实现".into()))
+        }
+
+        async fn post(
+            &self,
+            _url: &str,
+            _headers: &vigilrec_net::Headers,
+            _body: Vec<u8>,
+        ) -> Result<vigilrec_net::HttpResponse, NetError> {
+            Err(NetError::Request("测试未实现".into()))
+        }
+
+        async fn head(
+            &self,
+            _url: &str,
+            _headers: &vigilrec_net::Headers,
+        ) -> Result<u16, NetError> {
+            Ok(404)
+        }
+
+        async fn get_stream(
+            &self,
+            _url: &str,
+            _headers: &vigilrec_net::Headers,
+            _sink: &mut (dyn ChunkSink + Send),
+        ) -> Result<StreamHead, NetError> {
+            Ok(StreamHead {
+                status: 404,
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_not_found_ends_with_stream_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = FlvJob {
+            client: Arc::new(GoneClient),
+            url: "http://127.0.0.1/stream.flv".into(),
+            headers: Vec::new(),
+            media: dir.path().join("gone.flv"),
+            max_duration_sec: 0,
+            max_size_mb: 0,
+            max_retries: 30,
+            rw_timeout_sec: 1,
+            buf_size_kb: 0,
+            reconnect_delay_max: 0,
+            started_ms: 0,
+            on_part: None,
+            progress: None,
+            cancel: CancelFlag::new(),
+        };
+        let (code, msg) = record_flv(job).await.unwrap_err();
+        assert_eq!(code, "stream_ended");
+        assert!(msg.contains("404"), "{msg}");
     }
 }
