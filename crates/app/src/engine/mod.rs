@@ -175,7 +175,9 @@ pub struct EngineParts {
     /// CDN 主机选路器（L2-14/L2-15）。装配层造好并挂上预测引擎后传进来。
     pub cdn: Option<Arc<vigilrec_net::CdnSelector>>,
     /// ECH 通道池（按腿各一份；清单/分片竞速取 Cdn 腿，Api 腿已挂在客户端上）。
-    pub ech: Arc<vigilrec_net::EchByLeg>,
+    ///
+    /// 是可热替换的句柄：`net.ech_hosts` 改了要整体换池，引擎每次现取当前快照。
+    pub ech: vigilrec_net::EchPool,
 }
 
 /// 录制引擎。
@@ -211,7 +213,9 @@ pub struct Engine {
     /// （`set_predictor` 内部走锁），所以生命周期与 `predictor` 不同。
     cdn: Option<Arc<vigilrec_net::CdnSelector>>,
     /// ECH 通道池（按腿）：CDN 腿用于清单/分片的竞速兜底。
-    ech: Arc<vigilrec_net::EchByLeg>,
+    ///
+    /// 与 `AppState` 共享同一个句柄——热重载后这里下一次 `current()` 就是新池。
+    ech: vigilrec_net::EchPool,
     /// 指向自己的弱引用。
     ///
     /// `RoomControl::start` 只拿到 `&self`，而启动录制要 `Arc<Self>`（后台任务必须持有引擎）。
@@ -910,8 +914,8 @@ impl Engine {
             known_source_id: self.runtime.get(&room_id_for(&room.url)).source_model_id,
             // CDN 竞速的兜底腿：与录制层的 `CdnRacer` 共用同一份按腿 ECH 池
             // （各取 `for_leg(Cdn)`），否则 master 直连被 CF 拦时会退化成
-            // 「所有 TLD 都失败」。
-            ech: Some(self.ech.clone()),
+            // 「所有 TLD 都失败」。每次现取当前快照：热重载后下一次探测即用新池。
+            ech: Some(self.ech.current()),
         }
     }
 }

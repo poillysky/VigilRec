@@ -205,6 +205,20 @@ mod probe_tests {
 
     #[tokio::test]
     async fn baoyu_host_verifies_with_our_store() {
+        // 该用例连的是外部固定 IP 的宝域节点：节点下线/机房变更时 TCP 就拒了，
+        // 这与「我们的证书库是否验得过它」无关。先探一次端口，连不上就跳过；
+        // 真握手失败（证书链不认）仍会走到下面的 panic。
+        let addr = "103.44.236.131:8001";
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        .map_or(true, |r| r.is_err())
+        {
+            eprintln!("跳过：{addr} 不可达（外部节点下线，不影响证书库结论）");
+            return;
+        }
         let store = build().expect("store");
         let client = wreq::Client::builder()
             .tls_cert_store(store)

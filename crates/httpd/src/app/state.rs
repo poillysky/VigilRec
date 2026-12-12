@@ -20,7 +20,7 @@ use vigilrec_config::store::ConfigStore;
 
 use super::control::{NoopControl, PostControl, RoomControl};
 use super::registry::RuntimeRegistry;
-use super::reload::{reload_lifecycle, reload_notify, reload_proxy};
+use super::reload::{reload_ech, reload_lifecycle, reload_notify, reload_proxy};
 
 /// 默认就绪探针：配置可读 + 输出盘水位可开新录制。
 ///
@@ -132,10 +132,13 @@ pub struct AppState {
     /// 观测快照三处都要读它，而这三处只拿到 `AppState`。装配层用
     /// [`AppState::with_lifecycle`] 注入与调度器共享的同一份。
     pub lifecycle: Arc<Mutex<vigilrec_capture::LifecycleSet>>,
-    /// ECH 客户端池（22§2.2）：按腿各一份（base 带该腿代理），借用配置与
+    /// ECH 客户端池句柄（22§2.2）：按腿各一份（base 带该腿代理），借用配置与
     /// 各目标主机的 ECHConfigList 由借用源域动态解析。Api 腿常态 ECH，
     /// CDN 腿只作竞速兜底。
-    pub ech: Arc<vigilrec_net::EchByLeg>,
+    ///
+    /// 是可热替换的**句柄**而不是裸 `Arc`：`net.ech_hosts` / `net.browser_profile`
+    /// 改了要整体换池（见 [`crate::app::reload_ech`]），读取方每次取当前快照。
+    pub ech: vigilrec_net::EchPool,
     /// 运行态目录（`data/state/`）：`/api/cache` 靠它定位可再生的缓存文件。
     ///
     /// 不放进 `AppState::new` 的必填参数，是因为纯路由单测没有数据目录；
@@ -198,13 +201,13 @@ impl AppState {
         let profile = vigilrec_net::ClientProfile::browser(&full.net.browser_profile);
         // ECH 客户端池按腿各一份（base 带该腿代理）：Api 腿常态 ECH，CDN 腿只作
         // 竞速兜底。`net.ech_hosts` 为空 = 关闭 ECH，池为空。
-        let ech = vigilrec_net::EchByLeg::from_net_config(&full.net, profile);
+        let ech = vigilrec_net::EchPool::from_net_config(&full.net, profile);
         let legs = Arc::new(
             vigilrec_net::LegRegistry::from_net_config(
                 &full.net,
                 profile,
                 None,
-                Some(ech.clone()),
+                Some(ech.current()),
                 vigilrec_net::HostLimiter::new(vigilrec_net::LimitConfig::from_net(
                     &full.net.limits,
                 )),
@@ -216,7 +219,7 @@ impl AppState {
                 vigilrec_net::LegRegistry::new(
                     profile,
                     None,
-                    Some(ech.clone()),
+                    Some(ech.current()),
                     vigilrec_net::HostLimiter::new(vigilrec_net::LimitConfig::from_net(
                         &full.net.limits,
                     )),
@@ -589,6 +592,8 @@ impl AppState {
         if let Err(e) = reload_proxy(self) {
             tracing::warn!(error = %e, "配置热重载：代理三腿重建失败，继续使用旧出口");
         }
+        // 手改 `net.ech_hosts` / `net.browser_profile` 也要热生效（下一次探测起）。
+        reload_ech(self);
         reload_lifecycle(self);
         // 房间清单一律以配置为权威：热重载后同步进 redb `rooms` 表，
         // 但不覆盖表里已有的主播名/标题/封面/上次状态与统计。

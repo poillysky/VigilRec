@@ -18,8 +18,9 @@ pub(crate) fn reload_notify(st: &AppState) -> Option<(usize, usize)> {
 
 /// 按当前配置重建代理三腿（PX-2）。
 ///
-/// **只重建代理相关部分**：profile 档、ECH、限流器都不动——重建限流器会把
-/// 全局并发信号量归零，等于让所有在途请求的配额凭空消失。
+/// **只重建代理相关部分**：profile 档、ECH 池由 [`reload_ech`] 单独处理（两者
+/// 的构建依据都不在 `net.proxies` 里），限流器走下面的 `limiter().reload()`——
+/// 重建限流器会把全局并发信号量归零，等于让所有在途请求的配额凭空消失。
 pub fn reload_proxy(st: &AppState) -> Result<vigilrec_net::ReloadReport, String> {
     let cfg = st.config.store().load_full();
     let legs = vigilrec_net::ProxyLegs::from(&cfg.net.proxies);
@@ -38,6 +39,28 @@ pub fn reload_proxy(st: &AppState) -> Result<vigilrec_net::ReloadReport, String>
             &cfg.net.proxy_backups,
         )
         .map_err(|e| e.to_string())
+}
+
+/// `net.ech_hosts` / `net.browser_profile` 热重载（语义见 docs/02 §1.2.1）。
+///
+/// 下一次探测/取流即用新池：句柄换新快照，并把 **Api 腿**客户端重建成挂新池的
+/// 那份；CDN 腿与 browse 腿不动（前者由竞速兜底每次现取池，后者刻意不挂）。
+/// 在途录制/探测持有的是旧客户端与旧快照，不被打断——与 refs「settings 变更
+/// 重建客户端」同语义。
+///
+/// 名单与指纹档都没变时**什么都不做**：每个 `PUT /api/config` 都重建池，等于
+/// 每次保存都让 ECH 边缘重抽一次签（还会白丢 Api 腿的连接池）。
+///
+/// 返回 `true` = 池确实被换过。
+pub fn reload_ech(st: &AppState) -> bool {
+    let cfg = st.config.store().load_full();
+    let profile = vigilrec_net::ClientProfile::browser(&cfg.net.browser_profile);
+    let Some(pool) = st.ech.reload(&cfg.net, profile) else {
+        return false;
+    };
+    let api_rebuilt = st.legs.replace_ech_pool(pool);
+    tracing::info!(api_rebuilt, "ECH 池已按新配置重建");
+    true
 }
 
 /// 配置变更后同步域磁盘生命周期（12§9.1）。

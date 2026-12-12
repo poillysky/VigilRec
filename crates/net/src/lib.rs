@@ -51,7 +51,7 @@ pub use cdn::{
     CdnCandidate, CdnError, CdnHttp, CdnRacer, RaceWin, ECH_ATTEMPT_TIMEOUT, ECH_FALLBACK_TIMEOUT,
     FIRST_TRY_TIMEOUT, NOT_FOUND_QUORUM, RACE_COLLECT_TIMEOUT,
 };
-pub use ech::{EchByLeg, EchClients, EchTarget};
+pub use ech::{EchByLeg, EchClients, EchPool, EchTarget};
 pub use gbdt::{
     Gbdt, GbdtError, Model as GbdtModel, ModelSlot, Node as GbdtNode, Task as GbdtTask,
     Tree as GbdtTree,

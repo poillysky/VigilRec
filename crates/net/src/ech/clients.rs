@@ -557,6 +557,96 @@ impl EchByLeg {
     }
 }
 
+/// 按腿 ECH 池的**可热替换句柄**（`net.ech_hosts` / `net.browser_profile`
+/// 热重载，语义见 docs/02 §1.2.1）。
+///
+/// [`EchByLeg`] 本身是不可变快照（一次构建、全进程只读），热重载的正确语义是
+/// **整只换掉快照**而不是改它内部状态。读取方（引擎装 `AdapterCtx`、录制层建
+/// `CdnRacer`）每次用 [`Self::current`] 取当前快照，因此换入后的下一次探测/取流
+/// 就用新池；已经拿着旧 `Arc` 的在途录制不受影响。
+#[derive(Clone)]
+pub struct EchPool {
+    snapshot: Arc<std::sync::RwLock<Snapshot>>,
+}
+
+/// 当前快照 + 它的构建依据。
+struct Snapshot {
+    /// `net.ech_hosts`（已归一化小写）：与配置逐项比对，没变就不重建。
+    hosts: Vec<String>,
+    /// 指纹档：档一换，ECH 腿的 TLS 指纹也得跟着换。
+    profile: ClientProfile,
+    pool: Arc<EchByLeg>,
+}
+
+/// 名单归一化：`with_hosts` 内部按小写匹配，比对时也必须同一口径——否则
+/// 用户把 `Stripchat.com` 改成 `stripchat.com` 会被判成「变了」而白重建一次。
+fn normalized_hosts(net: &vigilrec_config::model::NetConfig) -> Vec<String> {
+    net.ech_hosts
+        .iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect()
+}
+
+impl EchPool {
+    /// 由 `net` 段与指纹档构建初始池（装配层调用一次）。
+    ///
+    /// `net.ech_hosts` 为空 = 关闭 ECH，池为空。
+    pub fn from_net_config(
+        net: &vigilrec_config::model::NetConfig,
+        profile: ClientProfile,
+    ) -> Self {
+        Self {
+            snapshot: Arc::new(std::sync::RwLock::new(Snapshot {
+                hosts: normalized_hosts(net),
+                profile,
+                pool: EchByLeg::from_net_config(net, profile),
+            })),
+        }
+    }
+
+    /// 当前生效的池快照（每次探测/取流现取，热重载后立刻生效）。
+    pub fn current(&self) -> Arc<EchByLeg> {
+        self.read().pool.clone()
+    }
+
+    /// 按新配置换入池。
+    ///
+    /// 返回 `Some(新池)` = 真的重建并换入；`None` = `net.ech_hosts` 与指纹档都
+    /// 没变，什么都不做——每个 `PUT /api/config` 都重建等于每次保存都让 ECH
+    /// 边缘重抽一次签。
+    pub fn reload(
+        &self,
+        net: &vigilrec_config::model::NetConfig,
+        profile: ClientProfile,
+    ) -> Option<Arc<EchByLeg>> {
+        let hosts = normalized_hosts(net);
+        {
+            // 先在读锁里比对：构建池（三条腿各建几个 wreq 客户端）不持写锁，
+            // 免得读取方在保存配置的那一瞬间全卡住。
+            let snap = self.read();
+            if snap.hosts == hosts && snap.profile == profile {
+                return None;
+            }
+        }
+        let pool = EchByLeg::from_net_config(net, profile);
+        let mut snap = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snap.hosts = hosts;
+        snap.profile = profile;
+        snap.pool = pool.clone();
+        Some(pool)
+    }
+
+    /// 读快照。锁内只做 `Arc` 克隆，不会与构建 ECH 客户端（秒级）争锁。
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Snapshot> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// 竞速后保留的钉接地址数（按实测速度排序）。
 const RACE_KEEP_ADDRS: usize = 8;
 /// 体数据达到该字节数即按真实吞吐计分，否则降级为握手延迟样本。
@@ -906,5 +996,53 @@ mod tests {
             "EDGE-HLS.DoppioCDN.net".to_ascii_lowercase(),
             "edge-hls.doppiocdn.net"
         );
+    }
+
+    /// 名单为空 = 关闭 ECH：一条腿的客户端都不建（对齐 refs `ech_enabled=false`）。
+    #[test]
+    fn empty_hosts_build_no_ech_clients() {
+        let net = vigilrec_config::model::NetConfig::default();
+        assert!(net.ech_hosts.is_empty(), "前提：出厂默认名单必须为空");
+        let pool = EchByLeg::from_net_config(&net, ClientProfile::default());
+        assert!(pool.is_empty());
+        for leg in ProxyLeg::ALL {
+            assert!(pool.for_leg(leg).is_none());
+        }
+    }
+
+    /// 热重载语义：换入的新池立刻被读取方看到；名单/指纹档没变时**不重建**；
+    /// 旧快照仍留在旧持有者手里（在途录制走的就是它）。
+    #[test]
+    fn ech_pool_reload_swaps_snapshot_only_when_changed() {
+        let profile = ClientProfile::default();
+        let mut net = vigilrec_config::model::NetConfig::default();
+        let pool = EchPool::from_net_config(&net, profile);
+        let before = pool.current();
+        assert!(before.is_empty());
+
+        // ① 无变化：不重建，读取方还是同一份快照
+        assert!(
+            pool.reload(&net, profile).is_none(),
+            "名单/档都没变不该重建"
+        );
+        assert!(Arc::ptr_eq(&before, &pool.current()));
+
+        // ② 名单变了：换入新池，读取方立刻拿到它
+        net.ech_hosts = vec!["EXAMPLE.com".into()];
+        let new = pool.reload(&net, profile).expect("名单变化必须重建");
+        assert!(Arc::ptr_eq(&new, &pool.current()), "读取方必须拿到新池");
+        let api = new.for_leg(ProxyLeg::Api).expect("Api 腿应有 ECH 通道");
+        assert!(api.allows("a.example.com"), "新名单必须已注入新池");
+        // 旧快照不受影响（在途录制的持有者继续用它）
+        assert!(before.is_empty());
+
+        // ③ 只是大小写不同：不算变化
+        net.ech_hosts = vec!["example.COM".into()];
+        assert!(pool.reload(&net, profile).is_none(), "大小写不算变化");
+
+        // ④ 指纹档变了：也必须重建（ECH 腿的 TLS 指纹跟着档走）
+        let safari = ClientProfile::browser("safari");
+        assert!(pool.reload(&net, safari).is_some(), "指纹档变化必须重建");
+        assert!(pool.reload(&net, safari).is_none());
     }
 }

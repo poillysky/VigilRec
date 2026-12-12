@@ -53,7 +53,7 @@ pub use handlers::sse::{
 pub(crate) use handlers::system::uptime_ms;
 pub use mw::{require_auth, token_from_request};
 pub use registry::{RoomMeta, RuntimeRegistry};
-pub use reload::reload_proxy;
+pub use reload::{reload_ech, reload_proxy};
 pub use router::{build_router, DEFAULT_METRICS_PATH};
 pub use state::{default_readiness, AppState};
 pub use types::{

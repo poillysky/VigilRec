@@ -44,7 +44,11 @@ pub struct LegRegistry {
     ech: Option<EchTarget>,
     /// 按腿 ECH 客户端池：只挂到 **Api 腿**（对齐 refs「API 常态走 ECH」）。
     /// CDN 腿的 ECH 由竞速兜底自行取用（`CdnRacer`），browse 腿不挂。
-    ech_pool: Option<Arc<EchByLeg>>,
+    ///
+    /// 用 `RwLock` 而不是裸字段：`net.ech_hosts` / `net.browser_profile` 改了要
+    /// 整体换池（见 [`Self::replace_ech_pool`]），而池的读取方（`apply` 建腿）
+    /// 与替换方（`PUT /api/config`）不在同一线程。
+    ech_pool: RwLock<Option<Arc<EchByLeg>>>,
     limiter: Arc<HostLimiter>,
     slots: RwLock<BTreeMap<ProxyLeg, Slot>>,
     fallback: RwLock<ProxyFallback>,
@@ -124,7 +128,7 @@ impl LegRegistry {
         Self {
             profile,
             ech,
-            ech_pool,
+            ech_pool: RwLock::new(ech_pool),
             limiter,
             slots: RwLock::new(slots),
             fallback: RwLock::new(ProxyFallback::Direct),
@@ -196,6 +200,8 @@ impl LegRegistry {
         let mut built: BTreeMap<ProxyLeg, Slot> = BTreeMap::new();
         let mut changed = Vec::new();
         let mut direct = Vec::new();
+        // 池可能刚被 `replace_ech_pool` 换过：整轮 `apply` 用同一份快照。
+        let ech_pool = self.ech_pool.read().clone();
         {
             let current = self.slots.read();
             for leg in ProxyLeg::ALL {
@@ -227,7 +233,7 @@ impl LegRegistry {
                         )?;
                         // Api 腿常态 ECH：ECH 通道池随客户端一起换（池本身按腿
                         // 预建，代理不变时复用同一份）。
-                        attach_ech_pool(built, leg, self.ech_pool.as_ref())
+                        attach_ech_pool(built, leg, ech_pool.as_ref())
                     }
                 };
                 built.insert(
@@ -258,6 +264,48 @@ impl LegRegistry {
     /// 所以从这里 reload 一次就覆盖全部出口与全部房间客户端。
     pub fn limiter(&self) -> Arc<HostLimiter> {
         self.limiter.clone()
+    }
+
+    /// 换入新的 ECH 池并给 **Api 腿**重新挂上（`net.ech_hosts` /
+    /// `net.browser_profile` 热重载，语义见 docs/02 §1.2.1）。
+    ///
+    /// 只动 Api 腿：CDN 腿的 ECH 由竞速兜底每次现取（`CdnRacer::new`），browse
+    /// 腿刻意不挂。其余腿的 `Arc<NetClient>`（含连接池与 cookie jar）原样保留
+    /// ——在途录制/探测拿的是旧客户端，热重载不打断它们；下一次 `client(Api)`
+    /// 才开始用新池。
+    ///
+    /// 返回 `true` = Api 腿已换成挂新池的客户端。
+    pub fn replace_ech_pool(&self, pool: Arc<EchByLeg>) -> bool {
+        *self.ech_pool.write() = Some(pool.clone());
+        let leg = ProxyLeg::Api;
+        let cfg = self.configured(leg);
+        let built = match NetClient::build_leg(
+            self.profile,
+            Some(&cfg),
+            self.ech.as_ref(),
+            self.limiter.clone(),
+            leg,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                // 与 `apply` 不同，这里没有「整体回滚」可做：池句柄已经换了，
+                // 下一次 `apply`（改代理时）会带着新池重建 Api 腿。
+                tracing::warn!(error = %e, "ech.apiLegRebuildFailed");
+                return false;
+            }
+        };
+        let client = attach_ech_pool(built, leg, Some(&pool));
+        // 写锁只包住换入，旧客户端在锁外 drop（其连接池可能正在收尾）。
+        let old = self.slots.write().insert(
+            leg,
+            Slot {
+                client,
+                config: cfg,
+            },
+        );
+        drop(old);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        true
     }
 
     pub fn client(&self, leg: ProxyLeg) -> Arc<NetClient> {
@@ -1181,6 +1229,32 @@ mod tests {
             reg.configured(ProxyLeg::Cdn).url_only(),
             "socks5://127.0.0.1:9999"
         );
+    }
+
+    /// 改 ECH 池（`net.ech_hosts` 热重载）只重建 **Api 腿**：其余腿的客户端
+    /// （连接池 / cookie jar）原样保留——在途录制拿的是它们，不该被换池打断。
+    #[test]
+    fn replace_ech_pool_rebuilds_api_leg_only() {
+        let reg = registry();
+        let api_before = reg.client(ProxyLeg::Api);
+        let cdn_before = reg.client(ProxyLeg::Cdn);
+        let generation = reg.generation();
+
+        let pool = EchByLeg::from_net_config(
+            &vigilrec_config::model::NetConfig::default(),
+            ClientProfile::Plain,
+        );
+        assert!(reg.replace_ech_pool(pool), "Api 腿应已换成挂新池的客户端");
+
+        assert!(
+            !Arc::ptr_eq(&api_before, &reg.client(ProxyLeg::Api)),
+            "Api 腿必须换新客户端"
+        );
+        assert!(
+            Arc::ptr_eq(&cdn_before, &reg.client(ProxyLeg::Cdn)),
+            "CDN 腿不该被重建"
+        );
+        assert_eq!(reg.generation(), generation + 1);
     }
 
     /// 任何一条腿非法 → 整体拒绝，且**旧配置原样保留**（不做半生效）。

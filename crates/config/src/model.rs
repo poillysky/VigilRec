@@ -366,14 +366,9 @@ impl Default for NetConfig {
     fn default() -> Self {
         Self {
             browser_profile: "chrome".into(),
-            ech_hosts: vec![
-                "stripchat.com".into(),
-                "doppiocdn.com".into(),
-                "doppiocdn.media".into(),
-                "doppiocdn.net".into(),
-                "doppiocdn.org".into(),
-                "doppiocdn.live".into(),
-            ],
+            // 出厂关闭（对齐 refs `ech_enabled: false`）：空名单 = 不建任何 ECH
+            // 客户端，API 腿直连。要启用就显式填名单（见 docs/02 §1.2.1）。
+            ech_hosts: Vec::new(),
             proxies: ProxiesConfig::default(),
             proxy_auth: ProxyAuthConfig::default(),
             proxy_fallback: "direct".into(),
@@ -820,5 +815,18 @@ impl RoomConfig {
     /// 未显式配置时默认启用。
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 出厂默认**关闭** ECH：对齐 refs `StripchatRecorder.ech_enabled = false`。
+    /// 名单非空就等于默认开 ECH，会让 API 腿一上手就钉 CF 边缘（被拦时的
+    /// 排查成本远高于用户显式开启的成本）。
+    #[test]
+    fn net_default_disables_ech() {
+        assert!(NetConfig::default().ech_hosts.is_empty());
     }
 }

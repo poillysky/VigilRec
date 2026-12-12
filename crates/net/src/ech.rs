@@ -29,6 +29,6 @@ pub mod clients;
 pub mod doh;
 pub mod probe;
 
-pub use clients::{ech_tls_options, EchByLeg, EchClients, EchTarget};
+pub use clients::{ech_tls_options, EchByLeg, EchClients, EchPool, EchTarget};
 pub use doh::{DOH_ENDPOINTS, ECH_SOURCE_DOMAINS};
 pub use probe::ProbeOutcome;

@@ -413,6 +413,9 @@ async fn proxy_reload(State(st): State<Arc<AppState>>) -> ApiResult<Json<Value>>
         // 「后端崩了」并可能触发自动重试，把同一个错误刷满日志。
         ApiError::bad_request(codes::PROXY_RELOAD_FAILED, format!("代理热加载失败：{e}"))
     })?;
+    // 「按当前配置重建」也包括 ECH 池：手改过 `net.ech_hosts` 后来点这里，
+    // 期望和 `PUT /api/config` 一样生效（未变化时是 no-op）。
+    crate::app::reload_ech(&st);
     Ok(Json(json!({
         "changed": report.changed.iter().map(|l| l.as_str()).collect::<Vec<_>>(),
         "direct": report.direct.iter().map(|l| l.as_str()).collect::<Vec<_>>(),

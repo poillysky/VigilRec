@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::error::{codes, ApiError, ApiResult};
 use crate::fs_watch::ChangeKind;
 
-use super::super::reload::{reload_lifecycle, reload_notify, reload_proxy};
+use super::super::reload::{reload_ech, reload_lifecycle, reload_notify, reload_proxy};
 use super::super::state::AppState;
 
 // ----------------------------------------------------------------- config
@@ -76,6 +76,8 @@ pub(crate) async fn put_config(
     let proxy = reload_proxy(&st)
         .map(|r| json!({ "generation": r.generation, "changed": r.changed.len() }))
         .map_err(|e| e.to_string());
+    // `net.ech_hosts` / `net.browser_profile`：下一次探测起用新池，在途录制不打断。
+    reload_ech(&st);
     reload_lifecycle(&st);
     Ok(Json(json!({
         "changed": out.changed,
@@ -136,6 +138,8 @@ fn put_field_update(st: &AppState, update: crate::state::FieldUpdate) -> ApiResu
         let p = reload_proxy(st)
             .map(|r| json!({ "generation": r.generation, "changed": r.changed.len() }))
             .map_err(|e| e.to_string());
+        // 单字段更新是前端唯一在用的形态：`net.ech_hosts` 就是从这里热生效。
+        reload_ech(st);
         // 改了 `profiles.*`/`recorder.min_file_size_mb` 就得让域水位跟上新阈值，
         // 否则新配的 stop_pct 要等到重启才生效。
         reload_lifecycle(st);
@@ -181,6 +185,7 @@ pub(crate) async fn put_raw_config(
     let proxy = reload_proxy(&st)
         .map(|r| json!({ "generation": r.generation, "changed": r.changed.len() }))
         .map_err(|e| e.to_string());
+    reload_ech(&st);
     Ok(Json(json!({
         "changed": out.changed,
         "version": out.version,
