@@ -175,12 +175,24 @@ onBeforeUnmount(() => {
       </nav>
 
       <div class="ml-auto flex gap-4 text-sm text-slate-500">
+        <!-- 实时连接状态：`retrying` 会自动重连（含心跳看门狗触发），
+             `closed` 是 401/主动关闭，需要人工刷新。`open` 时不占位。 -->
         <span
-          v-if="store.sseState === 'retrying'"
-          class="flex items-center gap-1 text-amber-600"
-          title="实时连接已断开，正在自动重连"
+          v-if="store.sseState === 'retrying' || store.sseState === 'closed'"
+          class="flex items-center gap-1"
+          :class="store.sseState === 'retrying' ? 'text-amber-600' : 'text-red-600'"
+          :title="
+            store.sseDetail ||
+            (store.sseState === 'retrying'
+              ? '实时连接已断开，正在自动重连'
+              : '实时连接已关闭，请刷新页面')
+          "
         >
-          <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>重连中
+          <span
+            class="w-1.5 h-1.5 rounded-full"
+            :class="store.sseState === 'retrying' ? 'bg-amber-500 animate-pulse' : 'bg-red-500'"
+          ></span>
+          {{ store.sseState === 'retrying' ? '重连中' : '实时连接已断开' }}
         </span>
         <span>房间 <b class="text-slate-800">{{ stat.total }}</b></span>
         <span>在播 <b class="text-green-600">{{ stat.live }}</b></span>

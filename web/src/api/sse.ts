@@ -45,6 +45,19 @@ export function reconnectDelayMs(attempt: number): number {
   return Math.min(base * 2 ** shift, cap)
 }
 
+/**
+ * 心跳看门狗：超过该时长没收到**任何**帧就主动断开重连。
+ *
+ * 为什么必须自己判：断链经过代理（Vite 5173 → 18080）或对端被强杀时，常见形态是
+ * 「流既不结束也不抛错」，`reader.read()` 永远挂住。此时 `fetch` 不会报错，浏览器
+ * 也不会重连，页面会静默退回 15s 定时兜底刷新（表现为状态十几秒才跳一次），只有
+ * 手动刷新页面才恢复。后端心跳 15s 一次，这里留两次余量。
+ */
+export const WATCHDOG_MS = 30_000
+
+/** 看门狗检查粒度：比超时小一个数量级即可，不必每帧对表。 */
+const WATCHDOG_TICK_MS = 5_000
+
 /** 解析一帧文本（可能含多行 `data:`）。 */
 export function parseFrame(raw: string): SseFrame | null {
   const frame: SseFrame = { event: 'message', data: '' }
@@ -113,8 +126,32 @@ export function connectSse(opts: SseOptions): () => void {
   let attempt = 0
   let controller: AbortController | null = null
   let cursor = opts.lastEventId
+  /** 最近一次收到字节的时刻（看门狗判据）。 */
+  let lastFrameAt = 0
+  /** 本次断开是否由看门狗主动触发（决定 catch 里是否要重连）。 */
+  let timedOut = false
+  let watchdog: ReturnType<typeof setInterval> | null = null
 
   const setState = (s: SseState, detail?: string) => opts.onState?.(s, detail)
+
+  const stopWatchdog = (): void => {
+    if (watchdog !== null) {
+      clearInterval(watchdog)
+      watchdog = null
+    }
+  }
+
+  const startWatchdog = (): void => {
+    stopWatchdog()
+    lastFrameAt = Date.now()
+    watchdog = setInterval(() => {
+      if (closed || Date.now() - lastFrameAt < WATCHDOG_MS) return
+      // 先标状态再 abort：UI 上能立刻看到「重连中」，不用等下一次退避。
+      timedOut = true
+      setState('retrying', '心跳超时（已主动重连）')
+      controller?.abort()
+    }, WATCHDOG_TICK_MS)
+  }
 
   const buildUrl = (): string => {
     const qs = new URLSearchParams()
@@ -127,6 +164,7 @@ export function connectSse(opts: SseOptions): () => void {
 
   const run = async (): Promise<void> => {
     if (closed) return
+    timedOut = false
     setState(attempt === 0 ? 'connecting' : 'retrying')
     controller = new AbortController()
     const headers: Record<string, string> = { Accept: 'text/event-stream' }
@@ -160,6 +198,7 @@ export function connectSse(opts: SseOptions): () => void {
       if (!resp.body) throw new Error('响应无 body')
       setState('open')
       attempt = 0
+      startWatchdog()
 
       const reader = resp.body.getReader()
       const decoder = new TextDecoder()
@@ -167,6 +206,8 @@ export function connectSse(opts: SseOptions): () => void {
       for (;;) {
         const { value, done } = await reader.read()
         if (done) break
+        // 任何字节都算「连接活着」：心跳帧、事件帧、状态帧都走这里。
+        lastFrameAt = Date.now()
         buf += decoder.decode(value, { stream: true })
         // 帧以空行分隔；`\r\n` 归一成 `\n` 才能正确切分。
         buf = buf.replace(/\r\n/g, '\n')
@@ -190,8 +231,16 @@ export function connectSse(opts: SseOptions): () => void {
       // 流正常结束（服务端关闭）：按断线处理，走退避重连。
       throw new Error('stream ended')
     } catch (e) {
-      if (closed || (e instanceof DOMException && e.name === 'AbortError')) return
-      setState('retrying', e instanceof Error ? e.message : String(e))
+      if (closed) return
+      // 主动 abort 且不是看门狗触发（= 调用方关闭）时不重连；看门狗触发的
+      // abort 必须继续走下面的退避重连，否则「挂住的连接」永远恢复不了。
+      if (e instanceof DOMException && e.name === 'AbortError' && !timedOut) return
+      setState(
+        'retrying',
+        timedOut ? '心跳超时，已主动重连' : e instanceof Error ? e.message : String(e),
+      )
+    } finally {
+      stopWatchdog()
     }
 
     if (closed) return
@@ -206,6 +255,7 @@ export function connectSse(opts: SseOptions): () => void {
 
   return () => {
     closed = true
+    stopWatchdog()
     controller?.abort()
     setState('closed')
   }

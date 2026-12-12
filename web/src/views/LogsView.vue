@@ -621,14 +621,15 @@ onBeforeUnmount(() => {
         </div>
         <div
           v-else
-          class="flex items-start gap-3 px-4 py-2 border-b border-slate-50 last:border-0 hover:bg-slate-50/50 transition-colors"
+          class="flex items-center gap-3 px-4 py-2 border-b border-slate-50 last:border-0 hover:bg-slate-50/50 transition-colors"
         >
-          <div class="flex items-center gap-2 shrink-0 w-[76px] pt-0.5">
+          <div class="flex items-center gap-2 shrink-0 w-[76px] h-6">
             <span class="w-2 h-2 rounded-full shrink-0" :class="levelDot(item.e.level)"></span>
             <span class="font-mono text-[11px] text-slate-500 whitespace-nowrap">{{ fmtTime(item.e.at_ms) }}</span>
           </div>
+          <!-- 类别列定宽：徽标宽度随文案变化（2 字/3 字）会让右侧标题列每行起点错开。 -->
           <span
-            class="shrink-0 px-2 py-0.5 rounded text-[11px] font-medium whitespace-nowrap mt-0.5"
+            class="shrink-0 w-[52px] text-center px-2 py-0.5 rounded text-[11px] font-medium whitespace-nowrap"
             :class="catMeta(item.e.category).cls"
           >
             {{ catMeta(item.e.category).label }}
@@ -641,7 +642,7 @@ onBeforeUnmount(() => {
             <span v-if="item.e.room" class="mr-2 text-slate-500">[{{ roomName(item.e) }}]</span>
             {{ detailText(item.e) }}
           </div>
-          <span v-if="item.unread" class="shrink-0 mt-1.5 text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-600">未读</span>
+          <span v-if="item.unread" class="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-600">未读</span>
         </div>
       </template>
     </div>
