@@ -907,6 +907,19 @@ fn build_plan(kept: &[PartFile], probed_secs: &[Option<f64>]) -> Option<Preserve
     if kept.is_empty() || probed_secs.len() != kept.len() {
         return None;
     }
+    // 有分片探测不出时长时不能按 preserved 走：未知时长会被当成 0，导致下一片
+    // 的偏移不前进、两片落在同一段媒体时间轴上（播放器丢轨），比压掉空洞更糟。
+    if let Some(idx) = probed_secs
+        .iter()
+        .position(|s| !s.is_some_and(|v| v.is_finite() && v > 0.0))
+    {
+        tracing::warn!(
+            part = idx,
+            total = kept.len(),
+            "有分片探测不出容器时长，整组退回 compressed 口径（避免时间轴重叠）"
+        );
+        return None;
+    }
     let starts: Vec<Option<i64>> = kept
         .iter()
         .map(|p| (p.started_ms > 0).then_some(p.started_ms))
@@ -1310,8 +1323,11 @@ fn finalize_concat_copy_inner(
     // 这条路径的输入是裸路径、不带 `started_ms`：拿不到墙钟跨度，`preserved` 只能
     // 退化为「按相邻片时长累加」（无空洞）。时间轴口径仍保持一致（tfdt 平移到累计
     // 位置），成品与 `compressed` 等价，不额外 WARN 打扰——这是设计内的退化。
-    let plan = (cfg.timeline == TimelineMode::Preserved)
-        .then(|| plan_preserved(&vec![None; present.len()], &media_secs));
+    let plan = (cfg.timeline == TimelineMode::Preserved
+        && media_secs
+            .iter()
+            .all(|s| s.is_some_and(|v| v.is_finite() && v > 0.0)))
+    .then(|| plan_preserved(&vec![None; present.len()], &media_secs));
     let expected = plan
         .as_ref()
         .map(|p| p.total_secs)
@@ -2165,6 +2181,20 @@ mod tests {
         assert_eq!(plan.total_secs, 40.0);
         assert_eq!(plan.degraded, 1, "退化要记账，调用方据此 WARN");
         assert_eq!(plan.gaps, 0);
+    }
+
+    #[test]
+    fn build_plan_skips_when_any_part_duration_unknown() {
+        // 未知时长会被当成 0，导致下一片偏移不前进、两片落在同一段媒体时间轴上；
+        // 这种情况必须整组退回 compressed，而不是硬算 preserved。
+        let dir = tempfile::tempdir().unwrap();
+        let kept = vec![
+            part(1, 1_000, 2.0, &dir.path().join("a.mp4")),
+            part(2, 3_000, 2.0, &dir.path().join("b.mp4")),
+        ];
+        assert!(build_plan(&kept, &[Some(2.0), None]).is_none());
+        assert!(build_plan(&kept, &[Some(2.0), Some(0.0)]).is_none());
+        assert!(build_plan(&kept, &[Some(2.0), Some(2.0)]).is_some());
     }
 
     #[test]

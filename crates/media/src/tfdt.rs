@@ -47,6 +47,17 @@ pub enum TfdtError {
         /// 本次要加的时间基偏移。
         delta: u64,
     },
+    /// 部分轨道平移成功、部分失败（`moov` 里缺某条轨的 timescale）。
+    ///
+    /// 只改一半会拼出音视频时间轴错位的坏文件，宁可整片报错让上层退回
+    /// `compressed` 口径。
+    #[error("tfdt 只平移了 {patched}/{seen} 条轨道（部分轨道缺 timescale）")]
+    Partial {
+        /// 见到的 `tfdt` 个数。
+        seen: usize,
+        /// 实际改写的个数。
+        patched: usize,
+    },
     /// box 结构非法（越界 / size 不可信）。
     #[error("box 结构非法：{0}")]
     BadBox(String),
@@ -193,6 +204,14 @@ fn settle(counts: ShiftCounts) -> Result<(), TfdtError> {
     if counts.patched == 0 {
         return Err(TfdtError::NoTimescale);
     }
+    // 只改一半（某条轨缺 timescale）会留下音视频时间轴错位的文件：必须整片失败，
+    // 让合并层按 `compressed` 口径重来。
+    if counts.patched < counts.tfdt_seen {
+        return Err(TfdtError::Partial {
+            seen: counts.tfdt_seen,
+            patched: counts.patched,
+        });
+    }
     Ok(())
 }
 
@@ -262,6 +281,15 @@ fn shift_boxes(
             writes.push((pos, wide, shifted));
             counts.patched += 1;
         }
+    }
+
+    // 落笔前先确认「全都改得了」：只改一半（某条轨缺 timescale）会留下音视频
+    // 时间轴错位的文件，比直接失败更糟。校验放在写之前，缓冲区保持原样。
+    if counts.tfdt_seen > 0 && counts.patched < counts.tfdt_seen {
+        return Err(TfdtError::Partial {
+            seen: counts.tfdt_seen,
+            patched: counts.patched,
+        });
     }
 
     for (pos, wide, value) in writes {
@@ -482,6 +510,25 @@ mod tests {
         let mut buf = moof(&[traf(1, 0, 0)]);
         buf.extend_from_slice(&make_box(b"mdat", b"payload"));
         assert_eq!(shift_tfdt(&mut buf, 1000), Err(TfdtError::NoTimescale));
+    }
+
+    #[test]
+    fn partial_track_patch_is_rejected_and_buffer_untouched() {
+        // moov 只声明了轨 1，moof 里却有轨 1 和轨 2 两条 traf：只改一半会拼出
+        // 音视频时间轴错位的文件，必须整片失败（上层退回 compressed）。
+        let mut buf = make_box(b"ftyp", b"isomiso2");
+        buf.extend_from_slice(&moov(&[(1, 1000)]));
+        buf.extend_from_slice(&moof(&[traf(1, 0, 0), traf(2, 1, 0)]));
+        buf.extend_from_slice(&make_box(b"mdat", b"payload"));
+        let before = buf.clone();
+        assert_eq!(
+            shift_tfdt(&mut buf, 1000),
+            Err(TfdtError::Partial {
+                seen: 2,
+                patched: 1
+            })
+        );
+        assert_eq!(buf, before, "报错时缓冲区必须一个字节都没改");
     }
 
     #[test]
