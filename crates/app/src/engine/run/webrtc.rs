@@ -16,7 +16,7 @@ impl Engine {
         adapter: &Arc<dyn SourceAdapter>,
         adapter_ctx: &AdapterCtx,
         probe: &vigilrec_sources::Probe,
-    ) -> Result<Recorded, (String, String)> {
+    ) -> Result<Recorded, StreamEnd> {
         // Agora token 有效期约 60s：到期前由 record 层触发这里重新解析房间，
         // 拿一枚新签发的 token（capture 不认识平台适配器）。
         let agora_refresh: vigilrec_agora::session::TokenRefresh = {
@@ -76,7 +76,11 @@ impl Engine {
             None,
         );
         match session {
-            Err(e) => Err(("store_failed".to_string(), format!("建会话失败：{e}"))),
+            Err(e) => Err(StreamEnd::new(
+                MediaEnd::Fatal,
+                "store_failed",
+                format!("建会话失败：{e}"),
+            )),
             Ok(session) => {
                 self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
                     v.current_session = Some(session.id);
@@ -244,7 +248,11 @@ impl Engine {
                             })
                         } else if let Some(out) = &r.output {
                             if let Err(e) = std::fs::rename(out, &c.paths.media) {
-                                Err(("io_failed".to_string(), format!("搬移 Agora 成品失败：{e}")))
+                                Err(StreamEnd::new(
+                                    MediaEnd::Fatal,
+                                    "io_failed",
+                                    format!("搬移 Agora 成品失败：{e}"),
+                                ))
                             } else {
                                 Ok(Recorded {
                                     session_id: session.id,
@@ -254,9 +262,10 @@ impl Engine {
                                 })
                             }
                         } else {
-                            Err((
-                                "agora.empty".to_string(),
-                                "Agora 会话结束但没有成品".to_string(),
+                            Err(StreamEnd::new(
+                                MediaEnd::StreamEnded,
+                                "agora.empty",
+                                "Agora 会话结束但没有成品",
                             ))
                         }
                     }

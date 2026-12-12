@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::finalize::{
     check_streams, segment_fps, single_output_name, AudioMode, StreamCheck, MUX_TIMEOUT_SECS,
 };
-use vigilrec_contract::{PartBoundary, PartRef, PartSealed};
+use vigilrec_contract::{MediaEnd, PartBoundary, PartRef, PartSealed, StreamEnd};
 use vigilrec_state::layout::next_part_media_path;
 
 use super::*;
@@ -178,8 +178,9 @@ pub(super) fn place_segments(
             let _ = std::fs::create_dir_all(parent);
         }
         std::fs::rename(src, &dest).map_err(|e| {
-            (
-                "agora.segment".to_string(),
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "agora.segment",
                 format!("搬移分片失败 {} -> {}: {e}", src.display(), dest.display()),
             )
         })?;
@@ -199,13 +200,18 @@ pub(super) fn concat_muxed(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "agora.mp4".to_string());
     let output = job.work_dir.join(single_output_name(&stem));
-    let first = muxed
-        .first()
-        .ok_or_else(|| ("agora.empty".to_string(), "没有视频分片".to_string()))?;
+    let first = muxed.first().ok_or_else(|| {
+        StreamEnd::new(
+            MediaEnd::StreamEnded,
+            "agora.empty",
+            "没有视频分片".to_string(),
+        )
+    })?;
     if muxed.len() == 1 {
         std::fs::rename(first, &output).map_err(|e| {
-            (
-                "agora.mux".to_string(),
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "agora.mux",
                 format!("搬移成品失败 {}: {e}", output.display()),
             )
         })?;
@@ -218,22 +224,28 @@ pub(super) fn concat_muxed(
             &output,
             Duration::from_secs(MUX_TIMEOUT_SECS),
         )
-        .map_err(|e| ("agora.mux".to_string(), format!("合片失败：{e}")))?;
+        .map_err(|e| StreamEnd::new(MediaEnd::Fatal, "agora.mux", format!("合片失败：{e}")))?;
         for t in muxed {
             let _ = std::fs::remove_file(t);
         }
         let _ = std::fs::remove_file(&list);
     }
     if !output.exists() {
-        return Err((
-            "agora.mux".to_string(),
+        return Err(StreamEnd::new(
+            MediaEnd::Fatal,
+            "agora.mux",
             format!("ffmpeg 返回成功但没有产出 {}", output.display()),
         ));
     }
     // 逐流校验：只有视频没有音频时（主播没开麦）要能说清楚，而不是让用户
     // 打开一个没有声音的文件再回来问。
-    let probe = vigilrec_media_ffmpeg::probe(&job.ffprobe, &output)
-        .map_err(|e| ("agora.verify".to_string(), format!("校验成品失败：{e}")))?;
+    let probe = vigilrec_media_ffmpeg::probe(&job.ffprobe, &output).map_err(|e| {
+        StreamEnd::new(
+            MediaEnd::Fatal,
+            "agora.verify",
+            format!("校验成品失败：{e}"),
+        )
+    })?;
     let video_n = probe.streams.iter().filter(|s| s.is_video()).count() as u32;
     let audio_n = probe.streams.iter().filter(|s| s.is_audio()).count() as u32;
     match check_streams(&[("video", video_n), ("audio", audio_n)]) {
@@ -316,15 +328,22 @@ pub(super) fn run_ffmpeg(ffmpeg: &str, args: &[String]) -> Result<(), DriveError
     let _guard: BoundaryGuard = vigilrec_media_ffmpeg::global_boundary()
         .enter(FfmpegPurpose::RemuxCopy, args)
         .map_err(|e| {
-            (
-                "agora.mux".to_string(),
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "agora.mux",
                 format!("ffmpeg 调用被边界守卫拒绝：{e}"),
             )
         })?;
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.args(args);
     let out = vigilrec_media_ffmpeg::run_with_timeout(cmd, Duration::from_secs(MUX_TIMEOUT_SECS))
-        .map_err(|e| ("agora.mux".to_string(), format!("ffmpeg 封装失败：{e}")))?;
+        .map_err(|e| {
+        StreamEnd::new(
+            MediaEnd::Fatal,
+            "agora.mux",
+            format!("ffmpeg 封装失败：{e}"),
+        )
+    })?;
     if !out.stderr_tail.trim().is_empty() {
         tracing::debug!(stderr = %out.stderr_tail, "ffmpeg 收尾 stderr");
     }

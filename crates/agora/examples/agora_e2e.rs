@@ -105,6 +105,6 @@ async fn main() {
                 println!("part {:?} {:?}", p, std::fs::metadata(p).map(|m| m.len()));
             }
         }
-        Err((code, msg)) => println!("ERR {code}: {msg}"),
+        Err(end) => println!("ERR {:?} {}: {}", end.kind, end.code, end.message),
     }
 }

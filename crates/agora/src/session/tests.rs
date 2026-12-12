@@ -12,6 +12,7 @@ use crate::signal::{build_ap_response, join_message_json, UidMode};
 use super::recv::{AudioSink, VideoSink};
 use super::run::{next_wake, signal_read_timeout_error};
 use super::signal::{ap_multipart, parse_server_ortc, uid_modes_from, DEFAULT_CANDIDATE_PRIORITY};
+use vigilrec_contract::MediaEnd;
 
 use super::*;
 use async_trait::async_trait;
@@ -170,11 +171,11 @@ fn server_ortc_needs_ice_and_fingerprint() {
     // 缺 iceParameters：必须报字段名，而不是让 SDP 拼出一段空的
     // `a=ice-ufrag:` 再去握手，那样错误只会在 DTLS 阶段以「超时」出现。
     let err = parse_server_ortc("{}").unwrap_err();
-    assert_eq!(err.0, "agora.ortc");
-    assert!(err.1.contains("iceParameters"), "{}", err.1);
+    assert_eq!(err.code, "agora.ortc");
+    assert!(err.message.contains("iceParameters"), "{}", err.message);
 
     let err = parse_server_ortc(r#"{"iceParameters":{"iceUfrag":"u","icePwd":"p"}}"#).unwrap_err();
-    assert!(err.1.contains("fingerprint"), "{}", err.1);
+    assert!(err.message.contains("fingerprint"), "{}", err.message);
 }
 
 #[test]
@@ -231,8 +232,9 @@ fn read_timeout_fires_only_after_full_quiet_window() {
         last_inbound,
     )
     .unwrap();
-    assert_eq!(err.0, "agora.read_timeout");
-    assert!(err.1.contains("20s"), "{}", err.1);
+    assert_eq!(err.code, "agora.read_timeout");
+    assert_eq!(err.kind, MediaEnd::Transient);
+    assert!(err.message.contains("20s"), "{}", err.message);
 }
 
 fn test_dir(tag: &str) -> PathBuf {

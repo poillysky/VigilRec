@@ -13,7 +13,7 @@ use crate::rtp::{
 };
 use crate::segment::{segment_name, SegmentLimits, SegmentPlanner, SplitTrigger};
 use crate::signal::StreamId;
-use vigilrec_contract::SplitReason;
+use vigilrec_contract::{MediaEnd, SplitReason, StreamEnd};
 use vigilrec_media::ogg::OggOpusWriter;
 use vigilrec_media::stability::{ParamChange, ParamWatcher};
 use vigilrec_media::CancelFlag;
@@ -834,10 +834,18 @@ where
                 ));
             }
             Ok(Err(e)) => {
-                return Err(("agora.ws".to_string(), format!("WS 读失败：{e}")));
+                return Err(StreamEnd::new(
+                    MediaEnd::Transient,
+                    "agora.ws",
+                    format!("WS 读失败：{e}"),
+                ));
             }
             Ok(Ok(None)) => {
-                return Err(("agora.ws".to_string(), "edge 主动关闭连接".to_string()));
+                return Err(StreamEnd::new(
+                    MediaEnd::Transient,
+                    "agora.ws",
+                    "edge 主动关闭连接".to_string(),
+                ));
             }
             Ok(Ok(Some(text))) => text,
         };

@@ -40,7 +40,7 @@ use crate::{
     next_part_media_path, CancelFlag, Fragment, RunTracker, SessionWriter, SplitLimits,
     WriterConfig, WRITE_QUEUE_CAP,
 };
-use vigilrec_contract::{PartBoundary, PartRef, PartSealed, SplitReason};
+use vigilrec_contract::{MediaEnd, PartBoundary, PartRef, PartSealed, SplitReason, StreamEnd};
 use vigilrec_media::sniff::{check_head, HeadContext, HeadVerdict};
 
 /// 首片校验至少攒够 3 个完整 TS 包（同步字节 + PES 判定都需要）。
@@ -223,11 +223,14 @@ fn parse_rtmp(url: &str) -> Option<(String, u16, String, String)> {
 }
 
 /// 解析 `http://[user:pass@]host:port`，返回 `(host, port, 认证串)`。
-fn parse_proxy(raw: &str) -> Result<(String, u16, Option<String>), (String, String)> {
+///
+/// 代理配置非法属于确定性配置错误（`Fatal`），类别在产生点直接给出。
+fn parse_proxy(raw: &str) -> Result<(String, u16, Option<String>), StreamEnd> {
     let s = raw.trim();
     let rest = s.strip_prefix("http://").ok_or_else(|| {
-        (
-            "rtmp_proxy".to_string(),
+        StreamEnd::new(
+            MediaEnd::Fatal,
+            "rtmp_proxy",
             format!("RTMP 代理暂只支持 http CONNECT：{s}"),
         )
     })?;
@@ -239,13 +242,22 @@ fn parse_proxy(raw: &str) -> Result<(String, u16, Option<String>), (String, Stri
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) => (
             h.to_string(),
-            p.parse::<u16>()
-                .map_err(|_| ("rtmp_proxy".to_string(), format!("RTMP 代理端口非法：{s}")))?,
+            p.parse::<u16>().map_err(|_| {
+                StreamEnd::new(
+                    MediaEnd::Fatal,
+                    "rtmp_proxy",
+                    format!("RTMP 代理端口非法：{s}"),
+                )
+            })?,
         ),
         None => (hostport.to_string(), 8080),
     };
     if host.is_empty() {
-        return Err(("rtmp_proxy".to_string(), format!("RTMP 代理主机为空：{s}")));
+        return Err(StreamEnd::new(
+            MediaEnd::Fatal,
+            "rtmp_proxy",
+            format!("RTMP 代理主机为空：{s}"),
+        ));
     }
     Ok((host, port, auth))
 }
@@ -285,14 +297,24 @@ struct Tunnel {
 }
 
 impl Tunnel {
-    async fn start(proxy: &str, host: &str, port: u16) -> Result<Self, (String, String)> {
+    async fn start(proxy: &str, host: &str, port: u16) -> Result<Self, StreamEnd> {
         let (phost, pport, auth) = parse_proxy(proxy)?;
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| ("rtmp_proxy".to_string(), format!("本地隧道监听失败：{e}")))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "rtmp_proxy",
+                format!("本地隧道监听失败：{e}"),
+            )
+        })?;
         let local_port = listener
             .local_addr()
-            .map_err(|e| ("rtmp_proxy".to_string(), format!("取本地端口失败：{e}")))?
+            .map_err(|e| {
+                StreamEnd::new(
+                    MediaEnd::Fatal,
+                    "rtmp_proxy",
+                    format!("取本地端口失败：{e}"),
+                )
+            })?
             .port();
         let (tx, mut rx) = oneshot::channel::<()>();
         let target = host.to_string();
@@ -379,7 +401,9 @@ impl Drop for Tunnel {
 ///
 /// 语义对齐 FLV 链：**单次连接读失败不算录制失败**，交给调度器重连；
 /// 只有「一个字节都没写出来」时按错误返回，让上层走错误分类（重试/退避）。
-pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
+///
+/// 结束类别（下播/瞬时/真故障）由每个产生点当场给出，编排层不再按码反查。
+pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
     // 现场排障：把平台给的原始地址与出口腿记一次，才能区分「CDN 拒 IP」和
     // 「我们连错地址」。每场 run 只打一条，不刷屏。
     tracing::info!(url = %job.url, proxy = %job.proxy, "RTMP 开始连接");
@@ -406,8 +430,9 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
 
     if let Some(parent) = job.media.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
-            (
-                "io_failed".to_string(),
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "io_failed",
                 format!("创建目录失败 {}: {e}", parent.display()),
             )
         })?;
@@ -439,7 +464,7 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
     // 阈值永远到不了，产出 4~8s 的碎片，滚动合并校验（期望阈值+容差）也会反复失败。
     let mut buf = vec![0u8; READ_BUF_BYTES];
     let mut empty_rounds = 0u32;
-    let result: Result<(), (String, String)> = 'outer: {
+    let result: Result<(), StreamEnd> = 'outer: {
         loop {
             if job.cancel.is_cancelled() {
                 break;
@@ -447,8 +472,9 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
             let mut child = match spawn_ffmpeg(&ffmpeg, &input_url, stall, tcurl.as_deref()) {
                 Ok(c) => c,
                 Err(e) => {
-                    break 'outer Err((
-                        "rtmp_spawn".to_string(),
+                    break 'outer Err(StreamEnd::new(
+                        MediaEnd::Fatal,
+                        "rtmp_spawn",
                         format!("启动 {ffmpeg} 失败: {e}"),
                     ));
                 }
@@ -470,7 +496,11 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
                 None => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
-                    break 'outer Err(("rtmp_io".to_string(), "ffmpeg 未产出 stdout".to_string()));
+                    break 'outer Err(StreamEnd::new(
+                        MediaEnd::Fatal,
+                        "rtmp_io",
+                        "ffmpeg 未产出 stdout",
+                    ));
                 }
             };
             let mut pending: Vec<u8> = Vec::with_capacity(READ_BUF_BYTES + TS_PACKET_BYTES);
@@ -505,8 +535,9 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
                                     ?verdict,
                                     "RTMP 片首不是合法 TS，本片作废"
                                 );
-                                break 'outer Err((
-                                    "rtmp_decode".to_string(),
+                                break 'outer Err(StreamEnd::new(
+                                    MediaEnd::Fatal,
+                                    "rtmp_decode",
                                     format!("片首不是合法 TS（{verdict:?}）"),
                                 ));
                             }
@@ -515,8 +546,9 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
                             if writer.is_none() {
                                 writer = Some(
                                     SessionWriter::spawn(writer_cfg(&job.media)).map_err(|e| {
-                                        (
-                                            "io_failed".to_string(),
+                                        StreamEnd::new(
+                                            MediaEnd::Fatal,
+                                            "io_failed",
                                             format!("打开写线程失败 {}: {e}", job.media.display()),
                                         )
                                     })?,
@@ -529,7 +561,11 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
                         }
                         let chunk: Vec<u8> = pending.drain(..aligned).collect();
                         let Some(w) = writer.as_ref() else {
-                            break 'outer Err(("rtmp_io".to_string(), "写线程已关闭".to_string()));
+                            break 'outer Err(StreamEnd::new(
+                                MediaEnd::Fatal,
+                                "rtmp_io",
+                                "写线程已关闭",
+                            ));
                         };
                         if !w.try_send(Fragment::media(seq, 0, chunk)) {
                             // 写队列满或写线程已死：本轮停，下轮重试。
@@ -605,8 +641,9 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
                                         path = %next.display(),
                                         "RTMP 切分开新文件失败，结束录制"
                                     );
-                                    break 'outer Err((
-                                        "io_failed".to_string(),
+                                    break 'outer Err(StreamEnd::new(
+                                        MediaEnd::Fatal,
+                                        "io_failed",
                                         format!("切分开新文件失败 {}: {e}", next.display()),
                                     ));
                                 }
@@ -667,8 +704,9 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
                     }
                 }
                 if empty_rounds >= 6 {
-                    break 'outer Err((
-                        "rtmp_idle".to_string(),
+                    break 'outer Err(StreamEnd::new(
+                        MediaEnd::Fatal,
+                        "rtmp_idle",
                         format!("RTMP 连续 {empty_rounds} 轮未写出任何字节: {}", job.url),
                     ));
                 }
@@ -685,8 +723,9 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, (String, String)> {
         if written_any {
             Ok(())
         } else {
-            Err((
-                "rtmp_idle".to_string(),
+            Err(StreamEnd::new(
+                MediaEnd::Fatal,
+                "rtmp_idle",
                 format!("RTMP 未写出任何字节: {}", job.url),
             ))
         }

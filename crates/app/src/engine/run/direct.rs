@@ -9,7 +9,7 @@ impl Engine {
         &self,
         c: &RunCtx<'_>,
         direct: &vigilrec_sources::DirectPlan,
-    ) -> Result<Recorded, (String, String)> {
+    ) -> Result<Recorded, StreamEnd> {
         let session = self
             .repo
             .open_session(
@@ -25,7 +25,9 @@ impl Engine {
                 None,
                 None,
             )
-            .map_err(|e| ("store_failed".to_string(), format!("建会话失败：{e}")))?;
+            .map_err(|e| {
+                StreamEnd::new(MediaEnd::Fatal, "store_failed", format!("建会话失败：{e}"))
+            })?;
         self.set_state(c.room_id, "Recording");
         self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
             v.current_session = Some(session.id);
@@ -107,11 +109,18 @@ impl Engine {
                         cancel_arc.as_ref(),
                     )
                     .await
-                    .map_err(|e| ("download_failed".to_string(), format!("直链下载失败：{e}")))?
+                    .map_err(|e| {
+                        StreamEnd::new(
+                            MediaEnd::Fatal,
+                            "download_failed",
+                            format!("直链下载失败：{e}"),
+                        )
+                    })?
             }
             Err(e) => {
-                return Err((
-                    "download_failed".to_string(),
+                return Err(StreamEnd::new(
+                    MediaEnd::Fatal,
+                    "download_failed",
                     format!("直链分块下载失败：{e}"),
                 ))
             }

@@ -47,7 +47,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use vigilrec_contract::{PartBoundary, PartRef, SplitReason};
+use vigilrec_contract::{PartBoundary, PartRef, SplitReason, StreamEnd};
 use vigilrec_media::CancelFlag;
 use vigilrec_net::HttpClient;
 
@@ -126,8 +126,12 @@ pub const TRACK_EVENT_CAP: usize = 256;
 /// 一起爆掉。
 pub const PKT_CAP: usize = 1024;
 
-/// 驱动器错误（`(code, message)` 与其它录制路径同形）。
-pub type DriveError = (String, String);
+/// 驱动器错误：类别 + 原始码 + 人话消息（与其它录制路径同形）。
+///
+/// 结束类别由每个产生点当场给出（下播/无帧 → `StreamEnded`，空频道 →
+/// `NoPublisher`，断流/选路 → `Transient`，协议/封装 → `Fatal`），
+/// 编排层不再按原始码反查表。
+pub type DriveError = StreamEnd;
 
 /// 一次 Agora 录制的产出。
 #[derive(Debug, Clone, Default)]

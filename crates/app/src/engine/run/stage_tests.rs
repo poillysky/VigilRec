@@ -142,57 +142,86 @@ fn staging_stem_follows_merge_mode() {
 
 // ------------------------------------------------------------ 断流
 
-/// 断流收尾的归类由统一识别表（`engine/lifecycle.rs`）决定，不在会话层各写一份。
+/// 断流收尾的归类由「产生点给类别」决定：会话层不再持有「码 → 类别」的字符串表，
+/// 这里验证 `decide` 对各 [MediaEnd] 的动作口径（分类本身由类型保证）。
 #[test]
 fn broken_stream_codes_are_classified_not_alerted() {
-    use super::super::lifecycle::{decide, end_kind, Action, EndKind};
+    use super::super::lifecycle::{decide, Action};
 
-    assert_eq!(end_kind("agora.no_frame"), EndKind::StreamEnded);
-    assert_eq!(end_kind("native_dead"), EndKind::StreamEnded);
-    assert_eq!(
-        end_kind("agora.no_publisher"),
-        EndKind::NoPublisher,
-        "无发布者有独立离线分支，不重复走「无媒体」复探"
-    );
-    assert_eq!(
-        end_kind("upstream"),
-        EndKind::Transient,
-        "上游 4xx 是瞬时错误，不能被当成主播下播吞掉"
-    );
     // 平台也离线 → 正常收尾；瞬时错误 → 退避且不写面板。
-    assert_eq!(decide(EndKind::StreamEnded, Some(false)), Action::Offline);
-    assert_eq!(decide(EndKind::Transient, None), Action::Retry);
+    assert_eq!(decide(MediaEnd::StreamEnded, Some(false)), Action::Offline);
+    assert_eq!(decide(MediaEnd::Transient, None), Action::Retry);
+    // 空频道有独立离线分支，不重复走「无媒体」复探。
+    assert_eq!(decide(MediaEnd::NoPublisher, None), Action::EmptyChannel);
+    // 平台仍说在播 + 媒体层没流 → 按「在线但取不到流」计数。
+    assert_eq!(
+        decide(MediaEnd::StreamEnded, Some(true)),
+        Action::LiveNoMedia
+    );
 }
 
 /// 起录 0 分片：非取消必须走错误通道退避，取消则正常收尾。
 #[test]
 fn zero_fragment_run_map_to_retry_error() {
+    // 普通平台按真故障（`no_media_live` + Fatal）收口。
+    let fatal = MediaEnd::Fatal;
     // 正常：有分片 → 不是错误。
-    assert!(super::playlist_zero_fragment_code("no_media_live", 3, 1024, false, None).is_none());
-    // 取消：用户主动停，不算失败。
     assert!(
-        super::playlist_zero_fragment_code("no_media_live", 0, 0, true, Some("cancelled"))
-            .is_none()
+        super::playlist_zero_fragment_code("no_media_live", fatal, 3, 1024, false, None).is_none()
     );
+    // 取消：用户主动停，不算失败。
+    assert!(super::playlist_zero_fragment_code(
+        "no_media_live",
+        fatal,
+        0,
+        0,
+        true,
+        Some("cancelled")
+    )
+    .is_none());
     // 断流 + 0 分片：错误码来自阶段 Hook（普通平台 no_media_live，fc2 见下一条）。
     assert_eq!(
-        super::playlist_zero_fragment_code("no_media_live", 0, 0, false, Some("playlist_errors")),
+        super::playlist_zero_fragment_code(
+            "no_media_live",
+            fatal,
+            0,
+            0,
+            false,
+            Some("playlist_errors")
+        ),
         Some("no_media_live".to_string())
     );
     assert_eq!(
-        super::playlist_zero_fragment_code("fc2.dead_token", 0, 0, false, Some("playlist_errors")),
+        super::playlist_zero_fragment_code(
+            "fc2.dead_token",
+            MediaEnd::Transient,
+            0,
+            0,
+            false,
+            Some("playlist_errors")
+        ),
         Some("fc2.dead_token".to_string())
     );
     // 已经录到过字节（哪怕分片数为 0）不算「一帧未录」，不走退避。
-    assert!(super::playlist_zero_fragment_code("no_media_live", 0, 1, false, None).is_none());
+    assert!(
+        super::playlist_zero_fragment_code("no_media_live", fatal, 0, 1, false, None).is_none()
+    );
 }
 
-/// 平台规则只活在 Hook 实现里：主链拿到的就是错误码/闸门毫秒数。
+/// 平台规则只活在 Hook 实现里：主链拿到的就是（错误码, 结束类别）/闸门毫秒数。
 #[test]
 fn platform_rules_live_in_hooks_not_in_run_chain() {
     let hooks = super::super::hooks::DefaultStageHooks;
-    assert_eq!(hooks.zero_fragment_code("twitch"), "no_media_live");
-    assert_eq!(hooks.zero_fragment_code("fc2"), "fc2.dead_token");
+    assert_eq!(
+        hooks.zero_fragment_end("twitch"),
+        ("no_media_live", MediaEnd::Fatal),
+        "普通平台起录 0 分片按真故障收口"
+    );
+    assert_eq!(
+        hooks.zero_fragment_end("fc2"),
+        ("fc2.dead_token", MediaEnd::Transient),
+        "FC2 死 token 是自愈型瞬时错误"
+    );
     assert_eq!(
         hooks.start_gate_ms("twitch", 1_000),
         1_000,

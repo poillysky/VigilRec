@@ -13,6 +13,7 @@ use crate::signal::{
     leave_json, parse_signal, ping_json, rand_hex, renew_token_json, video_high_stream_json,
     SignalError, SignalEvent, StreamId, SubscribeRequest, PING_INTERVAL_SECS, READ_TIMEOUT_SECS,
 };
+use vigilrec_contract::{MediaEnd, StreamEnd};
 use vigilrec_net::NetError;
 
 use super::*;
@@ -37,7 +38,13 @@ pub(super) enum RoundEnd {
 pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     tokio::fs::create_dir_all(&job.work_dir)
         .await
-        .map_err(|e| ("agora.io".to_string(), format!("创建工作目录失败：{e}")))?;
+        .map_err(|e| {
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "agora.io",
+                format!("创建工作目录失败：{e}"),
+            )
+        })?;
     // Swag(475) 的 uid 可能是 UUID，密语(474) 则把数字 uid 按字符串签名。
     // 对齐 Go（`pionrec.go:327-347`）：数字 uid 先走数字路径，join 被判身份
     // 不匹配（error_code=14）再回退字符串；`string_uid` 直接走字符串。
@@ -92,15 +99,15 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                 {
                     Ok(s) => s,
                     Err(e) => {
-                        if is_transient_connect(&e.0) && !job.cancel.is_cancelled() {
+                        if is_transient_connect(&e.code) && !job.cancel.is_cancelled() {
                             rejoin_count = rejoin_count.saturating_add(1);
                             if rejoin_count > MAX_REJOIN {
                                 break 'rejoin Err(e);
                             }
                             tracing::warn!(
                                 attempt = rejoin_count,
-                                code = %e.0,
-                                context = %e.1,
+                                code = %e.code,
+                                context = %e.message,
                                 "建连暂时失败，稍后重试"
                             );
                             tokio::time::sleep(Duration::from_millis(800)).await;
@@ -185,13 +192,17 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     tracing::debug!(msg = %msg, "发送信令报文");
                     if let Err(e) = send_text(&mut sess.ws, &msg).await {
                         // 发不出去说明 WS 已断，继续跑只会让心跳与订阅全部丢失。
-                        send_failed = Some(("agora.ws".to_string(), format!("WS 发送失败：{e}")));
+                        send_failed = Some(StreamEnd::new(
+                            MediaEnd::Transient,
+                            "agora.ws",
+                            format!("WS 发送失败：{e}"),
+                        ));
                         break;
                     }
                 }
-                if let Some((code, msg)) = send_failed {
+                if let Some(end) = send_failed {
                     // WS 已断，心跳与订阅都发不出去；按重进房恢复，part 继续。
-                    tracing::warn!(code = %code, context = %msg, "WS 发送失败，重新进房续录");
+                    tracing::warn!(code = %end.code, context = %end.message, "WS 发送失败，重新进房续录");
                     break Ok(RoundEnd::Rejoin);
                 }
                 enum Ev {
@@ -387,8 +398,9 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 break Ok(RoundEnd::Rejoin);
                             }
                             SignalEvent::UserBanned { code } => {
-                                break Err((
-                                    "agora.banned".to_string(),
+                                break Err(StreamEnd::new(
+                                    MediaEnd::Fatal,
+                                    "agora.banned",
                                     format!("网关封禁（error_code={code}）"),
                                 ));
                             }
@@ -652,8 +664,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             }
                             Err(e) => {
                                 tracing::warn!(
-                                    code = %e.0,
-                                    context = %e.1,
+                                    code = %e.code,
+                                    context = %e.message,
                                     "热备连接建立失败，旧连接继续；到期后重进房兜底"
                                 );
                             }
@@ -733,9 +745,9 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     }
                     Ev::Tick => {
                         let now = tokio::time::Instant::now();
-                        if let Some((code, msg)) = signal_read_timeout_error(now, last_signal_at) {
+                        if let Some(end) = signal_read_timeout_error(now, last_signal_at) {
                             // 20s 无任何入站报文：TCP 未察觉但连接已死，同样按重进房恢复。
-                            tracing::warn!(code = %code, context = %msg, "信令读超时，重新进房续录");
+                            tracing::warn!(code = %end.code, context = %end.message, "信令读超时，重新进房续录");
                             break Ok(RoundEnd::Rejoin);
                         }
                         // 新 ssrc 到达 3 秒后判定换轨（`pionrec.go:685-706`）：
@@ -808,8 +820,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 let no_publisher =
                                     last_video_stream.is_none() && current_video_ssrc.is_none();
                                 if no_publisher {
-                                    break Err((
-                                        "agora.no_publisher".to_string(),
+                                    break Err(StreamEnd::new(MediaEnd::NoPublisher, "agora.no_publisher",
                                         format!(
                                             "进房成功但频道内没有发布者（{} 秒内无视频 on_add），主播可能未开播",
                                             NO_PUBLISHER_TIMEOUT_SECS
@@ -850,8 +861,9 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     })
                                     .collect();
                                 tracing::warn!(?inbound, "无帧诊断：入站 RTP 流");
-                                break Err((
-                                    "agora.no_frame".to_string(),
+                                break Err(StreamEnd::new(
+                                    MediaEnd::StreamEnded,
+                                    "agora.no_frame",
                                     format!("进房成功但 {FIRST_FRAME_TIMEOUT_SECS} 秒内没有视频帧"),
                                 ));
                             }
@@ -909,8 +921,9 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     }
                     rejoin_count = rejoin_count.saturating_add(1);
                     if rejoin_count > MAX_REJOIN {
-                        break 'rejoin Err((
-                            "agora.rejoin".to_string(),
+                        break 'rejoin Err(StreamEnd::new(
+                            MediaEnd::Transient,
+                            "agora.rejoin",
                             format!("连续 {rejoin_count} 次重进房仍未恢复画面"),
                         ));
                     }
@@ -930,14 +943,15 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     // 即成功）。数字 uid 还有「切字符串路径」这条外部回退，先让
                     // 它接管；没有别的 uid 走法时在这里重试，不能把整场判失败。
                     let has_alt_uid = uid_i + 1 < uid_attempts.len();
-                    if e.0 == "agora.join_rejected" && !has_alt_uid && !job.cancel.is_cancelled() {
+                    if e.code == "agora.join_rejected" && !has_alt_uid && !job.cancel.is_cancelled()
+                    {
                         rejoin_count = rejoin_count.saturating_add(1);
                         if rejoin_count > MAX_REJOIN {
                             break 'rejoin Err(e);
                         }
                         tracing::warn!(
                             attempt = rejoin_count,
-                            context = %e.1,
+                            context = %e.message,
                             "join 被网关拒绝，重新选路重试"
                         );
                         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -949,12 +963,12 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
         };
         // 数字 uid 被网关判身份不匹配时，按 Go 的做法换字符串路径再试一次。
         match attempt {
-            Err((code, msg)) if code == "agora.join_rejected" && uid_i + 1 < uid_attempts.len() => {
+            Err(end) if end.code == "agora.join_rejected" && uid_i + 1 < uid_attempts.len() => {
                 uid_i += 1;
                 uid = uid_attempts[uid_i].clone();
                 tracing::warn!(
                     attempt = uid_i + 1,
-                    reason = %msg,
+                    reason = %end.message,
                     "Agora 拒绝数字 uid，改用字符串 uid 路径重试"
                 );
                 continue;
@@ -989,8 +1003,9 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     outcome?;
 
     if parts.is_empty() {
-        return Err((
-            "agora.empty".to_string(),
+        return Err(StreamEnd::new(
+            MediaEnd::StreamEnded,
+            "agora.empty",
             "会话结束但没有任何视频数据落盘".to_string(),
         ));
     }
@@ -1061,7 +1076,11 @@ pub(super) fn signal_read_timeout_error(
         return None;
     }
     let err = SignalError::ReadTimeout(READ_TIMEOUT_SECS);
-    Some((err.code().to_string(), err.to_string()))
+    Some(StreamEnd::new(
+        MediaEnd::Transient,
+        err.code(),
+        err.to_string(),
+    ))
 }
 
 /// 连接阶段的上游瞬态错误：重新选路/重连即可恢复，不该结束整场录制。

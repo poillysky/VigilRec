@@ -7,27 +7,31 @@ use super::*;
 #[allow(clippy::unwrap_used)]
 mod classify_direct_status_tests {
     use super::classify_direct_status;
+    use crate::engine::MediaEnd;
 
     #[test]
     fn auth_statuses_map_to_auth_expired() {
         for s in [401u16, 403] {
-            let (code, _msg) = classify_direct_status(s).unwrap();
-            assert_eq!(code, "AUTH_EXPIRED", "HTTP {s} 应判为鉴权失效");
+            let end = classify_direct_status(s).unwrap();
+            assert_eq!(end.code, "AUTH_EXPIRED", "HTTP {s} 应判为鉴权失效");
+            assert_eq!(end.kind, MediaEnd::AuthExpired, "HTTP {s} 类别应为鉴权失效");
         }
     }
 
     #[test]
     fn gone_statuses_map_to_upstream() {
         for s in [404u16, 410] {
-            let (code, _msg) = classify_direct_status(s).unwrap();
-            assert_eq!(code, "upstream", "HTTP {s} 应判为资源不存在");
+            let end = classify_direct_status(s).unwrap();
+            assert_eq!(end.code, "upstream", "HTTP {s} 应判为资源不存在");
+            assert_eq!(end.kind, MediaEnd::Transient, "资源不存在属瞬时错误");
         }
     }
 
     #[test]
     fn other_4xx_is_permanent_download_failed() {
-        let (code, _msg) = classify_direct_status(400).unwrap();
-        assert_eq!(code, "download_failed");
+        let end = classify_direct_status(400).unwrap();
+        assert_eq!(end.code, "download_failed");
+        assert_eq!(end.kind, MediaEnd::Fatal);
     }
 
     #[test]

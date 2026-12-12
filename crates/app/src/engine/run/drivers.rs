@@ -13,7 +13,7 @@ impl Engine {
         self: &Arc<Self>,
         c: &RunCtx<'_>,
         flv: &vigilrec_sources::FlvPlan,
-    ) -> Result<Recorded, (String, String)> {
+    ) -> Result<Recorded, StreamEnd> {
         // FLV 没有分片表，但会话记账的形状要与 HLS 一致，
         // 否则 `finalize_and_post` 得维护两套。
         let session = self.repo.open_session(
@@ -30,7 +30,11 @@ impl Engine {
             None,
         );
         match session {
-            Err(e) => Err(("store_failed".to_string(), format!("建会话失败：{e}"))),
+            Err(e) => Err(StreamEnd::new(
+                MediaEnd::Fatal,
+                "store_failed",
+                format!("建会话失败：{e}"),
+            )),
             Ok(session) => {
                 self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
                     v.current_session = Some(session.id);
@@ -166,7 +170,7 @@ impl Engine {
         c: &RunCtx<'_>,
         rtmp: &vigilrec_sources::RtmpPlan,
         profile: &ResolvedProfile,
-    ) -> Result<Recorded, (String, String)> {
+    ) -> Result<Recorded, StreamEnd> {
         // 会话记账形状与 FLV 一致，收尾走同一套 finalize_and_post 换封装为 mp4。
         let session = self.repo.open_session(
             c.room_id,
@@ -182,7 +186,11 @@ impl Engine {
             None,
         );
         match session {
-            Err(e) => Err(("store_failed".to_string(), format!("建会话失败：{e}"))),
+            Err(e) => Err(StreamEnd::new(
+                MediaEnd::Fatal,
+                "store_failed",
+                format!("建会话失败：{e}"),
+            )),
             Ok(session) => {
                 self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
                     v.current_session = Some(session.id);
@@ -335,7 +343,7 @@ impl Engine {
         c: &RunCtx<'_>,
         native: &vigilrec_sources::NativePlan,
         profile: &ResolvedProfile,
-    ) -> Result<Recorded, (String, String)> {
+    ) -> Result<Recorded, StreamEnd> {
         let session = self.repo.open_session(
             c.room_id,
             &c.room.platform,
@@ -350,7 +358,11 @@ impl Engine {
             None,
         );
         match session {
-            Err(e) => Err(("store_failed".to_string(), format!("建会话失败：{e}"))),
+            Err(e) => Err(StreamEnd::new(
+                MediaEnd::Fatal,
+                "store_failed",
+                format!("建会话失败：{e}"),
+            )),
             Ok(session) => {
                 self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
                     v.current_session = Some(session.id);

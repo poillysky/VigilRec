@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::sleep;
-use vigilrec_contract::{PartBoundary, PartRef, PartSealed, SplitReason};
+use vigilrec_contract::{MediaEnd, PartBoundary, PartRef, PartSealed, SplitReason, StreamEnd};
 use vigilrec_media::writer::{
     Fragment, ProgressCounters, SessionWriter, WriteSummary, WriterConfig, WRITE_QUEUE_CAP,
 };
@@ -217,10 +217,11 @@ struct NativeRecorder {
 }
 
 impl NativeRecorder {
-    fn new(job: &mut NativeJob) -> Result<Self, (String, String)> {
+    fn new(job: &mut NativeJob) -> Result<Self, StreamEnd> {
         let writer = SessionWriter::spawn(writer_cfg(&job.media)).map_err(|e| {
-            (
-                "io_failed".to_string(),
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "io_failed",
                 format!("打开写线程失败 {}: {e}", job.media.display()),
             )
         })?;
@@ -303,10 +304,14 @@ impl NativeRecorder {
     ///   codec 或分辨率）。此时该片的 `rollover` 必须为真，`group_parts` 会在此
     ///   切断合并组——否则把 h264 片和 hevc 片塞进同一组，合并器比 codec 直接判
     ///   「格式与首片不一致」硬失败，整组永远留在 staging。
-    fn rotate(&mut self, started_ms: i64, reason: SplitReason) -> Result<(), (String, String)> {
+    fn rotate(&mut self, started_ms: i64, reason: SplitReason) -> Result<(), StreamEnd> {
         let media_ms = self.mux.as_ref().map_or(0, |mux| mux.media_duration_ms());
         let Some(mux) = self.mux.take() else {
-            return Err(("io_failed".to_string(), "BIGO 原生封装器已关闭".into()));
+            return Err(StreamEnd::new(
+                MediaEnd::Fatal,
+                "io_failed",
+                "BIGO 原生封装器已关闭",
+            ));
         };
         let mut sink = mux.into_inner();
         let _ = sink.flush();
@@ -334,8 +339,9 @@ impl NativeRecorder {
             next
         };
         let writer = SessionWriter::spawn(writer_cfg(&next)).map_err(|e| {
-            (
-                "io_failed".to_string(),
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "io_failed",
                 format!("BIGO 原生轮转开新文件失败 {}: {e}", next.display()),
             )
         })?;
@@ -427,11 +433,15 @@ impl NativeRecorder {
 }
 
 /// 跑一条 BIGO 原生录制。
-pub async fn record_native(mut job: NativeJob) -> Result<NativeResult, (String, String)> {
+///
+/// 结束类别（连续重连无帧 → `StreamEnded`，封装/落盘 → `Fatal`）由产生点直接给出，
+/// 编排层不再按原始码反查。
+pub async fn record_native(mut job: NativeJob) -> Result<NativeResult, StreamEnd> {
     if let Some(parent) = job.media.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
-            (
-                "io_failed".to_string(),
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "io_failed",
                 format!("创建目录失败 {}: {e}", parent.display()),
             )
         })?;
@@ -471,11 +481,12 @@ pub async fn record_native(mut job: NativeJob) -> Result<NativeResult, (String, 
         limit: u32,
         delay: Duration,
         reason: &str,
-    ) -> Result<bool, (String, String)> {
+    ) -> Result<bool, StreamEnd> {
         *failures = failures.saturating_add(1);
         if *failures >= limit {
-            return Err((
-                "native_dead".to_string(),
+            return Err(StreamEnd::new(
+                MediaEnd::StreamEnded,
+                "native_dead",
                 format!("连续 {failures} 次{reason}"),
             ));
         }
@@ -499,7 +510,7 @@ pub async fn record_native(mut job: NativeJob) -> Result<NativeResult, (String, 
         Ok(true)
     }
 
-    let outcome: Result<(), (String, String)> = 'outer: loop {
+    let outcome: Result<(), StreamEnd> = 'outer: loop {
         if job.cancel.is_cancelled() {
             break 'outer Ok(());
         }
@@ -620,7 +631,7 @@ async fn pump_session(
     split_interval: Duration,
     max_bytes: u64,
     cancel: &CancelFlag,
-) -> Result<u64, (String, String)> {
+) -> Result<u64, StreamEnd> {
     let mut frames = 0u64;
     'session: while !cancel.is_cancelled() {
         let Some(item) = session.next_frame().await else {
@@ -653,7 +664,7 @@ fn drain_buffered(
     frames: &mut u64,
     split_interval: Duration,
     max_bytes: u64,
-) -> Result<(), (String, String)> {
+) -> Result<(), StreamEnd> {
     let buffered = session.drain_buffered();
     if buffered.is_empty() {
         return Ok(());
@@ -677,7 +688,7 @@ fn feed_frame(
     frame: &NativeMediaFrame,
     split_interval: Duration,
     max_bytes: u64,
-) -> Result<FeedOutcome, (String, String)> {
+) -> Result<FeedOutcome, StreamEnd> {
     if frame.video && frame.key {
         let timed = split_interval > Duration::ZERO && recorder.split_due(frame, split_interval);
         let sized = max_bytes > 0 && recorder.current_bytes() >= max_bytes;
@@ -700,8 +711,9 @@ fn feed_frame(
                     tracing::warn!(error = %msg, "BIGO 原生媒体时钟跳变，重建媒体连接");
                     Ok(FeedOutcome::Reconnect)
                 }
-                Err(err) => Err((
-                    "native_write".to_string(),
+                Err(err) => Err(StreamEnd::new(
+                    MediaEnd::Fatal,
+                    "native_write",
                     format!("BIGO 原生 TS 写入失败：{err}"),
                 )),
             }
@@ -710,8 +722,9 @@ fn feed_frame(
             tracing::warn!(error = %msg, "BIGO 原生媒体时钟跳变，重建媒体连接");
             Ok(FeedOutcome::Reconnect)
         }
-        Err(err) => Err((
-            "native_write".to_string(),
+        Err(err) => Err(StreamEnd::new(
+            MediaEnd::Fatal,
+            "native_write",
             format!("BIGO 原生 TS 写入失败：{err}"),
         )),
     }

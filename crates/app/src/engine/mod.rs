@@ -110,7 +110,8 @@ pub(super) use vigilrec_config::Config;
 pub(super) use vigilrec_config::ErrCode;
 pub(super) use vigilrec_config::ResolvedProfile;
 pub(super) use vigilrec_contract::{
-    ArtifactReady, Layer, LayerError, PartBoundary, PartRef, PostOutcome, PostStatus,
+    ArtifactReady, Layer, LayerError, MediaEnd, PartBoundary, PartRef, PostOutcome, PostStatus,
+    StreamEnd,
 };
 pub(super) use vigilrec_httpd::events::{BusEvent, EventBus, EventLevel, NotifyCategory};
 pub(super) use vigilrec_httpd::{

@@ -465,24 +465,30 @@ pub(super) fn plan_tag(plan: &StreamPlan) -> StreamPlanTag {
     }
 }
 
-/// 直链响应状态码 → 明确错误码（对齐 girlscam `direct.rs::dial()`）。
+/// 直链响应状态码 → 明确错误（码 + 类别）。
 ///
 /// 401/403 视为鉴权失效（→ orchestrator 暂停并提示换 Cookie）；
-/// 404/410 视为资源不存在（→ upstream）；其余 4xx 视为永久错误；
+/// 404/410 视为资源不存在（→ `upstream`，瞬时）；
+/// 其余 4xx 视为永久错误；
 /// 5xx/429 等可重试状态返回 `None`，交给分块下载器自身的重试逻辑。
-pub(super) fn classify_direct_status(status: u16) -> Option<(String, String)> {
+///
+/// 结束类别在这里（产生点）直接给出，`engine/lifecycle::decide` 不再按码反查。
+pub(super) fn classify_direct_status(status: u16) -> Option<StreamEnd> {
     match status {
-        401 | 403 => Some((
-            ErrCode::AuthExpired.as_str().to_string(),
+        401 | 403 => Some(StreamEnd::new(
+            MediaEnd::AuthExpired,
+            ErrCode::AuthExpired.as_str(),
             format!("直链鉴权失败（HTTP {status}），可能 Cookie 失效"),
         )),
-        404 | 410 => Some((
-            "upstream".to_string(),
+        404 | 410 => Some(StreamEnd::new(
+            MediaEnd::Transient,
+            "upstream",
             format!("直链资源不存在（HTTP {status}）"),
         )),
         429 => None, // 限流：交给下载器退避重试
-        s if (400..500).contains(&s) => Some((
-            "download_failed".to_string(),
+        s if (400..500).contains(&s) => Some(StreamEnd::new(
+            MediaEnd::Fatal,
+            "download_failed",
             format!("直链请求被拒绝（HTTP {s}）"),
         )),
         _ => None,
@@ -545,20 +551,43 @@ pub(super) fn classify_layer(code: &str) -> (Layer, &'static str, bool) {
     }
 }
 
-/// `SourceError` → 稳定错误码（前端按码分支，不解析中文）。
-pub(super) fn source_error_code(e: &vigilrec_sources::SourceError) -> String {
+/// `SourceError` → (结束类别, 稳定错误码)。
+///
+/// 这是 L1 错误折成会话结束的**唯一**分类点：类别按变体给出（逐变体 `match`，
+/// 编译器保证不漏），编排层不再拿码字符串反查表。
+fn source_error_parts(e: &vigilrec_sources::SourceError) -> (MediaEnd, &'static str) {
     use vigilrec_sources::SourceError as E;
     match e {
-        E::Offline => "offline",
-        E::Auth(_) => ErrCode::AuthExpired.as_str(),
-        E::RateLimited { .. } => "rate_limited",
-        E::Upstream(_) => "upstream",
-        E::Unknown(_) => "unknown",
-        E::Unsupported(_) => "unsupported",
-        E::Network(_) => "network",
-        E::Decrypt(_) => "decrypt_failed",
+        // 平台说不在播：会话正常收尾（是否真下播由上层重探确认）。
+        E::Offline => (MediaEnd::StreamEnded, "offline"),
+        // 鉴权失效：平台不会自愈，需人更新凭据。
+        E::Auth(_) => (MediaEnd::AuthExpired, ErrCode::AuthExpired.as_str()),
+        // 限流：调度侧的 180s 退避由 `orchestrator::classify_start_error` 按码
+        // 精确处理（`RetryAfter`），会话层保持原有口径（面板留错误快照）。
+        E::RateLimited { .. } => (MediaEnd::Fatal, "rate_limited"),
+        E::Upstream(_) => (MediaEnd::Transient, "upstream"),
+        E::Network(_) => (MediaEnd::Transient, "network"),
+        // 未知/不支持/解密失败：确定性故障，退避无用。
+        E::Unknown(_) => (MediaEnd::Fatal, "unknown"),
+        E::Unsupported(_) => (MediaEnd::Fatal, "unsupported"),
+        E::Decrypt(_) => (MediaEnd::Fatal, "decrypt_failed"),
     }
-    .to_string()
+}
+
+/// `SourceError` → 稳定错误码（前端按码分支，不解析中文）。
+pub(super) fn source_error_code(e: &vigilrec_sources::SourceError) -> String {
+    source_error_parts(e).1.to_string()
+}
+
+/// `SourceError` → 会话结束（类别 + 码 + 消息）。
+///
+/// `message` 由调用点给：各处原有文案（「探测失败：…」「解析失败：…」）保持不变。
+pub(super) fn source_error_end(
+    e: &vigilrec_sources::SourceError,
+    message: impl Into<String>,
+) -> StreamEnd {
+    let (kind, code) = source_error_parts(e);
+    StreamEnd::new(kind, code, message)
 }
 
 /// 判一个路径是不是媒体文件（后处理入队前用）。

@@ -34,7 +34,7 @@ use crate::flv_session::{
 use crate::{
     next_part_media_path, CancelFlag, Fragment, SessionWriter, WriterConfig, WRITE_QUEUE_CAP,
 };
-use vigilrec_contract::{PartBoundary, PartRef, PartSealed, SplitReason};
+use vigilrec_contract::{MediaEnd, PartBoundary, PartRef, PartSealed, SplitReason, StreamEnd};
 use vigilrec_media::flv::{
     file_header_block, parse_audio_tag, parse_video_tag, write_tag, FlvSplicer, FlvTag, TagType,
 };
@@ -180,7 +180,10 @@ fn idle_reconnect_limit(max_retries: i64) -> u32 {
 }
 
 /// 跑一条 FLV 录制。
-pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> {
+///
+/// 结束类别由每个产生点当场给出（下播/撤流 → `StreamEnded`，解码/落盘 → `Fatal`），
+/// 编排层不再按原始码反查表。
+pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
     let max_duration_ms = if job.max_duration_sec > 0 {
         (job.max_duration_sec as u64).saturating_mul(1000)
     } else {
@@ -189,8 +192,9 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
     let max_bytes = vigilrec_config::units::mb_to_bytes_i64(job.max_size_mb);
     if let Some(parent) = job.media.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
-            (
-                "io_failed".to_string(),
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "io_failed",
                 format!("创建目录失败 {}: {e}", parent.display()),
             )
         })?;
@@ -273,8 +277,9 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
         // 会与新连接的文件头/script tag 错位。
         if let Err(e) = sink.flush_pending() {
             sink.close();
-            return Err((
-                "flv_decode".to_string(),
+            return Err(StreamEnd::new(
+                MediaEnd::Fatal,
+                "flv_decode",
                 format!("FLV 收尾余量解析失败：{e}"),
             ));
         }
@@ -298,8 +303,9 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
                 not_found_rounds += 1;
                 if not_found_rounds >= NOT_FOUND_LIMIT {
                     let (bytes, fragments) = sink.close();
-                    return Err((
-                        "stream_ended".to_string(),
+                    return Err(StreamEnd::new(
+                        MediaEnd::StreamEnded,
+                        "stream_ended",
                         format!(
                             "连续 {not_found_rounds} 次 HTTP 404，流已撤下（已落盘 {bytes} 字节 / {fragments} 片）"
                         ),
@@ -308,8 +314,9 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
             }
             Ok(head) => {
                 sink.close();
-                return Err((
-                    "flv_http_error".to_string(),
+                return Err(StreamEnd::new(
+                    MediaEnd::Fatal,
+                    "flv_http_error",
                     format!("FLV 取流返回 {}", head.status),
                 ));
             }
@@ -331,11 +338,12 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, (String, String)> 
         }
         if idle_rounds >= idle_limit {
             let (bytes, fragments) = sink.close();
-            return Err((
+            return Err(StreamEnd::new(
                 // 统一结束码：所有「媒体层没有流了」的收尾都用 `stream_ended`
                 // （与 HLS 会话一致），编排层据此重探区分下播与真故障；
                 // 自造码（旧 `flv_dead`）会被归成「未知事件」刷成房间错误。
-                "stream_ended".to_string(),
+                MediaEnd::StreamEnded,
+                "stream_ended",
                 format!(
                     "连续 {idle_rounds} 次重连都没有数据，判定流已结束（已落盘 {bytes} 字节 / {fragments} 片）"
                 ),
@@ -993,8 +1001,9 @@ mod tests {
             progress: None,
             cancel: CancelFlag::new(),
         };
-        let (code, _msg) = record_flv(job).await.unwrap_err();
-        assert_eq!(code, "stream_ended");
+        let end = record_flv(job).await.unwrap_err();
+        assert_eq!(end.code, "stream_ended");
+        assert_eq!(end.kind, MediaEnd::StreamEnded);
     }
 
     /// 一个永远回 404 的客户端：验证「CDN 已撤流」走统一结束码，且不必等满
@@ -1060,8 +1069,8 @@ mod tests {
             progress: None,
             cancel: CancelFlag::new(),
         };
-        let (code, msg) = record_flv(job).await.unwrap_err();
-        assert_eq!(code, "stream_ended");
-        assert!(msg.contains("404"), "{msg}");
+        let end = record_flv(job).await.unwrap_err();
+        assert_eq!(end.code, "stream_ended");
+        assert!(end.message.contains("404"), "{}", end.message);
     }
 }

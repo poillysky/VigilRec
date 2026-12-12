@@ -10,7 +10,10 @@
 //! - [`progress`]：录制进度采样。
 //!
 //! 阶段之间只传不可变上下文（[`RunCtx`]）与阶段结果（[`Recorded`] /
-//! `(code, message)`），不共享 `Engine` 的可变字段；房间运行态仍在 `RoomState`。
+//! `StreamEnd`），不共享 `Engine` 的可变字段；房间运行态仍在 `RoomState`。
+//!
+//! 会话结束用 `vigilrec_contract::StreamEnd`（类别 + 原始码 + 消息）而不是
+//! `(code, message)`：类别由产生点给出，`engine/lifecycle` 不再查表。
 
 use super::helpers::*;
 use super::*;
@@ -31,12 +34,13 @@ mod webrtc;
 #[cfg(test)]
 fn playlist_zero_fragment_code(
     code: &str,
+    kind: MediaEnd,
     fragments: u64,
     bytes: u64,
     cancelled: bool,
     reason: Option<&str>,
 ) -> Option<String> {
-    playlist::zero_fragment_error(code, fragments, bytes, cancelled, reason).map(|(code, _)| code)
+    playlist::zero_fragment_error(code, kind, fragments, bytes, cancelled, reason).map(|e| e.code)
 }
 
 /// 一次 run 的阶段上下文：全部是不可变引用或按需克隆的句柄。
@@ -179,29 +183,29 @@ impl Engine {
                 "room.stopped",
                 &id,
             );
-            if let Err((code, message)) = result {
-                match lifecycle::decide(lifecycle::end_kind(&code), None) {
+            if let Err(end) = result {
+                match lifecycle::decide(end.kind, None) {
                     lifecycle::Action::LiveNoMedia => {
                         // 平台在播但拿不到视频：第一场报错 + 告警，后续只留 WARN
                         // 和错误快照（供调度器 5 分钟冷却）。主播下播后平台状态
                         // 常滞后，不能把这种不一致无限刷成 PermanentError。
                         let streak = engine.rooms.bump_no_media(&id);
                         if streak == 1 {
-                            engine.set_error(&id, &code, &message);
-                            engine.record_layer_failure(&code, &message);
+                            engine.set_error(&id, &end.code, &end.message);
+                            engine.record_layer_failure(&end.code, &end.message);
                             let host = engine.runtime.get(&id).host_name;
                             engine
                                 .alert(
                                     AlertKind::PermanentError,
                                     &id,
-                                    &format!("{host} 在线但取不到视频流：{message}"),
+                                    &format!("{host} 在线但取不到视频流：{}", end.message),
                                 )
                                 .await;
                         } else {
-                            engine.set_error_quiet(&id, &code, &message);
+                            engine.set_error_quiet(&id, &end.code, &end.message);
                             tracing::warn!(
                                 streak,
-                                code = %code,
+                                code = %end.code,
                                 "主播在线但无视频流，继续重试（不重复报警）"
                             );
                         }
@@ -211,15 +215,18 @@ impl Engine {
                         // 无限退避只会静默空转。连续 N 次就告警并暂停该房间的自动
                         // 重试，等人更新 Cookie 后手动恢复（对齐 docs/04 §2.3）。
                         let streak = engine.rooms.bump_auth_fail(&id);
-                        engine.set_error(&id, &code, &message);
-                        engine.record_layer_failure(&code, &message);
+                        engine.set_error(&id, &end.code, &end.message);
+                        engine.record_layer_failure(&end.code, &end.message);
                         let host = engine.runtime.get(&id).host_name;
                         if streak == 1 {
                             engine
                                 .alert(
                                     AlertKind::CookieInvalid,
                                     &id,
-                                    &format!("{host} 鉴权失效（Cookie/Token 过期）：{message}"),
+                                    &format!(
+                                        "{host} 鉴权失效（Cookie/Token 过期）：{}",
+                                        end.message
+                                    ),
                                 )
                                 .await;
                         }
@@ -238,7 +245,7 @@ impl Engine {
                                 .await;
                             tracing::warn!(
                                 streak,
-                                code = %code,
+                                code = %end.code,
                                 "鉴权连续失败达阈值，暂停该房间自动重试"
                             );
                         }
@@ -257,14 +264,14 @@ impl Engine {
                         });
                         tracing::warn!(
                             streak,
-                            code = %code,
-                            context = %message,
+                            code = %end.code,
+                            context = %end.message,
                             "上游/AP 暂时不可用，退避重试（不写面板错误）"
                         );
                     }
                     lifecycle::Action::Fail => {
-                        engine.set_error(&id, &code, &message);
-                        engine.record_layer_failure(&code, &message);
+                        engine.set_error(&id, &end.code, &end.message);
+                        engine.record_layer_failure(&end.code, &end.message);
                     }
                     // `run_room` 已把这两种动作转成 `Ok`（正常收尾），这里不会命中；
                     // 留分支是为了让「所有动作都有归属」在类型层成立。
@@ -284,20 +291,28 @@ impl Engine {
     /// 后台任务主体：探测 → 解析 → 取流 → 收尾 → 归档 → 后处理。
     ///
     /// `force` 语义见 [`Self::start_room`]：手动开录时探测离线也继续尝试。
+    ///
+    /// 返回的 [`StreamEnd`] 自带类别（由本阶段各产生点给出），`start_room`
+    /// 直接拿去 `lifecycle::decide`，不再按原始码反查。
     async fn run_room(
         self: Arc<Self>,
         room_id: &str,
         cancel: CancelFlag,
         force: bool,
         token: u64,
-    ) -> Result<(), (String, String)> {
+    ) -> Result<(), StreamEnd> {
         let cfg = self.store.load_full();
-        let room = self
-            .room_cfg(&cfg, room_id)
-            .ok_or_else(|| ("room_missing".to_string(), format!("房间不存在：{room_id}")))?;
+        let room = self.room_cfg(&cfg, room_id).ok_or_else(|| {
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "room_missing",
+                format!("房间不存在：{room_id}"),
+            )
+        })?;
         let adapter = self.adapters.for_platform(&room.platform).ok_or_else(|| {
-            (
-                "unknown_platform".to_string(),
+            StreamEnd::new(
+                MediaEnd::Fatal,
+                "unknown_platform",
                 format!("未知平台：{}", room.platform),
             )
         })?;
@@ -309,7 +324,11 @@ impl Engine {
         let sem = self.rooms.platform_start_sem(&platform);
         let permit = tokio::select! {
             p = sem.acquire_owned() => p.map_err(|e| {
-                ("start_queue_closed".to_string(), format!("启动队列已关闭：{e}"))
+                StreamEnd::new(
+                    MediaEnd::Fatal,
+                    "start_queue_closed",
+                    format!("启动队列已关闭：{e}"),
+                )
             })?,
             _ = cancel.cancelled() => return Ok(()),
         };
@@ -369,8 +388,7 @@ impl Engine {
         let probe = match adapter.probe(&ctx, &roomref).await {
             Ok(p) => p,
             Err(e) => {
-                let code = source_error_code(&e);
-                return Err((code, format!("探测失败：{e}")));
+                return Err(source_error_end(&e, format!("探测失败：{e}")));
             }
         };
         self.remember_source_id(room_id, &probe);
@@ -452,8 +470,7 @@ impl Engine {
                 return Ok(());
             }
             Err(e) => {
-                let code = source_error_code(&e);
-                return Err((code, format!("解析失败：{e}")));
+                return Err(source_error_end(&e, format!("解析失败：{e}")));
             }
         };
         // 解析成功：上游连续失败计数清零（后续若会话失败是另一类问题）。
@@ -497,7 +514,7 @@ impl Engine {
                 &format!("{why}，暂停新录制"),
             )
             .await;
-            return Err(("disk_low".to_string(), why));
+            return Err(StreamEnd::new(MediaEnd::Fatal, "disk_low", why));
         }
         // 录制中周期复查：**只**看本房间落根的 staging 是否到 Stop。
         // archive 是全局单根、满了只由调度侧停新会话，绝不在这里掐在录会话——
@@ -568,8 +585,9 @@ impl Engine {
             )
         };
         if let Err(e) = std::fs::create_dir_all(&paths.dir) {
-            return Err((
-                "io_failed".to_string(),
+            return Err(StreamEnd::new(
+                MediaEnd::Fatal,
+                "io_failed",
                 format!("创建会话目录失败 {}: {e}", paths.dir.display()),
             ));
         }
@@ -620,7 +638,7 @@ impl Engine {
         self.metrics.room_stopped();
         let recorded = match outcome {
             Ok(r) => r,
-            Err((code, message)) => {
+            Err(end) => {
                 // 0 字节 / 0 分片的会话（典型 FC2 死 token）：根本没有素材可归档，
                 // 直接跳过 finalize——否则 0 字节空文件进 finalize 会被判
                 // `unplayable` 并弹一条红色「不可恢复错误」（finalize.rs 的空容器
@@ -646,27 +664,26 @@ impl Engine {
                         )
                         .await;
                 } else {
-                    tracing::debug!(room_id, context = %message, "0 字节会话，跳过 finalize 直接退避");
+                    tracing::debug!(room_id, context = %end.message, "0 字节会话，跳过 finalize 直接退避");
                 }
-                // 统一识别：原始码 → 结束类别（唯一映射表在 `engine/lifecycle.rs`）。
-                let kind = lifecycle::end_kind(&code);
+                // 类别已由产生点给出（`end.kind`），这里不再按码反查。
                 // 只有「媒体层没流了」需要重探平台：算正常下播还是真故障，
                 // 取决于平台此刻是否仍报在播；网络/鉴权/解码类不必重探。
-                let still_live = if kind == lifecycle::EndKind::StreamEnded {
+                let still_live = if end.kind == MediaEnd::StreamEnded {
                     match self.probe_status(room_id).await {
                         // 大厅/群秀在开录前是允许的，这里同样算「本该有流」。
                         Ok(s) => Some(s.is_live() || s == LiveStatus::GroupShow),
-                        Err((_, e)) => {
+                        Err((code, e)) => {
                             // 探测不通时不硬判：按离线收尾，下一轮调度探测会把
                             // 真故障重新暴露出来。
-                            tracing::warn!(error = %e, "会话结束但探测失败，按离线处理");
+                            tracing::warn!(%code, error = %e, "会话结束但探测失败，按离线处理");
                             None
                         }
                     }
                 } else {
                     None
                 };
-                match lifecycle::decide(kind, still_live) {
+                match lifecycle::decide(end.kind, still_live) {
                     lifecycle::Action::EmptyChannel => {
                         // 频道里连发布者都没有：主播没开播/刚下播，属于正常情况。
                         // 不打错误、不报警，只做冷却，避免对空频道反复进房。
@@ -682,7 +699,7 @@ impl Engine {
                         self.rooms.reset_no_media(room_id);
                         self.clear_error(room_id);
                         self.rooms.note_no_publisher(room_id);
-                        tracing::info!(code = %code, "频道内没有发布者，按未开播处理");
+                        tracing::info!(code = %end.code, "频道内没有发布者，按未开播处理");
                         return Ok(());
                     }
                     lifecycle::Action::Offline => {
@@ -696,26 +713,32 @@ impl Engine {
                         );
                         self.rooms.reset_no_media(room_id);
                         self.clear_error(room_id);
-                        tracing::info!(code = %code, "主播已下线/不可录，结束本次录制");
+                        tracing::info!(code = %end.code, "主播已下线/不可录，结束本次录制");
                         return Ok(());
                     }
                     lifecycle::Action::LiveNoMedia => {
                         // 平台说在播却拿不到视频：交给任务层按连续次数决定是否报警。
-                        return Err(("agora.no_media_live".to_string(), message));
+                        // 类别必须是 `LiveNoMedia`（而不是 `Fatal`），否则任务层会把它
+                        // 当一次性真故障，丢掉 streak 与 5 分钟冷却。
+                        return Err(StreamEnd::new(
+                            MediaEnd::LiveNoMedia,
+                            "agora.no_media_live",
+                            end.message,
+                        ));
                     }
                     // 软失败 / 鉴权失效：会话层不写面板错误，交给 `start()` 的
-                    // 收尾按连续次数退避、告警与暂停。
+                    // 收尾按连续次数退避、告警与暂停。类别原样上抛，任务层据此分派。
                     lifecycle::Action::Retry | lifecycle::Action::AuthPaused => {
-                        return Err((code, message));
+                        return Err(end);
                     }
                     lifecycle::Action::Fail => {
                         self.alert(
                             AlertKind::PermanentError,
                             room_id,
-                            &format!("{host} 录制失败：{message}"),
+                            &format!("{host} 录制失败：{}", end.message),
                         )
                         .await;
-                        return Err((code, message));
+                        return Err(end);
                     }
                 }
             }
@@ -755,7 +778,10 @@ impl Engine {
             &final_paths,
             &layout,
         )
-        .await?;
+        .await
+        // 收尾/归档错误码全是确定性故障（`io_failed`/`unplayable`/`artifact_*`），
+        // 类别在边界处一次给定为 `Fatal`，码与消息原样保留。
+        .map_err(|(code, message)| StreamEnd::new(MediaEnd::Fatal, code, message))?;
         // 正常结束（主播下播/用户停止）：清零连续异常，并立刻刷新在线状态，
         // 面板不用等下一轮 30 秒探测就能从「在播」翻到「离线」。
         self.rooms.reset_no_media(room_id);

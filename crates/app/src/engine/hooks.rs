@@ -37,9 +37,12 @@ pub(crate) trait StageHooks: Send + Sync {
         base_ms
     }
 
-    /// 起录一帧未录到时用的错误码。默认按「可能真下播」处理。
-    fn zero_fragment_code(&self, _platform: &str) -> &'static str {
-        "no_media_live"
+    /// 起录一帧未录到时用的（错误码, 结束类别）。默认按「可能真下播」处理。
+    ///
+    /// 类别必须由这里一并给出：它是该错误码的**产生点**，比事后按码字符串
+    /// 反查更可靠（新增平台码时不会漏分类）。
+    fn zero_fragment_end(&self, _platform: &str) -> (&'static str, MediaEnd) {
+        ("no_media_live", MediaEnd::Fatal)
     }
 
     /// 探测完成（拿到在播/离线结论后）。
@@ -88,15 +91,15 @@ impl StageHooks for DefaultStageHooks {
         }
     }
 
-    fn zero_fragment_code(&self, platform: &str) -> &'static str {
+    fn zero_fragment_end(&self, platform: &str) -> (&'static str, MediaEnd) {
         // FC2 死 token 是**自愈型瞬时错误**：起录撞上并发 control WS 的陪跑死
         // token，子清单/分片全 403，但退避后再起录通常就拿到活 token 成功。用独立码
         // `fc2.dead_token` 走软失败通道（面板只显示 Backoff、只打 WARN、不写红字
         // PermanentError、不触发 5 分钟离线冷却）。其它平台沿用 `no_media_live`。
         if platform == "fc2" {
-            "fc2.dead_token"
+            ("fc2.dead_token", MediaEnd::Transient)
         } else {
-            "no_media_live"
+            ("no_media_live", MediaEnd::Fatal)
         }
     }
 }

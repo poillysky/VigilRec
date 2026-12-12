@@ -8,8 +8,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub mod stream_end;
 pub mod streams;
 
+pub use stream_end::{MediaEnd, StreamEnd};
 pub use streams::{CdnCandidateFn, KeyDecoder, RoundOutcome};
 
 /// 切分动因（L2 产生，L3/L4 消费）。

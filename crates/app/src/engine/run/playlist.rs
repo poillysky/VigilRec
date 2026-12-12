@@ -52,7 +52,7 @@ impl Engine {
         c: &RunCtx<'_>,
         hls: &vigilrec_sources::HlsPlan,
         resolver: Option<Arc<dyn vigilrec_capture::hls::PlaylistResolver>>,
-    ) -> Result<Recorded, (String, String)> {
+    ) -> Result<Recorded, StreamEnd> {
         let headers = hls.headers.clone();
         // 密钥表是共享的：内置 4 条 + Worker 同步补的，每轮轮询都查同一张表。
         // 每次现建一张只会得到内置 4 条，同步结果永远用不上。
@@ -145,7 +145,7 @@ impl Engine {
         &self,
         c: &RunCtx<'_>,
         dash: &vigilrec_sources::DashPlan,
-    ) -> Result<Recorded, (String, String)> {
+    ) -> Result<Recorded, StreamEnd> {
         let headers = dash.headers.clone();
         let source = Arc::new(HttpDashSource::new(
             c.client.clone(),
@@ -173,7 +173,7 @@ impl Engine {
         source: Arc<dyn vigilrec_capture::PlaylistSource>,
         fetcher: Arc<dyn vigilrec_capture::SegmentFetcher>,
         headers: Vec<(String, String)>,
-    ) -> Result<Recorded, (String, String)> {
+    ) -> Result<Recorded, StreamEnd> {
         let room_id = c.room_id;
         let session_cfg = SessionConfig {
             seg_job_permits: c.cfg.recorder.segment_concurrency.max(1) as usize,
@@ -299,7 +299,9 @@ impl Engine {
                     run_id,
                     split_reason,
                 )
-                .map_err(|e| ("store_failed".to_string(), format!("建会话失败：{e}")))?;
+                .map_err(|e| {
+                    StreamEnd::new(MediaEnd::Fatal, "store_failed", format!("建会话失败：{e}"))
+                })?;
             if run_id.is_none() {
                 run_id = Some(session.id);
                 session_id_first = session.id;
@@ -314,8 +316,9 @@ impl Engine {
             // —— 组装本 part 的写线程与 runner ——
             let writer_cfg = writer_config(&session_cfg, &cur_paths.media);
             let writer = SessionWriter::spawn(writer_cfg).map_err(|e| {
-                (
-                    "io_failed".to_string(),
+                StreamEnd::new(
+                    MediaEnd::Fatal,
+                    "io_failed",
                     format!("打开写线程失败 {}: {e}", cur_paths.media.display()),
                 )
             })?;
@@ -512,8 +515,9 @@ impl Engine {
                     let media = cur_paths.dir.join(format!("{stem}.{container}"));
                     let index = cur_paths.dir.join(format!("{stem}.idx"));
                     if let Err(e) = std::fs::rename(&cur_paths.media, &media) {
-                        return Err((
-                            "io_failed".to_string(),
+                        return Err(StreamEnd::new(
+                            MediaEnd::Fatal,
+                            "io_failed",
                             format!(
                                 "part0 改名为 -P01 失败 {} -> {}: {e}",
                                 cur_paths.media.display(),
@@ -563,8 +567,9 @@ impl Engine {
                     index,
                 };
                 if let Err(e) = std::fs::create_dir_all(&cur_paths.dir) {
-                    return Err((
-                        "io_failed".to_string(),
+                    return Err(StreamEnd::new(
+                        MediaEnd::Fatal,
+                        "io_failed",
                         format!("创建 part 目录失败 {}: {e}", cur_paths.dir.display()),
                     ));
                 }
@@ -635,8 +640,10 @@ impl Engine {
         // `no_media_live` 指数退避，把"秒停重试"变成"退避重试"。
         // 仅在非主动取消时触发（用户 stop / 磁盘低水位优雅收尾不算）。
         let cancelled = interrupt_reason.as_deref() == Some("cancelled");
+        let (code, kind) = self.hooks.zero_fragment_end(&c.room.platform);
         if let Some(err) = zero_fragment_error(
-            self.hooks.zero_fragment_code(&c.room.platform),
+            code,
+            kind,
             total_fragments,
             total_bytes,
             cancelled,
@@ -665,17 +672,21 @@ impl Engine {
 /// 仅在非主动取消时触发（用户 stop / 磁盘低水位优雅收尾不算）。
 pub(super) fn zero_fragment_error(
     code: &str,
+    kind: MediaEnd,
     fragments: u64,
     bytes: u64,
     cancelled: bool,
     reason: Option<&str>,
-) -> Option<(String, String)> {
+) -> Option<StreamEnd> {
     if cancelled || fragments > 0 || bytes > 0 {
         return None;
     }
     let reason = reason.unwrap_or("no_fragments");
-    Some((
-        code.to_string(),
+    // 类别由阶段 Hook（错误码的产生点）一并给出：FC2 死 token 是自愈型瞬时错误，
+    // 其余平台按真故障收口，这里不再按码字符串反查。
+    Some(StreamEnd::new(
+        kind,
+        code,
         format!("起录一帧未录到（{reason}），疑似死 token，退避重试"),
     ))
 }
