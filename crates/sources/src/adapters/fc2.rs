@@ -144,6 +144,41 @@ const SESSION_REFRESH_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 static SESSION_COOKIE: OnceLock<Mutex<Option<(String, i64)>>> = OnceLock::new();
 /// 最近一次续期**尝试**时间，避免失败时每轮探测都打登录页。
 static LAST_REFRESH_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// 最近一次**登录有效性**判定：`0=未检查`、`1=有效`、`-1=无效`。
+///
+/// 只在配了 Cookie 且做过续期检查时才可能为 `-1`（游客态不会走到这里）。
+/// 用途是让 probe **提前**发现「Cookie 已失效」，而不是等 control WS 回 4507
+/// 或分片 403 才被动暴露。
+static SESSION_VALID: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(0);
+
+/// 判定首页是否处于**未登录**态（游客页会出现指向 SSO 的登录表单）。
+///
+/// 判据取**登录表单 action**（`id.fc2.com/login`）：只有未登录页面才渲染它。
+/// **不能用 `logout` 反向判断**——实测有效 Cookie、能正常拉流的房间里，首页也
+/// 可能不含 `logout`（新版页面走 UA 分流下发 SPA 骨架），会把好 Cookie 误报成
+/// 「已失效」。反过来，骨架页两项都没有时判**已登录**（保守：宁可晚发现，也不
+/// 冤枉一个能用的 Cookie）。
+fn is_logged_in(body: &str) -> bool {
+    !body.contains("id.fc2.com/login")
+}
+
+/// 探一次登录态（`GET {HOST}/` 看是否含 `logout`）。
+///
+/// `None` = 网络/上游异常，**无法判定**：此时保持既有结论不变，绝不能因为一次
+/// 请求失败就宣称「Cookie 失效」（会把网络抖动变成登录告警）。
+async fn check_login(ctx: &AdapterCtx) -> Option<bool> {
+    let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let mut headers = fc2_headers(ctx);
+    headers.push((
+        "accept".into(),
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into(),
+    ));
+    let resp = http.get(&format!("{HOST}/"), &headers).await.ok()?;
+    if !resp.is_success() {
+        return None;
+    }
+    Some(is_logged_in(&String::from_utf8_lossy(&resp.body)))
+}
 
 /// 全局串行锁：FC2 同一 Cookie 的 control WS 会话**有并发上限**（实测并发开两个
 /// control WS 后，服务端给后来者的 token 是「陪跑死 token」——master_playlist 仍返
@@ -250,6 +285,17 @@ async fn refresh_session(ctx: &AdapterCtx) -> bool {
                     *slot = Some((cookie, vigilrec_net::now_ms()));
                 }
                 tracing::info!("FC2 Cookie 已续期（Set-Cookie 已合并）");
+            }
+            // 续期完顺手验一次登录态：`logout` 不在首页 = Cookie 已失效。
+            // 只在「状态翻转」时告警，避免每 24h 都刷一条同样的话。
+            if let Some(ok) = check_login(ctx).await {
+                let next: i8 = if ok { 1 } else { -1 };
+                let prev = SESSION_VALID.swap(next, std::sync::atomic::Ordering::Relaxed);
+                if !ok && prev != -1 {
+                    tracing::warn!(
+                        "FC2 Cookie 已失效（首页出现 SSO 登录表单），请在 config.yml 更新 cookie"
+                    );
+                }
             }
             true
         }
@@ -922,6 +968,11 @@ impl SourceAdapter for Fc2 {
         };
         // 在线时按 24h 周期做一次 Cookie 续期（对齐参考 cookiesRefreshDuration）。
         maybe_refresh_session(ctx).await;
+        // Cookie 是否已失效：只有「配了 Cookie 且续期时的首页检查判定无 logout」
+        // 才算失效，`0`（未检查）/网络失败都不会进这个分支。公开房不受影响
+        // （分片本身不带 Cookie），受限内容则直接无法观看。
+        let login_invalid = SESSION_VALID.load(std::sync::atomic::Ordering::Relaxed) == -1
+            && !effective_cookie(ctx).is_empty();
         // 付费番組：`fee>0`（有料，扣点）或 `ticket_only>0`（门票）。
         // 这类房间即使在线也不该当公开房处理，更不该去 WS 拉清单——
         // 未购票时 WS 会直接回 4101，白跑一次还容易被误判成停流。
@@ -938,7 +989,11 @@ impl SourceAdapter for Fc2 {
         } else {
             stream_missing(ctx, &channel_id_value, &channel.version).await
         };
-        let status = if paid {
+        let status = if paid && login_invalid {
+            // 受限内容 + 登录态失效：既拉不到流也无法确认能否观看，报「需登录」
+            // 比报「门票」更可操作（用户该做的是换 Cookie，不是买票）。
+            LiveStatus::AuthRequired
+        } else if paid {
             LiveStatus::Ticket
         } else if stalled {
             LiveStatus::Stalled
@@ -954,10 +1009,11 @@ impl SourceAdapter for Fc2 {
         Ok(Probe {
             status,
             raw_status: Some(format!(
-                "is_publish={}{}{}",
+                "is_publish={}{}{}{}",
                 channel.is_publish,
                 if paid { ",paid=1" } else { "" },
-                if stalled { ",stream=missing" } else { "" }
+                if stalled { ",stream=missing" } else { "" },
+                if login_invalid { ",login=invalid" } else { "" }
             )),
             flags,
             title,
@@ -1214,6 +1270,18 @@ impl Fc2 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// 登录态判据：出现 SSO 登录表单（`id.fc2.com/login`）= 未登录；
+    /// 骨架页（两样都没有）按已登录处理，避免误报。
+    #[test]
+    fn login_anchor_is_sso_form() {
+        assert!(!is_logged_in(
+            r#"<form action="https://id.fc2.com/login" method="post">"#
+        ));
+        assert!(is_logged_in(r#"<a href="/logout/">ログアウト</a>"#));
+        assert!(is_logged_in("<html><body></body></html>"));
+        assert!(is_logged_in(""));
+    }
 
     #[test]
     fn quality_target_parse_and_pick() {

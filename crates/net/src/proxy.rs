@@ -552,6 +552,12 @@ pub struct ProxyDegradeStats {
     /// 用途是**事件层**的连续性抑制（不动 `per_leg/total` 累加指标）：代理拥塞
     /// 窗口里几十个请求会同时超时，逐个上报就是刷屏，也让人误以为「代理彻底坏了」。
     streaks: Mutex<StreakTable>,
+    /// 关停静音：进程正在优雅退出时置位。
+    ///
+    /// 关闭阶段会主动取消在途请求，连接是被我们自己掐断的，`connect`/`timeout`
+    /// 失败是预期行为而不是代理故障。没有这个开关，每次重启都会留下一条
+    /// 「代理质量下降」（事件会落盘，重启后照样可见），纯噪音。
+    muted: std::sync::atomic::AtomicBool,
 }
 
 /// 待处理事件上限（防止没人 drain 时无限增长）。
@@ -575,8 +581,27 @@ impl ProxyDegradeStats {
         Self::default()
     }
 
+    /// 关停静音：置位后所有 `record` 直接丢弃（既不计指标也不排事件）。
+    ///
+    /// 只在进程退出路径调用；不可逆（进程本来就该退出了）。
+    pub fn mute(&self) {
+        self.muted.store(true, Ordering::Relaxed);
+        // 已经排进队列但还没被编排循环取走的也一并丢弃：否则关停前最后一轮
+        // flush 仍可能把它们写进落盘事件流。
+        self.pending.lock().clear();
+    }
+
+    /// 是否已静音（测试与排障用）。
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
     /// 记一次降级；累积计数，并按连续性决定是否排队一条事件。
     pub fn record(&self, leg: ProxyLeg, reason: AttemptFailure, step: &NextStep, ts: i64) {
+        // 关停阶段自己掐断的连接不算服务质量，计数与事件都跳过。
+        if self.muted.load(Ordering::Relaxed) {
+            return;
+        }
         self.per_leg[leg_index(leg)].fetch_add(1, Ordering::Relaxed);
         self.total.fetch_add(1, Ordering::Relaxed);
         if !self.should_publish(leg, reason, ts) {
@@ -821,6 +846,19 @@ mod tests {
         assert_eq!(s.drain().len(), 1);
         s.record(ProxyLeg::Cdn, AttemptFailure::Config, &NextStep::GiveUp, 2);
         assert_eq!(s.drain().len(), 1);
+    }
+
+    /// 关停静音后，降级既不计指标也不排事件（关闭阶段自己掐断的连接不算故障）。
+    #[test]
+    fn muted_stats_ignore_everything() {
+        let s = ProxyDegradeStats::new();
+        s.record(ProxyLeg::Cdn, AttemptFailure::Config, &NextStep::GiveUp, 1);
+        assert_eq!(s.drain().len(), 1, "静音前照常");
+        s.mute();
+        assert!(s.is_muted());
+        s.record(ProxyLeg::Cdn, AttemptFailure::Config, &NextStep::GiveUp, 2);
+        assert!(s.drain().is_empty(), "静音后不再排事件");
+        assert_eq!(s.count(ProxyLeg::Cdn), 1, "计数也不涨");
     }
 
     /// 长时间没有同类失败就从头计数，不把一天里零散的三次拼成一条事件。

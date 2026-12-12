@@ -520,6 +520,11 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     };
     tracing::info!(reason = reason.as_str(), "收到关闭信号，开始优雅关闭");
 
+    // 关停静音代理降级：下面会主动取消在途请求，连接是被**我们自己**掐断的，
+    // `connect`/`timeout` 失败属于预期。不静音的话每次重启都会在事件流里留一条
+    // 「代理质量下降」（且落盘持久化，重启后仍可见），纯噪音。
+    wired.engine.mute_proxy_degrade();
+
     // 第 0 段：先广播组取消。常驻任务各自有 `CancelFlag`，但「兜底计时器」这类
     // 短命任务没有自己的取消源（例：`start-permit-release` 要睡满 60 秒才放行
     // 同平台下一场）。不广播的话，关闭前任何一次开录都会在退出清单里留下一条

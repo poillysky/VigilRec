@@ -649,6 +649,14 @@ impl Engine {
         self.legs.degrade().drain()
     }
 
+    /// 关停静音代理降级（进程退出路径调用）。
+    ///
+    /// 优雅关闭会主动取消在途请求，连接是我们自己掐断的，`connect`/`timeout`
+    /// 失败属于预期；不静音会每次重启都留一条「代理质量下降」到落盘事件流里。
+    pub(crate) fn mute_proxy_degrade(&self) {
+        self.legs.degrade().mute();
+    }
+
     /// 把代理降级事件搬进事件总线。
     ///
     /// `crates/notify/src/proxy_events.rs` 给的是 `notify::Event`（渠道告警

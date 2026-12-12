@@ -12,7 +12,9 @@
 //!    （form `action=watch&userId={id}&password={pwd}&shareLinkType=`）
 //!    → `PlayList.hls[0].url`（回退 `hls2` / `hls3`）。
 //! 3. `errorData.code`：`castEnd`→离线；`needAdult`/`needLogin`→需登录；
-//!    `needPw`/`wrongPw`→私密；`needCoinPurchase`/`needUnlimitItem`→私密。
+//!    `needPw`/`wrongPw`→私密；`needCoinPurchase`/`needUnlimitItem`→付费（`ticket`，
+//!    扣币房另置 `POINT`）。响应里没有 `media` 即没流（对齐 streamlink 只认
+//!    `media`），判离线而不是停流。
 //! 4. `GET https://api.pandalive.co.kr/v1/live?offset=&limit=` → 在线房间列表
 //!    （分页字段 `page.total`，成人分类 `adt` 同样在列表里）。
 
@@ -166,10 +168,15 @@ async fn session_cookie(ctx: &AdapterCtx) -> Option<String> {
     }
 }
 
-async fn pd_headers(ctx: &AdapterCtx) -> Vec<(String, String)> {
+/// 接口请求头。`referer` 缺省用根域，`live/play` 传房间页
+/// （streamlink `pandalive.py` 传 `Referer: self.url`）。
+async fn pd_headers(ctx: &AdapterCtx, referer: Option<&str>) -> Vec<(String, String)> {
     let host = host(ctx);
+    let referer = referer
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{host}/"));
     let mut h = vec![
-        ("referer".into(), format!("{host}/")),
+        ("referer".into(), referer),
         ("origin".into(), host),
         ("accept".into(), "application/json, text/plain, */*".into()),
     ];
@@ -187,10 +194,11 @@ async fn pd_headers(ctx: &AdapterCtx) -> Vec<(String, String)> {
 async fn post_form(
     ctx: &AdapterCtx,
     url: &str,
+    referer: Option<&str>,
     params: &[(&str, &str)],
 ) -> Result<vigilrec_net::HttpResponse, SourceError> {
     let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
-    let mut headers = pd_headers(ctx).await;
+    let mut headers = pd_headers(ctx, referer).await;
     headers.push((
         "content-type".into(),
         "application/x-www-form-urlencoded".into(),
@@ -212,13 +220,15 @@ fn variant_policy(ctx: &AdapterCtx) -> VariantPolicy {
 
 /// `errorData.code` → 语义态。
 ///
-/// 付费房（`needCoinPurchase`/`needUnlimitItem`）归 `Private` 而不是 `Ticket`：
-/// 本机没有购买凭据，标成在线只会让编排层每轮开录失败。
+/// 付费房（`needCoinPurchase`/`needUnlimitItem`）归 `Ticket`：yt-dlp 把两者当两个
+/// 不同的「付费才能看」错误，与密码房（`needPw`/`wrongPw`）语义不同，混成 `Private`
+/// 会让用户去查密码。本机没有购买凭据，`Ticket` 同样不会开录。
 fn status_for_error(code: &str) -> Option<LiveStatus> {
     match code.trim() {
         "castEnd" => Some(LiveStatus::Offline),
         "needAdult" | "needLogin" => Some(LiveStatus::AuthRequired),
-        "needPw" | "wrongPw" | "needCoinPurchase" | "needUnlimitItem" => Some(LiveStatus::Private),
+        "needPw" | "wrongPw" => Some(LiveStatus::Private),
+        "needCoinPurchase" | "needUnlimitItem" => Some(LiveStatus::Ticket),
         // 代理/机房 IP 被风控时 `live/play` 返回 403 + `errorData.code=block`。
         "block" => Some(LiveStatus::Restricted),
         _ => None,
@@ -327,7 +337,7 @@ async fn fetch_live_page(
     // 返回 19+ 房；匿名态与不加参数完全一致（实测顺序与结果相同）。
     let url = format!("{API}/v1/live?adultShowAdModeYN=Y&offset={offset}&limit={limit}");
     let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
-    let headers = pd_headers(ctx).await;
+    let headers = pd_headers(ctx, None).await;
     let resp = http.get(&url, &headers).await?;
     if resp.status == 429 {
         return Err(SourceError::RateLimited {
@@ -430,9 +440,12 @@ impl SourceAdapter for PandaTv {
 
     async fn probe(&self, ctx: &AdapterCtx, room: &RoomRef<'_>) -> Result<Probe, SourceError> {
         let (id, pwd) = room_id(room.url)?;
+        // `live/play` 的 `Referer` 用房间页（对齐 streamlink `pandalive.py`）。
+        let page = format!("{}/play/{id}", host(ctx));
         let info = post_form(
             ctx,
             &format!("{API}/v1/member/bj"),
+            None,
             &[("userId", &id), ("info", "media fanGrade")],
         )
         .await?;
@@ -483,6 +496,7 @@ impl SourceAdapter for PandaTv {
         let play = post_form(
             ctx,
             &format!("{API}/v1/live/play"),
+            Some(&page),
             &[
                 ("action", "watch"),
                 ("userId", &id),
@@ -518,38 +532,45 @@ impl SourceAdapter for PandaTv {
                 *session_cell().lock().await = None;
             }
             let status = status_for_error(code).unwrap_or(LiveStatus::Unknown);
+            // 扣币房细分：`needCoinPurchase` 是积分观看，`needUnlimitItem` 是门票道具
+            // （同 fc2 `login_only>0` 的 POINT 口径）。
+            let mut flags = ProbeFlags::NONE;
+            if code == "needCoinPurchase" {
+                flags.insert(ProbeFlags::POINT);
+            }
             return Ok(Probe {
                 status,
                 raw_status: Some(code.to_string()),
-                flags: ProbeFlags::NONE,
+                flags,
                 title: String::new(),
                 streamer: if nick.is_empty() { id } else { nick },
                 cover: None,
                 opaque: None,
             });
         }
-        let media = play_json.get("media");
-        if media
-            .and_then(|m| m.get("isLive"))
-            .and_then(|v| v.as_bool())
-            == Some(false)
-        {
+        // 没有 `media` 就是没流：streamlink 只认 `media`（`result`/`media` 缺失即放弃），
+        // streamget 也只用 `member/bj` 的 `media` 键。多半是两次请求间隙刚下播。
+        let Some(media) = play_json.get("media") else {
+            return Ok(Probe::offline(id, LiveStatus::Offline));
+        };
+        if media.get("isLive").and_then(|v| v.as_bool()) == Some(false) {
             return Ok(Probe::offline(id, LiveStatus::Offline));
         }
-        if media.and_then(|m| m.get("isPw")).and_then(|v| v.as_bool()) == Some(true) {
+        if media.get("isPw").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(Probe::offline(id, LiveStatus::Private));
         }
+        // `media` 在但三级清单全空 = 平台报在播却给不出地址（在线·停流）。
         let url = pick_hls(&play_json).unwrap_or_default().to_string();
         if url.is_empty() {
             return Ok(Probe::offline(id, LiveStatus::Stalled));
         }
         let title = media
-            .and_then(|m| m.get("title"))
+            .get("title")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
         let streamer = media
-            .and_then(|m| m.get("userNick"))
+            .get("userNick")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -562,7 +583,7 @@ impl SourceAdapter for PandaTv {
                 }
             });
         let cover = media
-            .and_then(|m| m.get("ivsThumbnail"))
+            .get("ivsThumbnail")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -637,6 +658,11 @@ mod tests {
             room_id("https://www.pandalive.co.kr/live/play/bebenim/").unwrap(),
             ("bebenim".into(), "".into())
         );
+        // 语言前缀子域（streamlink `pandalive.py` 的 `(?:\w+\.)?pandalive\.co\.kr/(?:\w+/)?play/`）。
+        assert_eq!(
+            room_id("https://w2.pandalive.co.kr/en/play/bebenim").unwrap(),
+            ("bebenim".into(), "".into())
+        );
         assert!(room_id("").is_err());
     }
 
@@ -653,9 +679,14 @@ mod tests {
         );
         assert_eq!(status_for_error("needPw"), Some(LiveStatus::Private));
         assert_eq!(status_for_error("wrongPw"), Some(LiveStatus::Private));
+        // 付费场不是私密：yt-dlp 把它们当两个独立的「需要付费」错误。
         assert_eq!(
             status_for_error("needCoinPurchase"),
-            Some(LiveStatus::Private)
+            Some(LiveStatus::Ticket)
+        );
+        assert_eq!(
+            status_for_error("needUnlimitItem"),
+            Some(LiveStatus::Ticket)
         );
         assert_eq!(status_for_error("block"), Some(LiveStatus::Restricted));
         assert_eq!(status_for_error("other"), None);
