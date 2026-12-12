@@ -9,8 +9,10 @@ import { api } from '../api/client'
 import SelDropdown from '../components/SelDropdown.vue'
 import RuntimeTopology from '../components/RuntimeTopology.vue'
 import { useConfigForm } from './settings/useConfigForm'
+import { useProfileForm } from './settings/useProfileForm'
 import NetworkSection from './settings/NetworkSection.vue'
 import SystemSection from './settings/SystemSection.vue'
+import ArchiveSection from './settings/ArchiveSection.vue'
 import SwToggle from '../components/SwToggle.vue'
 import FieldRow from '../components/FieldRow.vue'
 import PlatformConfigModal from '../components/PlatformConfigModal.vue'
@@ -62,21 +64,6 @@ const {
   saveAll,
   setField,
 } = useConfigForm()
-
-const mergeModes = [
-  { value: 'parts', label: '按片数' },
-  { value: 'duration', label: '按时长大小' },
-]
-const mergeMethodOptions = [
-  { value: 'copy', label: '直拼（快·无损）' },
-  { value: 'reencode', label: '重编（最丝滑）' },
-]
-const mergeOn = computed(() => flag('output', 'archive_merge_enabled'))
-const mergeDuration = computed(() => str('output', 'archive_merge_mode') === 'duration')
-const deleteSource = computed({
-  get: () => !flag('output', 'keep_source'),
-  set: (v: boolean) => setField('output.keep_source', !v),
-})
 
 // ---------------------------------------------------------------- 平台管理
 
@@ -837,102 +824,21 @@ onBeforeUnmount(() => {
 
 // ---------------------------------------------------------------- 域 Profile
 
-const profiles = computed<Record<string, Record<string, unknown>>>(() =>
-  Object.fromEntries(Object.entries(obj(settings.value.profiles)).map(([id, v]) => [id, obj(v)])),
-)
-const profileIds = computed(() => Object.keys(profiles.value).sort())
-const selectedProfile = ref('')
-const activeProfile = computed(() => {
-  const id = selectedProfile.value && profiles.value[selectedProfile.value] ? selectedProfile.value : profileIds.value[0]
-  return id ?? ''
-})
-const currentProfile = computed(() => (activeProfile.value ? profiles.value[activeProfile.value] ?? {} : {}))
-
-/**
- * 取 profile 的某个分组；`group` 传空串表示 **profile 顶层**。
- *
- * `kind` / `storage_root` / `poll_base_sec` / `pipeline_ref` 都直接挂在
- * `ProfileConfig` 顶层，不属于任何分组。原先不特判空串，`profile['']` 恒为
- * `undefined`，于是「站点类型」不论配置里是什么都显示「常规域」——看起来像
- * 「只能选常规」。存储位置不在此页配置（见「落盘归档」的 staging/archive）。
- */
-function psub(group: string): Record<string, unknown> {
-  if (!group) return currentProfile.value
-  return obj(currentProfile.value[group])
-}
-function pstr(group: string, key: string): string {
-  const v = psub(group)[key]
-  return typeof v === 'string' ? v : ''
-}
-function pnum(group: string, key: string, fallback = 0): number {
-  const v = psub(group)[key]
-  return typeof v === 'number' ? v : fallback
-}
-/** 布尔字段：`Option<bool>` 未写时按域类型默认（成人域开启）。 */
-function pflag(group: string, key: string, fallback = false): boolean {
-  const v = psub(group)[key]
-  return typeof v === 'boolean' ? v : fallback
-}
-/** 字节字段按 GB 展示（`disk_watermark.reserve_bytes`）。 */
-function pgb(group: string, key: string): number {
-  const v = psub(group)[key]
-  return typeof v === 'number' ? Math.round(v / 1024 ** 3) : 0
-}
-async function commitBytesGb(field: string, raw: string | undefined): Promise<void> {
-  if (raw === undefined) return
-  const n = Number(raw)
-  if (!Number.isFinite(n) || n < 0) {
-    ui.warn('请输入非负整数')
-    return
-  }
-  try {
-    await store.updateField(field, Math.trunc(n * 1024 ** 3))
-    delete pdrafts.value[field]
-    ui.ok('已保存')
-  } catch (e) {
-    ui.err(describeError(e))
-  }
-}
-function pf(name: string): string {
-  return `profiles.${activeProfile.value}.${name}`
-}
-
-const pdrafts = ref<Record<string, string>>({})
-function pdraft(field: string, value: string | number): string {
-  return pdrafts.value[field] ?? String(value)
-}
-function setPdraft(field: string, value: string): void {
-  pdrafts.value[field] = value
-}
-async function commitProfile(field: string, raw: string | undefined, kind: 'str' | 'num'): Promise<void> {
-  if (raw === undefined) return
-  let value: string | number
-  if (kind === 'num') {
-    const n = Number(raw)
-    if (!Number.isFinite(n) || n < 0) {
-      ui.warn('请输入非负整数')
-      return
-    }
-    value = Math.trunc(n)
-  } else {
-    value = raw.trim()
-  }
-  try {
-    await store.updateField(field, value)
-    delete pdrafts.value[field]
-    ui.ok('已保存')
-  } catch (e) {
-    ui.err(describeError(e))
-  }
-}
-async function setProfileField(field: string, v: unknown): Promise<void> {
-  try {
-    await store.updateField(field, v)
-    ui.ok('已保存')
-  } catch (e) {
-    ui.err(describeError(e))
-  }
-}
+const {
+  activeProfile,
+  psub,
+  pstr,
+  pnum,
+  pflag,
+  pgb,
+  pdrafts,
+  pdraft,
+  setPdraft,
+  commitBytesGb,
+  pf,
+  commitProfile,
+  setProfileField,
+} = useProfileForm()
 
 const kindOptions = [
   { value: 'fsw', label: '常规域' },
@@ -2395,106 +2301,9 @@ async function runAgoraSignTest(): Promise<void> {
         </div>
 
         <!-- 落盘归档 -->
-        <div v-show="sec === 'storage'" data-sec="storage" class="card border overflow-hidden">
-          <div class="card-head px-5 py-3 flex items-center gap-2">
-            <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-600 text-white">ARCHIVE</span>
-            <span class="text-sm font-semibold text-slate-700">落盘归档</span>
-          </div>
-          <div class="px-5 py-2">
-            <FieldRow label="归档后删除原件">
-              <SwToggle :model-value="deleteSource" :disabled="mergeOn" @update:model-value="(v) => deleteSource = v" />
-            </FieldRow>
-            <FieldRow label="自动合并分片为成品">
-              <SwToggle :model-value="flag('output', 'archive_merge_enabled')" @update:model-value="(v) => setField('output.archive_merge_enabled', v)" />
-            </FieldRow>
-            <template v-if="mergeOn">
-              <FieldRow label="合并方式（直拼快无损·重编最丝滑）">
-                <SelDropdown
-                  :model-value="flag('output', 'archive_merge_copy') ? 'copy' : 'reencode'"
-                  :options="mergeMethodOptions"
-                  class="w-44"
-                  @update:model-value="(v) => setField('output.archive_merge_copy', v === 'copy')"
-                />
-              </FieldRow>
-              <FieldRow label="合并模式">
-                <SelDropdown
-                  :model-value="str('output', 'archive_merge_mode') || 'duration'"
-                  :options="mergeModes"
-                  class="w-44"
-                  @update:model-value="(v) => setField('output.archive_merge_mode', v)"
-                />
-              </FieldRow>
-              <template v-if="!mergeDuration">
-                <FieldRow label="每几个分片合成一个成品">
-                  <input class="cfgnum" type="number" min="1" :value="draft('output.archive_merge_parts_per_group', num('output', 'archive_merge_parts_per_group', 3))"
-                    @input="setDraft('output.archive_merge_parts_per_group', ($event.target as HTMLInputElement).value)" />
-                </FieldRow>
-              </template>
-              <template v-else>
-                <FieldRow label="合并触发最低时长（秒）">
-                  <input class="cfgnum" type="number" min="0" :value="draft('output.archive_merge_max_duration_sec', num('output', 'archive_merge_max_duration_sec', 7200))"
-                    @input="setDraft('output.archive_merge_max_duration_sec', ($event.target as HTMLInputElement).value)" />
-                </FieldRow>
-                <FieldRow label="合并触发最低体积（MB）">
-                  <input class="cfgnum" type="number" min="0" :value="draft('output.archive_merge_max_size_mb', num('output', 'archive_merge_max_size_mb', 2048))"
-                    @input="setDraft('output.archive_merge_max_size_mb', ($event.target as HTMLInputElement).value)" />
-                </FieldRow>
-              </template>
-              <FieldRow label="合并后删除原始分片">
-                <SwToggle :model-value="flag('output', 'archive_merge_delete_parts')" @update:model-value="(v) => setField('output.archive_merge_delete_parts', v)" />
-              </FieldRow>
-            </template>
-            <FieldRow label="最小归档体积（MB）">
-              <input class="cfgnum" type="number" min="0" :value="draft('output.min_archive_mb', num('output', 'min_archive_mb'))"
-                @input="setDraft('output.min_archive_mb', ($event.target as HTMLInputElement).value)" />
-            </FieldRow>
-          </div>
-        </div>
-
-        <!-- 磁盘水位（全局） -->
-        <div v-show="sec === 'storage'" class="card border overflow-hidden">
-          <div class="card-head px-5 py-3 flex items-center gap-2">
-            <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-600 text-white">DISK</span>
-            <span class="text-sm font-semibold text-slate-700">磁盘水位（全局）</span>
-            <span class="ml-auto text-[11px] text-slate-400">默认档，平台可覆盖</span>
-          </div>
-          <div class="px-5 py-2">
-            <FieldRow label="告警水位（% · 全局）">
-              <input
-                class="cfgnum"
-                type="number"
-                min="0"
-                max="100"
-                :value="pdraft('profiles.default.disk_watermark.warn_pct', numPath('profiles.default.disk_watermark.warn_pct', 15))"
-                @input="setPdraft('profiles.default.disk_watermark.warn_pct', ($event.target as HTMLInputElement).value)"
-                @blur="commitProfile('profiles.default.disk_watermark.warn_pct', pdrafts['profiles.default.disk_watermark.warn_pct'], 'num')"
-                @keyup.enter="commitProfile('profiles.default.disk_watermark.warn_pct', pdrafts['profiles.default.disk_watermark.warn_pct'], 'num')"
-              />
-            </FieldRow>
-            <FieldRow label="停录水位（% · 全局）">
-              <input
-                class="cfgnum"
-                type="number"
-                min="0"
-                max="100"
-                :value="pdraft('profiles.default.disk_watermark.stop_pct', numPath('profiles.default.disk_watermark.stop_pct', 5))"
-                @input="setPdraft('profiles.default.disk_watermark.stop_pct', ($event.target as HTMLInputElement).value)"
-                @blur="commitProfile('profiles.default.disk_watermark.stop_pct', pdrafts['profiles.default.disk_watermark.stop_pct'], 'num')"
-                @keyup.enter="commitProfile('profiles.default.disk_watermark.stop_pct', pdrafts['profiles.default.disk_watermark.stop_pct'], 'num')"
-              />
-            </FieldRow>
-            <FieldRow label="硬预留空间（GB · 全局）">
-              <input
-                class="cfgnum"
-                type="number"
-                min="0"
-                :value="pdraft('profiles.default.disk_watermark.reserve_bytes', Math.round(numPath('profiles.default.disk_watermark.reserve_bytes', 5368709120) / 1024 ** 3))"
-                @input="setPdraft('profiles.default.disk_watermark.reserve_bytes', ($event.target as HTMLInputElement).value)"
-                @blur="commitBytesGb('profiles.default.disk_watermark.reserve_bytes', pdrafts['profiles.default.disk_watermark.reserve_bytes'])"
-                @keyup.enter="commitBytesGb('profiles.default.disk_watermark.reserve_bytes', pdrafts['profiles.default.disk_watermark.reserve_bytes'])"
-              />
-            </FieldRow>
-          </div>
+        <!-- 切分归档：命名 / 合并 / 落盘 / 磁盘水位 -->
+        <div v-show="sec === 'storage'" data-sec="storage" class="space-y-4">
+          <ArchiveSection />
         </div>
 
         <!-- 后处理队列（通用 worker 配置） -->
