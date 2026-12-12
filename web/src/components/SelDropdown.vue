@@ -23,7 +23,7 @@ const props = withDefaults(
     options: Opt[]
     placeholder?: string
     disabled?: boolean
-    size?: 'sm' | 'md'
+    size?: 'xs' | 'sm' | 'md'
     class?: string
   }>(),
   { placeholder: '请选择', disabled: false, size: 'md', class: '' },
@@ -44,7 +44,7 @@ function positionMenu(): void {
   if (!el) return
   const r = el.getBoundingClientRect()
   const spaceBelow = window.innerHeight - r.bottom
-  const rowH = props.size === 'sm' ? 34 : 40
+  const rowH = props.size === 'xs' ? 28 : props.size === 'sm' ? 34 : 40
   const estHeight = Math.min(props.options.length * rowH + 12, 288)
   const openUp = spaceBelow < estHeight + 8 && r.top > spaceBelow
   // 宽度按内容自适应，按钮宽度只作为下限。
@@ -156,8 +156,8 @@ onUnmounted(() => {
   <div ref="root" class="relative" :class="props.class">
     <button
       type="button"
-      class="w-full flex items-center justify-between gap-2 bg-white border border-slate-300 rounded-lg text-sm transition-colors hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-200 disabled:opacity-50 disabled:cursor-not-allowed"
-      :class="size === 'sm' ? 'px-2.5 py-1.5' : 'px-3 py-2'"
+      class="w-full flex items-center justify-between gap-2 bg-white border border-slate-300 rounded-lg transition-colors hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-200 disabled:opacity-50 disabled:cursor-not-allowed"
+      :class="size === 'xs' ? 'px-2 py-1 text-[11px]' : size === 'sm' ? 'px-2.5 py-1.5 text-sm' : 'px-3 py-2 text-sm'"
       :disabled="disabled"
       @click="toggle"
       @keydown="onKey"
@@ -178,6 +178,7 @@ onUnmounted(() => {
           :key="o.value"
           class="px-3 py-2 text-sm rounded-md leading-tight flex items-center gap-2 transition-colors"
           :class="[
+            size === 'xs' ? 'px-2 py-1.5 text-[11px]' : '',
             o.disabled
               ? 'text-slate-400 cursor-not-allowed'
               : 'cursor-pointer',

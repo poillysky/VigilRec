@@ -1,237 +1,190 @@
-<!-- 运行拓扑（设置页「运行拓扑」分区）：把 L1–L5 主链路与 Infra 横切面
-     按真实运行态画成一张图，数据全部来自 SSE 快照（store.sys / disk / load /
-     rooms / proxy），不引入任何前端自有模型。 -->
+<!-- 取流拓扑：**一张**纵向运行架构图。
+     外站 → 解密/签名 → L1 适配 → L2 取流 → Agora/WebRTC 分支 → L3a 暂存 →
+     L3b 归档 → L4 后处理 → L5 控制面，两侧短线挂旁路信息，底部 INFRA 横切带。
+     取数与链路组装在 `topology/useTopologyChain.ts`，节点卡在 `topology/GraphNode.vue`，
+     详情弹层在 `topology/NodeDetailModal.vue`；本文件只做排版与交互接线。 -->
 <script setup lang="ts">
-import { computed } from 'vue'
+import { ref } from 'vue'
+import SelDropdown from './SelDropdown.vue'
+import GraphNode from './topology/GraphNode.vue'
+import NodeDetailModal from './topology/NodeDetailModal.vue'
+import { useTopologyChain } from './topology/useTopologyChain'
+import type { BaoyuChild, CrackStep, DecryptGroup, GraphNode as GraphNodeData } from './topology/types'
+import type { Platform } from '../api/types'
 import { useAppStore } from '../stores/app'
-import type { Room } from '../api/types'
+import { useConfigForm } from '../views/settings/useConfigForm'
+
+const props = defineProps<{
+  decryptGroups: DecryptGroup[]
+  crackSteps: (p: Platform) => CrackStep[]
+  baoyuChildren: BaoyuChild[]
+  webrtcSteps: CrackStep[]
+  audioModes: Array<{ value: string; label: string }>
+  signTesting: boolean
+  signTestResult: string
+}>()
+const emit = defineEmits<{ sign: [] }>()
 
 const store = useAppStore()
+const { str, setField } = useConfigForm()
+const { sys, rooms, live, recording, mem, chain, infra, decryptCount } = useTopologyChain(props)
 
-const sys = computed(() => store.sys)
-const rooms = computed<Room[]>(() => store.rooms)
-const live = computed(() => rooms.value.filter((r) => r.runtime.online || r.runtime.live_status === 'live'))
-const recording = computed(() => rooms.value.filter((r) => r.runtime.state === 'recording'))
-const armed = computed(() => rooms.value.filter((r) => r.runtime.armed))
-
-/** 协议分布：取运行态的 stream_plan.protocol，没有规划的房间不计。 */
-const protocolMix = computed(() => {
-  const m = new Map<string, number>()
-  for (const r of rooms.value) {
-    const p = r.runtime.stream_plan?.protocol
-    if (!p) continue
-    m.set(p, (m.get(p) ?? 0) + 1)
+/** 弹层：当前查看的节点；INFRA 胶囊复用同一套。 */
+const selected = ref<GraphNodeData | null>(null)
+function openInfra(it: { name: string; note: string; state: string }): void {
+  selected.value = {
+    id: `infra-${it.name}`,
+    name: `INFRA · ${it.name}`,
+    desc: it.note,
+    metric: it.state,
+    unit: '',
+    tint: 'slate',
+    details: [
+      { k: '模块', v: it.name },
+      { k: '职责', v: it.note },
+      { k: '当前状态', v: it.state },
+      { k: '定位', v: '横切设施：被各层共享，不参与业务编排' },
+    ],
   }
-  return [...m.entries()].sort((a, b) => b[1] - a[1])
-})
-
-/** 平台分布：用房间的 platform 字段，展示前 4 个。 */
-const platformMix = computed(() => {
-  const m = new Map<string, number>()
-  for (const r of rooms.value) m.set(r.platform, (m.get(r.platform) ?? 0) + 1)
-  return [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4)
-})
-
-function diskOf(role: string) {
-  return store.disk.find((d) => d.role === role) ?? null
 }
-const staging = computed(() => diskOf('staging'))
-const archive = computed(() => diskOf('archive'))
-
-function pct(d: { used_pct?: number } | null): string {
-  return d?.used_pct != null ? `${d.used_pct.toFixed(0)}%` : '—'
-}
-function freeText(d: { free?: number } | null): string {
-  if (!d?.free) return '—'
-  const gb = d.free / 1024 ** 3
-  return gb >= 1 ? `余 ${gb.toFixed(1)} GB` : `余 ${(d.free / 1024 ** 2).toFixed(0)} MB`
-}
-function shortPath(p?: string): string {
-  if (!p) return '—'
-  return p.length > 34 ? `…${p.slice(-33)}` : p
-}
-
-const uptime = computed(() => {
-  const s = sys.value?.uptime ?? 0
-  if (!s) return '—'
-  const d = Math.floor(s / 86400)
-  const h = Math.floor((s % 86400) / 3600)
-  const m = Math.floor((s % 3600) / 60)
-  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`
-})
-const cpu = computed(() => (store.load ? `${store.load.cpu.toFixed(0)}%` : '—'))
-const mem = computed(() => {
-  const l = store.load
-  if (!l || !l.mem_total) return '—'
-  return `${(l.mem_used / 1024 ** 3).toFixed(1)} / ${(l.mem_total / 1024 ** 3).toFixed(1)} GB`
-})
-/** 主链路：一层一卡，右侧箭头由 CSS 画，不用图片。 */
-const stages = computed(() => [
-  {
-    l: 'L1',
-    name: '平台适配',
-    tint: 'indigo',
-    metric: `${store.platforms.length} 个平台`,
-    lines: [
-      `${rooms.value.length} 个房间 · ${armed.value.length} 个已武装`,
-      platformMix.value.map(([p, n]) => `${p} ${n}`).join(' · ') || '暂无房间',
-    ],
-  },
-  {
-    l: 'L2',
-    name: '协议取流',
-    tint: 'sky',
-    metric: `${recording.value.length} 路录制中`,
-    lines: [
-      `${live.value.length} 个在线 · 并发上限 ${sys.value?.max_concurrent ?? '—'}`,
-      protocolMix.value.map(([p, n]) => `${p}×${n}`).join(' · ') || '暂无取流',
-    ],
-  },
-  {
-    l: 'L3a',
-    name: '热落盘 staging',
-    tint: 'emerald',
-    metric: pct(staging.value),
-    lines: [shortPath(staging.value?.path), freeText(staging.value)],
-  },
-  {
-    l: 'L3b',
-    name: '冷归档 archive',
-    tint: 'teal',
-    metric: pct(archive.value),
-    lines: [shortPath(archive.value?.path), freeText(archive.value)],
-  },
-  {
-    l: 'L4/L5',
-    name: '后处理 · 控制面',
-    tint: 'amber',
-    metric: `${sys.value?.rooms_total ?? rooms.value.length} 房间`,
-    lines: [
-      `运行 ${uptime.value} · CPU ${cpu.value}`,
-      `失败 ${sys.value?.rooms_failed ?? 0} · 暂停 ${sys.value?.rooms_paused ?? 0}`,
-    ],
-  },
-])
-
-const infra = computed(() => [
-  { name: 'net', note: '代理三腿 + 直连回退', state: store.connected ? '在线' : '离线', ok: store.connected },
-  {
-    name: 'state',
-    note: 'redb 单写者 · 快照落盘',
-    state: `版本 v${store.configVersion}`,
-    ok: true,
-  },
-  { name: 'media', note: '切片/合并 · 零转码', state: '就绪', ok: true },
-  {
-    name: 'notify',
-    note: '告警渠道',
-    state: sys.value?.alert_enabled ? '已启用' : '未配置',
-    ok: !!sys.value?.alert_enabled,
-  },
-  { name: 'observe', note: '事件流 · 指标导出', state: store.sseState || '—', ok: !!store.connected },
-  { name: 'task', note: 'TaskSet 受控任务', state: '受管', ok: true },
-])
-
-const tips = [
-  'L1 适配器只产出「播放地址 + 协议」，不碰落盘。',
-  'L2 按协议分流：HLS/DASH 走分片引擎，FLV/RTMP 直连，Agora 走 WebRTC 收流。',
-  'L3a 先写 staging，切片与合并都在同盘，避免跨盘抖动。',
-  'L3b 归档按域落盘，零转码零 remux，只做封装/命名。',
-  'L4/L5 负责后处理队列、调度与对外 HTTP/SSE，不参与取流。',
-]
 </script>
 
 <template>
-  <div class="space-y-4">
-    <!-- 头部 -->
-    <div class="card border overflow-hidden">
-      <div class="card-head px-5 py-3 flex items-center gap-2">
-        <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-600 text-white">TOPO</span>
-        <span class="text-sm font-semibold text-slate-700">运行拓扑</span>
-        <span class="text-[11px] text-slate-400">L1 → L5 主链路 + Infra 横切面</span>
-        <span
-          class="ml-auto inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full"
-          :class="store.connected ? 'text-emerald-600 bg-emerald-50' : 'text-red-600 bg-red-50'"
-        >
-          <span class="w-1.5 h-1.5 rounded-full" :class="store.connected ? 'bg-emerald-500' : 'bg-red-500'"></span>
-          {{ store.connected ? '实时' : '断连' }}
-        </span>
-      </div>
-      <div class="px-5 py-2.5 text-[11px] text-slate-500 flex flex-wrap gap-x-5 gap-y-1">
-        <span>房间总数 <b class="text-slate-700 tabular-nums">{{ sys?.rooms_total ?? rooms.length }}</b></span>
-        <span>在线 <b class="text-emerald-600 tabular-nums">{{ live.length }}</b></span>
-        <span>录制中 <b class="text-blue-600 tabular-nums">{{ recording.length }}</b></span>
-        <span>失败 <b class="text-red-600 tabular-nums">{{ sys?.rooms_failed ?? 0 }}</b></span>
-        <span>内存 <b class="text-slate-700 tabular-nums">{{ mem }}</b></span>
-      </div>
+  <div class="card border overflow-hidden rounded-2xl">
+    <!-- 图头 -->
+    <div class="px-4 py-2.5 flex items-center gap-2 flex-wrap bg-gradient-to-r from-slate-50 via-white to-white border-b border-slate-100">
+      <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-700 text-white">ARCH</span>
+      <span class="text-sm font-semibold text-slate-700">运行架构</span>
+      <span class="text-[10.5px] text-slate-400 hidden md:inline">外站 → 归档 → 对外</span>
+      <span class="flex items-center gap-2 ml-1 text-[9.5px] text-slate-400">
+        <span class="inline-flex items-center gap-1"><span class="w-3.5 h-px bg-slate-300"></span>主链</span>
+        <span class="inline-flex items-center gap-1"><span class="w-3.5 h-px border-t border-dashed border-violet-300"></span>分支</span>
+        <span class="inline-flex items-center gap-1"><span class="w-1 h-1 rounded-full bg-blue-400"></span>点节点看参数</span>
+      </span>
+      <span class="ml-auto text-[10.5px] text-slate-500 tabular-nums">
+        房间 {{ sys?.rooms_total ?? rooms.length }} · 在线 {{ live.length }} · 录制 {{ recording.length }} · 失败
+        {{ sys?.rooms_failed ?? 0 }} · 内存 {{ mem }}
+      </span>
+      <span
+        class="inline-flex items-center gap-1.5 text-[10.5px] font-medium px-2 py-0.5 rounded-full"
+        :class="store.connected ? 'text-emerald-600 bg-emerald-50' : 'text-red-600 bg-red-50'"
+      >
+        <span class="w-1.5 h-1.5 rounded-full" :class="store.connected ? 'bg-emerald-500' : 'bg-red-500'"></span>
+        {{ store.connected ? '实时' : '断连' }}
+      </span>
     </div>
 
-    <!-- 主链路 -->
-    <div class="card border overflow-hidden">
-      <div class="px-4 py-3 overflow-x-auto">
-        <div class="flex items-stretch gap-2 min-w-[880px]">
-          <template v-for="(s, i) in stages" :key="s.l">
-            <div class="flex-1 min-w-[150px] rounded-xl border border-slate-200 bg-white p-3">
-              <div class="flex items-center gap-1.5">
-                <span
-                  class="text-[10px] font-bold px-1.5 py-0.5 rounded"
-                  :class="{
-                    'bg-indigo-500 text-white': s.tint === 'indigo',
-                    'bg-sky-500 text-white': s.tint === 'sky',
-                    'bg-emerald-500 text-white': s.tint === 'emerald',
-                    'bg-teal-500 text-white': s.tint === 'teal',
-                    'bg-amber-500 text-white': s.tint === 'amber',
-                  }"
-                >{{ s.l }}</span>
-                <span class="text-xs font-semibold text-slate-700 truncate">{{ s.name }}</span>
+    <!-- 一张画布：纵向主链 + 两侧旁路 + 底部横切带 -->
+    <div class="overflow-x-auto">
+      <div class="min-w-[940px] px-4 py-3">
+        <template v-for="n in chain" :key="n.id">
+          <div class="grid grid-cols-[1fr_540px_1fr] items-center gap-2 mb-3">
+            <!-- 左侧旁路 -->
+            <div class="flex items-center justify-end gap-1.5 min-w-0">
+              <div
+                v-if="n.left"
+                class="rounded-lg border border-dashed border-slate-200 bg-white/80 px-2 py-1 text-right min-w-0"
+              >
+                <div class="text-[9px] uppercase tracking-wide text-slate-400">{{ n.left.title }}</div>
+                <div class="text-[10px] text-slate-600 truncate" :title="n.left.items.join(' · ')">
+                  {{ n.left.items.join(' · ') }}
+                </div>
               </div>
-              <div class="mt-2 text-lg font-semibold text-slate-800 tabular-nums truncate">{{ s.metric }}</div>
-              <div v-for="(ln, j) in s.lines" :key="j" class="mt-1 text-[11px] text-slate-500 truncate" :title="ln">
-                {{ ln }}
+              <span v-if="n.left" class="h-px w-4 bg-slate-300 shrink-0"></span>
+            </div>
+
+            <!-- 主节点 -->
+            <GraphNode :node="n" @open="selected = n">
+              <!-- 解密节点：图面只留分类汇总，逐平台步骤放到弹层 -->
+              <div
+                v-if="n.kind === 'decrypt'"
+                class="px-3.5 py-1.5 flex items-center gap-3 flex-wrap text-[10px] text-slate-500"
+              >
+                <span v-for="grp in props.decryptGroups" :key="grp.key" class="inline-flex items-center gap-1">
+                  <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="grp.dot"></span>
+                  <span class="font-medium text-slate-600">{{ grp.title }}</span>
+                  <span class="text-slate-400">{{ grp.items.length }}</span>
+                </span>
+                <span class="ml-auto text-blue-500">点击查看 {{ decryptCount }} 个平台步骤 ›</span>
+              </div>
+
+              <!-- Agora 分支：收流步骤 + 音频 + 签名 -->
+              <template v-if="n.kind === 'agora'">
+                <div class="px-3.5 py-1 flex items-center gap-1 overflow-x-auto whitespace-nowrap">
+                  <template v-for="(s, k) in props.webrtcSteps" :key="k">
+                    <span class="text-[10px] text-slate-600">{{ s.t }}</span>
+                    <span v-if="k < props.webrtcSteps.length - 1" class="text-slate-300 text-[9px]">›</span>
+                  </template>
+                </div>
+                <div class="px-3.5 py-1.5 flex items-center gap-2 flex-wrap border-t border-slate-100" @click.stop>
+                  <span class="text-[10px] text-slate-500 shrink-0">音频</span>
+                  <SelDropdown
+                    size="xs"
+                    class="w-[126px]"
+                    :model-value="str('agora', 'audio_mode') || 'copy'"
+                    :options="props.audioModes"
+                    @update:model-value="(v: string) => setField('agora.audio_mode', v)"
+                  />
+                  <button
+                    type="button"
+                    class="ml-auto px-2 py-0.5 rounded-md text-[10px] font-medium border border-slate-300 bg-white text-slate-700 transition-colors hover:border-violet-400 hover:text-violet-600 disabled:opacity-50 disabled:cursor-not-allowed"
+                    :disabled="props.signTesting"
+                    @click="emit('sign')"
+                  >
+                    {{ props.signTesting ? '签发中…' : '半糖签名测试' }}
+                  </button>
+                </div>
+                <div
+                  v-if="props.signTestResult"
+                  class="px-3.5 pb-1.5 text-[10px] font-mono leading-snug text-slate-500 break-all"
+                  @click.stop
+                >
+                  {{ props.signTestResult }}
+                </div>
+              </template>
+            </GraphNode>
+
+            <!-- 右侧旁路 -->
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span v-if="n.right" class="h-px w-4 bg-slate-300 shrink-0"></span>
+              <div
+                v-if="n.right"
+                class="rounded-lg border border-dashed border-slate-200 bg-white/80 px-2 py-1 min-w-0"
+              >
+                <div class="text-[9px] uppercase tracking-wide text-slate-400">{{ n.right.title }}</div>
+                <div class="text-[10px] text-slate-600 truncate" :title="n.right.items.join(' · ')">
+                  {{ n.right.items.join(' · ') }}
+                </div>
               </div>
             </div>
-            <div v-if="i < stages.length - 1" class="flex items-center text-slate-300 select-none">→</div>
-          </template>
-        </div>
-        <div class="mt-3 flex items-center gap-2 text-[11px] text-slate-400 min-w-[880px]">
-          <span class="inline-block h-px flex-1 bg-slate-200"></span>
-          <span>数据流向：外站 → 适配 → 取流 → 暂存 → 归档 → 后处理/对外</span>
-          <span class="inline-block h-px flex-1 bg-slate-200"></span>
-        </div>
-      </div>
-    </div>
-
-    <!-- Infra 横切面 -->
-    <div class="card border overflow-hidden">
-      <div class="card-head px-5 py-3 flex items-center gap-2">
-        <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-600 text-white">INFRA</span>
-        <span class="text-sm font-semibold text-slate-700">基础设施</span>
-        <span class="text-[11px] text-slate-400">被各层共享，不参与业务编排</span>
-      </div>
-      <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2 p-4">
-        <div v-for="it in infra" :key="it.name" class="rounded-lg border border-slate-200 p-2.5">
-          <div class="flex items-center gap-1.5">
-            <span class="w-1.5 h-1.5 rounded-full" :class="it.ok ? 'bg-emerald-500' : 'bg-amber-500'"></span>
-            <span class="text-xs font-semibold text-slate-700">{{ it.name }}</span>
           </div>
-          <div class="mt-1 text-[10px] text-slate-400 leading-4">{{ it.note }}</div>
-          <div class="mt-1 text-[11px] text-slate-600">{{ it.state }}</div>
+        </template>
+
+        <!-- 底部横切带 -->
+        <div class="mt-2 rounded-xl border border-slate-200 bg-gradient-to-r from-slate-50 via-slate-50/70 to-white px-3 py-1.5 flex items-center gap-3 flex-wrap">
+          <span class="text-[9px] font-bold px-1.5 py-[1px] rounded bg-slate-600 text-white">INFRA</span>
+          <span class="text-[10px] text-slate-400">被各层共享，不参与编排</span>
+          <button
+            v-for="it in infra"
+            :key="it.name"
+            type="button"
+            class="inline-flex items-center gap-1 text-[10.5px] text-slate-600 rounded-md px-1.5 py-0.5 transition-colors hover:bg-white hover:shadow-sm"
+            @click="openInfra(it)"
+          >
+            <span class="w-1.5 h-1.5 rounded-full" :class="it.ok ? 'bg-emerald-500' : 'bg-amber-500'"></span>
+            <span class="font-medium">{{ it.name }}</span>
+            <span class="text-slate-400">{{ it.state }}</span>
+          </button>
         </div>
       </div>
     </div>
 
-    <!-- 判读要点 -->
-    <div class="card border overflow-hidden">
-      <div class="card-head px-5 py-3 flex items-center gap-2">
-        <span class="text-sm font-semibold text-slate-700">判读要点</span>
-        <span v-if="sys?.disk_low" class="text-[11px] text-red-600">磁盘水位告警中</span>
-      </div>
-      <ul class="px-5 py-3 space-y-1.5">
-        <li v-for="(t, i) in tips" :key="i" class="flex gap-2 text-[11px] text-slate-500">
-          <span class="text-slate-300 tabular-nums">{{ i + 1 }}.</span>
-          <span>{{ t }}</span>
-        </li>
-      </ul>
-    </div>
+    <NodeDetailModal
+      :node="selected"
+      :decrypt-groups="props.decryptGroups"
+      :crack-steps="props.crackSteps"
+      :baoyu-children="props.baoyuChildren"
+      @close="selected = null"
+    />
   </div>
 </template>

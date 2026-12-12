@@ -13,7 +13,6 @@ import { useProxyStatus } from './settings/useProxyStatus'
 import { useAlertStatus } from './settings/useAlertStatus'
 import OverviewSection from './settings/OverviewSection.vue'
 import RecordSection from './settings/RecordSection.vue'
-import DecryptSection from './settings/DecryptSection.vue'
 import PlatformSection from './settings/PlatformSection.vue'
 import PipelineSection from './settings/PipelineSection.vue'
 import NetworkSection from './settings/NetworkSection.vue'
@@ -176,8 +175,6 @@ function credBadge(p: Platform): { text: string; cls: string } {
 
 /** 真正的直播平台（有房间号）。`kind: 'transport'` 的是收流通道，见「取流协议」。 */
 const platformList = computed(() => store.platforms.filter((p) => (p.kind ?? 'platform') === 'platform'))
-/** 收流通道（目前只有 Agora）。没有房间号概念，靠链接自带 app_id/channel/token。 */
-const transportList = computed(() => store.platforms.filter((p) => p.kind === 'transport'))
 /** 平台卡片自定义顺序：命中列表的按此先后，未命中的排后面（保持后端原序）。 */
 const PLATFORM_ORDER = ['stripchat', 'fc2', 'pandatv', 'bigo']
 function orderRank(id: string): number {
@@ -308,7 +305,7 @@ const BAOYU_CHILDREN: BaoyuChild[] = [
 ]
 /**
  * WebRTC（Agora）收流链路：Agora 是 transport 不是平台（没有房间号概念），
- * 不在 platformList 里，所以在破解页单独画一条完整拓扑。
+ * 不在 platformList 里，所以在「取流拓扑」里单独画一条分支。
  *
  * 前半段是 kiwi 签名（8003 引导 → 9875 KCP → WS 混淆 → 登录 → 签 token），
  * 后半段是媒体面（join → SRTP 解包 → 组帧），最终与直链共用零转码落盘。
@@ -495,14 +492,12 @@ interface SecGroup {
 }
 /**
  * 分区顺序 = 数据流的实际走向：先看整体，再接平台（怎么连），
- * 然后解出明文流（每个平台各不相同，最核心），再存到本地，
- * 最后才是搬运 / 加工 / 全局设置。
+ * 再调取流引擎参数，最后是存储 / 搬运 / 加工 / 全局设置。
  *
- * 「平台解密」独立成一层而不是并进「取流协议」：HLS 分片调度、
- * FLV GOP 切段这些是**共用的下游引擎**，而每个平台拿到明文流的
- * 方式（抖音 a_bogus 签名、Stripchat MOUFLON 私有加密、鲍鱼会员
- * Token）完全不同。混在一起会让人以为「协议通道」里的参数对所有
- * 平台一视同仁。
+ * 「每个平台怎么拿到明文流」不再单独占一个分区，而是画进「取流拓扑」：
+ * HLS 分片调度、FLV GOP 切段是**共用的下游引擎**，而抖音 a_bogus 签名、
+ * Stripchat MOUFLON 私有加密、鲍鱼会员 Token 属于平台差异层，混在一起会
+ * 让人以为「协议通道」里的参数对所有平台一视同仁。
  */
 const groups = computed<SecGroup[]>(() => [
   {
@@ -510,21 +505,13 @@ const groups = computed<SecGroup[]>(() => [
     label: '概览',
     items: [
       { id: 'overview', label: '运行概览' },
-      { id: 'topology', label: '运行拓扑' },
+      { id: 'topology', label: '取流拓扑' },
     ],
   },
   {
     id: 'platform',
     label: '平台接入',
     items: [{ id: 'platform', label: '平台列表' }],
-  },
-  {
-    id: 'decrypt',
-    label: '平台解密',
-    items: [
-      { id: 'decrypt', label: '直播平台解密' },
-      { id: 'agora', label: 'Agora 平台解密' },
-    ],
   },
   {
     id: 'stream',
@@ -563,9 +550,11 @@ const groups = computed<SecGroup[]>(() => [
   },
 ])
 const sec = ref('overview')
+/** 右侧滚动容器：切分区要把它滚回顶部，而不是滚 window（页面本身不滚）。 */
+const contentRef = ref<HTMLElement | null>(null)
 function goSection(id: string): void {
   sec.value = id
-  window.scrollTo({ top: 0, behavior: 'smooth' })
+  contentRef.value?.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 /** Agora 音频策略：`copy` 零转码直拷 Opus，`aac` 转 AAC 128k（兼容性更好但吃 CPU）。 */
@@ -650,43 +639,36 @@ async function runAgoraSignTest(): Promise<void> {
       </div>
 
       <!-- 滚动区 -->
-      <div class="flex-1 overflow-auto pr-1">
+      <div ref="contentRef" class="flex-1 overflow-auto pr-1">
         <div class="flex flex-col gap-4 pb-6 max-w-5xl mx-auto w-full">
 
-        <!-- 概览 -->
-        <OverviewSection />
-
-        <!-- 运行拓扑：L1–L5 主链路 + Infra 横切面 -->
-        <div v-show="sec === 'topology'" data-sec="topology" class="space-y-5">
-          <RuntimeTopology />
+        <!-- 概览：必须跟其它域一样按 `sec` 门控，否则任何分区都先显示概览，
+             点击侧栏看起来「没变化」（E-01 拆分时漏掉了这层 v-show）。 -->
+        <div v-show="sec === 'overview'" data-sec="overview" class="flex flex-col gap-4">
+          <OverviewSection />
         </div>
 
-        <!-- 全局参数（所有协议共用） -->
-        <!-- 录制参数：全局 + 拉流 -->
-        <RecordSection :sec="sec" />
+        <!-- 取流拓扑：L1–L5 主链路 + 平台解密路径 + Agora/WebRTC + Infra，一张纵向设计图 -->
+        <div v-show="sec === 'topology'" data-sec="topology">
+          <RuntimeTopology
+            :decrypt-groups="decryptGroups"
+            :crack-steps="crackSteps"
+            :baoyu-children="BAOYU_CHILDREN"
+            :webrtc-steps="WEBRTC_STEPS"
+            :audio-modes="audioModes"
+            :sign-testing="signTesting"
+            :sign-test-result="signTestResult"
+            @sign="runAgoraSignTest"
+          />
+        </div>
 
-        <!-- 平台解密：直播平台 + Agora -->
-        <DecryptSection
-          :sec="sec"
-          :decrypt-groups="decryptGroups"
-          :transport-list="transportList"
-          :crack-steps="crackSteps"
-          :baoyu-children="BAOYU_CHILDREN"
-          :webrtc-steps="WEBRTC_STEPS"
-          :audio-modes="audioModes"
-          :platform-icon="platformIcon"
-          :is-full-bleed="isFullBleed"
-          :icon-width="iconWidth"
-          :sign-testing="signTesting"
-          :sign-test-result="signTestResult"
-          @sign="runAgoraSignTest"
-        />
+        <!-- 录制参数（全局 + 拉流） -->
+        <RecordSection :sec="sec" />
 
         <div v-show="sec === 'network'" data-sec="network">
           <NetworkSection />
         </div>
 
-        <!-- 平台管理 -->
         <!-- 平台管理 -->
         <PlatformSection
           :sec="sec"
@@ -702,8 +684,7 @@ async function runAgoraSignTest(): Promise<void> {
           <ArchiveSection />
         </div>
 
-        <!-- 后处理队列（通用 worker 配置） -->
-        <!-- 后处理：队列 / 管道 -->
+        <!-- 后处理（队列 / 管道） -->
         <PipelineSection :sec="sec" />
 
         <!-- 系统与运维：告警渠道 / 指标导出 / 鉴权 -->

@@ -53,7 +53,7 @@ const { num, flag, numPath, draft, setDraft, setField } = useConfigForm()
   </div>
 </div>
 
-<!-- 平台解密 · 取流路径 -->
+<!-- 取流协议（HLS / FLV / RTMP 等平台无关的拉流引擎） -->
 
 <div v-show="sec === 'pull'" data-sec="pull" class="flex flex-col gap-4">
   <!-- HLS 分片 -->
