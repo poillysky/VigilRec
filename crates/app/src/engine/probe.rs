@@ -16,6 +16,22 @@ fn online_kind_with_point(probe: &vigilrec_sources::Probe) -> String {
 }
 
 impl Engine {
+    /// 平台内部 ID 回填：适配器把 ID 放进 [`vigilrec_sources::Probe::source_id`]
+    /// 时写进运行态，由 `RuntimeRegistry::remember` 落到 redb `rooms` 表。
+    ///
+    /// 有了它，下一轮探测就走「按 ID 查询」的主路径（stripchat `v2/broadcasts/{id}`），
+    /// 主播改名后也不会因旧用户名 404 被误判「不存在」（docs/04 §4）。
+    pub(crate) fn remember_source_id(&self, room_id: &str, probe: &vigilrec_sources::Probe) {
+        let Some(id) = probe.source_id() else {
+            return;
+        };
+        if self.runtime.get(room_id).source_model_id.as_deref() == Some(id) {
+            return;
+        }
+        self.runtime
+            .update(room_id, |v| v.source_model_id = Some(id.to_string()));
+    }
+
     /// 房间名 → 房间 ID（转推端点用 URL 里的房间名寻址）。
     pub(crate) fn room_id_by_name(&self, name: &str) -> Option<String> {
         let cfg = self.store.load_full();
@@ -48,6 +64,7 @@ impl Engine {
             .probe(&ctx, &roomref)
             .await
             .map_err(|e| (source_error_code(&e), e.to_string()))?;
+        self.remember_source_id(room_id, &probe);
         let host = if probe.streamer.is_empty() {
             room.name.clone()
         } else {
@@ -197,6 +214,7 @@ impl Engine {
             probe.flags.contains(vigilrec_sources::ProbeFlags::POINT),
         );
         self.clear_error(room_id);
+        self.remember_source_id(room_id, &probe);
 
         // 探测阶段就把「能解析出什么协议」答出来：用户点「探测」是想知道
         // 这个房间该走 HLS 还是 FLV，而不是只想知道在不在播。
@@ -395,6 +413,7 @@ impl Engine {
         // 探测成功说明上一轮的错误快照已经过期；不清掉会让「需登录/检测失败」
         // 一直挂在房间上，即使主播已经恢复。
         self.clear_error(room_id);
+        self.remember_source_id(room_id, &probe);
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
             if !probe.streamer.is_empty() {
                 v.host_name = probe.streamer.clone();

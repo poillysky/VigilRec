@@ -46,6 +46,9 @@ pub struct RoomMeta {
     /// 缓存一份只读状态即可先用上次结果渲染，下一轮探测会自然纠正。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_live_status: String,
+    /// 平台内部 ID（`RoomRecord.source_model_id`），重启后照旧按 ID 查询。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_model_id: Option<String>,
 }
 
 impl RuntimeRegistry {
@@ -110,6 +113,7 @@ impl RuntimeRegistry {
                     room_name: r.room_name,
                     cover: r.cover,
                     last_live_status: r.last_live_status,
+                    source_model_id: r.source_model_id,
                 },
             );
         }
@@ -134,6 +138,9 @@ impl RuntimeRegistry {
             // 覆盖本轮已刷新的值。
             if v.live_status.is_empty() {
                 v.live_status.clone_from(&m.last_live_status);
+            }
+            if v.source_model_id.is_none() {
+                v.source_model_id.clone_from(&m.source_model_id);
             }
         }
         // `online`/`online_kind` 是 `live_status` 的派生视图，统一在这里归一化，
@@ -207,10 +214,15 @@ impl RuntimeRegistry {
     fn remember(&self, room_id: &str, view: &RoomRuntimeView) {
         let cover = view.cover.clone().filter(|c| !c.trim().is_empty());
         let status = view.live_status.trim();
+        let source_model_id = view
+            .source_model_id
+            .clone()
+            .filter(|s| !s.trim().is_empty());
         if view.host_name.is_empty()
             && view.room_name.is_empty()
             && cover.is_none()
             && status.is_empty()
+            && source_model_id.is_none()
         {
             return;
         }
@@ -235,6 +247,12 @@ impl RuntimeRegistry {
                     changed = true;
                 }
             }
+            if let Some(mid) = source_model_id.as_ref() {
+                if e.source_model_id.as_deref() != Some(mid.as_str()) {
+                    e.source_model_id = Some(mid.clone());
+                    changed = true;
+                }
+            }
             // 只缓存能还原的合法状态，脏值不写盘（下一轮探测会覆盖内存态）。
             if !status.is_empty()
                 && vigilrec_sources::LiveStatus::parse(status).is_some()
@@ -254,11 +272,14 @@ impl RuntimeRegistry {
         let now = vigilrec_config::clock::wall_ms();
         if let Err(e) = repo.patch_room_meta(
             room_id,
-            &view.host_name,
-            &view.room_name,
-            cover.as_deref(),
-            &stored_status,
-            now,
+            vigilrec_state::repo::RoomMetaPatch {
+                host_name: &view.host_name,
+                room_name: &view.room_name,
+                cover: cover.as_deref(),
+                source_model_id: source_model_id.as_deref(),
+                last_live_status: &stored_status,
+                at_ms: now,
+            },
         ) {
             // 写库失败不回滚内存态：下一次字段变化会再试。
             tracing::warn!(room = %room_id, error = %e, "房间元数据写入 rooms 表失败");

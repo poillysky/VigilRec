@@ -101,6 +101,12 @@ pub struct RoomRuntimeView {
     /// 存原 URL 而不是 `/api/cover?...`：改写是展示层的事，前端换域名/换端点
     /// 时不该要求后端跟着改。前端拿 `coverUrl()` 包装一次即可。
     pub cover: Option<String>,
+    /// 平台内部 ID（当前仅 stripchat `modelId`，落 `rooms` 表同名字段）。
+    ///
+    /// 引擎每轮把它塞进 `AdapterCtx`，适配器据此走「按 ID 查询」；主播改名后
+    /// 用户名失效也不影响探测（docs/04 §4）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_model_id: Option<String>,
     /// 当前取流方案。
     pub stream_plan: Option<StreamPlanTag>,
     /// 当前会话 id。

@@ -218,6 +218,12 @@ pub struct RoomRecord {
     /// 封面原 URL（各平台外站地址，展示时仍走 `/api/cover`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    /// 平台内部 ID（当前仅 stripchat `modelId`）。
+    ///
+    /// 探测成功时回填；有了它就能改走 `v2/broadcasts/{id}` 查询，主播改名后
+    /// 不再因旧用户名查不到而被误判「不存在」（docs/04 §4）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_model_id: Option<String>,
     /// 上次已知直播状态（`LiveStatus::as_str()` 线上值）。
     #[serde(default)]
     pub last_live_status: String,

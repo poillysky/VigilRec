@@ -38,7 +38,51 @@ use crate::types::{
 use vigilrec_net::now_ms;
 
 /// stripchat 适配器。
-pub struct Stripchat;
+///
+/// 唯一的状态是离线封面缓存：对齐 `refs/StripchatRecorder` 的 `cached_preview_url`
+/// 日更口径——在线探测时顺手刷新，离线命中缓存就不再额外打 `cam` 接口（每轮少一次请求）。
+#[derive(Default)]
+pub struct Stripchat {
+    /// `model_id -> (取到时刻 ms, 封面 URL)`。
+    offline_preview: std::sync::Mutex<std::collections::HashMap<i64, (i64, String)>>,
+}
+
+/// 离线封面色有效期：超过即重新向 `cam` 取一次（对齐 refs 的每日刷新）。
+const PREVIEW_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+
+impl Stripchat {
+    fn preview_guard(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<i64, (i64, String)>> {
+        self.offline_preview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 离线封面色是否该重新取（缓存缺失或已过期）。
+    fn preview_due(&self, model_id: i64) -> bool {
+        let now = now_ms();
+        self.preview_guard()
+            .get(&model_id)
+            .is_none_or(|(at, url)| url.is_empty() || now.saturating_sub(*at) > PREVIEW_TTL_MS)
+    }
+
+    /// 命中且未过期的离线封面色。
+    fn cached_preview(&self, model_id: i64) -> Option<String> {
+        let now = now_ms();
+        self.preview_guard()
+            .get(&model_id)
+            .filter(|(at, url)| !url.is_empty() && now.saturating_sub(*at) <= PREVIEW_TTL_MS)
+            .map(|(_, url)| url.clone())
+    }
+
+    /// 记下离线封面色（在线探测也顺手刷新，下次离线直接用）。
+    fn remember_preview(&self, model_id: i64, url: String) {
+        if model_id > 0 && !url.is_empty() {
+            self.preview_guard().insert(model_id, (now_ms(), url));
+        }
+    }
+}
 
 /// 出厂入口域名（`platforms_cfg.stripchat.extra.host` 可覆盖）。
 pub const HOST_DEFAULT: &str = "https://stripchat.com";
@@ -129,10 +173,24 @@ fn sc_username(url: &str) -> Result<String, SourceError> {
 
 fn sc_headers(ctx: &AdapterCtx) -> Vec<(String, String)> {
     // referer/origin 一律用根域（见 `sc_ref_host`），避免 zh. 子域被 CloudFront 404。
-    let ref_host = sc_ref_host(ctx);
+    sc_base_headers(ctx, format!("{}/", sc_ref_host(ctx)))
+}
+
+/// API 调用头：`Referer` 就是所调接口自身地址（对齐 refs `api_get` + `referer_for_path`），
+/// 并带 `Priority: u=0, i`（refs `api_get` 固定附加）。
+fn sc_api_headers(ctx: &AdapterCtx, path: &str) -> Vec<(String, String)> {
+    let mut h = sc_base_headers(
+        ctx,
+        format!("{}/{}", sc_ref_host(ctx), path.trim_start_matches('/')),
+    );
+    h.push(("priority".into(), "u=0, i".into()));
+    h
+}
+
+fn sc_base_headers(ctx: &AdapterCtx, referer: String) -> Vec<(String, String)> {
     let mut h = vec![
-        ("referer".into(), format!("{ref_host}/")),
-        ("origin".into(), ref_host),
+        ("referer".into(), referer),
+        ("origin".into(), sc_ref_host(ctx)),
         ("accept".into(), "application/json, text/plain, */*".into()),
     ];
     if let Some(pc) = ctx.platform_cfg() {
@@ -202,6 +260,9 @@ struct CamModel {
     is_deleted: bool,
     #[serde(rename = "isBlocked")]
     is_blocked: bool,
+    /// 离线封面（对齐 refs `get_cam_preview_url` 取 `user.user.previewUrl`）。
+    #[serde(rename = "previewUrl")]
+    preview_url_full: String,
     #[serde(rename = "previewUrlThumbSmall")]
     preview_url: String,
 }
@@ -455,15 +516,33 @@ impl SourceAdapter for Stripchat {
 
     async fn probe(&self, ctx: &AdapterCtx, room: &RoomRef<'_>) -> Result<Probe, SourceError> {
         let username = sc_username(room.url)?;
-        // 按用户名查询走 v1 `/broadcasts/{username}`（v2 只认内部 model_id，传 username
-        // 会 404 空页被误判「用户不存在」）。对齐 girlscam。
-        // 404/410 或错误体 = 账号不存在/已删号 → `NotFound`（终态）：编排层会摘掉该
+        // 主路径按内部 ID 查询（有 model_id 时）：改名后旧用户名已经查不到，只有 ID
+        // 还认人。没有 ID 的旧数据按用户名走 v1，成功一次即由编排层回填。
+        let known_id = ctx
+            .known_source_id
+            .as_deref()
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let item = match known_id {
+            Some(id) => fetch_broadcast_by_id(ctx, id).await?,
+            None => fetch_broadcast(ctx, &username).await?,
+        };
+        // 404/410 或精确错误体 = 账号不存在/已删号 → `NotFound`（终态）：编排层会摘掉该
         // 房间并停止轮询，不再把它当「上游协议/结构变化」每轮报红。
-        let Some(item) = fetch_broadcast(ctx, &username).await? else {
+        let Some(item) = item else {
             return Ok(Probe::offline(username, LiveStatus::NotFound));
         };
 
-        let uid = item.model_id.unwrap_or(0);
+        let uid = item.model_id.or(known_id).unwrap_or(0);
+        // 改名跟随：`item.username` 是当前真实用户名，与 URL 里的旧名不一致即改名；
+        // 展示用新名，探测继续按 ID 走（对齐 refs `renamed_to`）。
+        if !item.username.is_empty() && !item.username.eq_ignore_ascii_case(&username) {
+            tracing::info!(
+                room = %username,
+                new = %item.username,
+                model_id = uid,
+                "stripchat 主播改名，按 model_id 继续探测"
+            );
+        }
         // `is_live` 是平台单独的在线标志：它说未开播时，状态串偶尔仍停在
         // public/private，不能据此判在播（旧口径 `live = is_live && status==Public`）。
         let mut base = if !item.is_live {
@@ -474,8 +553,9 @@ impl SourceAdapter for Stripchat {
             map_status(&item.status)
         };
 
-        // 始终打一次 cam：在线取拉流 token(modelToken)，离线取封面（v1 离线无 previewUrl）。
-        let cam = if uid > 0 {
+        // cam 按需：在线要 token/群秀细分/封禁标志；离线只在封面缓存过期时补一次
+        // （对齐 refs 的 `cached_preview_url` 日更，其余每轮只打 broadcasts 一个请求）。
+        let cam = if uid > 0 && (item.is_live || self.preview_due(uid)) {
             fetch_cam(ctx, uid).await.ok()
         } else {
             None
@@ -531,17 +611,29 @@ impl SourceAdapter for Stripchat {
             } else {
                 None
             };
+        // cam 里的离线封面：`user.user.previewUrl` 优先，回退 `previewUrlThumbSmall`
+        // （对齐 refs `get_cam_preview_url`）；拿到即记缓存，下次离线不必再打接口。
+        let cam_preview = cam
+            .as_ref()
+            .and_then(|c| c.user.as_ref())
+            .and_then(|u| u.user.as_ref())
+            .map(|m| {
+                if m.preview_url_full.is_empty() {
+                    m.preview_url.clone()
+                } else {
+                    m.preview_url_full.clone()
+                }
+            })
+            .filter(|s| !s.is_empty());
+        if let Some(p) = cam_preview.as_ref() {
+            self.remember_preview(uid, p.clone());
+        }
         let cover = snapshot_cover
             .or_else(|| Some(item.preview_url.clone()).filter(|s| !s.is_empty()))
-            .or_else(|| {
-                cam.as_ref()
-                    .and_then(|c| c.user.as_ref())
-                    .and_then(|u| u.user.as_ref())
-                    .map(|m| m.preview_url.clone())
-                    .filter(|s| !s.is_empty())
-            });
+            .or_else(|| cam_preview.clone())
+            .or_else(|| self.cached_preview(uid));
 
-        Ok(Probe {
+        let mut probe = Probe {
             status,
             raw_status: Some(item.status.clone()),
             flags,
@@ -560,7 +652,13 @@ impl SourceAdapter for Stripchat {
                 "status": item.status,
                 "is_live": item.is_live,
             }))),
-        })
+        };
+        // 回填平台内部 ID：编排层落到 `RoomRecord.source_model_id`，下一轮起走
+        // `v2/broadcasts/{id}` 主路径（docs/04 §4）。
+        if uid > 0 {
+            probe.set_source_id(uid.to_string());
+        }
+        Ok(probe)
     }
 
     async fn resolve(&self, ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
@@ -678,25 +776,45 @@ impl SourceAdapter for Stripchat {
     }
 }
 
-/// 用户名 → 内部 ID（`/api/front/users/user-ids/{username}`）。
-/// 探测：`/api/front/v1/broadcasts/{username}` → item（对齐 girlscam `fetch_broadcast`）。
+/// 探测：优先按内部 ID 走 `/api/front/v2/broadcasts/{model_id}`（主路径），
+/// 没有 ID 时回退 `/api/front/v1/broadcasts/{username}`（对齐 refs `get_stream_info`）。
 ///
-/// 按用户名查询必须走 **v1** `/broadcasts/{username}`：stripchat 的 **v2** 只接受内部
-/// model_id，传 username 会 404 空页（会被误判「用户不存在」）。
+/// 回退路径必须用 **v1**：stripchat 的 v2 只接受内部 model_id，传 username 会
+/// 404 空页（会被误判「用户不存在」）。首次查询成功后编排层回填 `model_id`，
+/// 下一轮起就走主路径。
 ///
-/// `Ok(None)` 专指「账号不存在/已删除」（404/410 或 2xx 错误体）；网络、限流、
+/// `Ok(None)` 专指「账号不存在/已删除」（404/410 或精确错误体）；网络、限流、
 /// 解析错误仍走 `Err`，避免把代理偶发的 404 当成永久删号。
 async fn fetch_broadcast(
     ctx: &AdapterCtx,
     name: &str,
 ) -> Result<Option<BroadcastItem>, SourceError> {
-    let url = format!(
-        "{}/api/front/v1/broadcasts/{}",
-        sc_host(ctx),
-        urlencode(name)
-    );
+    let path = format!("/api/front/v1/broadcasts/{}", urlencode(name));
+    broadcast_get(ctx, &path, name).await
+}
+
+/// `/api/front/v2/broadcasts/{model_id}`：按内部 ID 查询（对齐 refs
+/// `fetch_stream_info_by_model_id`）。
+///
+/// 响应结构与 v1 相同（取 `item`），但**不依赖用户名**——主播改名后 URL 里的
+/// 旧名已经查不到，只有 ID 还认人；`item.username` 就是当前真实用户名。
+async fn fetch_broadcast_by_id(
+    ctx: &AdapterCtx,
+    model_id: i64,
+) -> Result<Option<BroadcastItem>, SourceError> {
+    let path = format!("/api/front/v2/broadcasts/{model_id}");
+    broadcast_get(ctx, &path, &model_id.to_string()).await
+}
+
+/// `/broadcasts` 公共请求与错误口径（v1/v2 共用，`label` 只进错误消息）。
+async fn broadcast_get(
+    ctx: &AdapterCtx,
+    path: &str,
+    label: &str,
+) -> Result<Option<BroadcastItem>, SourceError> {
+    let url = format!("{}{}", sc_host(ctx), path);
     let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
-    let resp = match api.get(&url, &sc_headers(ctx)).await {
+    let resp = match api.get(&url, &sc_api_headers(ctx, path)).await {
         Ok(r) => r,
         // 404/410 也会以 NetError::Status 形式抛出（视客户端实现而定）。
         Err(vigilrec_net::NetError::Status {
@@ -715,7 +833,10 @@ async fn fetch_broadcast(
                 message: format!("stripchat 限流: {url}"),
                 retry_after: None,
             }),
-            _ => Err(SourceError::Upstream(format!("broadcasts {}", resp.status))),
+            _ => Err(SourceError::Upstream(format!(
+                "broadcasts {} ({label})",
+                resp.status
+            ))),
         };
     }
     let r: BroadcastResp = serde_json::from_slice(&resp.body)
@@ -728,14 +849,11 @@ async fn fetch_broadcast(
 /// `/api/front/v2/models/{uid}/cam?uniq=...` → CamResp（对齐 girlscam `fetch_cam`）。
 /// 在线取 `modelToken` 作 aclAuth，离线取封面。
 async fn fetch_cam(ctx: &AdapterCtx, uid: i64) -> Result<CamResp, SourceError> {
-    let url = format!(
-        "{}/api/front/v2/models/{uid}/cam?uniq={}",
-        sc_host(ctx),
-        rand_uniq()
-    );
+    let path = format!("/api/front/v2/models/{uid}/cam?uniq={}", rand_uniq());
+    let url = format!("{}{}", sc_host(ctx), path);
     let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
     let resp = api
-        .get(&url, &sc_headers(ctx))
+        .get(&url, &sc_api_headers(ctx, &path))
         .await
         .map_err(SourceError::Network)?;
     if !resp.is_success() {
@@ -1111,6 +1229,30 @@ mod tests {
     }
 
     /// groupShow 有 `details.groupShow.type` 才是门票；缺字段保持群秀。
+    /// 离线封面色缓存：命中即不再打 cam，超过 TTL 重新取（对齐 refs 日更口径）。
+    #[test]
+    fn offline_preview_cache_ttl() {
+        let a = Stripchat::default();
+        assert!(a.preview_due(7));
+        a.remember_preview(7, "https://img.example/x.jpg".into());
+        assert!(!a.preview_due(7));
+        assert_eq!(
+            a.cached_preview(7).as_deref(),
+            Some("https://img.example/x.jpg")
+        );
+
+        // 拨到 TTL 之外：算过期，缓存不再命中。
+        a.preview_guard().insert(
+            7,
+            (
+                now_ms() - PREVIEW_TTL_MS - 1,
+                "https://img.example/x.jpg".into(),
+            ),
+        );
+        assert!(a.preview_due(7));
+        assert_eq!(a.cached_preview(7), None);
+    }
+
     #[test]
     fn group_show_type_refines_to_ticket() {
         let ticket: CamInfo = serde_json::from_str(

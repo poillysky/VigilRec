@@ -384,6 +384,7 @@ impl Engine {
                 return Err((code, format!("探测失败：{e}")));
             }
         };
+        self.remember_source_id(room_id, &probe);
         self.hooks.on_probe(room_id, &probe);
         // 手动开录不要把「探测离线」直接写回面板：平台状态可能滞后，真实结论
         // 交给下面的解析/进房。自动开录（force=false）仍按探测状态即时显示。

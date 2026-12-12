@@ -317,11 +317,42 @@ impl Probe {
     pub fn live(&self) -> bool {
         self.resolved().is_live()
     }
+
+    /// 平台内部 ID（约定：适配器存在 `opaque["source_id"]`）。
+    ///
+    /// 编排层据此回填 `RoomRecord.source_model_id`，下一轮探测再塞回
+    /// [`crate::adapter::AdapterCtx::known_source_id`]，让「按 ID 查询」成为
+    /// 主路径——主播改名后 URL 里的旧用户名已查不到，只有 ID 还认人
+    /// （docs/04 §4）。
+    pub fn source_id(&self) -> Option<&str> {
+        self.opaque
+            .as_ref()
+            .and_then(|d| d.0.get(OPAQUE_SOURCE_ID))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 写入平台内部 ID（合并进已有 `opaque`，不覆盖适配器自己的其它键）。
+    pub fn set_source_id(&mut self, id: impl Into<String>) {
+        let id = id.into();
+        if id.is_empty() {
+            return;
+        }
+        let data = self
+            .opaque
+            .get_or_insert_with(|| ProbeData(serde_json::json!({})));
+        if let Some(obj) = data.0.as_object_mut() {
+            obj.insert(OPAQUE_SOURCE_ID.to_string(), serde_json::Value::String(id));
+        }
+    }
 }
 
 /// 适配器私有上下文载体（JSON）。禁止放凭据。
 #[derive(Debug, Clone)]
 pub struct ProbeData(pub serde_json::Value);
+
+/// `opaque` 里平台内部 ID 的键名（[`Probe::source_id`] / [`Probe::set_source_id`] 的约定）。
+pub const OPAQUE_SOURCE_ID: &str = "source_id";
 
 /// 平台直播状态（对齐 05§3.6 语义态）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,6 +611,20 @@ pub struct RoomRef<'a> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// 平台内部 ID 经 `opaque["source_id"]` 存取，且不覆盖适配器自己的其它键。
+    #[test]
+    fn probe_source_id_roundtrip() {
+        let mut p = Probe::offline("x", LiveStatus::Public);
+        assert_eq!(p.source_id(), None);
+        p.opaque = Some(ProbeData(serde_json::json!({ "model_id": 42 })));
+        p.set_source_id("42");
+        assert_eq!(p.source_id(), Some("42"));
+        assert_eq!(p.opaque.as_ref().unwrap().0["model_id"], 42);
+        // 空 ID 不写。
+        p.set_source_id("");
+        assert_eq!(p.source_id(), Some("42"));
+    }
 
     /// T8 守卫：适配器只填基础态 + flags，最终态一律由 `resolved()` 叠加。
     #[test]

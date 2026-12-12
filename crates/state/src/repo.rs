@@ -47,6 +47,23 @@ pub struct Repo {
     store: Store,
 }
 
+/// 一次探测写回 `rooms` 表的展示字段（空值不覆盖旧值）。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RoomMetaPatch<'a> {
+    /// 主播名（改名时旧名进 `host_aliases`）。
+    pub host_name: &'a str,
+    /// 房间标题。
+    pub room_name: &'a str,
+    /// 封面原 URL。
+    pub cover: Option<&'a str>,
+    /// 平台内部 ID（stripchat `modelId`）。
+    pub source_model_id: Option<&'a str>,
+    /// 上次已知直播状态。
+    pub last_live_status: &'a str,
+    /// 写回时刻（ms）。
+    pub at_ms: i64,
+}
+
 impl Repo {
     /// 由已打开的库构造。
     pub fn new(store: Store) -> Self {
@@ -223,6 +240,7 @@ impl Repo {
                         host_aliases: Vec::new(),
                         room_name: String::new(),
                         cover: None,
+                        source_model_id: None,
                         last_live_status: String::new(),
                         terminal_at: None,
                         created_at: at_ms,
@@ -246,19 +264,11 @@ impl Repo {
         Ok(())
     }
 
-    /// 写入一次探测得到的展示字段（主播/标题/封面/上次状态）。
+    /// 写入一次探测得到的展示字段（主播/标题/封面/内部 ID/上次状态）。
     ///
     /// 空字段不覆盖旧值：离线探测拿不到封面/标题，不能把上次已知信息抹掉。
     /// 返回是否真的发生变更（便于调用方决定是否记日志）。
-    pub fn patch_room_meta(
-        &self,
-        id: &str,
-        host_name: &str,
-        room_name: &str,
-        cover: Option<&str>,
-        last_live_status: &str,
-        at_ms: i64,
-    ) -> Result<bool, StoreError> {
+    pub fn patch_room_meta(&self, id: &str, patch: RoomMetaPatch<'_>) -> Result<bool, StoreError> {
         let txn = self.store.db().begin_write()?;
         let changed = {
             let mut t = txn.open_table(T_ROOMS)?;
@@ -276,9 +286,10 @@ impl Repo {
                     host_aliases: Vec::new(),
                     room_name: String::new(),
                     cover: None,
+                    source_model_id: None,
                     last_live_status: String::new(),
                     terminal_at: None,
-                    created_at: at_ms,
+                    created_at: patch.at_ms,
                     probed_at: 0,
                     updated_at: 0,
                     session_count: 0,
@@ -286,26 +297,33 @@ impl Repo {
                 },
             };
             let mut changed = false;
-            if record_host_name(&mut rec.host_name, &mut rec.host_aliases, host_name) {
+            if record_host_name(&mut rec.host_name, &mut rec.host_aliases, patch.host_name) {
                 changed = true;
             }
-            if !room_name.is_empty() && rec.room_name != room_name {
-                room_name.clone_into(&mut rec.room_name);
+            if !patch.room_name.is_empty() && rec.room_name != patch.room_name {
+                patch.room_name.clone_into(&mut rec.room_name);
                 changed = true;
             }
-            if let Some(c) = cover.filter(|c| !c.trim().is_empty()) {
+            if let Some(c) = patch.cover.filter(|c| !c.trim().is_empty()) {
                 if rec.cover.as_deref() != Some(c) {
                     rec.cover = Some(c.to_string());
                     changed = true;
                 }
             }
-            if !last_live_status.is_empty() && rec.last_live_status != last_live_status {
-                last_live_status.clone_into(&mut rec.last_live_status);
+            if let Some(mid) = patch.source_model_id.filter(|s| !s.trim().is_empty()) {
+                if rec.source_model_id.as_deref() != Some(mid) {
+                    rec.source_model_id = Some(mid.to_string());
+                    changed = true;
+                }
+            }
+            if !patch.last_live_status.is_empty() && rec.last_live_status != patch.last_live_status
+            {
+                patch.last_live_status.clone_into(&mut rec.last_live_status);
                 changed = true;
             }
             if changed {
-                rec.probed_at = at_ms;
-                rec.updated_at = at_ms;
+                rec.probed_at = patch.at_ms;
+                rec.updated_at = patch.at_ms;
                 let json = to_json(&rec)?;
                 t.insert(id, json.as_str())?;
             }
@@ -353,6 +371,7 @@ impl Repo {
                     host_aliases: Vec::new(),
                     room_name: String::new(),
                     cover: None,
+                    source_model_id: None,
                     last_live_status: String::new(),
                     terminal_at: None,
                     created_at: at_ms,
@@ -1210,6 +1229,7 @@ mod tests {
             host_aliases: vec!["旧名".into()],
             room_name: "标题".into(),
             cover: Some("https://cdn.example/a.jpg".into()),
+            source_model_id: None,
             last_live_status: "live".into(),
             terminal_at: None,
             created_at: 1,
@@ -1292,28 +1312,71 @@ mod tests {
     fn patch_room_meta_never_clears_known_fields() {
         let r = Repo::in_memory().unwrap();
         assert!(r
-            .patch_room_meta("r1", "主播", "标题", Some("https://cdn/a.jpg"), "live", 1)
+            .patch_room_meta(
+                "r1",
+                RoomMetaPatch {
+                    host_name: "主播",
+                    room_name: "标题",
+                    cover: Some("https://cdn/a.jpg"),
+                    source_model_id: Some("42"),
+                    last_live_status: "live",
+                    at_ms: 1,
+                }
+            )
             .unwrap());
         // 离线探测的空字段不能抹掉上次已知值。
-        assert!(!r.patch_room_meta("r1", "", "", None, "", 2).unwrap());
+        assert!(!r
+            .patch_room_meta(
+                "r1",
+                RoomMetaPatch {
+                    at_ms: 2,
+                    ..Default::default()
+                }
+            )
+            .unwrap());
         let got = r.get_room("r1").unwrap().unwrap();
         assert_eq!(got.host_name, "主播");
         assert_eq!(got.room_name, "标题");
         assert_eq!(got.cover.as_deref(), Some("https://cdn/a.jpg"));
+        assert_eq!(got.source_model_id.as_deref(), Some("42"));
         assert_eq!(got.last_live_status, "live");
     }
 
     #[test]
     fn patch_room_meta_records_rename_history() {
         let r = Repo::in_memory().unwrap();
-        r.patch_room_meta("r1", "阿离", "", None, "", 1).unwrap();
-        r.patch_room_meta("r1", "新名", "", None, "", 2).unwrap();
+        r.patch_room_meta(
+            "r1",
+            RoomMetaPatch {
+                host_name: "阿离",
+                at_ms: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        r.patch_room_meta(
+            "r1",
+            RoomMetaPatch {
+                host_name: "新名",
+                at_ms: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let got = r.get_room("r1").unwrap().unwrap();
         assert_eq!(got.host_name, "新名");
         assert_eq!(got.host_aliases, vec!["阿离".to_string()]);
 
         // 改回旧名：旧名从历史移除，当前名回到阿离，新名进历史。
-        r.patch_room_meta("r1", "阿离", "", None, "", 3).unwrap();
+        r.patch_room_meta(
+            "r1",
+            RoomMetaPatch {
+                host_name: "阿离",
+                at_ms: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let got = r.get_room("r1").unwrap().unwrap();
         assert_eq!(got.host_name, "阿离");
         assert_eq!(got.host_aliases, vec!["新名".to_string()]);

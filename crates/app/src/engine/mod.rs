@@ -894,6 +894,9 @@ impl Engine {
             cdn: self.cdn.clone(),
             profile: Some(Arc::new(profile.clone())),
             endpoints: Some(Arc::new(self.endpoints_for(profile, &room.platform))),
+            // 平台内部 ID 来自运行态（首次探测回填、落 redb `rooms` 表）：
+            // 有它适配器就走按 ID 查询的主路径（docs/04 §4）。
+            known_source_id: self.runtime.get(&room_id_for(&room.url)).source_model_id,
         }
     }
 }

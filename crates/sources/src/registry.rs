@@ -25,7 +25,7 @@ impl AdapterRegistry {
             Arc::new(crate::adapters::douyin::Douyin),
             Arc::new(crate::adapters::baoyu::Baoyu),
             Arc::new(crate::adapters::duocai::DuoCai),
-            Arc::new(crate::adapters::stripchat::Stripchat),
+            Arc::new(crate::adapters::stripchat::Stripchat::default()),
             Arc::new(crate::adapters::chaturbate::Chaturbate),
             Arc::new(crate::adapters::cam4::Cam4),
             Arc::new(crate::adapters::camsoda::CamSoda),

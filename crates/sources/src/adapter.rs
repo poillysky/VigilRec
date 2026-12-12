@@ -35,6 +35,13 @@ pub struct AdapterCtx {
     /// 清单走 cdn 腿，两条腿的出口可以完全不同（07§4.1 平台级逐腿覆盖）。
     /// 拿 `http` 直接打 CDN 主机等于把 cdn 腿的域策略绕过去了。
     pub endpoints: Option<Arc<LegEndpoints>>,
+    /// 编排层已持久化的平台内部 ID（当前仅 stripchat `modelId`）。
+    ///
+    /// 有它时适配器改走「按 ID 查询」的主路径——主播改名后 URL 里的旧用户名
+    /// 已经查不到，只有 ID 还认人；没有它（新加房间 / 升级前的旧数据）就按
+    /// URL 查询，并在 [`crate::types::Probe::set_source_id`] 里回填，编排层
+    /// 下一轮就能带上（docs/04 §4）。
+    pub known_source_id: Option<String>,
 }
 
 /// 三条腿各自的出口客户端（装配层按本房间的域策略预建）。
@@ -106,7 +113,14 @@ impl AdapterCtx {
             cdn: None,
             profile: None,
             endpoints: None,
+            known_source_id: None,
         }
+    }
+
+    /// 挂上编排层已知的平台内部 ID（装配层调用）。
+    pub fn with_source_id(mut self, id: Option<String>) -> Self {
+        self.known_source_id = id;
+        self
     }
 
     /// 挂上按腿预建的出口（装配层调用）。
