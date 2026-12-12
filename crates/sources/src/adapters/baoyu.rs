@@ -517,6 +517,9 @@ fn rate_limit_backoff(ctx: &AdapterCtx) -> std::time::Duration {
 /// 把 `code!=成功` 的业务响应映射为 SourceError（对齐 girlscam `api_error`）：
 /// `1003` 观看次数不足→RateLimited（带退避，不重登）；`1035` 登录失效→Auth；
 /// `1002` 房间不存在→Upstream；msg 含「不存在」也判 Upstream；其余→Upstream。
+///
+/// 注意：`room/detail` 的调用点会**先**用 [`room_gone`] 拦掉「1002/record not found」
+/// 并按 `Offline` 返回，所以这里的 1002 分支只对不判死的调用点（如列表）生效。
 fn api_error(resp: &ByResp, backoff: std::time::Duration) -> SourceError {
     let code = resp.code_of();
     let msg = resp.msg.trim();

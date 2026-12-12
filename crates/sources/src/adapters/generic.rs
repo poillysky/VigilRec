@@ -95,6 +95,12 @@ impl SourceAdapter for Generic {
             if !resp.is_success() {
                 // 401/403/429 是平台明确拒绝，不是「链接不通」：带状态返回，
                 // 面板显示需登录/受限/限流并按状态退避（docs/04 §4 generic 行）。
+                // 404/410 对直链只意味着「此刻没有这条流」（未开播/换 CDN），
+                // 不是「房间不存在」——落 `unknown` 保留上次状态继续重试，
+                // 绝不判 `not_found` 摘队（§5 规则 3）。
+                if matches!(resp.status, 404 | 410) {
+                    return Ok(Probe::offline("stream", LiveStatus::Unknown));
+                }
                 if let Some(status) = LiveStatus::from_http_status(resp.status) {
                     return Ok(Probe::offline("stream", status));
                 }
@@ -121,6 +127,9 @@ impl SourceAdapter for Generic {
                 .await
                 .map_err(SourceError::from)?;
             if !(200..300).contains(&status) {
+                if matches!(status, 404 | 410) {
+                    return Ok(Probe::offline("stream", LiveStatus::Unknown));
+                }
                 if let Some(state) = LiveStatus::from_http_status(status) {
                     return Ok(Probe::offline("stream", state));
                 }
@@ -359,6 +368,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_hls_404_is_unknown() {
+        // HLS 直链 404 只说明此刻没有这条流（未开播/换 CDN），落 `unknown` 继续轮询。
+        let g = Generic;
+        let room = RoomRef {
+            platform: "generic",
+            url: "https://x/a.m3u8",
+            name: "r",
+        };
+        let gone = ctx_with(MockHttp {
+            status: 404,
+            body: b"",
+        });
+        let p = g.probe(&gone, &room).await.unwrap();
+        assert_eq!(p.status, LiveStatus::Unknown);
+        assert!(!p.live());
+    }
+
+    #[tokio::test]
     async fn probe_accepts_bom_prefixed_playlist() {
         // 带 UTF-8 BOM 的 m3u8 也应判合法。
         let g = Generic;
@@ -376,18 +403,26 @@ mod tests {
 
     #[tokio::test]
     async fn probe_flv_head_status_gate() {
-        // FLV 直链 HEAD 非 2xx → 报 Upstream。
+        // FLV 直链 HEAD 非 2xx → 404/410 落 `unknown`（保留上次状态，不摘队），
+        // 其余（如 500）仍报 Upstream。
         let g = Generic;
         let room = RoomRef {
             platform: "generic",
             url: "https://x/a.flv",
             name: "r",
         };
-        let bad = ctx_with(MockHttp {
+        let gone = ctx_with(MockHttp {
             status: 404,
             body: b"",
         });
-        assert!(g.probe(&bad, &room).await.is_err());
+        let p = g.probe(&gone, &room).await.unwrap();
+        assert_eq!(p.status, LiveStatus::Unknown);
+        assert!(!p.live());
+        let broken = ctx_with(MockHttp {
+            status: 500,
+            body: b"",
+        });
+        assert!(g.probe(&broken, &room).await.is_err());
         let ok = ctx_with(MockHttp {
             status: 200,
             body: b"",

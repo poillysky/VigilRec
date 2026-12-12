@@ -353,10 +353,31 @@ async fn penalize(delay: Duration) {
     gate.next = gate.next.max(until);
 }
 
-/// 解析 `Retry-After`（仅数字秒；HTTP 日期格式保守回落 30 秒）。
-/// 共享件见 [`vigilrec_net::retry_after`]（C9）。
+/// 限流冷却下限（对齐参考实现 `max(Retry-After, 30s)`）。
+const MIN_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// 解析 `Retry-After`（仅数字秒；HTTP 日期格式保守回落 30 秒），并套上 30 秒下限。
+///
+/// 参考实现 `Client.request` 对 429/403 取 `max(delay, 30s)`
+/// （`refs/bigo-live-recorder/internal/bigo/client.go:341-347`）：平台给出的等待
+/// 时长常常短于真实限制窗口，立刻重试只会一直踩在限流里。共享件见
+/// [`vigilrec_net::retry_after`]（C9）。
 fn retry_after(resp: &vigilrec_net::HttpResponse) -> Duration {
-    vigilrec_net::retry_after(resp, Duration::from_secs(30))
+    vigilrec_net::retry_after(resp, MIN_RATE_LIMIT_COOLDOWN).max(MIN_RATE_LIMIT_COOLDOWN)
+}
+
+/// 429/403 统一收敛成限流错误，并把全局请求门冷却到 `Retry-After`。
+///
+/// BIGO 边缘（Cloudflare/Akamai 挑战页）用 403 表达风控与限流，参考实现把两者
+/// 放进同一条冷却分支（`client.go:341-349`）。账号被禁这类真实鉴权问题由
+/// `Presence` 的 401 分支负责，不会被这条分支掩盖。
+async fn rate_limited(resp: &vigilrec_net::HttpResponse, what: &str) -> SourceError {
+    let delay = retry_after(resp);
+    penalize(delay).await;
+    SourceError::RateLimited {
+        message: format!("BIGO {what}限流（HTTP {}）", resp.status),
+        retry_after: Some(delay),
+    }
 }
 
 /// bigo 适配器。
@@ -907,13 +928,8 @@ impl Bigo {
             .await
             .map_err(SourceError::Network)?;
         if !resp.is_success() {
-            if resp.status == 429 {
-                let delay = retry_after(&resp);
-                penalize(delay).await;
-                return Err(SourceError::RateLimited {
-                    message: "BIGO 限流".into(),
-                    retry_after: Some(delay),
-                });
+            if matches!(resp.status, 429 | 403) {
+                return Err(rate_limited(&resp, "列表接口").await);
             }
             return Err(SourceError::Upstream(format!(
                 "BIGO 列表接口返回 HTTP {}",
@@ -981,8 +997,8 @@ impl Bigo {
 fn map_post_error(e: vigilrec_net::NetError) -> SourceError {
     match &e {
         vigilrec_net::NetError::Status { status, .. } => match *status {
-            429 => SourceError::RateLimited {
-                message: "BIGO 限流".into(),
+            429 | 403 => SourceError::RateLimited {
+                message: format!("BIGO 限流（HTTP {status}）"),
                 retry_after: None,
             },
             _ => SourceError::Upstream(format!("BIGO API 返回 HTTP {status}")),
@@ -1109,16 +1125,11 @@ impl Bigo {
             .await
             .map_err(map_post_error)?;
         if !resp.is_success() {
-            if resp.status == 429 {
-                let delay = retry_after(&resp);
-                penalize(delay).await;
-                return Err(SourceError::RateLimited {
-                    message: "BIGO Presence 限流".into(),
-                    retry_after: Some(delay),
-                });
+            if matches!(resp.status, 429 | 403) {
+                return Err(rate_limited(&resp, "Presence").await);
             }
             return Err(match resp.status {
-                401 | 403 => SourceError::Auth("BIGO Presence 鉴权失败".into()),
+                401 => SourceError::Auth("BIGO Presence 鉴权失败".into()),
                 _ => SourceError::Upstream(format!("BIGO Presence 返回 HTTP {}", resp.status)),
             });
         }
@@ -1167,13 +1178,8 @@ impl SourceAdapter for Bigo {
             .await
             .map_err(map_post_error)?;
         if !resp.is_success() {
-            if resp.status == 429 {
-                let delay = retry_after(&resp);
-                penalize(delay).await;
-                return Err(SourceError::RateLimited {
-                    message: "BIGO 限流".into(),
-                    retry_after: Some(delay),
-                });
+            if matches!(resp.status, 429 | 403) {
+                return Err(rate_limited(&resp, "API").await);
             }
             // 404 **不判删号**（docs/04 §4 bigo 行）：BIGO 没有权威的「房间不存在」
             // 字段，落 unknown 保留上次状态，避免一次上游抽风把房间永久摘掉或误判离线。
@@ -2086,12 +2092,19 @@ mod tests {
 
     #[test]
     fn retry_after_parses_seconds_and_falls_back() {
-        let with_header = vigilrec_net::HttpResponse {
+        let short = vigilrec_net::HttpResponse {
             status: 429,
             body: Vec::new(),
             headers: vec![("Retry-After".into(), "7".into())],
         };
-        assert_eq!(retry_after(&with_header), Duration::from_secs(7));
+        // 平台给的时长低于 30s 时抬到冷却下限（对齐参考实现 max(delay, 30s)）。
+        assert_eq!(retry_after(&short), Duration::from_secs(30));
+        let long = vigilrec_net::HttpResponse {
+            status: 429,
+            body: Vec::new(),
+            headers: vec![("Retry-After".into(), "120".into())],
+        };
+        assert_eq!(retry_after(&long), Duration::from_secs(120));
         let no_header = vigilrec_net::HttpResponse {
             status: 429,
             body: Vec::new(),
@@ -2111,6 +2124,27 @@ mod tests {
         let SourceError::RateLimited { retry_after, .. } = err else {
             panic!("必须是限流错误");
         };
+        assert_eq!(retry_after, Some(Duration::from_secs(30)));
+    }
+
+    /// 403 与 429 同处理：BIGO 边缘用 403 表达风控/限流
+    /// （`refs/bigo-live-recorder/internal/bigo/client.go:341-349`）。
+    #[tokio::test]
+    async fn forbidden_is_treated_as_rate_limit() {
+        let client = std::sync::Arc::new(FakeBigo::new(403, ""));
+        let ctx = ctx_with(client, "uniqid-abc");
+        let err = Bigo
+            .probe(&ctx, &room("https://www.bigo.tv/1"))
+            .await
+            .unwrap_err();
+        let SourceError::RateLimited {
+            message,
+            retry_after,
+        } = err
+        else {
+            panic!("403 必须落限流而不是上游错误");
+        };
+        assert!(message.contains("403"), "{message}");
         assert_eq!(retry_after, Some(Duration::from_secs(30)));
     }
 
