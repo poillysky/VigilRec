@@ -730,7 +730,9 @@ impl SourceAdapter for Stripchat {
         // TLD 返回，variant 仍去 .com 拉，会 404 或长时间无帧
         //（对齐 girlcams `masterUsed` 的解析方式）。
         let mut final_url = if variant_url.starts_with("http") {
-            variant_url
+            // 绝对地址也认胜出 TLD：master 可能把 variant 指到已挂的 TLD，
+            // 原样用会 404/长时间无帧（对齐 refs `cdn.rs::rewrite_for_tld`）。
+            retarget_host(&variant_url, &winning_tld)
         } else {
             let base = format!("https://edge-hls.{winning_tld}");
             if variant_url.starts_with('/') {
@@ -1086,7 +1088,11 @@ async fn fetch_auto_playlist(
     // CDN TLD 竞速打的是 edge-hls.*，必须走 cdn 腿（代理/指纹/限流全在里面）。
     // ECH 通道由 L2 装配；这里没有独立 ECH 客户端，传 None 保留 CdnRacer 的
     // 延迟起跑与降级反馈逻辑，装配层挂上后即可生效。
-    let racer = CdnRacer::new(ctx.http_for(vigilrec_config::ProfileLeg::Cdn), None, vec![]);
+    let racer = CdnRacer::new(
+        ctx.http_for(vigilrec_config::ProfileLeg::Cdn),
+        ctx.ech.as_ref().map(|e| (**e).clone()),
+        vec![],
+    );
     let hdrs = sc_headers(ctx);
     let sel = ctx.cdn.as_deref();
     let win = racer
@@ -1177,6 +1183,21 @@ fn build_cover(item: &BroadcastItem) -> Option<String> {
         Some(item.preview_url.clone())
     } else {
         None
+    }
+}
+
+/// 把绝对 variant URL 的主机改到「竞速胜出」的 TLD。
+///
+/// 只替换 TLD 段（`edge-hls.doppiocdn.com` → `edge-hls.doppiocdn.live`），路径与
+/// query 原样保留；主机不在 [`CDN_TLDS`] 名单里（第三方 CDN）时不动
+/// （对齐 refs `cdn.rs::rewrite_for_tld`）。
+fn retarget_host(url: &str, winner: &str) -> String {
+    if url.contains(winner) {
+        return url.to_string();
+    }
+    match CDN_TLDS.iter().find(|t| url.contains(&format!(".{t}"))) {
+        Some(src) => url.replacen(src, winner, 1),
+        None => url.to_string(),
     }
 }
 
@@ -1422,6 +1443,24 @@ mod tests {
             "#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8\n",
             "H265"
         ));
+    }
+
+    #[test]
+    fn absolute_variant_retargets_to_winner() {
+        // 绝对地址在别的 TLD 上 → 换到胜出 TLD，路径与 query 不动。
+        assert_eq!(
+            retarget_host(
+                "https://edge-hls.doppiocdn.com/hls/123/playlist.m3u8?aclAuth=t",
+                "doppiocdn.net"
+            ),
+            "https://edge-hls.doppiocdn.net/hls/123/playlist.m3u8?aclAuth=t"
+        );
+        // 已经在胜出 TLD → 原样。
+        let same = "https://edge-hls.doppiocdn.net/x.m3u8";
+        assert_eq!(retarget_host(same, "doppiocdn.net"), same);
+        // 第三方 CDN（不在 TLD 名单）→ 不动。
+        let other = "https://cdn.example.com/x.m3u8";
+        assert_eq!(retarget_host(other, "doppiocdn.net"), other);
     }
 
     const MASTER: &str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\na.m3u8\n";

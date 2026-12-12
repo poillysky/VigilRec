@@ -908,6 +908,9 @@ impl Engine {
             // 平台内部 ID 来自运行态（首次探测回填、落 redb `rooms` 表）：
             // 有它适配器就走按 ID 查询的主路径（docs/04 §4）。
             known_source_id: self.runtime.get(&room_id_for(&room.url)).source_model_id,
+            // CDN 竞速的第二条腿：与录制层的 `CdnRacer` 共用同一份 ECH 客户端，
+            // 否则 master 直连被 CF 拦时会退化成「所有 TLD 都失败」。
+            ech: Some(self.ech.clone()),
         }
     }
 }
