@@ -154,6 +154,13 @@ pub struct OutputConfig {
     ///
     /// `0` = 任何缺口都触发；`>1` 归一为 `1`。
     pub archive_merge_missing_max_ratio: f64,
+    /// 合并成品的时间轴口径（`docs/03` §4.0）：
+    /// - `"preserved"`（默认）：以原始直播时间轴为基座——各片 tfdt 平移到清单累计位置，
+    ///   断流空洞保留，成品时长 ≈ 直播跨度，用于对账/二次剪辑（对齐 refs 的 tfdt 基座）；
+    /// - `"compressed"`：每片归零后拼接，空洞压掉，成品时长 ≈ 可播时长之和（纯回看）。
+    ///
+    /// 两种口径都是 `-c copy` 零转码，只有既有的降级路径才会重编码。
+    pub archive_merge_timeline: String,
 }
 
 impl Default for OutputConfig {
@@ -175,6 +182,7 @@ impl Default for OutputConfig {
             archive_merge_copy: true,
             archive_merge_missing_guard: "warn".into(),
             archive_merge_missing_max_ratio: 0.05,
+            archive_merge_timeline: "preserved".into(),
         }
     }
 }

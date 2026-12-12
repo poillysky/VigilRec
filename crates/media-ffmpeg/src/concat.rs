@@ -147,6 +147,18 @@ pub fn normalize_args_with_tag(
     output: &Path,
     video_tag: Option<&str>,
 ) -> Vec<String> {
+    normalize_args_with_movflags(input, output, video_tag, "+faststart")
+}
+
+/// 归零参数的可变部分只有 `-movflags`：`compressed` 口径要 `+faststart`（普通 mp4），
+/// `preserved` 口径要自初始化 fMP4（`frag_keyframe+empty_moov+default_base_moof`，
+/// 每片自带 moov + 多个 `moof/traf/tfdt`，供 [`normalize_all_frag`] 做 tfdt 平移）。
+fn normalize_args_with_movflags(
+    input: &Path,
+    output: &Path,
+    video_tag: Option<&str>,
+    movflags: &str,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-hide_banner".into(),
@@ -176,7 +188,7 @@ pub fn normalize_args_with_tag(
         "-fflags".into(),
         "+genpts".into(),
         "-movflags".into(),
-        "+faststart".into(),
+        movflags.into(),
         output.to_string_lossy().into_owned(),
     ];
     if let Some(tag) = video_tag {
@@ -186,6 +198,25 @@ pub fn normalize_args_with_tag(
     }
     args
 }
+
+/// `preserved` 口径的逐片归一化参数：归零 + 自初始化 fMP4（保留 `moof/traf/tfdt`）。
+///
+/// 为什么必须先做成 fMP4：`preserved` 的时间轴基座是 `tfdt`，普通 mp4（moov + stts）
+/// 里根本没有 `tfdt` 可平移；这一步仍是 `-c copy`，只换封装形态。
+pub fn normalize_frag_args_with_tag(
+    input: &Path,
+    output: &Path,
+    video_tag: Option<&str>,
+) -> Vec<String> {
+    normalize_args_with_movflags(input, output, video_tag, FRAG_MOVFLAGS)
+}
+
+/// 自初始化 fMP4 的 `-movflags`（对齐 refs 写分片的口径）。
+///
+/// - `empty_moov`：moov 里不带样本表，片段自带完整 trak 定义，单文件即可被解复用；
+/// - `frag_keyframe`：按关键帧切 `moof`；
+/// - `default_base_moof`：`base_data_offset` 用相对 `moof` 的写法（浏览器 MSE 兼容）。
+pub const FRAG_MOVFLAGS: &str = "+frag_keyframe+empty_moov+default_base_moof";
 
 /// concat demuxer 直拼参数（零转码）。
 pub fn concat_copy_args(list: &Path, output: &Path) -> Vec<String> {
@@ -449,6 +480,46 @@ pub fn normalize_all(
                 return Err(ConcatError::Normalize {
                     input: src.clone(),
                     detail: format!("输出未生成（stderr: {}）", o.stderr_tail),
+                })
+            }
+            Err(e) => {
+                return Err(ConcatError::Normalize {
+                    input: src.clone(),
+                    detail: e.to_string(),
+                })
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 逐片归零并输出**自初始化 fMP4**（`-c copy`，零转码），`preserved` 口径的基座。
+///
+/// 与 [`normalize_all`] 的唯一区别是 `-movflags`：产物保留 `moof/traf/tfdt`，
+/// 调用方（`capture-archive` 的合并层）随后逐片平移 `tfdt` 到清单累计位置，
+/// 成品时间轴就等于原始直播时间轴。命名用 `.frag.mp4` 避免与 `compressed` 口径的
+/// 中间产物撞名。
+pub fn normalize_all_frag(
+    ffmpeg: &str,
+    inputs: &[PathBuf],
+    work_dir: &Path,
+    timeout: std::time::Duration,
+    video_tag: Option<&str>,
+) -> Result<Vec<PathBuf>, ConcatError> {
+    if inputs.is_empty() {
+        return Err(ConcatError::NoInput);
+    }
+    std::fs::create_dir_all(work_dir).map_err(ConcatError::List)?;
+    let mut out = Vec::with_capacity(inputs.len());
+    for (i, src) in inputs.iter().enumerate() {
+        let dst = work_dir.join(format!("frag_{i:03}.mp4"));
+        let args = normalize_frag_args_with_tag(src, &dst, video_tag);
+        match run_ffmpeg(ffmpeg, args, timeout) {
+            Ok(_) if dst.exists() => out.push(dst),
+            Ok(o) => {
+                return Err(ConcatError::Normalize {
+                    input: src.clone(),
+                    detail: format!("fMP4 输出未生成（stderr: {}）", o.stderr_tail),
                 })
             }
             Err(e) => {

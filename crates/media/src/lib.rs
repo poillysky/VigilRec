@@ -18,6 +18,7 @@ pub mod policy;
 pub mod sink;
 pub mod sniff;
 pub mod stability;
+pub mod tfdt;
 pub mod ts;
 pub mod writer;
 
@@ -76,6 +77,7 @@ pub use sniff::{
 pub use stability::{
     ParamChange, ParamWatcher, RotationPolicy, VideoParams, ROTATION_FORCE_MARGIN_DIVISOR,
 };
+pub use tfdt::{shift_tfdt, shift_tfdt_file, TfdtError, MOOF_MAX_BYTES, MOOV_MAX_BYTES};
 pub use ts::{
     contains_keyframe, group_by_pid, parse_header, parse_pat, parse_pes, parse_pmt, payload_of,
     ElementaryStream, StreamType, TsDemuxer, TsError, TsHeader, TsProgram, TsSample, PID_NULL,

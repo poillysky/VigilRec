@@ -29,6 +29,11 @@ output:
   archive_merge_max_size_mb: 2048
   archive_merge_gap_sec: 5
   archive_merge_delete_parts: true
+  # 合并时间轴口径（docs/03 §4.0）：
+  #   preserved（默认）= 以原始直播时间轴为基座，断流空洞保留，成品时长≈直播跨度（对账/二次剪辑）
+  #   compressed       = 每片归零后拼接，空洞压掉，成品时长≈可播时长之和（纯回看）
+  # 两档都是 -c copy 零转码
+  archive_merge_timeline: preserved
 relay:
   enabled: false
   bind: 127.0.0.1:0

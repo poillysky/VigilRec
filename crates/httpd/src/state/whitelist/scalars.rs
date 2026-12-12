@@ -181,6 +181,13 @@ pub(super) fn apply_scalar_settings(
         as_bool
     );
     simple!(
+        "output.archive_merge_timeline",
+        [("output", false), ("archive_merge_timeline", false)],
+        |c: &Config| c.output.archive_merge_timeline.clone(),
+        |c: &mut Config, v| c.output.archive_merge_timeline = v,
+        as_str_owned
+    );
+    simple!(
         "recorder.min_valid_duration",
         [("recorder", false), ("min_valid_duration", false)],
         |c: &Config| c.recorder.min_valid_duration,

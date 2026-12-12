@@ -224,6 +224,19 @@ impl Config {
         } else {
             0.05
         };
+        // 时间轴口径：空串归一为默认 `preserved`（`docs/03` §4.0）。大小写/空白容忍，
+        // 非法值不在这里悄悄改写——留给 `validate` 明确报错，避免「写成 compressed
+        // 少个字母就被当成默认值」静默改变成品时间轴语义。
+        let timeline = self
+            .output
+            .archive_merge_timeline
+            .trim()
+            .to_ascii_lowercase();
+        self.output.archive_merge_timeline = if timeline.is_empty() {
+            "preserved".into()
+        } else {
+            timeline
+        };
     }
 
     fn tiering_normalize(&mut self) {
@@ -591,6 +604,29 @@ mod tests {
         c.normalize();
         assert_eq!(c.output.archive_merge_missing_guard, "warn");
         assert_eq!(c.output.archive_merge_missing_max_ratio, 0.05);
+    }
+
+    /// 时间轴口径归一：去空白 + 小写，空串回默认 `preserved`；非法值不在归一里
+    /// 悄悄改写（交给 `validate` 报错，避免写错一个字母就静默换掉成品时间轴语义）。
+    #[test]
+    fn archive_merge_timeline_is_normalized() {
+        let mut c = Config::default();
+        c.output.archive_merge_timeline = "  ".into();
+        c.normalize();
+        assert_eq!(c.output.archive_merge_timeline, "preserved", "空串回默认");
+
+        let mut c = Config::default();
+        c.output.archive_merge_timeline = " Compressed ".into();
+        c.normalize();
+        assert_eq!(c.output.archive_merge_timeline, "compressed");
+
+        let mut c = Config::default();
+        c.output.archive_merge_timeline = "compressd".into();
+        c.normalize();
+        assert_eq!(
+            c.output.archive_merge_timeline, "compressd",
+            "非法值原样保留，由 validate 显式报错"
+        );
     }
 
     /// `relay` 段归一：只去首尾空白，不改「空 = 随机端口」的语义。

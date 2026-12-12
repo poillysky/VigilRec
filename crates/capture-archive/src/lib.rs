@@ -23,7 +23,8 @@ pub use lifecycle::{
     DomainLifecycle, LifecycleSet, RootLevel, TickReport, DEFAULT_SWEEP_INTERVAL_MS,
 };
 pub use merge::{
-    merge_group, merge_run, MergeConfig, MergeError, MergeOutcome, MissingGuard, MissingGuardPolicy,
+    merge_group, merge_run, MergeConfig, MergeError, MergeOutcome, MissingGuard,
+    MissingGuardPolicy, TimelineMode,
 };
 pub use recover::{
     index_path_for, inspect_file, is_media, is_mp4, normalize, prune_staging, recover,

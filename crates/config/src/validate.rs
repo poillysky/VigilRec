@@ -180,6 +180,17 @@ impl Config {
                 ));
             }
         }
+        // 时间轴口径只有两档（`docs/03` §4.0）：写错一个字母就等于悄悄换了成品
+        // 时间轴语义，必须报错而不是回落默认值。
+        match self.output.archive_merge_timeline.trim() {
+            "preserved" | "compressed" => {}
+            other => {
+                return Err(ValidateError::new(
+                    "output.archive_merge_timeline",
+                    format!("只允许 preserved / compressed，实得 {other:?}"),
+                ))
+            }
+        }
         Ok(())
     }
 
@@ -614,6 +625,24 @@ mod tests {
         let mut c = from_str("output:\n  container: mkv\n").unwrap();
         c.normalize();
         assert!(c.validate().is_err());
+    }
+
+    /// 时间轴口径只有 `preserved` / `compressed` 两档：写错必须报错，不能悄悄回落
+    /// 默认值（那等于静默换掉成品时间轴语义）。
+    #[test]
+    fn rejects_bad_archive_merge_timeline() {
+        for ok in ["preserved", "compressed"] {
+            let mut c = Config::default();
+            c.output.archive_merge_timeline = ok.into();
+            c.normalize();
+            assert!(c.validate().is_ok(), "{ok} 应通过");
+        }
+        let mut c = from_str("output:\n  archive_merge_timeline: compressd\n").unwrap();
+        c.normalize();
+        let e = c.validate().unwrap_err();
+        let msg = format!("{e}");
+        assert!(msg.contains("archive_merge_timeline"), "{msg}");
+        assert!(msg.contains("preserved"), "{msg}");
     }
 
     #[test]

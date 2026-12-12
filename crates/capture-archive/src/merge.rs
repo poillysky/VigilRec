@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use vigilrec_media_ffmpeg::concat::{
-    concat_copy_with_durations, concat_reencode_with_audio, normalize_all, normalize_all_ts,
-    pad_audio_silence, remux, trim_to_duration, ConcatError, CONCAT_TIMEOUT_SECS,
+    concat_copy_with_durations, concat_reencode_with_audio, normalize_all, normalize_all_frag,
+    normalize_all_ts, pad_audio_silence, remux, trim_to_duration, ConcatError, CONCAT_TIMEOUT_SECS,
 };
 use vigilrec_media_ffmpeg::probe::{self, VerifyOutcome};
 use vigilrec_media_ffmpeg::quality::{self, CheckVerdict, QualityConfig};
@@ -150,6 +150,14 @@ pub enum MergeError {
         /// 触发阈值（缺口占比上限）。
         max_ratio: f64,
     },
+    /// `preserved` 口径的时间轴处理失败（分片里没有 `tfdt` / 平移溢出），
+    /// 由调用方把**整组**降级到 `compressed` 口径，绝不产出坏文件。
+    TimelineShift {
+        /// 组内第几片（跳过空片后的下标）。
+        index: usize,
+        /// 失败原因。
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for MergeError {
@@ -178,6 +186,11 @@ impl std::fmt::Display for MergeError {
                 f,
                 "清单缺片 {missing}/{declared}（实到 {arrived}）超过阈值 {}%，按缺片守卫 block 阻断合并，源片已保留",
                 max_ratio * 100.0
+            ),
+            Self::TimelineShift { index, detail } => write!(
+                f,
+                "preserved 时间轴处理失败（第 {} 片：{detail}），整组降级到 compressed 合并",
+                index + 1
             ),
         }
     }
@@ -259,6 +272,131 @@ impl MissingGuard {
     }
 }
 
+/// 合并成品的时间轴口径（`output.archive_merge_timeline`，`docs/03` §4.0）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimelineMode {
+    /// **默认**：以原始直播时间轴为基座——各片 `tfdt` 平移到清单累计位置，断流空洞
+    /// 保留，成品时长 ≈ 直播跨度（对账 / 二次剪辑用；对齐 refs 的 tfdt 基座）。
+    #[default]
+    Preserved,
+    /// 旧行为：每片 `-reset_timestamps 1` 归零后拼接，空洞压掉，成品时长 ≈ 可播
+    /// 时长之和（纯回看）。
+    Compressed,
+}
+
+impl TimelineMode {
+    /// 由配置构造（`output.archive_merge_timeline`）。
+    ///
+    /// 只有明确写 `compressed` 才压缩；空串/非法值（`validate` 已拦截）按默认
+    /// `preserved`——默认口径宁可「多留一段空洞」也不要悄悄改语义。
+    pub fn from_config(mode: &str) -> Self {
+        if mode.trim().eq_ignore_ascii_case("compressed") {
+            Self::Compressed
+        } else {
+            Self::Preserved
+        }
+    }
+}
+
+/// `preserved` 口径的时间轴计划（纯计算，不碰文件、不启 ffmpeg）。
+///
+/// 组内第 i 片的时间轴位置 = 前 i 片占用跨度的累计和；跨度优先取「本片起始 →
+/// 下一片起始」的墙钟跨度（含断流空洞），拿不到就退化成本片时长。
+#[derive(Debug, Clone, PartialEq)]
+struct PreservedPlan {
+    /// 每片 `tfdt` 的目标累计偏移（毫秒），与组内片数等长。
+    offsets_ms: Vec<u64>,
+    /// concat list 的 `duration` 指令（推进到下一片的时间，秒）；最后一项为 `None`。
+    durations: Vec<Option<f64>>,
+    /// 预计成品时长（秒）= 末片累计偏移 + 末片时长 ≈ 直播跨度。
+    total_secs: f64,
+    /// 带空洞（跨度 > 本片时长）的片数。
+    gaps: usize,
+    /// 拿不到墙钟跨度、退化成本片时长累加的片数。
+    degraded: usize,
+}
+
+/// `preserved` 失败后是否应把**整组**降级到 `compressed`（纯策略函数）。
+///
+/// 只在「本次确实按 preserved 口径尝试过（有 plan）」且「没走重编码保底」时才降级；
+/// 其它失败（缺片阻断、格式不一致、真拼不出来）维持原错误语义，不许被这里吞掉。
+fn should_fall_back_to_compressed(err: &MergeError, has_plan: bool, need_reencode: bool) -> bool {
+    has_plan && !need_reencode && matches!(err, MergeError::TimelineShift { .. })
+}
+
+/// 计算 `preserved` 口径的时间轴计划。
+///
+/// - `starts_ms[i]`：第 i 片自己的开始时刻（墙钟毫秒）；未知给 `None`。
+/// - `media_secs[i]`：第 i 片的真实容器时长（秒）；未知给 `None`。
+///
+/// 规则（`docs/03` §4.0）：
+/// 1. `span[i] = 下一片起始 - 本片起始`（末片用本片时长），**含断流空洞**；
+/// 2. `span[i]` 不得小于本片时长（墙钟回拨 / part 乱序时夹回本片时长，避免时间轴倒退）；
+/// 3. 拿不到墙钟跨度 → 退化为本片时长，并计入 `degraded` 让调用方 WARN。
+fn plan_preserved(starts_ms: &[Option<i64>], media_secs: &[Option<f64>]) -> PreservedPlan {
+    let n = media_secs.len();
+    let mut offsets_ms = Vec::with_capacity(n);
+    let mut durations = Vec::with_capacity(n);
+    let mut gaps = 0usize;
+    let mut degraded = 0usize;
+    let mut cursor_secs = 0.0f64;
+
+    for i in 0..n {
+        let media = media_secs
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
+        let span = if i + 1 < n {
+            match (
+                starts_ms.get(i).copied().flatten(),
+                starts_ms.get(i + 1).copied().flatten(),
+            ) {
+                (Some(a), Some(b)) if b > a => {
+                    let wall = (b - a) as f64 / 1000.0;
+                    if wall + 0.5 < media {
+                        // 墙钟跨度比容器时长还短：时钟回拨或 part 乱序。夹回本片时长，
+                        // 时间轴宁可「紧一点」也不能倒退。
+                        degraded += 1;
+                        media
+                    } else {
+                        if wall > media + 0.5 {
+                            gaps += 1;
+                        }
+                        wall
+                    }
+                }
+                _ => {
+                    degraded += 1;
+                    media
+                }
+            }
+        } else {
+            media
+        };
+        offsets_ms.push(secs_to_ms(cursor_secs));
+        cursor_secs += span.max(0.0);
+        durations.push(if i + 1 < n { Some(span.max(0.0)) } else { None });
+    }
+
+    PreservedPlan {
+        offsets_ms,
+        durations,
+        total_secs: cursor_secs,
+        gaps,
+        degraded,
+    }
+}
+
+/// 秒 → 毫秒（四舍五入，负数/非有限值夹到 0）。偏移只用于 tfdt 平移，1ms 精度足够。
+fn secs_to_ms(secs: f64) -> u64 {
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
+    }
+    (secs * 1000.0).round().max(0.0) as u64
+}
+
 /// 合并配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeConfig {
@@ -288,6 +426,8 @@ pub struct MergeConfig {
     pub quality: Option<QualityConfig>,
     /// 合并前缺片守卫（`docs/03` §4.3）；默认 `off`，由引擎按配置打开。
     pub missing_guard: MissingGuard,
+    /// 时间轴口径（`output.archive_merge_timeline`，`docs/03` §4.0）。
+    pub timeline: TimelineMode,
 }
 
 impl MergeConfig {
@@ -312,6 +452,7 @@ impl MergeConfig {
             work_dir: work_dir.into(),
             quality: None,
             missing_guard: MissingGuard::default(),
+            timeline: TimelineMode::default(),
         }
     }
 
@@ -337,6 +478,12 @@ impl MergeConfig {
     /// 挂上缺片守卫（`docs/03` §4.3）。
     pub fn with_missing_guard(mut self, guard: MissingGuard) -> Self {
         self.missing_guard = guard;
+        self
+    }
+
+    /// 设置时间轴口径（`output.archive_merge_timeline`，`docs/03` §4.0）。
+    pub fn with_timeline(mut self, timeline: TimelineMode) -> Self {
+        self.timeline = timeline;
         self
     }
 }
@@ -671,16 +818,60 @@ pub fn merge_group(
     // 1) 归零 + 直拼；`archive_merge_copy=false` 或任何一步失败才降级重编码。
     // 补过静音的分片音轨是 AAC，和原始 Opus 拼不到一起，必须走重编码。
     let need_reencode = !cfg.copy || !padded.is_empty();
+    // 时间轴口径（`docs/03` §4.0）：`preserved` 先算好「每片在直播时间轴上的位置」，
+    // 成品时长按跨度算（含空洞），否则空洞会被时长校验误判成 TooLong。
+    let plan = if cfg.timeline == TimelineMode::Preserved {
+        build_plan(&kept, &probed_secs)
+    } else {
+        None
+    };
+    let expected = plan
+        .as_ref()
+        .map(|p| p.total_secs)
+        .filter(|secs| *secs > 0.0)
+        .unwrap_or(expected);
     // 滚动分组没有上层兜底：直拼失败就地重编码，否则整组永远卡在 staging。
-    let (produced, reencoded, expected) = run_concat(
+    let attempt = run_concat(
         cfg,
         &inputs,
         work_dir,
         expected,
-        need_reencode,
-        true,
-        same_resolution,
-    )?;
+        &ConcatPolicy {
+            need_reencode,
+            reencode_on_copy_failure: true,
+            same_resolution,
+            plan: plan.as_ref(),
+        },
+    );
+    let (produced, reencoded, expected) = match attempt {
+        Ok(v) => v,
+        // `preserved` 的时间轴处理失败（分片里没有 tfdt / 平移溢出）：**整组**降级到
+        // `compressed` 现行为继续合，不许因为口径问题把整组卡在 staging，更不许产坏文件。
+        Err(ref e) if should_fall_back_to_compressed(e, plan.is_some(), need_reencode) => {
+            if let MergeError::TimelineShift { index, detail } = e {
+                tracing::warn!(
+                    parts = inputs.len(),
+                    index = *index,
+                    detail = %detail,
+                    "preserved 时间轴处理失败，整组降级到 compressed 口径（每片归零后拼接）"
+                );
+            }
+            let compressed_expected = media_expected.unwrap_or(wall_expected);
+            run_concat(
+                cfg,
+                &inputs,
+                work_dir,
+                compressed_expected,
+                &ConcatPolicy {
+                    need_reencode,
+                    reencode_on_copy_failure: true,
+                    same_resolution,
+                    plan: None,
+                },
+            )?
+        }
+        Err(e) => return Err(e),
+    };
     for p in &padded {
         let _ = std::fs::remove_file(p);
     }
@@ -707,6 +898,38 @@ pub fn merge_group(
     )
 }
 
+/// 由组内分片构造 `preserved` 时间轴计划。
+///
+/// `probed_secs` 与 `kept` 一一对应（`merge_group` 里探测得到的真实容器时长）。
+/// 拿不到墙钟跨度（回退扫目录的旧记录、`started_ms` 全 0）时退化为按片时长累加，
+/// 此时成本 ≈ `compressed` 的时间轴，必须 WARN 让运维知道「这段没有按直播跨度对齐」。
+fn build_plan(kept: &[PartFile], probed_secs: &[Option<f64>]) -> Option<PreservedPlan> {
+    if kept.is_empty() || probed_secs.len() != kept.len() {
+        return None;
+    }
+    let starts: Vec<Option<i64>> = kept
+        .iter()
+        .map(|p| (p.started_ms > 0).then_some(p.started_ms))
+        .collect();
+    let plan = plan_preserved(&starts, probed_secs);
+    if plan.degraded > 0 {
+        tracing::warn!(
+            parts = kept.len(),
+            degraded = plan.degraded,
+            "拿不到部分分片的墙钟跨度，累计偏移退化为「按相邻片时长累加」（空洞可能被压掉）"
+        );
+    }
+    if plan.gaps > 0 {
+        tracing::info!(
+            parts = kept.len(),
+            gaps = plan.gaps,
+            total_secs = plan.total_secs,
+            "preserved 时间轴：组内存在断流空洞，成品时长按直播跨度计算"
+        );
+    }
+    Some(plan)
+}
+
 /// 扫 box 判结构完整性。
 ///
 /// `vigilrec-media-ffmpeg` 与 `vigilrec-media` 互不依赖（`docs/1-架构/03-目录结构.md`
@@ -731,6 +954,21 @@ struct SourcePart {
     index: PathBuf,
 }
 
+/// 一次直拼的策略位（`run_concat` 的入参）。
+///
+/// 打成一包是为了让「要不要重编码 / 失败怎么退 / 走哪条归一化」这四件事一起传递，
+/// 而不是四个散落的 bool（调用点也更容易看懂）。
+struct ConcatPolicy<'a> {
+    /// `true` = 直接走重编码保底（`archive_merge_copy=false` 或补过静音）。
+    need_reencode: bool,
+    /// 直拼失败是否就地重编码（滚动分组 true / finalize 尾片 false）。
+    reencode_on_copy_failure: bool,
+    /// 组内分辨率是否一致（`false` → TS 归一化后直拼）。
+    same_resolution: bool,
+    /// `preserved` 口径的时间轴计划；`None` = `compressed`。
+    plan: Option<&'a PreservedPlan>,
+}
+
 /// concat 执行器：按 `need_reencode` 选择零转码直拼或重编码保底。
 ///
 /// 两条合并路径（滚动分组 / finalize 尾片）都只调这一个执行器，差别只在
@@ -742,10 +980,14 @@ fn run_concat(
     inputs: &[PathBuf],
     work_dir: &Path,
     expected: f64,
-    need_reencode: bool,
-    reencode_on_copy_failure: bool,
-    same_resolution: bool,
+    policy: &ConcatPolicy<'_>,
 ) -> Result<(PathBuf, bool, f64), MergeError> {
+    let ConcatPolicy {
+        need_reencode,
+        reencode_on_copy_failure,
+        same_resolution,
+        plan,
+    } = *policy;
     let reencode = |cfg: &MergeConfig| -> Result<PathBuf, MergeError> {
         let out = work_dir.join(format!("reencoded.{}", cfg.archive_container.as_str()));
         concat_reencode_with_audio(&cfg.ffmpeg, inputs, &out, true, cfg.timeout)?;
@@ -754,15 +996,18 @@ fn run_concat(
     if need_reencode {
         return Ok((reencode(cfg)?, true, expected));
     }
-    match try_copy_path(cfg, inputs, work_dir, same_resolution) {
+    match try_copy_path(cfg, inputs, work_dir, same_resolution, plan) {
         Ok((p, normalized_secs)) => {
-            // 直拼成品的真实长度 = 归零后可播时长之和（断流空洞已被压掉）。
+            // 直拼成品的真实长度：`compressed` = 归零后可播时长之和（断流空洞已被压掉）；
+            // `preserved` = 累计跨度（空洞保留，见 [`plan_preserved`]）。
             let expected = normalized_secs
                 .filter(|secs| secs.is_finite() && *secs > 0.0)
                 .unwrap_or(expected);
             Ok((p, false, expected))
         }
-        Err(e) if !reencode_on_copy_failure => Err(MergeError::Concat(e)),
+        Err(MergeError::Concat(e)) if !reencode_on_copy_failure => Err(MergeError::Concat(e)),
+        // 时间轴处理失败要交给调用方按 `compressed` 口径重来，不能被重编码兜过去。
+        Err(e @ MergeError::TimelineShift { .. }) => Err(e),
         Err(_) => {
             tracing::warn!(
                 parts = inputs.len(),
@@ -919,7 +1164,8 @@ fn try_copy_path(
     inputs: &[PathBuf],
     work_dir: &Path,
     same_resolution: bool,
-) -> Result<(PathBuf, Option<f64>), ConcatError> {
+    plan: Option<&PreservedPlan>,
+) -> Result<(PathBuf, Option<f64>), MergeError> {
     // HEVC 的 sample entry 必须落 `hvc1`：ffmpeg 的 mp4 muxer 对 HEVC 默认写
     // `hev1`，Apple 生态（QuickTime / Finder / Safari）只认 `hvc1`，产物双击
     // 表现为「不可播放」。改标签仍是 `-c copy`，不动码流。
@@ -932,14 +1178,34 @@ fn try_copy_path(
     // 错乱（实测视频 623s / 音频 516s）。先各片转 TS（允许流内 SPS 变化）再拼，
     // 实测时长一致、接缝处画面正常切换，仍是 `-c copy` 零转码。
     let normalized = if same_resolution {
-        normalize_all(&cfg.ffmpeg, inputs, work_dir, cfg.timeout, video_tag)?
+        match plan {
+            // `preserved`：归一化成自初始化 fMP4（保留 moof/tfdt），供下一步平移时间轴。
+            Some(_) => normalize_all_frag(&cfg.ffmpeg, inputs, work_dir, cfg.timeout, video_tag)?,
+            None => normalize_all(&cfg.ffmpeg, inputs, work_dir, cfg.timeout, video_tag)?,
+        }
     } else {
         tracing::warn!(
             parts = inputs.len(),
             "组内分辨率不一致（同编码同画幅），改走 TS 归一化后直拼"
         );
+        // TS 的时间轴由 PES PTS 承载、没有 tfdt：`preserved` 下不做 tfdt 平移，
+        // 累计空洞仍由下面「跨度当 duration 指令」推进（见 docs/03 §4.0）。
         normalize_all_ts(&cfg.ffmpeg, inputs, work_dir, cfg.timeout)?
     };
+    // `preserved`：把每片 tfdt 平移到它在直播时间轴上的累计位置。**任一片失败就
+    // 整组退回 `compressed`**（调用方按 `MergeError::TimelineShift` 重来），
+    // 绝不能拿「一半平移一半没平移」的列表去拼接——那会拼出时间轴倒退的坏文件。
+    if let (Some(plan), true) = (plan, same_resolution) {
+        for (i, path) in normalized.iter().enumerate() {
+            let offset_ms = plan.offsets_ms.get(i).copied().unwrap_or(0);
+            vigilrec_media::tfdt::shift_tfdt_file(path, offset_ms).map_err(|e| {
+                MergeError::TimelineShift {
+                    index: i,
+                    detail: e.to_string(),
+                }
+            })?;
+        }
+    }
     // 直拼推进量：**用归零后每片的真实容器时长**，而非最末帧 PTS 估算。
     //
     // 历史 `seam_duration`（`prev.max_pts - next.min_pts - comp + interval`）想修
@@ -951,23 +1217,32 @@ fn try_copy_path(
     //
     // 回退链：容器时长探测失败 → 退回 `seam_duration` → 再不行给 `None`（concat
     // demuxer 自带按文件时长推进，仍正确）。
+    //
+    // `preserved` 口径改传**跨度**（本片起始→下一片起始，含断流空洞）：concat
+    // demuxer 的 `duration` 指令决定「下一片从哪开始」，给跨度就等于在成品里留出
+    // 空洞——这是 ffmpeg 真正认的时间轴旋钮（实测：两片 2s + `duration 100` →
+    // 成品 102s；不给 duration → 4s）。tfdt 平移让每片自身也落在绝对位置上，
+    // 两者口径一致，不会叠加。
     let mut normalized_secs = 0.0;
     let mut all_probed = true;
-    let durations: Vec<Option<f64>> = (0..normalized.len())
-        .map(|i| {
-            let probed = probe::duration_secs(&cfg.ffprobe, &normalized[i], cfg.timeout);
-            match probed {
-                Some(secs) if secs.is_finite() && secs > 0.0 => normalized_secs += secs,
-                _ => all_probed = false,
-            }
-            // 最后一片不需要 duration 指令（concat 以文件结尾为准）。
-            if i + 1 >= normalized.len() {
-                None
-            } else {
-                probed
-            }
-        })
-        .collect();
+    let durations: Vec<Option<f64>> = match plan {
+        Some(plan) => plan.durations.clone(),
+        None => (0..normalized.len())
+            .map(|i| {
+                let probed = probe::duration_secs(&cfg.ffprobe, &normalized[i], cfg.timeout);
+                match probed {
+                    Some(secs) if secs.is_finite() && secs > 0.0 => normalized_secs += secs,
+                    _ => all_probed = false,
+                }
+                // 最后一片不需要 duration 指令（concat 以文件结尾为准）。
+                if i + 1 >= normalized.len() {
+                    None
+                } else {
+                    probed
+                }
+            })
+            .collect(),
+    };
     let list = work_dir.join("concat.txt");
     let out = work_dir.join("merged.mp4");
     concat_copy_with_durations(
@@ -980,7 +1255,13 @@ fn try_copy_path(
         video_tag,
     )?;
     if !out.exists() {
-        return Err(ConcatError::NoInput);
+        return Err(MergeError::Concat(ConcatError::NoInput));
+    }
+    // `preserved` 的期望时长是累计跨度，不是可播时长之和。
+    if let Some(plan) = plan {
+        if plan.total_secs > 0.0 {
+            return Ok((out, Some(plan.total_secs)));
+        }
     }
     Ok((out, all_probed.then_some(normalized_secs)))
 }
@@ -1023,12 +1304,61 @@ fn finalize_concat_copy_inner(
 
     std::fs::create_dir_all(work_dir).map_err(|e| MergeError::Concat(ConcatError::List(e)))?;
 
-    let expected = expected_finalize_secs(cfg, &present);
+    // 每条输入的可播时长（逐片探测，既当期望时长也算时间轴计划）。
+    let media_secs = probe_media_secs(cfg, &present);
+    let media_sum = media_secs.iter().flatten().sum::<f64>();
+    // 这条路径的输入是裸路径、不带 `started_ms`：拿不到墙钟跨度，`preserved` 只能
+    // 退化为「按相邻片时长累加」（无空洞）。时间轴口径仍保持一致（tfdt 平移到累计
+    // 位置），成品与 `compressed` 等价，不额外 WARN 打扰——这是设计内的退化。
+    let plan = (cfg.timeline == TimelineMode::Preserved)
+        .then(|| plan_preserved(&vec![None; present.len()], &media_secs));
+    let expected = plan
+        .as_ref()
+        .map(|p| p.total_secs)
+        .filter(|secs| *secs > 0.0)
+        .unwrap_or(media_sum);
     // `archive_merge_copy=false` 直接走 concat filter 重编码（对齐 girlscam
     // `use_copy` 分支）；`true` 走归零 + `-c copy` 直拼，失败仍返回 Err 由调用
     // 方回退原归档路径，不在这里偷偷转码（故 `reencode_on_copy_failure=false`）。
-    let (produced, reencoded, expected) =
-        run_concat(cfg, &present, work_dir, expected, !cfg.copy, false, true)?;
+    let attempt = run_concat(
+        cfg,
+        &present,
+        work_dir,
+        expected,
+        &ConcatPolicy {
+            need_reencode: !cfg.copy,
+            reencode_on_copy_failure: false,
+            same_resolution: true,
+            plan: plan.as_ref(),
+        },
+    );
+    let (produced, reencoded, expected) = match attempt {
+        Ok(v) => v,
+        // `preserved` 时间轴处理失败：退回 `compressed` 口径重来（不转码、不产坏文件）。
+        Err(ref e) if should_fall_back_to_compressed(e, plan.is_some(), !cfg.copy) => {
+            if let MergeError::TimelineShift { index, detail } = e {
+                tracing::warn!(
+                    parts = present.len(),
+                    index = *index,
+                    detail = %detail,
+                    "preserved 时间轴处理失败，整组降级到 compressed 口径（每片归零后拼接）"
+                );
+            }
+            run_concat(
+                cfg,
+                &present,
+                work_dir,
+                media_sum,
+                &ConcatPolicy {
+                    need_reencode: false,
+                    reencode_on_copy_failure: false,
+                    same_resolution: true,
+                    plan: None,
+                },
+            )?
+        }
+        Err(e) => return Err(e),
+    };
 
     let sources: Vec<SourcePart> = present
         .iter()
@@ -1052,17 +1382,17 @@ fn finalize_concat_copy_inner(
     )
 }
 
-/// 探测各输入的可播时长之和；一个都探不到时返回 0。
-fn expected_finalize_secs(cfg: &MergeConfig, inputs: &[PathBuf]) -> f64 {
+/// 逐条输入的可播时长（探不到给 `None`）。
+fn probe_media_secs(cfg: &MergeConfig, inputs: &[PathBuf]) -> Vec<Option<f64>> {
     inputs
         .iter()
-        .filter_map(|p| {
+        .map(|p| {
             probe::probe(&cfg.ffprobe, p)
                 .ok()
                 .and_then(|m| m.video_duration().or_else(|| m.audio_duration()))
                 .filter(|d| d.is_finite() && *d > 0.0)
         })
-        .sum()
+        .collect()
 }
 
 /// 音频比视频长出 1 秒以上时，剪掉音频尾巴（`-c copy`，不转码）。
@@ -1782,5 +2112,150 @@ mod tests {
         // 宽高缺失/为 0 时无法判定，不参与比较。
         assert_eq!(orientation(None, Some(720)), None);
         assert_eq!(orientation(Some(0), Some(0)), None);
+    }
+
+    // ── 时间轴口径（`output.archive_merge_timeline`，docs/03 §4.0） ──────────
+
+    #[test]
+    fn timeline_mode_defaults_to_preserved_and_parses_compressed() {
+        assert_eq!(
+            MergeConfig::new("f", "p", GroupMode::from_config(3, 0), 5, true, "/tmp").timeline,
+            TimelineMode::Preserved,
+            "MergeConfig 默认与 config 默认一致：preserved"
+        );
+        assert_eq!(
+            TimelineMode::from_config("preserved"),
+            TimelineMode::Preserved
+        );
+        assert_eq!(
+            TimelineMode::from_config(" COMPRESSED "),
+            TimelineMode::Compressed,
+            "大小写/空白不敏感"
+        );
+        // 空串与非法值都按默认 preserved（validate 已拦截非法值，这里只保证不 panic）。
+        assert_eq!(TimelineMode::from_config(""), TimelineMode::Preserved);
+        assert_eq!(TimelineMode::from_config("bogus"), TimelineMode::Preserved);
+    }
+
+    #[test]
+    fn plan_preserved_accumulates_offsets_including_gaps() {
+        // 三片，每片 20s；第 2 片晚 25s 起（5s 空洞），第 3 片紧接着第 2 片（无空洞）。
+        let starts = [Some(0i64), Some(25_000), Some(45_000)];
+        let media = [Some(20.0f64), Some(20.0), Some(20.0)];
+        let plan = plan_preserved(&starts, &media);
+        assert_eq!(plan.offsets_ms, vec![0, 25_000, 45_000], "偏移=累计跨度");
+        assert_eq!(
+            plan.durations,
+            vec![Some(25.0), Some(20.0), None],
+            "concat duration 用跨度推进，最后一片不需要"
+        );
+        assert_eq!(plan.total_secs, 65.0, "成品时长 = 跨度（含 5s 空洞）");
+        assert_eq!(plan.gaps, 1);
+        assert_eq!(plan.degraded, 0);
+    }
+
+    #[test]
+    fn plan_preserved_clamps_backwards_clock() {
+        // 第 2 片起始比第 1 片还早（时钟回拨/乱序）：跨度不能是负数，夹回本片时长。
+        let starts = [Some(10_000i64), Some(9_000)];
+        let media = [Some(20.0f64), Some(20.0)];
+        let plan = plan_preserved(&starts, &media);
+        assert_eq!(plan.offsets_ms, vec![0, 20_000]);
+        assert_eq!(plan.durations[0], Some(20.0), "不许出现负推进/时间轴倒退");
+        assert_eq!(plan.total_secs, 40.0);
+        assert_eq!(plan.degraded, 1, "退化要记账，调用方据此 WARN");
+        assert_eq!(plan.gaps, 0);
+    }
+
+    #[test]
+    fn plan_preserved_degrades_without_wall_clock() {
+        // 旧记录/无台账：起止时刻未知 → 退化为「按相邻片时长累加」，与 compressed 等价。
+        let media = [Some(20.0f64), Some(30.0)];
+        let plan = plan_preserved(&[None, None], &media);
+        assert_eq!(plan.offsets_ms, vec![0, 20_000]);
+        assert_eq!(plan.durations, vec![Some(20.0), None]);
+        assert_eq!(plan.total_secs, 50.0);
+        assert_eq!(
+            plan.degraded, 1,
+            "只有「有下一片但拿不到起点」的那片算退化，末片不需要墙钟"
+        );
+        assert_eq!(plan.gaps, 0);
+        // 探测不到时长也不能把偏移算成负数/NaN。
+        let empty = plan_preserved(&[Some(0), Some(1000)], &[None, None]);
+        assert_eq!(empty.offsets_ms, vec![0, 1_000]);
+        assert!(empty.total_secs.is_finite() && empty.total_secs >= 1.0);
+        let all_unknown = plan_preserved(&[], &[]);
+        assert!(all_unknown.offsets_ms.is_empty());
+        assert_eq!(all_unknown.total_secs, 0.0);
+    }
+
+    #[test]
+    fn timeline_shift_failure_only_falls_back_when_preserved_attempted() {
+        let shift_err = MergeError::TimelineShift {
+            index: 1,
+            detail: "分片里没有任何 tfdt".into(),
+        };
+        assert!(should_fall_back_to_compressed(&shift_err, true, false));
+        // 没按 preserved 口径尝试过（无 plan）→ 不降级，维持原错误。
+        assert!(!should_fall_back_to_compressed(&shift_err, false, false));
+        // 已走重编码保底 → 再降级没有意义。
+        assert!(!should_fall_back_to_compressed(&shift_err, true, true));
+        // 其它失败不许被这条策略吞掉。
+        let other = MergeError::FormatMismatch { index: 1 };
+        assert!(!should_fall_back_to_compressed(&other, true, false));
+        let msg = shift_err.to_string();
+        assert!(
+            msg.contains("preserved") && msg.contains("第 2 片"),
+            "{msg}"
+        );
+    }
+
+    /// `preserved` 与 `compressed` 的**成品时长差异**（真实 ffmpeg，零转码）：
+    /// 两片各 0.6s、起始相隔 10s（约 9.4s 空洞）。
+    /// - `preserved`：成品 ≈ 10.6s（≈ 直播跨度），空洞保留；
+    /// - `compressed`：成品 ≈ 1.2s（≈ 可播时长之和），空洞被压掉。
+    #[test]
+    fn preserved_keeps_stream_gap_while_compressed_compresses_it() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 每种口径都要各自一份源片：成功合并会删源片，复用文件会让第二种口径探不到片。
+        let run = |timeline: TimelineMode, tag: &str| -> f64 {
+            let a = dir.path().join(format!("a_{tag}.mp4"));
+            let b = dir.path().join(format!("b_{tag}.mp4"));
+            write_playable_mp4(&a);
+            write_playable_mp4(&b);
+            let parts = vec![part(0, 1_000, 0.6, &a), part(1, 11_000, 0.6, &b)];
+            let cfg = cfg(dir.path())
+                .with_timeline(timeline)
+                .with_archive_container("mp4");
+            let work = dir.path().join(format!("work_{tag}"));
+            let dest = dir.path().join(format!("arch_{tag}.mp4"));
+            match merge_group(&cfg, &parts, &dest, &work).unwrap() {
+                MergeOutcome::Merged {
+                    duration_sec,
+                    reencoded,
+                    ..
+                } => {
+                    assert!(!reencoded, "两种口径都必须零转码（实际 {tag} 走了重编码）");
+                    duration_sec
+                }
+                other => panic!("期望 Merged，实得 {other:?}"),
+            }
+        };
+
+        let preserved = run(TimelineMode::Preserved, "preserved");
+        let compressed = run(TimelineMode::Compressed, "compressed");
+        assert!(
+            (preserved - 10.6).abs() < 0.6,
+            "preserved 成品应≈直播跨度 10.6s，实得 {preserved:.3}s"
+        );
+        assert!(
+            (compressed - 1.2).abs() < 0.6,
+            "compressed 成品应≈可播时长之和 1.2s，实得 {compressed:.3}s"
+        );
+        assert!(
+            preserved > compressed + 5.0,
+            "preserved 必须保留空洞：{preserved:.3}s vs {compressed:.3}s"
+        );
     }
 }

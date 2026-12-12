@@ -885,6 +885,9 @@ impl Engine {
             work_root.clone(),
         )
         .with_copy(cfg.output.archive_merge_copy)
+        .with_timeline(vigilrec_capture::TimelineMode::from_config(
+            &cfg.output.archive_merge_timeline,
+        ))
         .with_missing_guard(vigilrec_capture::MissingGuard::from_config(
             &cfg.output.archive_merge_missing_guard,
             cfg.output.archive_merge_missing_max_ratio,
