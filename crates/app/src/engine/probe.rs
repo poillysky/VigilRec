@@ -73,11 +73,15 @@ impl Engine {
         // 对齐参考 `actor.rs:650 refresh_probe`：录制中周期探测发现标题/主播变更时
         // 发 `title_changed` 事件（可观测性）。先取旧值再写，避免 update 闭包里再锁。
         let prev = self.runtime.get(room_id);
+        // 平台没给标题（stripchat）时回落主播名，否则标题列会一直「检测中…」。
+        let display_title = probe.display_title();
         let title_changed = !probe.title.is_empty() && probe.title != prev.room_name;
         let host_changed = !probe.streamer.is_empty() && probe.streamer != prev.host_name;
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
             v.host_name = host;
-            v.room_name = probe.title.clone();
+            if !display_title.is_empty() {
+                v.room_name = display_title;
+            }
             if probe.cover.is_some() {
                 v.cover = probe.cover.clone();
             }
@@ -232,8 +236,10 @@ impl Engine {
             if !probe.streamer.is_empty() {
                 v.host_name = probe.streamer.clone();
             }
-            if !probe.title.is_empty() {
-                v.room_name = probe.title.clone();
+            // 平台无标题时回落主播名（见 Probe::display_title）。
+            let name = probe.display_title();
+            if !name.is_empty() {
+                v.room_name = name;
             }
             // 封面只在成功拿到非空 URL 时覆盖：平台偶尔一次返回空封面不该
             // 抹掉上一次的好图。进程重启后运行态为空，必须靠这里回填，否则
@@ -429,8 +435,10 @@ impl Engine {
             if !probe.streamer.is_empty() {
                 v.host_name = probe.streamer.clone();
             }
-            if !probe.title.is_empty() {
-                v.room_name = probe.title.clone();
+            // 平台无标题时回落主播名（见 Probe::display_title）。
+            let name = probe.display_title();
+            if !name.is_empty() {
+                v.room_name = name;
             }
             // 同上：周期探测是重启后封面回填的唯一入口（离线房间也一样）。
             if let Some(c) = probe.cover.as_deref().filter(|s| !s.trim().is_empty()) {

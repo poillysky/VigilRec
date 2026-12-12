@@ -292,6 +292,18 @@ pub struct Probe {
 }
 
 impl Probe {
+    /// 展示用标题：平台没给直播间标题时回落主播名。
+    ///
+    /// 有的平台（stripchat）接口根本不返回标题，若直接把空串写进
+    /// `RoomRuntimeView.room_name`，面板标题列会永远停在「检测中…」。
+    pub fn display_title(&self) -> String {
+        if self.title.trim().is_empty() {
+            self.streamer.clone()
+        } else {
+            self.title.clone()
+        }
+    }
+
     /// 构造一个「未开播」探测结果。
     pub fn offline(streamer: impl Into<String>, status: LiveStatus) -> Self {
         Self {
@@ -622,6 +634,19 @@ pub struct RoomRef<'a> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// 平台无标题时展示主播名；两者都空则仍是空串（调用方不要覆盖旧值）。
+    #[test]
+    fn display_title_falls_back_to_streamer() {
+        let mut p = Probe::offline("主播A", LiveStatus::Public);
+        assert_eq!(p.display_title(), "主播A");
+        p.title = "今晚聊".into();
+        assert_eq!(p.display_title(), "今晚聊");
+        p.title = "   ".into();
+        assert_eq!(p.display_title(), "主播A");
+        let empty = Probe::offline("", LiveStatus::Offline);
+        assert_eq!(empty.display_title(), "");
+    }
 
     /// 平台内部 ID 经 `opaque["source_id"]` 存取，且不覆盖适配器自己的其它键。
     #[test]

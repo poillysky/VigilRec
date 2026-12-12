@@ -415,7 +415,11 @@ impl Engine {
         };
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
             v.host_name = host.clone();
-            v.room_name = probe.title.clone();
+            // 平台无标题时回落主播名，避免标题列永久「检测中…」。
+            let title = probe.display_title();
+            if !title.is_empty() {
+                v.room_name = title;
+            }
             // 封面只在探测**成功拿到**时覆盖：平台偶尔一次返回空封面不该把
             // 上一次的好图抹掉（列表里会闪一下又变回首字母）。
             if probe.cover.is_some() {
