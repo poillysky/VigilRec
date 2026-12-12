@@ -127,6 +127,12 @@ pub(super) use vigilrec_sources::{
 pub(super) use vigilrec_state::models::{SessionStatus, TaskStatus};
 pub(super) use vigilrec_state::{artifact_id, room_id_for, Layout, Repo};
 
+/// 连续离线满该时长（秒）后由 `set_live` 提升为 `LongOffline`。
+///
+/// 30 分钟：短于这个长度的下播大多会很快回来，保持常规轮询；超过后基本是
+/// 「今天不播了」，退避从常规间隔拉长到 300s，减少无意义的平台请求。
+pub(super) const LONG_OFFLINE_AFTER_SECS: i64 = 30 * 60;
+
 mod control;
 mod finalize;
 mod helpers;
@@ -419,6 +425,20 @@ impl Engine {
             }
         }
         let at = Self::ts_ms();
+        // 长期离线提升：连续 `offline` 满阈值 → `LongOffline`（退避 300s）。
+        // 离线计时只在明确离线时累计；任何在播/私秀/未知都会清零，避免把
+        // 「偶尔抽风一次」的房间永久当成长期离线。
+        let status = if status == LiveStatus::Offline {
+            let since = self.rooms.offline_since(room_id, at);
+            if at.saturating_sub(since) >= LONG_OFFLINE_AFTER_SECS.saturating_mul(1000) {
+                LiveStatus::LongOffline
+            } else {
+                status
+            }
+        } else {
+            self.rooms.clear_offline_since(room_id);
+            status
+        };
         let kind = status.online_kind();
         // 门票房的二级形态再细分：积分房（会员/扣点）标 `point`，其余 `ticket`。
         let kind_str = match kind {

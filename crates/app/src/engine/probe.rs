@@ -4,7 +4,7 @@ use super::*;
 /// 由探测结果派生 `online_kind` 字符串；门票房命中 POINT 位时细分出 `point`（积分），
 /// 否则用 `LiveStatus::online_kind()` 的默认值（`ticket`/`lobby`/…）。
 fn online_kind_with_point(probe: &vigilrec_sources::Probe) -> String {
-    match probe.status.online_kind() {
+    match probe.resolved().online_kind() {
         Some(vigilrec_sources::OnlineKind::Ticket)
             if probe.flags.contains(vigilrec_sources::ProbeFlags::POINT) =>
         {
@@ -193,7 +193,7 @@ impl Engine {
             .record_probe(u64::try_from(started.elapsed().as_millis()).unwrap_or(0));
         self.set_live(
             room_id,
-            probe.status,
+            probe.resolved(),
             probe.flags.contains(vigilrec_sources::ProbeFlags::POINT),
         );
         self.clear_error(room_id);
@@ -230,8 +230,8 @@ impl Engine {
         });
         Ok(ProbeResult {
             live: probe.live(),
-            live_status: probe.status.as_str().to_string(),
-            online: probe.status.online_kind().is_some(),
+            live_status: probe.resolved().as_str().to_string(),
+            online: probe.resolved().online_kind().is_some(),
             online_kind: online_kind_with_point(&probe),
             host_name: non_empty(&probe.streamer),
             room_name: non_empty(&probe.title),
@@ -316,8 +316,8 @@ impl Engine {
         };
         Ok(ProbeResult {
             live: probe.live(),
-            live_status: probe.status.as_str().to_string(),
-            online: probe.status.online_kind().is_some(),
+            live_status: probe.resolved().as_str().to_string(),
+            online: probe.resolved().online_kind().is_some(),
             online_kind: online_kind_with_point(&probe),
             host_name: non_empty(&probe.streamer),
             room_name: non_empty(&probe.title),
@@ -385,7 +385,7 @@ impl Engine {
         let status = if probe.live() && self.rooms.no_publisher_active(room_id) {
             LiveStatus::Offline
         } else {
-            probe.status
+            probe.resolved()
         };
         self.set_live(
             room_id,

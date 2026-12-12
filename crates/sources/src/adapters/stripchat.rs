@@ -252,18 +252,16 @@ fn map_status(status: &str) -> LiveStatus {
     .map(status)
 }
 
-/// 把「接口状态 + cam 事实 + 封禁标志」合成最终状态。
+/// 把「接口状态 + cam 事实 + 删号标志」合成基础态。
 ///
 /// 判定顺序对齐 `refs/StreaMonitor/streamonitor/sites/stripchat.py:237-250`：
 /// 删号优先于在线/受限；`public` 必须 `isCamAvailable && isCamActive`，否则是
-/// 「在线但没流」（Stalled）；离线状态不会被删号/封禁覆盖。
-fn resolve_status(
-    base: LiveStatus,
-    deleted: bool,
-    cam_unavailable: bool,
-    flags: crate::types::ProbeFlags,
-) -> LiveStatus {
-    let mut status = crate::status::Signals::from_flags(base, flags).resolve();
+/// 「在线但没流」（Stalled）；离线状态不会被删号覆盖。
+///
+/// **不叠加 `ProbeFlags`**：封禁/受限由 `Probe::resolved()` 统一处理（docs/04 §3），
+/// 否则同一判序会出现两份实现。
+fn resolve_status(base: LiveStatus, deleted: bool, cam_unavailable: bool) -> LiveStatus {
+    let mut status = base;
     if deleted && status != LiveStatus::Offline {
         return LiveStatus::NotFound;
     }
@@ -463,7 +461,7 @@ impl SourceAdapter for Stripchat {
                 cam_unavailable = is_cam_unavailable(ci);
             }
         }
-        let status = resolve_status(base, deleted, cam_unavailable, flags);
+        let status = resolve_status(base, deleted, cam_unavailable);
         let live = status.is_live();
         let token = if live {
             cam.as_ref()
@@ -1025,13 +1023,12 @@ mod tests {
 
     #[test]
     fn public_requires_cam_available_and_active() {
-        let none = crate::types::ProbeFlags::NONE;
         assert_eq!(
-            resolve_status(LiveStatus::Public, false, true, none),
+            resolve_status(LiveStatus::Public, false, true),
             LiveStatus::Stalled
         );
         assert_eq!(
-            resolve_status(LiveStatus::Public, false, false, none),
+            resolve_status(LiveStatus::Public, false, false),
             LiveStatus::Public
         );
     }
@@ -1054,13 +1051,12 @@ mod tests {
 
     #[test]
     fn deleted_beats_online_but_not_offline() {
-        let none = crate::types::ProbeFlags::NONE;
         assert_eq!(
-            resolve_status(LiveStatus::Public, true, false, none),
+            resolve_status(LiveStatus::Public, true, false),
             LiveStatus::NotFound
         );
         assert_eq!(
-            resolve_status(LiveStatus::Offline, true, false, none),
+            resolve_status(LiveStatus::Offline, true, false),
             LiveStatus::Offline
         );
     }

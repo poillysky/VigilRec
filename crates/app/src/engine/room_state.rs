@@ -22,6 +22,8 @@ pub(crate) struct RoomState {
     pub(super) no_publisher_streak: Mutex<BTreeMap<String, u32>>,
     /// 连续鉴权失败次数：Cookie/Token 过期不会自愈，达到阈值后暂停自动重试。
     pub(super) auth_fail_streak: Mutex<BTreeMap<String, u32>>,
+    /// 连续离线起始时刻（Unix 毫秒）：满阈值后由 `set_live` 提升为 `LongOffline`。
+    pub(super) offline_since: Mutex<BTreeMap<String, i64>>,
     /// 最近一次录制结束时刻（Unix 毫秒）：下播状态滞后时的重开冷却。
     pub(super) session_end_at: Mutex<BTreeMap<String, i64>>,
     /// 同平台启动串行闸：每平台一个容量 1 的信号量。
@@ -54,6 +56,7 @@ impl Default for RoomState {
             no_publisher_at: Mutex::new(BTreeMap::new()),
             no_publisher_streak: Mutex::new(BTreeMap::new()),
             auth_fail_streak: Mutex::new(BTreeMap::new()),
+            offline_since: Mutex::new(BTreeMap::new()),
             session_end_at: Mutex::new(BTreeMap::new()),
             platform_starts: Mutex::new(BTreeMap::new()),
             start_permits: Mutex::new(BTreeMap::new()),
@@ -193,6 +196,20 @@ impl RoomState {
     /// 成功录到媒体后清零连续鉴权失败计数。
     pub(super) fn reset_auth_fail(&self, room_id: &str) {
         self.auth_fail_streak.lock().remove(room_id);
+    }
+
+    /// 记录「首次进入离线」的时刻；已存在则返回原值（不重置计时）。
+    pub(super) fn offline_since(&self, room_id: &str, now: i64) -> i64 {
+        *self
+            .offline_since
+            .lock()
+            .entry(room_id.to_string())
+            .or_insert(now)
+    }
+
+    /// 退出离线（在播/未知/终态）时清零离线计时。
+    pub(super) fn clear_offline_since(&self, room_id: &str) {
+        self.offline_since.lock().remove(room_id);
     }
 
     /// 记录一次软失败时刻（不写面板错误，只供调度器退避）。
@@ -361,6 +378,19 @@ mod tests {
         assert_eq!(st.bump_auth_fail("r"), 2);
         st.reset_auth_fail("r");
         assert_eq!(st.bump_auth_fail("r"), 1, "清零后从 1 重新计");
+    }
+
+    #[test]
+    fn offline_since_keeps_first_stamp_until_cleared() {
+        let st = RoomState::default();
+        assert_eq!(st.offline_since("r", 1_000), 1_000);
+        assert_eq!(
+            st.offline_since("r", 5_000),
+            1_000,
+            "连续离线期间不重置起始时刻，否则永远到不了 long_offline 阈值"
+        );
+        st.clear_offline_since("r");
+        assert_eq!(st.offline_since("r", 9_000), 9_000, "清零后重新计时");
     }
 
     #[test]

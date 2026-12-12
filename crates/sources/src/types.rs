@@ -272,16 +272,17 @@ impl ProbeFlags {
 
 /// 探测结果（probe 产出）。
 ///
-/// **`status` 是唯一真值**：是否在播由 [`Self::live`] 从 `status` 派生，不再单独
-/// 维护一个可能与之漂移的 `live` 布尔（历史上正是两套口径并存导致各适配器填法
-/// 不一致）。适配器把平台原始事实填进 `raw_status` / `flags`，再经
-/// [`crate::status`] 归一成 `status`。
+/// **`status` 是基础态，不是最终态**：适配器只把平台状态串/在线标志归一成基础态
+/// 并填 `flags`，最终状态一律经 [`Self::resolved`] 叠加（`Signals::from_flags(...)
+/// .resolve()`）。这样「封禁/受限优先于在播」的判序只有一份实现，适配器不可能漏调
+/// 或调错顺序（docs/04 §3）。
 #[derive(Debug, Clone)]
 pub struct Probe {
+    /// 基础态：平台状态串/在线标志的归一转写，**未叠加** `flags`。
     pub status: LiveStatus,
     /// 平台原始状态串 / 业务码（排障与事件用，**不参与判定**）。
     pub raw_status: Option<String>,
-    /// 原始事实标志位（封禁/受限），已由 [`crate::status::Signals`] 叠加进 `status`。
+    /// 原始事实标志位（封禁/受限），由 [`Self::resolved`] 叠加进最终状态。
     pub flags: ProbeFlags,
     pub title: String,
     pub streamer: String,
@@ -304,9 +305,17 @@ impl Probe {
         }
     }
 
+    /// 最终状态：基础态叠加 `flags`（封禁 → `Blocked`，受限 → `Restricted`）。
+    ///
+    /// **读状态的业务代码只能用它**，不要直接读 [`Self::status`]——后者是适配器
+    /// 的半成品，封禁/受限标志还没叠加上去。
+    pub fn resolved(&self) -> LiveStatus {
+        crate::status::Signals::from_flags(self.status, self.flags).resolve()
+    }
+
     /// 是否在播（唯一由 [`LiveStatus::is_live`] 派生）。
     pub fn live(&self) -> bool {
-        self.status.is_live()
+        self.resolved().is_live()
     }
 }
 
@@ -571,6 +580,25 @@ pub struct RoomRef<'a> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// T8 守卫：适配器只填基础态 + flags，最终态一律由 `resolved()` 叠加。
+    #[test]
+    fn probe_resolved_applies_flags() {
+        let mut p = Probe::offline("x", LiveStatus::Public);
+        assert_eq!(p.resolved(), LiveStatus::Public);
+        assert!(p.live());
+        p.flags.insert(ProbeFlags::BLOCKED);
+        assert_eq!(p.resolved(), LiveStatus::Blocked);
+        assert!(!p.live(), "封禁后不算在播");
+        let mut r = Probe::offline("x", LiveStatus::Public);
+        r.flags.insert(ProbeFlags::RESTRICTED);
+        assert_eq!(r.resolved(), LiveStatus::Restricted);
+        assert_eq!(
+            Probe::offline("x", LiveStatus::GroupShow).resolved(),
+            LiveStatus::GroupShow,
+            "无标志时基础态原样透出"
+        );
+    }
 
     #[test]
     fn status_backoff_table() {

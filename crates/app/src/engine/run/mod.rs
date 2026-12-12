@@ -390,7 +390,7 @@ impl Engine {
         if !force || probe.live() {
             self.set_live(
                 room_id,
-                probe.status,
+                probe.resolved(),
                 probe.flags.contains(vigilrec_sources::ProbeFlags::POINT),
             );
         }
@@ -414,7 +414,7 @@ impl Engine {
                 // 解析并进房，由 Agora 的「频道内没有发布者/首帧超时」给出结论。
                 tracing::info!(room_id, "手动开录：平台探测离线，仍尝试解析并进房");
             } else {
-                let wait = probe.status.backoff().unwrap_or(Duration::ZERO);
+                let wait = probe.resolved().backoff().unwrap_or(Duration::ZERO);
                 self.push_event(
                     EventLevel::Info,
                     NotifyCategory::Recording,
