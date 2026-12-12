@@ -217,6 +217,31 @@ struct CamInfo {
     active: Option<bool>,
     #[serde(rename = "modelToken")]
     token: String,
+    /// 群秀细分（`cam.show`）：对齐 `refs/StripchatRecorder` 的 `get_group_show_detail`。
+    show: Option<CamShow>,
+}
+
+/// `cam.show`：`mode == "groupShow"` 且 `details.groupShow.type` 非空 → 门票/按分钟。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CamShow {
+    mode: String,
+    details: CamShowDetails,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CamShowDetails {
+    #[serde(rename = "groupShow")]
+    group_show: CamGroupShow,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CamGroupShow {
+    /// `ticket`（一次性门票）/ `perMinute`（按分钟扣点）等。
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 /// cam 事实 → 「在线但没流」。
@@ -269,6 +294,27 @@ fn resolve_status(base: LiveStatus, deleted: bool, cam_unavailable: bool) -> Liv
         status = LiveStatus::Stalled;
     }
     status
+}
+
+/// 群秀细分：`cam.show.mode == groupShow` 且 `details.groupShow.type` 非空时，
+/// 把 `GroupShow` 细分为 `Ticket`（门票/按分钟扣点），否则保持 `GroupShow`。
+///
+/// 对齐 `refs/StripchatRecorder/backend/src/platform/stripchat/api.rs::get_group_show_detail`
+/// （docs/04 §4 stripchat 行）。只改基础态；封禁/删号仍由 [`resolve_status`] 决定。
+fn refine_group_show(base: LiveStatus, cam: Option<&CamInfo>) -> LiveStatus {
+    if base != LiveStatus::GroupShow {
+        return base;
+    }
+    let kind = cam
+        .and_then(|c| c.show.as_ref())
+        .filter(|s| s.mode.eq_ignore_ascii_case("groupShow"))
+        .map(|s| s.details.group_show.kind.trim())
+        .unwrap_or("");
+    if kind.is_empty() {
+        base
+    } else {
+        LiveStatus::Ticket
+    }
 }
 
 /// master 变体（对齐 StripchatRecorder parse_master_playlist 的 Variant）。
@@ -420,7 +466,7 @@ impl SourceAdapter for Stripchat {
         let uid = item.model_id.unwrap_or(0);
         // `is_live` 是平台单独的在线标志：它说未开播时，状态串偶尔仍停在
         // public/private，不能据此判在播（旧口径 `live = is_live && status==Public`）。
-        let base = if !item.is_live {
+        let mut base = if !item.is_live {
             LiveStatus::Offline
         } else if item.status.eq_ignore_ascii_case("groupshow") {
             LiveStatus::GroupShow
@@ -461,6 +507,9 @@ impl SourceAdapter for Stripchat {
                 cam_unavailable = is_cam_unavailable(ci);
             }
         }
+        // 群秀细分：`cam.show.details.groupShow.type` 非空（ticket/perMinute）→ 门票，
+        // 否则保持 GroupShow（对齐 StripchatRecorder `get_group_show_detail`）。
+        base = refine_group_show(base, cam.as_ref().and_then(|c| c.cam.as_ref()));
         let status = resolve_status(base, deleted, cam_unavailable);
         let live = status.is_live();
         let token = if live {
@@ -1058,6 +1107,37 @@ mod tests {
         assert_eq!(
             resolve_status(LiveStatus::Offline, true, false),
             LiveStatus::Offline
+        );
+    }
+
+    /// groupShow 有 `details.groupShow.type` 才是门票；缺字段保持群秀。
+    #[test]
+    fn group_show_type_refines_to_ticket() {
+        let ticket: CamInfo = serde_json::from_str(
+            r#"{"isCamAvailable":true,"show":{"mode":"groupShow","details":{"groupShow":{"type":"ticket"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            refine_group_show(LiveStatus::GroupShow, Some(&ticket)),
+            LiveStatus::Ticket
+        );
+        let plain: CamInfo = serde_json::from_str(
+            r#"{"isCamAvailable":true,"show":{"mode":"groupShow","details":{"groupShow":{}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            refine_group_show(LiveStatus::GroupShow, Some(&plain)),
+            LiveStatus::GroupShow,
+            "没有 type 不能瞎判成门票"
+        );
+        assert_eq!(
+            refine_group_show(LiveStatus::Public, Some(&ticket)),
+            LiveStatus::Public,
+            "非群秀态不受影响"
+        );
+        assert_eq!(
+            refine_group_show(LiveStatus::GroupShow, None),
+            LiveStatus::GroupShow
         );
     }
 
