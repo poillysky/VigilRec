@@ -761,9 +761,13 @@ async fn probe_room(
     };
     st.runtime.update(&id, |v| {
         // unknown 不覆盖上次已知状态（与引擎 set_live 同口径）。
-        let keep_prev = result.live_status == "unknown"
+        // 用类型判断而不是比字符串：状态词表变了这里不会静默失效。
+        let is_unknown = |s: &str| {
+            vigilrec_sources::LiveStatus::parse(s) == Some(vigilrec_sources::LiveStatus::Unknown)
+        };
+        let keep_prev = is_unknown(&result.live_status)
             && !v.live_status.is_empty()
-            && v.live_status != "unknown";
+            && !is_unknown(&v.live_status);
         if !keep_prev {
             v.live_status = result.live_status.clone();
             v.online = result.online;

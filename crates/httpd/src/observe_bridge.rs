@@ -25,6 +25,23 @@ use vigilrec_observe::snapshot::{
 };
 use vigilrec_observe::RoomState;
 
+/// `RoomPhase` → 观测侧数值状态：**穷尽类型映射**，不再把状态降级成字符串再 parse。
+///
+/// `observe` 刻意不依赖 `contract`（它只做纯编码），所以这层映射放在接线上；
+/// 缺点是不写 `_` 兜底——新增 `RoomPhase` 变体时这里会编译失败，逼你表态。
+fn observe_state(p: crate::RoomPhase) -> RoomState {
+    match p {
+        crate::RoomPhase::Idle => RoomState::Idle,
+        crate::RoomPhase::Probing => RoomState::Probing,
+        crate::RoomPhase::Resolving => RoomState::Resolving,
+        crate::RoomPhase::Starting => RoomState::Starting,
+        crate::RoomPhase::Recording => RoomState::Recording,
+        crate::RoomPhase::Finalizing => RoomState::Finalizing,
+        crate::RoomPhase::Backoff => RoomState::Backoff,
+        crate::RoomPhase::Paused => RoomState::Paused,
+    }
+}
+
 /// 从运行态折一份快照。
 ///
 /// 每一步都**只读**（配置快照、注册表克隆、原子读），不持锁跨 await，
@@ -44,7 +61,7 @@ pub fn build_snapshot(st: &AppState) -> Snapshot {
     for room in &cfg.rooms {
         let id = vigilrec_state::models::room_id_for(&room.url);
         let view = st.runtime.get(&id);
-        let state = vigilrec_observe::api::state_of(view.state.as_str());
+        let state = observe_state(view.state);
         let actor = actors.iter().find(|a| a.room_id == id);
         let (bytes, segments, gaps) = match actor {
             Some(a) => (a.bytes_written, a.segments_ok, a.segments_failed),
@@ -54,7 +71,7 @@ pub fn build_snapshot(st: &AppState) -> Snapshot {
             id.clone(),
             room.platform.clone(),
             state,
-            view.live_status == "live",
+            vigilrec_sources::LiveStatus::parse(&view.live_status).is_some_and(|s| s.is_live()),
         )
         .with_counters(bytes, 0.0, segments, gaps);
         if let Some(tag) = view.stream_plan.as_ref() {
