@@ -9,10 +9,10 @@ import { api } from '../api/client'
 import SelDropdown from '../components/SelDropdown.vue'
 import RuntimeTopology from '../components/RuntimeTopology.vue'
 import { useConfigForm } from './settings/useConfigForm'
+import NetworkSection from './settings/NetworkSection.vue'
 import SwToggle from '../components/SwToggle.vue'
 import FieldRow from '../components/FieldRow.vue'
 import PlatformConfigModal from '../components/PlatformConfigModal.vue'
-import ProxyConfigModal from '../components/ProxyConfigModal.vue'
 import CacheModal from '../components/CacheModal.vue'
 import { describeError, ui } from '../stores/ui'
 import { resetAuthCache } from '../router'
@@ -63,11 +63,6 @@ const {
   setField,
 } = useConfigForm()
 
-const browserProfiles = [
-  { value: 'chrome', label: 'Chrome' },
-  { value: 'safari', label: 'Safari' },
-  { value: 'firefox', label: 'Firefox' },
-]
 const mergeModes = [
   { value: 'parts', label: '按片数' },
   { value: 'duration', label: '按时长大小' },
@@ -1334,28 +1329,6 @@ function setStageStr(i: number, key: string, ev: Event): void {
   setStageOption(i, key, raw)
 }
 
-const proxyLegs = ['api', 'cdn', 'browse', 'upload'] as const
-
-function proxyOf(key: string): string {
-  const p = section('net').proxies
-  const o = p && typeof p === 'object' ? (p as Record<string, unknown>) : {}
-  const v = o[key]
-  return typeof v === 'string' ? v : ''
-}
-
-/**
- * 是否展开分腿配置。
- *
- * 默认收起的判据是「三条腿当前值完全相同（含全空）」：绝大多数部署只有
- * 一个出口（本机家宽或一个机场节点），三腿各配一个是少数场景（接口走住宅
- * 代理、分片走大带宽机房）。但分腿能力不能删——
- * `docs/3-专题/22-代理与网络穿透.md` 的红线就是三腿可各走各的。
- *
- * 用户手动展开后保持展开（`proxySplit` 一旦为 true 就不再被自动收回）：
- * 自动收起会在他正编辑第二条腿时把界面折叠掉。
- */
-const proxyOpen = ref(false)
-
 /** Agora 音频策略：`copy` 零转码直拷 Opus，`aac` 转 AAC 128k（兼容性更好但吃 CPU）。 */
 const audioModes = [
   { value: 'copy', label: '直接拷贝（零转码）' },
@@ -1388,31 +1361,6 @@ async function runAgoraSignTest(): Promise<void> {
     ui.toast(describeError(e), 'err')
   } finally {
     signTesting.value = false
-  }
-}
-
-/** 兜底策略选项（`direct` = 代理全灭直连，`fail` = 报错）。 */
-const fallbackModes = [
-  { value: 'direct', label: '直连兜底' },
-  { value: 'fail', label: '直接报错' },
-]
-
-/** 共用出口的草稿值（取 api 腿当前值作为代表）。 */
-function sharedProxy(): string {
-  return proxyOf('api')
-}
-
-/**
- * 一次写三条腿。
- *
- * 逐条 `await` 而不是 `Promise.all`：`store.updateField` 用单一
- * `configVersion` 乐观锁，并发三个请求会拿到同一个版本号，后两个必然 409。
- * 串行时每次 `updateField` 内部都会 `refreshConfig()` 推进版本号，第二个
- * 请求才能拿到新号。代价是三次往返，但这是改配置不是热路径。
- */
-async function setSharedProxy(v: string): Promise<void> {
-  for (const leg of proxyLegs) {
-    await store.updateField(`net.proxies.${leg}`, v)
   }
 }
 
@@ -2119,48 +2067,8 @@ async function setSharedProxy(v: string): Promise<void> {
         </div>
 
         <!-- 网络与代理 -->
-        <div v-show="sec === 'network'" data-sec="network" class="card border overflow-hidden">
-          <div class="card-head px-5 py-3 flex items-center gap-2">
-            <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-600 text-white">NET</span>
-            <span class="text-sm font-semibold text-slate-700">网络与代理</span>
-          </div>
-          <div class="px-5 py-2">
-            <FieldRow label="浏览器指纹">
-              <SelDropdown
-                :model-value="str('net', 'browser_profile') || 'chrome'"
-                :options="browserProfiles"
-                @update:model-value="(v) => setField('net.browser_profile', v)"
-              />
-            </FieldRow>
-            <FieldRow label="出口代理">
-              <input
-                class="cfgtext"
-                placeholder="http://127.0.0.1:7890（留空 = 直连）"
-                :value="draft('net.proxies.api', sharedProxy())"
-                @input="setDraft('net.proxies.api', ($event.target as HTMLInputElement).value)"
-                @blur="setSharedProxy(draft('net.proxies.api', sharedProxy()))"
-                @keyup.enter="setSharedProxy(draft('net.proxies.api', sharedProxy()))"
-              />
-            </FieldRow>
-            <FieldRow label="代理全灭时">
-              <SelDropdown
-                :model-value="str('net', 'proxy_fallback') || 'direct'"
-                :options="fallbackModes"
-                @update:model-value="(v) => setField('net.proxy_fallback', v)"
-              />
-            </FieldRow>
-            <!-- 分腿 / 认证 / 备份 / ECH / 限流收进弹窗：这些偶尔才动一次，
-                 内联展开会把分区撑到两屏，而日常只改上面那个出口地址。 -->
-            <div class="flex items-center justify-end py-2.5">
-              <button
-                type="button"
-                class="px-3 py-1.5 rounded-lg border border-slate-200 text-[12px] font-medium text-slate-600 hover:border-blue-300 hover:text-blue-600"
-                @click="proxyOpen = true"
-              >
-                详细配置
-              </button>
-            </div>
-          </div>
+        <div v-show="sec === 'network'" data-sec="network">
+          <NetworkSection />
         </div>
 
         <!-- 平台管理 -->
@@ -2966,7 +2874,6 @@ async function setSharedProxy(v: string): Promise<void> {
         </div>
       </div>
 
-    <ProxyConfigModal v-if="proxyOpen" @close="proxyOpen = false" />
     <CacheModal
       v-if="cacheOpen"
       :cache="cache"

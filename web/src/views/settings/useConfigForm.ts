@@ -9,7 +9,7 @@ import { computed, ref } from 'vue'
 import { useAppStore } from '../../stores/app'
 import { describeError, ui } from '../../stores/ui'
 
-export function useConfigForm() {
+function createForm() {
   const store = useAppStore()
 
   const settings = computed(() => store.settings as Record<string, unknown>)
@@ -126,4 +126,14 @@ export function useConfigForm() {
     saveAll,
     setField,
   }
+}
+
+type ConfigForm = ReturnType<typeof createForm>
+
+let form: ConfigForm | null = null
+
+/** 单例：一个设置页只应有一套未提交草稿与脏字段，页面与各域子组件共用。 */
+export function useConfigForm(): ConfigForm {
+  form ??= createForm()
+  return form
 }
