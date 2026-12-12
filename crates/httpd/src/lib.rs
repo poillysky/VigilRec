@@ -77,3 +77,5 @@ pub use state::{
     SLICE_SETTINGS, SNAPSHOT_EVENT_LIMIT,
 };
 pub use update_api::{CheckResponse, ManifestAsset, UpdateManifest, UpdateSlot, MANIFEST_VERSION};
+/// 房间过程状态（`RoomRuntimeView.state` 的类型，序列化为原字符串）。
+pub use vigilrec_contract::RoomPhase;

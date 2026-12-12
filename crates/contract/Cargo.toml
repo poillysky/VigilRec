@@ -8,6 +8,13 @@ publish = false
 # L1(sources) / L2(capture protocol) / L3a/L3b(storage/archive) / L4(post)
 # 都只依赖它，彼此不依赖（见 docs/架构改造-分层解耦与故障隔离.md §4/§5.3）。
 [dependencies]
+# 契约类型要能直接进出 API/事件（`RoomPhase` 序列化为原字符串）。
+serde = { version = "1", features = ["derive"] }
+# 反序列化未知值要告警而不是 panic（见 `room_phase.rs`）。
+tracing = "0.1"
+
+[dev-dependencies]
+serde_json = "1"
 
 [lints]
 workspace = true

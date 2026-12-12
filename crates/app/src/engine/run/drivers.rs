@@ -43,7 +43,7 @@ impl Engine {
                 // FLV 没有分片状态机，必须在这里显式进入 Recording：
                 // 否则整场停留在 Starting，监控页显示「连接中…」且进度采样
                 // 任务立刻退出，「正在录制/已录制」两列永远为空。
-                self.set_state(c.room_id, "Recording");
+                self.set_state(c.room_id, RoomPhase::Recording);
                 // FLV 的切分发生在驱动内部（`rotate_now`），engine 只登记
                 // part0 一条会话。不在这里挂回调，P02.. 就一直"不在台账里"：
                 // `build_run_part_files` 只能看到一片（`parts_per_group` 永远
@@ -198,7 +198,7 @@ impl Engine {
                     v.current_session = Some(session.id);
                 });
                 // RTMP 没有 playlists 状态机，进入录制要显式置位（同 FLV/WebRTC）。
-                self.set_state(c.room_id, "Recording");
+                self.set_state(c.room_id, RoomPhase::Recording);
                 let hook_engine = Arc::clone(self);
                 let hook_cfg = c.cfg.clone();
                 let hook_room = c.room.clone();
@@ -370,7 +370,7 @@ impl Engine {
                 self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
                     v.current_session = Some(session.id);
                 });
-                self.set_state(c.room_id, "Recording");
+                self.set_state(c.room_id, RoomPhase::Recording);
                 let hook_engine = Arc::clone(self);
                 let hook_cfg = c.cfg.clone();
                 let hook_room = c.room.clone();

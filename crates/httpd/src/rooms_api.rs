@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use crate::app::{AgoraSignTestResult, AppState, RoomRuntimeView, StreamPlanTag};
 use crate::error::{codes, ApiError, ApiResult};
 use crate::state::{FieldUpdate, PlatformView, RoomView, UpdateError};
+use vigilrec_contract::RoomPhase;
 
 /// 房间对外对象（契约 §3.2）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -706,7 +707,7 @@ async fn start_room(
 ) -> ApiResult<Json<Value>> {
     ensure_room_exists(&st, &id)?;
     st.control.start(&id).await?;
-    st.runtime.update(&id, |v| v.state = "Probing".into());
+    st.runtime.update(&id, |v| v.state = RoomPhase::Probing);
     Ok(Json(json!({ "ok": true, "room": id })))
 }
 
@@ -730,7 +731,7 @@ async fn stop_room(
     ensure_room_exists(&st, &id)?;
     st.control.stop(&id).await?;
     st.runtime.update(&id, |v| {
-        v.state = "Idle".into();
+        v.state = RoomPhase::Idle;
         v.current_session = None;
     });
     Ok(Json(json!({ "ok": true, "room": id })))

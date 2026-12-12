@@ -87,7 +87,7 @@ impl Engine {
                     v.current_session = Some(session.id);
                 });
                 // 与 FLV 同理：WebRTC 链没有 playlists 状态机，进入录制要显式置位。
-                self.set_state(c.room_id, "Recording");
+                self.set_state(c.room_id, RoomPhase::Recording);
                 // 每封口一片就当场登记台账并拉起滚动合并。缺了这一步，
                 // Agora 的片要等主播下播、`record()` 返回后才出现，
                 // “每 N 片自动合并转移”永远不会在录制过程中发生。

@@ -16,6 +16,8 @@ use vigilrec_config::store::ConfigStore;
 
 use super::*;
 
+use crate::RoomPhase;
+
 fn router() -> Router {
     router_with(|_| {})
 }
@@ -807,7 +809,7 @@ async fn diagnose_aggregates_disk_system_rooms_hints() {
     st.runtime.set(
         "room-rec",
         RoomRuntimeView {
-            state: "recording".into(),
+            state: RoomPhase::Recording,
             room_name: "小奶糖".into(),
             host_name: "host".into(),
             recorder: Some(RecorderProgressView {
@@ -823,7 +825,7 @@ async fn diagnose_aggregates_disk_system_rooms_hints() {
     st.runtime.set(
         "room-err",
         RoomRuntimeView {
-            state: "paused".into(),
+            state: RoomPhase::Paused,
             room_name: "坏房间".into(),
             last_error: Some(ErrorBriefView {
                 code: "auth_expired".into(),

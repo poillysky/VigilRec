@@ -44,7 +44,7 @@ pub fn build_snapshot(st: &AppState) -> Snapshot {
     for room in &cfg.rooms {
         let id = vigilrec_state::models::room_id_for(&room.url);
         let view = st.runtime.get(&id);
-        let state = vigilrec_observe::api::state_of(&view.state);
+        let state = vigilrec_observe::api::state_of(view.state.as_str());
         let actor = actors.iter().find(|a| a.room_id == id);
         let (bytes, segments, gaps) = match actor {
             Some(a) => (a.bytes_written, a.segments_ok, a.segments_failed),
@@ -379,7 +379,7 @@ mod tests {
         };
         let id = vigilrec_state::models::room_id_for(&room.url);
         st.runtime.update(&id, |v| {
-            v.state = "recording".into();
+            v.state = crate::RoomPhase::Recording;
             v.live_status = "live".into();
         });
         let sn = build_snapshot(&st);

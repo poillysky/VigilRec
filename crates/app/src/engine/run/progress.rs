@@ -19,7 +19,7 @@ pub(super) fn spawn_recorder_progress(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if engine.runtime.get(&room_id).state != "Recording" {
+            if engine.runtime.get(&room_id).state != RoomPhase::Recording {
                 break;
             }
             let (mut bytes, mut segments, mut gaps) = (0u64, 0u64, 0u64);

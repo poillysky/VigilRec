@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use crate::app::{uptime_ms, AppState};
 use vigilrec_config::obs::{global_process_sampler, global_sampler, now_wall_ms};
+use vigilrec_contract::RoomPhase;
 
 /// 装配 `/api/diagnose` 路由（挂在受鉴权路由组内）。
 pub fn router() -> Router<Arc<AppState>> {
@@ -108,7 +109,7 @@ async fn diagnose(State(st): State<Arc<AppState>>) -> Json<Value> {
     let mut recording = Vec::new();
     let mut failed = Vec::new();
     for (id, rt) in &snapshot {
-        let is_recording = rt.recorder.is_some() || rt.state == "recording";
+        let is_recording = rt.recorder.is_some() || rt.state == RoomPhase::Recording;
         if is_recording {
             recording.push(json!({
                 "key": id,

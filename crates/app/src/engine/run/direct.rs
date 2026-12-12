@@ -29,7 +29,7 @@ impl Engine {
                 StreamEnd::storage(MediaEnd::Fatal, "store_failed", format!("建会话失败：{e}"))
                     .with_recovery(Recovery::PausePermanent)
             })?;
-        self.set_state(c.room_id, "Recording");
+        self.set_state(c.room_id, RoomPhase::Recording);
         self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
             v.current_session = Some(session.id);
         });

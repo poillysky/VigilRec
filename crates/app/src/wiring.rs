@@ -561,11 +561,14 @@ mod tests {
         wired.state.runtime.set(
             "r1",
             vigilrec_httpd::RoomRuntimeView {
-                state: "Recording".to_string(),
+                state: vigilrec_contract::RoomPhase::Recording,
                 ..Default::default()
             },
         );
-        assert_eq!(wired.state.runtime.get("r1").state, "Recording");
+        assert_eq!(
+            wired.state.runtime.get("r1").state,
+            vigilrec_contract::RoomPhase::Recording
+        );
     }
 
     #[test]

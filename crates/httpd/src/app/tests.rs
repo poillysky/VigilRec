@@ -20,6 +20,7 @@ use vigilrec_config::obs::global_sampler;
 use vigilrec_config::store::ConfigStore;
 
 use crate::events::EventLevel;
+use crate::RoomPhase;
 
 fn test_state() -> Arc<AppState> {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -94,16 +95,16 @@ fn frame_version_is_monotonic() {
 #[test]
 fn runtime_registry_defaults_and_updates() {
     let r = RuntimeRegistry::new();
-    assert_eq!(r.get("nope").state, "");
+    assert_eq!(r.get("nope").state, RoomPhase::Idle);
     r.update("a", |v| {
-        v.state = "Recording".into();
+        v.state = RoomPhase::Recording;
         v.host_name = "alice".into();
     });
-    assert_eq!(r.get("a").state, "Recording");
+    assert_eq!(r.get("a").state, RoomPhase::Recording);
     assert_eq!(r.get("a").host_name, "alice");
     assert!(r.remove("a"));
     assert!(!r.remove("a"));
-    assert_eq!(r.get("a").state, "");
+    assert_eq!(r.get("a").state, RoomPhase::Idle);
 }
 
 fn mem_repo() -> Arc<vigilrec_state::repo::Repo> {
@@ -138,7 +139,7 @@ fn runtime_meta_persists_in_rooms_table_and_survives_restart() {
     assert_eq!(r2.host_aliases("room-1"), vec!["阿离".to_string()]);
     assert_eq!(v.room_name, "今晚一起看");
     assert_eq!(v.cover.as_deref(), Some("https://cdn.example/a.jpg"));
-    assert_eq!(v.state, "", "运行态不应被缓存伪造");
+    assert_eq!(v.state, RoomPhase::Idle, "运行态不应被缓存伪造（默认空闲）");
 }
 
 #[test]
@@ -217,11 +218,11 @@ fn legacy_room_meta_json_is_migrated_once() {
 #[test]
 fn runtime_snapshot_is_a_copy() {
     let r = RuntimeRegistry::new();
-    r.update("a", |v| v.state = "Idle".into());
+    r.update("a", |v| v.state = RoomPhase::Idle);
     let snap = r.snapshot();
-    r.update("a", |v| v.state = "Recording".into());
-    assert_eq!(snap["a"].state, "Idle");
-    assert_eq!(r.get("a").state, "Recording");
+    r.update("a", |v| v.state = RoomPhase::Recording);
+    assert_eq!(snap["a"].state, RoomPhase::Idle);
+    assert_eq!(r.get("a").state, RoomPhase::Recording);
 }
 
 #[test]
@@ -301,13 +302,60 @@ fn bus_and_heartbeat_frames_are_well_formed() {
 #[test]
 fn rooms_frame_lists_runtime_objects() {
     let rt = crate::RoomRuntimeView {
-        state: "Recording".into(),
+        state: RoomPhase::Recording,
         ..Default::default()
     };
     let f = rooms_frame(3, &[("r1".to_string(), rt)]);
     assert!(f.contains("\"version\":3"));
     assert!(f.contains("\"id\":\"r1\""));
     assert!(f.contains("Recording"));
+}
+
+/// 对外 JSON 形状锁：`state` 仍是**裸字符串**（`"Recording"` / `"Idle"`）。
+///
+/// `RoomRuntimeView` 的 `state` 从 `String` 换成 `RoomPhase` 后，序列化口径
+/// 必须一个字节都不变，否则前端 `runtime.state === 'Recording'` 立刻失效。
+/// 同时锁住字段名集合（枚举化不该顺手改字段）。
+#[test]
+fn runtime_state_serializes_as_legacy_string() {
+    let rec = crate::RoomRuntimeView {
+        state: RoomPhase::Recording,
+        ..Default::default()
+    };
+    let v = serde_json::to_value(&rec).unwrap();
+    assert_eq!(v["state"], json!("Recording"), "必须是原字符串");
+
+    // 默认值 = 空闲（重启后首屏语义）。
+    let d = serde_json::to_value(crate::RoomRuntimeView::default()).unwrap();
+    assert_eq!(d["state"], json!("Idle"));
+
+    // 字段名集合不变（`Option` 的两个字段为 `None` 时不出现，与改造前一致）。
+    let mut keys: Vec<String> = d
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "armed",
+            "cover",
+            "current_session",
+            "host_name",
+            "last_error",
+            "live_status",
+            "notify_enabled",
+            "online",
+            "online_kind",
+            "room_name",
+            "state",
+            "stream_plan",
+        ]
+    );
+
+    // 反序列化容错：未知旧值落 Idle，不 panic（回滚/降级不炸整份快照）。
+    let unknown: RoomPhase = serde_json::from_value(json!("stopped")).unwrap();
+    assert_eq!(unknown, RoomPhase::Idle);
 }
 
 #[test]

@@ -8,9 +8,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub mod room_phase;
 pub mod stream_end;
 pub mod streams;
 
+pub use room_phase::RoomPhase;
 pub use stream_end::{Layer, MediaEnd, Recovery, StreamEnd};
 pub use streams::{CdnCandidateFn, KeyDecoder, RoundOutcome};
 

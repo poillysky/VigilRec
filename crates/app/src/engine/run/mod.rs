@@ -174,7 +174,7 @@ impl Engine {
                 }
             }
             engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
-                v.state = "Idle".to_string();
+                v.state = RoomPhase::Idle;
                 v.current_session = None;
             });
             engine.push_event(
@@ -260,7 +260,7 @@ impl Engine {
                         // 如实标成 Backoff：否则「在线 + 已武装」的房间在退避期间
                         // 会一直显示「等待开播」，看起来像卡死。
                         engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
-                            v.state = "Backoff".to_string();
+                            v.state = RoomPhase::Backoff;
                         });
                         tracing::warn!(
                             streak,
@@ -326,7 +326,7 @@ impl Engine {
         // 许可在本场进入 `Recording` 时释放（见 `set_state`），因此下一场一定
         // 等上一场真正开始录制；失败/取消/超时由收尾与看门狗释放，避免卡死。
         let platform = room.platform.clone();
-        self.set_state(room_id, "Starting");
+        self.set_state(room_id, RoomPhase::Starting);
         let sem = self.rooms.platform_start_sem(&platform);
         let permit = tokio::select! {
             p = sem.acquire_owned() => p.map_err(|e| {
@@ -390,7 +390,7 @@ impl Engine {
         // 保证 probe/resolve 全程复用同一条 WS。其它平台返回空 guard，零成本。
         let _probe_guard = self.hooks.before_probe(&ctx, &room.url).await;
 
-        self.set_state(room_id, "Probing");
+        self.set_state(room_id, RoomPhase::Probing);
         let probe = match adapter.probe(&ctx, &roomref).await {
             Ok(p) => p,
             Err(e) => {
@@ -455,7 +455,7 @@ impl Engine {
             }
         }
 
-        self.set_state(room_id, "Resolving");
+        self.set_state(room_id, RoomPhase::Resolving);
         // 守护已在探测前由 Hook 建立（见上方 `before_probe`），resolve 的清单
         // 请求直接走守护常开的 WS，不再自开第二条把 token 弄死。
         let plan = match adapter.resolve(&ctx, &probe).await {
@@ -551,7 +551,7 @@ impl Engine {
             }),
         );
 
-        self.set_state(room_id, "Starting");
+        self.set_state(room_id, RoomPhase::Starting);
         let started_ms = Self::ts_ms();
         // 落盘后缀按协议定：FLV 直链写 `.flv`，TS 直链写 `.ts`，
         // HLS 与 MP4 直链写 `.mp4`。HLS 的真实字节可能是经典 TS 分片也可能
@@ -771,7 +771,7 @@ impl Engine {
             ),
         )
         .await;
-        self.set_state(room_id, "Finalizing");
+        self.set_state(room_id, RoomPhase::Finalizing);
         // 归档用 part0 的**最终**路径（切分时 part0 已被改名为 `-P01`，
         // 入口 `paths.media` 的旧名已不存在）。索引名随媒体名走。
         let final_paths = vigilrec_state::SessionPaths {

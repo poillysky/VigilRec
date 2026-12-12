@@ -111,7 +111,7 @@ pub(super) use vigilrec_config::ErrCode;
 pub(super) use vigilrec_config::ResolvedProfile;
 pub(super) use vigilrec_contract::{
     ArtifactReady, LayerError, MediaEnd, PartBoundary, PartRef, PostOutcome, PostStatus, Recovery,
-    StreamEnd,
+    RoomPhase, StreamEnd,
 };
 pub(super) use vigilrec_httpd::events::{BusEvent, EventBus, EventLevel, NotifyCategory};
 pub(super) use vigilrec_httpd::{
@@ -396,23 +396,23 @@ impl Engine {
     }
 
     /// 一次状态跃迁同时写三处：运行态、事件总线、指标。
-    pub(crate) fn set_state(&self, room_id: &str, state: &str) {
+    pub(crate) fn set_state(&self, room_id: &str, phase: RoomPhase) {
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
-            v.state = state.to_string();
+            v.state = phase;
             // 离开录制态就撤掉实时进度，避免前端在收尾/退避时还显示「正在录制」。
-            if state != "Recording" {
+            if phase != RoomPhase::Recording {
                 v.recorder = None;
             }
         });
         self.push_event(
             EventLevel::Info,
             NotifyCategory::Recording,
-            &format!("room.{}", state.to_ascii_lowercase()),
+            &format!("room.{}", phase.event_suffix()),
             room_id,
         );
         // 真正进入录制 → 释放同平台启动许可，允许该平台的下一场开始。
         // 失败/取消路径由任务收尾与超时看门狗释放。
-        if state == "Recording" {
+        if phase == RoomPhase::Recording {
             self.rooms.release_start(room_id);
         }
     }
@@ -948,8 +948,8 @@ impl Engine {
                 v.armed = on;
                 // 停止监控/摘队时清掉软失败留下的 Backoff，否则前端「监控状态」
                 // 会一直显示「重试中…」，看起来像还在录。
-                if !on && v.state == "Backoff" {
-                    v.state = "Idle".to_string();
+                if !on && v.state == RoomPhase::Backoff {
+                    v.state = RoomPhase::Idle;
                 }
             });
     }
@@ -967,8 +967,8 @@ impl Engine {
     pub(crate) fn clear_backoff(&self, room_id: &str) {
         self.runtime
             .update(room_id, |v: &mut vigilrec_httpd::RoomRuntimeView| {
-                if v.state == "Backoff" {
-                    v.state = "Idle".to_string();
+                if v.state == RoomPhase::Backoff {
+                    v.state = RoomPhase::Idle;
                 }
             });
     }

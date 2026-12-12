@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use vigilrec_contract::RoomPhase;
+
 /// API 版本（`docs/1-架构/04-数据模型与API契约.md` §6）。破坏性变更才升 major。
 pub const API_VERSION: &str = "1.0";
 /// 能力矩阵版本：平台列表形状变化时递增，前端据此失效本地缓存。
@@ -82,8 +84,12 @@ pub struct StreamPlanTag {
 /// 房间运行态（只读派生，**不持久化**，重启后重建）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomRuntimeView {
-    /// 房间状态（与 `capture::actor::RoomPhase` 同字符串口径）。
-    pub state: String,
+    /// 房间过程状态（`contract::RoomPhase`）。
+    ///
+    /// 序列化仍是原字符串（`"Idle"`/`"Recording"`/…），前端按字符串消费的
+    /// 口径一个字节都不变；枚举化只让 Rust 侧写入/比较不再手拼字面量。
+    /// 反序列化遇到未知值落 [`RoomPhase::Idle`]（不 panic，见 `room_phase.rs`）。
+    pub state: RoomPhase,
     /// 直播状态。
     pub live_status: String,
     /// 是否有主播在线（公开/私秀/P2P/群秀都为 `true`）。

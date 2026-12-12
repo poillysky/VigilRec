@@ -308,7 +308,7 @@ impl Engine {
                 session_id_first = session.id;
                 part0_session_id = Some(session.id);
                 tracker = vigilrec_capture::RunTracker::new(session.id, c.started_ms, limits);
-                self.set_state(room_id, "Recording");
+                self.set_state(room_id, RoomPhase::Recording);
                 self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
                     v.current_session = Some(session.id);
                 });
