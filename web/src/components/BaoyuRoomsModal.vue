@@ -5,7 +5,7 @@
 
      数据全部来自后端 `/api/platforms/baoyu/*`，本组件不硬编码任何子平台名。 -->
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { BaoyuRoom, BaoyuSubPlatform, BaoyuTokenState } from '../api/types'
 import { api } from '../api/client'
 import { coverNameUrl, coverUrl } from '../api/cover'
@@ -213,6 +213,32 @@ async function loadPlatforms(): Promise<void> {
     busy.value = false
   }
 }
+
+/** 多彩走服务端搜索（`/room/list` f2=12），能搜到未开播房；鲍鱼没有搜索接口，只能本地过滤。 */
+async function reloadRooms(p: BaoyuSubPlatform, q: string): Promise<void> {
+  busy.value = true
+  error.value = ''
+  try {
+    const r =
+      props.platformId === 'duocai' ? await api.duocaiRooms(p.id, q) : await api.baoyuRooms(p.id)
+    rooms.value = r.rooms
+  } catch (e) {
+    error.value = describeError(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+let kwTimer: ReturnType<typeof setTimeout> | null = null
+watch(keyword, (v) => {
+  if (props.platformId !== 'duocai' || !plat.value) return
+  if (kwTimer) clearTimeout(kwTimer)
+  const q = v.trim()
+  const cur = plat.value
+  kwTimer = setTimeout(() => {
+    void reloadRooms(cur, q)
+  }, 350)
+})
 
 async function openPlat(p: BaoyuSubPlatform): Promise<void> {
   plat.value = p
@@ -430,12 +456,29 @@ onMounted(() => {
                 class="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer"
               >
                 <CheckBox :checked="picked.has(r.room_id)" @change="toggle(r.room_id)" />
-                <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="r.online ? 'bg-emerald-500' : 'bg-slate-300'"></span>
+                <span
+                  class="w-1.5 h-1.5 rounded-full shrink-0"
+                  :class="
+                    (props.platformId === 'duocai' ? r.live !== false : r.online)
+                      ? 'bg-emerald-500'
+                      : 'bg-slate-300'
+                  "
+                  :title="
+                    props.platformId === 'duocai'
+                      ? r.live === false
+                        ? '未开播'
+                        : '在播（多彩 f12==2）'
+                      : r.online
+                        ? '在线'
+                        : '离线'
+                  "
+                ></span>
                 <img
                   v-if="roomCover(r)"
                   :src="roomCover(r) ?? ''"
                   alt=""
                   class="w-6 h-6 rounded object-cover bg-slate-100 shrink-0"
+                  :class="props.platformId === 'duocai' && r.live === false ? 'grayscale opacity-60' : ''"
                   referrerpolicy="no-referrer"
                   @error="onRoomCoverError(r)"
                 />
@@ -452,13 +495,6 @@ onMounted(() => {
                   :title="r.city"
                 >
                   {{ r.city }}
-                </span>
-                <span
-                  v-if="r.channels && r.channels.length > 1"
-                  class="text-[10px] text-slate-400 shrink-0"
-                  :title="r.channels.join(' / ')"
-                >
-                  {{ r.channels.length }} 频道
                 </span>
                 <span
                   v-if="r.live === false"
