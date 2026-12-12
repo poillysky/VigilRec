@@ -408,7 +408,9 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                     "0",
                 ),
                 // 同分辨率下取高码率还是低码率（`prefers_higher_resolution`）。
-                PlatformField::select("prefers_higher_resolution", &["true", "false"], "true"),
+                // 默认 `false` 对齐 refs（`platform/stripchat.rs:258`）：目标档位
+                // 命中时优先取更低档，只有显式选 `true` 才往高码率取。
+                PlatformField::select("prefers_higher_resolution", &["true", "false"], "false"),
                 // MOUFLON 静态密钥表（逗号分隔 pkey）。Worker 同步不可用时
                 // 的手动兜底；`stripchat.rs:344` 直接按逗号切。
                 PlatformField::textarea("mouflon_keys"),

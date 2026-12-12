@@ -690,10 +690,12 @@ impl SourceAdapter for Stripchat {
             .and_then(|c| c.extra.get("preferred_resolution"))
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
+        // 默认 `false` 对齐 refs（`platform/stripchat.rs:258`）：未显式配置时
+        // 同分辨率取低档，不为了一点点码率把带宽翻倍。
         let prefers_higher = pc
             .and_then(|c| c.extra.get("prefers_higher_resolution"))
             .map(|s| s == "true")
-            .unwrap_or(true);
+            .unwrap_or(false);
         let mouflon_keys: Vec<String> = pc
             .and_then(|c| c.extra.get("mouflon_keys"))
             .map(|s| {
