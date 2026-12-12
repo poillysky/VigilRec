@@ -428,6 +428,10 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
             // 开关关闭就整条不进循环：`periodic_probe: false` 时后台探测彻底停，
             // 只剩手工探活与业务真实失败告警。
             if !st.config.store().load_full().net.periodic_probe {
+                // 关掉周期探测就没有新的水位来源，清回 Normal，避免上次的降档一直挂着。
+                vigilrec_net::set_network_pressure(
+                    vigilrec_net::NetworkPressure::Normal,
+                );
                 cancel.cancelled().await;
                 return;
             }
@@ -438,11 +442,17 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tick.tick() => {
+                        // 三腿取「最差」水位：任何一条腿崩了，录制侧都不该把并发开满。
+                        let mut levels: Vec<vigilrec_net::NetworkPressure> = Vec::new();
                         for leg in vigilrec_net::ProxyLeg::ALL {
                             if st.legs.configured(leg).is_direct() {
                                 continue;
                             }
                             let out = vigilrec_httpd::proxy_api::probe_leg(&st, leg, false, None).await;
+                            levels.push(vigilrec_net::NetworkPressure::from_probe(
+                                out.ok,
+                                out.latency_ms,
+                            ));
                             if !out.ok {
                                 tracing::warn!(
                                     leg = leg.as_str(),
@@ -450,6 +460,20 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
                                     "周期代理探测失败"
                                 );
                             }
+                        }
+                        if !levels.is_empty() {
+                            let level = vigilrec_net::worst_network_pressure(levels);
+                            if vigilrec_net::set_network_pressure(level) {
+                                tracing::info!(
+                                    pressure = ?level,
+                                    "网络压力水位变化：录制侧分片并发按水位否决"
+                                );
+                            }
+                        } else {
+                            // 所有腿都改成直连后不再有探测样本，水位必须清回 Normal。
+                            vigilrec_net::set_network_pressure(
+                                vigilrec_net::NetworkPressure::Normal,
+                            );
                         }
                     }
                 }

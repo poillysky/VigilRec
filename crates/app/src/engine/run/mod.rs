@@ -204,6 +204,42 @@ impl Engine {
                             "主播在线但无视频流，继续重试（不重复报警）"
                         );
                     }
+                } else if code == vigilrec_config::errcode::ErrCode::AuthExpired.as_str() {
+                    // 录制中凭据失效（Cookie 过期 / 直链 403）：平台不会自己好，
+                    // 无限退避只会静默空转。连续 N 次就告警并暂停该房间的自动
+                    // 重试，等人更新 Cookie 后手动恢复（对齐 docs/04 §2.3）。
+                    let streak = engine.rooms.bump_auth_fail(&id);
+                    engine.set_error(&id, &code, &message);
+                    engine.record_layer_failure(&code, &message);
+                    let host = engine.runtime.get(&id).host_name;
+                    if streak == 1 {
+                        engine
+                            .alert(
+                                AlertKind::CookieInvalid,
+                                &id,
+                                &format!("{host} 鉴权失效（Cookie/Token 过期）：{message}"),
+                            )
+                            .await;
+                    }
+                    if streak >= AUTH_FAIL_PAUSE_STREAK {
+                        // 暂停 = 取消武装：调度器不再自动开录，手动「开始录制」可恢复。
+                        engine.set_armed(&id, false);
+                        engine
+                            .alert(
+                                AlertKind::CookieInvalid,
+                                &id,
+                                &format!(
+                                    "{host} 连续 {streak} 次鉴权失败，已暂停自动重试；\
+                                 请在配置里更新 Cookie/Token 后手动开始"
+                                ),
+                            )
+                            .await;
+                        tracing::warn!(
+                            streak,
+                            code = %code,
+                            "鉴权连续失败达阈值，暂停该房间自动重试"
+                        );
+                    }
                 } else if matches!(
                     code.as_str(),
                     "upstream"
@@ -250,6 +286,7 @@ impl Engine {
                 // 正常录到媒体：连续异常计数清零（错误已在 run_room 内清）。
                 engine.rooms.reset_no_media(&id);
                 engine.rooms.reset_resolve_fail(&id);
+                engine.rooms.reset_auth_fail(&id);
             }
         });
         Ok(())

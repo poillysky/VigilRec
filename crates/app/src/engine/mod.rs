@@ -68,6 +68,12 @@ pub(crate) const SESSION_END_COOLDOWN_MS: i64 = 30_000;
 /// 卡住，不能让整个平台的启动队列陪等，超时后强制放行下一场。
 pub(crate) const START_HANDOFF_TIMEOUT_MS: u64 = 60_000;
 
+/// 连续鉴权失败多少次后暂停该房间的自动重试。
+///
+/// Cookie/Token 过期不会自愈，无限退避等于静默空转。取 3 次：给一次平台侧
+/// 瞬时 403（并发控制 WS 抢 token 的已知瞬态）自愈的余地，又不至于拖太久。
+pub(crate) const AUTH_FAIL_PAUSE_STREAK: u32 = 3;
+
 /// 按平台**启用的房间数**分配全局并发份额。
 ///
 /// 例：`max=20`，平台 A 有 1 个启用房间、平台 B 有 19 个 → A 份额 1、B 份额

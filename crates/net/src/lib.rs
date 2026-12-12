@@ -18,6 +18,7 @@ pub mod gbdt;
 pub mod legs;
 pub mod limit;
 pub mod predict;
+pub mod pressure;
 pub mod profile;
 pub mod proxy;
 pub mod proxy_probe;
@@ -64,6 +65,10 @@ pub use predict::{
     host_hash, room_hash, PredictionEngine, SampleStore, ScheduleFeatures, ScheduleHistograms,
     TrainReport, CDN_FEATURE_NAMES, MIN_CDN_HOSTS, MIN_CDN_SAMPLES, MIN_SCHEDULE_POSITIVES,
     MIN_SCHEDULE_SAMPLES, SCHEDULE_FEATURE_NAMES,
+};
+pub use pressure::{
+    current as network_pressure, set as set_network_pressure, worst as worst_network_pressure,
+    NetworkPressure, DEGRADED_MS, STRESSED_MS,
 };
 pub use profile::{BrowserEmulation, ClientProfile, CookieJarPolicy, LegProfile};
 pub use proxy::{

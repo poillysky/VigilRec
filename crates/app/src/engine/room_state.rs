@@ -20,6 +20,8 @@ pub(crate) struct RoomState {
     /// 「频道内无人推流」连续次数：用于指数退避（主播迟迟不推流时逐步拉长冷却，
     /// 避免对平台永远报在线的空频道每 90 秒空拉一次）。成功录制/确认下播后清零。
     pub(super) no_publisher_streak: Mutex<BTreeMap<String, u32>>,
+    /// 连续鉴权失败次数：Cookie/Token 过期不会自愈，达到阈值后暂停自动重试。
+    pub(super) auth_fail_streak: Mutex<BTreeMap<String, u32>>,
     /// 最近一次录制结束时刻（Unix 毫秒）：下播状态滞后时的重开冷却。
     pub(super) session_end_at: Mutex<BTreeMap<String, i64>>,
     /// 同平台启动串行闸：每平台一个容量 1 的信号量。
@@ -51,6 +53,7 @@ impl Default for RoomState {
             soft_error_at: Mutex::new(BTreeMap::new()),
             no_publisher_at: Mutex::new(BTreeMap::new()),
             no_publisher_streak: Mutex::new(BTreeMap::new()),
+            auth_fail_streak: Mutex::new(BTreeMap::new()),
             session_end_at: Mutex::new(BTreeMap::new()),
             platform_starts: Mutex::new(BTreeMap::new()),
             start_permits: Mutex::new(BTreeMap::new()),
@@ -177,6 +180,19 @@ impl RoomState {
             .get(room_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// 累加一次连续鉴权失败，返回累计次数。
+    pub(super) fn bump_auth_fail(&self, room_id: &str) -> u32 {
+        let mut m = self.auth_fail_streak.lock();
+        let n = m.entry(room_id.to_string()).or_insert(0);
+        *n = n.saturating_add(1);
+        *n
+    }
+
+    /// 成功录到媒体后清零连续鉴权失败计数。
+    pub(super) fn reset_auth_fail(&self, room_id: &str) {
+        self.auth_fail_streak.lock().remove(room_id);
     }
 
     /// 记录一次软失败时刻（不写面板错误，只供调度器退避）。
@@ -336,6 +352,15 @@ mod tests {
         assert_eq!(st.bump_no_media("r"), 2);
         st.reset_no_media("r");
         assert_eq!(st.bump_no_media("r"), 1);
+    }
+
+    #[test]
+    fn auth_fail_streak_bumps_and_resets() {
+        let st = RoomState::default();
+        assert_eq!(st.bump_auth_fail("r"), 1);
+        assert_eq!(st.bump_auth_fail("r"), 2);
+        st.reset_auth_fail("r");
+        assert_eq!(st.bump_auth_fail("r"), 1, "清零后从 1 重新计");
     }
 
     #[test]

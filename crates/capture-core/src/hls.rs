@@ -203,10 +203,20 @@ impl AdaptiveController {
     }
 
     /// 读取自适应决策：按最近失败率/下载耗时重算目标，并把许可数调整到目标。
+    ///
+    /// 在 AIMD 结果上再叠一层**网络压力否决**：代理探测已经判「吃紧/崩」时，
+    /// 即使分片还没超时也不许把并发开满（见 [`vigilrec_net::NetworkPressure`]）。
+    /// 压力解除后不在这里抬回去，仍由 AIMD 每片 +1 慢慢爬，避免二次冲击。
     pub fn decide(&self) -> usize {
+        self.decide_with(vigilrec_net::network_pressure())
+    }
+
+    /// 指定水位下的决策（纯参数化入口，便于单测；生产走 [`Self::decide`]）。
+    pub fn decide_with(&self, pressure: vigilrec_net::NetworkPressure) -> usize {
         let next = adaptive_concurrency(self.target(), self.max, self.stats());
-        self.set_target(next);
-        next
+        let capped = pressure.cap(next);
+        self.set_target(capped);
+        capped
     }
 
     /// 观察一个分片结果：成功/失败与耗时进窗口，随后重算决策。
@@ -1890,6 +1900,27 @@ seg1.m4s\n\
             ),
             4
         );
+    }
+
+    #[test]
+    fn network_pressure_caps_concurrency_without_recovery_burst() {
+        use vigilrec_net::NetworkPressure;
+
+        // 代理已吃紧：即使分片侧还没样本、AIMD 想保持 8，也只许开 6（3/4）。
+        let c = AdaptiveController::new(8);
+        assert_eq!(c.max(), 8);
+        assert_eq!(c.decide_with(NetworkPressure::Degraded), 6);
+        assert_eq!(c.available(), 6);
+
+        // 代理崩：在 6 的基础上继续减半 → 3。
+        assert_eq!(c.decide_with(NetworkPressure::Stressed), 3);
+
+        // 压力解除不会一次弹回 8：仍按 AIMD，冷启动无样本保持当前值。
+        assert_eq!(c.decide_with(NetworkPressure::Normal), 3);
+
+        // 压到最小时不低于 1。
+        let one = AdaptiveController::new(1);
+        assert_eq!(one.decide_with(NetworkPressure::Stressed), 1);
     }
 
     #[tokio::test]
