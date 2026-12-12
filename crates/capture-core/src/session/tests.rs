@@ -1118,3 +1118,33 @@ fn cleanup_on_missing_dir_is_not_an_error() {
     let gone = dir.path().join("nope");
     assert_eq!(cleanup_work_dir(&gone), 0);
 }
+
+/// 清单时间轴游标（`docs/02` §4.3）：首片归零、连号接续、跳号按目标时长补、
+/// 序号回退按 0 增长（不倒退、不 panic）。
+#[test]
+fn timeline_cursor_pads_gaps_and_never_goes_backwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = runner(dir.path(), vec![], &ts_payload(400));
+    r.target_duration_ms = 2_000;
+
+    let start = r.next_timeline_start(100);
+    assert_eq!(start, 0, "会话首片 = 0");
+    r.commit_timeline(100, start, 2_000);
+
+    let start = r.next_timeline_start(101);
+    assert_eq!(start, 2_000, "连号接上一片结束位置");
+    r.commit_timeline(101, start, 2_000);
+
+    // 跳号 3 片（102/103/104 缺）：按 `#EXT-X-TARGETDURATION` 补 3×2s。
+    let start = r.next_timeline_start(105);
+    assert_eq!(start, 10_000);
+    r.commit_timeline(105, start, 2_000);
+
+    // 序号回退：起点取当前游标，不倒退；游标按 0 增长。
+    let start = r.next_timeline_start(104);
+    assert_eq!(start, 12_000);
+    r.commit_timeline(104, start, 2_000);
+    assert_eq!(r.timeline_ms(), 14_000);
+    // 回退片之后的下一片仍按最大已见序号接续（不会被 104 拉回去）。
+    assert_eq!(r.next_timeline_start(106), 14_000);
+}

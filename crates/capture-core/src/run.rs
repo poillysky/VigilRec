@@ -223,6 +223,13 @@ pub struct PartFile {
     pub declared_frags: u64,
     /// 清单缺口分片数（会话台账 `missing_seqs`：滑窗滑出的 + 重试耗尽记账的）。
     pub missing_frags: u64,
+    /// 该 part 首片在**清单时间轴**上的累计位置（毫秒，来自 `.idx` 首行
+    /// [`vigilrec_media::writer::FragmentMeta::timeline_start_ms`]）。
+    ///
+    /// `None` = 无清单协议（FLV/RTMP/Agora）或旧台账没写该字段。合并侧优先用它
+    /// 算 `preserved` 偏移（`docs/02` §4.3 / `docs/03` §4.0）：清单位置不受系统
+    /// 时钟回拨影响，比墙钟跨度可靠。
+    pub timeline_start_ms: Option<u64>,
 }
 
 impl PartFile {
@@ -565,6 +572,7 @@ mod tests {
             rollover: false,
             declared_frags: 0,
             missing_frags: 0,
+            timeline_start_ms: None,
         }
     }
 

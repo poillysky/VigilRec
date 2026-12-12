@@ -378,6 +378,9 @@ impl SessionRunner {
                 Ok(f) => {
                     // 常规轮询才更新基线；重拉的比较在上面单独做。
                     self.last_playlist_url = Some(f.url.clone());
+                    // 目标时长是「缺失序号按多少补」的唯一依据，每轮跟着清单走
+                    // （`docs/02` §4.3：清单累计位置 = `#EXTINF` 累加 + 缺片 × 目标时长）。
+                    self.target_duration_ms = f.playlist.target_duration_ms;
                     f
                 }
                 Err(e) if e.is_normal_end() => {

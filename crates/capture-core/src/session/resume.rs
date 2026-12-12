@@ -15,7 +15,19 @@ impl SessionRunner {
         self.ordered.resume_from(last_seq, duration_secs);
         if let Some(seq) = last_seq {
             self.reorder.start_at(seq + 1);
+            // 时间轴也要接上：新 part 的首片若不是 `last_seq + 1`，差额按
+            // `#EXT-X-TARGETDURATION` 补成空洞（合并侧要留出这段）。
+            self.timeline_prev_seq = Some(seq);
         }
+        self
+    }
+
+    /// 续录 part 继承上一 part 的清单时间轴基准（毫秒）。
+    ///
+    /// 缺了它，每个 part 的 `timeline_start_ms` 都从 0 起算，合并侧拿到的
+    /// 「清单位置差」会把 part 之间的空洞全部算成 0，`preserved` 口径失效。
+    pub fn with_timeline_base(mut self, base_ms: u64) -> Self {
+        self.timeline_ms = base_ms;
         self
     }
 

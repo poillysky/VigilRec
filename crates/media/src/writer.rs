@@ -31,7 +31,7 @@
 //! [`SessionWriter::finish`] 做一次 `flush + sync_all`。
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -77,6 +77,16 @@ pub struct FragmentMeta {
     pub base_time: Option<f64>,
     /// 是否成功打了 tfdt 补丁。
     pub tfdt_patched: bool,
+    /// 该片首帧在**清单时间轴**上的累计位置（毫秒）。
+    ///
+    /// 由录制侧算好随 [`Fragment`] 带进来：HLS 按 `#EXTINF` 累加、缺失序号按
+    /// `#EXT-X-TARGETDURATION` 补；无清单协议（FLV/RTMP/Agora）为 `None`。
+    /// 合并侧优先用它算 `preserved` 偏移（`docs/03` §4.0），比墙钟跨度可靠
+    /// （系统时钟回拨时墙钟会算出负跨度）。
+    ///
+    /// **旧台账没有这一行字段**：`serde(default)` 读出 `None`，不迁移、不报错。
+    #[serde(default)]
+    pub timeline_start_ms: Option<u64>,
 }
 
 impl FragmentMeta {
@@ -109,6 +119,8 @@ pub struct Fragment {
     pub duration_ms: u64,
     /// 种类。
     pub kind: FragmentKind,
+    /// 该片首帧在清单时间轴上的累计位置（毫秒）；无清单协议为 `None`。
+    pub timeline_start_ms: Option<u64>,
     /// 字节。
     pub bytes: Vec<u8>,
 }
@@ -120,6 +132,7 @@ impl Fragment {
             seq,
             duration_ms,
             kind: FragmentKind::Media,
+            timeline_start_ms: None,
             bytes,
         }
     }
@@ -130,8 +143,15 @@ impl Fragment {
             seq,
             duration_ms: 0,
             kind: FragmentKind::Init,
+            timeline_start_ms: None,
             bytes,
         }
+    }
+
+    /// 带上清单累计位置（HLS 会话写盘时填，其它协议留 `None`）。
+    pub fn with_timeline_start_ms(mut self, ms: Option<u64>) -> Self {
+        self.timeline_start_ms = ms;
+        self
     }
 
     /// 字节数。
@@ -445,6 +465,7 @@ fn run_writer<S: WriterSink>(
             len,
             base_time,
             tfdt_patched: patched,
+            timeline_start_ms: frag.timeline_start_ms,
         };
         // `.idx` 三种 writer 统一写真索引，每片一行 JSON，不允许 0 字节占位
         if let Err(e) = serde_json::to_writer(&mut idx, &record) {
@@ -535,6 +556,28 @@ pub fn read_index(path: &Path) -> std::io::Result<Vec<FragmentMeta>> {
         }
     }
     Ok(out)
+}
+
+/// 只读 `.idx` 的**第一条**记录（合并侧取 part 起点用）。
+///
+/// 用整份 [`read_index`] 去拿一个字段不合适：24h 单文件会话的台账有几万行、
+/// 上 MB，而合并只需要 part 首片的位置。文件不存在返回 `Ok(None)`。
+pub fn read_index_head(path: &Path) -> std::io::Result<Option<FragmentMeta>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // 半行 JSON（崩溃/正在写）按「没有台账」处理，不整体失败。
+        return Ok(serde_json::from_str::<FragmentMeta>(line).ok());
+    }
+    Ok(None)
 }
 
 /// 按媒体实际长度统计有效分片数（恢复时用）。
@@ -667,6 +710,62 @@ mod tests {
         assert!(idx.is_empty());
     }
 
+    /// 清单累计位置落 `.idx` 并读得回；旧台账（无该字段）读成 `None`、不报错。
+    #[test]
+    fn index_timeline_start_ms_round_trips_and_old_lines_read_as_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().join("t.mp4");
+        let w = SessionWriter::spawn(WriterConfig::new(&media).without_tfdt_patch()).unwrap();
+        assert!(w.try_send(Fragment::media(0, 2000, vec![1u8; 8]).with_timeline_start_ms(Some(0))));
+        assert!(
+            w.try_send(Fragment::media(1, 2000, vec![2u8; 8]).with_timeline_start_ms(Some(4_000)))
+        );
+        w.finish().unwrap();
+
+        let index = media.with_extension("idx");
+        let idx = read_index(&index).unwrap();
+        assert_eq!(idx[0].timeline_start_ms, Some(0));
+        assert_eq!(idx[1].timeline_start_ms, Some(4_000));
+        assert_eq!(
+            read_index_head(&index).unwrap().unwrap().timeline_start_ms,
+            Some(0),
+            "合并侧只读首行（part 起点）"
+        );
+
+        // 改动前写下的台账行没有该字段：读成 None，不迁移、不报错。
+        let old = tmp.path().join("old.idx");
+        std::fs::write(
+            &old,
+            "{\"seq\":0,\"offset\":0,\"len\":8,\"base_time\":null,\"tfdt_patched\":false}\n",
+        )
+        .unwrap();
+        assert_eq!(read_index(&old).unwrap()[0].timeline_start_ms, None);
+        assert_eq!(
+            read_index_head(&old).unwrap().unwrap().timeline_start_ms,
+            None
+        );
+        assert!(read_index_head(&tmp.path().join("nope.idx"))
+            .unwrap()
+            .is_none());
+
+        // fMP4 会话的首行是 init（自身没有媒体时间，带紧随媒体片的同一位置）：
+        // 读首行仍能拿到 part 起点。
+        let fmp4 = tmp.path().join("i.mp4");
+        let w = SessionWriter::spawn(WriterConfig::new(&fmp4).without_tfdt_patch()).unwrap();
+        assert!(w.try_send(Fragment::init(0, vec![9u8; 4]).with_timeline_start_ms(Some(7_000))));
+        assert!(
+            w.try_send(Fragment::media(0, 2000, vec![1u8; 8]).with_timeline_start_ms(Some(7_000)))
+        );
+        w.finish().unwrap();
+        assert_eq!(
+            read_index_head(&fmp4.with_extension("idx"))
+                .unwrap()
+                .unwrap()
+                .timeline_start_ms,
+            Some(7_000)
+        );
+    }
+
     #[test]
     fn count_intact_excludes_short_tail() {
         let records = vec![
@@ -676,6 +775,7 @@ mod tests {
                 len: 100,
                 base_time: None,
                 tfdt_patched: false,
+                timeline_start_ms: None,
             },
             FragmentMeta {
                 seq: 1,
@@ -683,6 +783,7 @@ mod tests {
                 len: 100,
                 base_time: None,
                 tfdt_patched: false,
+                timeline_start_ms: None,
             },
         ];
         assert_eq!(count_intact(&records, 200), 2);
@@ -698,6 +799,7 @@ mod tests {
             len: 0,
             base_time: None,
             tfdt_patched: false,
+            timeline_start_ms: None,
         };
         assert!(!m.is_intact(0));
     }

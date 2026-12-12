@@ -271,6 +271,7 @@ fn part(no: u32, started_ms: i64, dur: f64, rollover: bool) -> vigilrec_capture:
         rollover,
         declared_frags: 0,
         missing_frags: 0,
+        timeline_start_ms: None,
     }
 }
 

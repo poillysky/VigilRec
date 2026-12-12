@@ -235,6 +235,10 @@ impl Engine {
         let mut accumulated_sec: f64 = 0.0;
         // 各 part 已写出的最后 seq，作为下一 part 的 `resume_from`。
         let mut resume_after: Option<u64> = None;
+        // 跨 part 累计的**清单时间轴**位置（ms），作为下一 part 的
+        // `with_timeline_base`：同一 run 内 `timeline_start_ms` 必须单调接续，
+        // 否则合并侧的 `preserved` 偏移会把 part 之间的空洞算成 0。
+        let mut resume_timeline_ms: u64 = 0;
         // 本次 run 的会话 id（首个 part 的 id），也是 `run_id`。
         let mut run_id: Option<u64> = None;
         // 用于最终返回的聚合统计与「是否有非取消中断」的原因。
@@ -370,7 +374,9 @@ impl Engine {
             // （`accumulated_sec` 是本次 run 至此累计时长），避免新 part 的
             // `OrderedSegments` 误判「起点无内容」或时长归零。
             if part_no > 0 {
-                runner = runner.resume_from(resume_after, accumulated_sec);
+                runner = runner
+                    .with_timeline_base(resume_timeline_ms)
+                    .resume_from(resume_after, accumulated_sec);
             }
 
             // —— 每个 part 单独挂取消 bridge ——
@@ -458,6 +464,8 @@ impl Engine {
                 last_init_url = Some(url.to_string());
             }
             tracing::debug!(room_id, part_no, ended_init, "part 收工 init 继承记录");
+            // 清单时间轴终值必须在 `finish()` 拿走 runner 之前取，切分续录要接着用。
+            let part_timeline_ms = runner.timeline_ms();
             let summary = runner.finish();
             bridge.abort();
 
@@ -556,6 +564,7 @@ impl Engine {
                 }
 
                 resume_after = Some(last_seq);
+                resume_timeline_ms = part_timeline_ms;
                 part_no += 1;
                 // 续录 part 的路径：文件名里的时间戳换成**这个 part 自己的开录
                 // 时刻**（不能沿用 part0 的 run 起点），后缀仍是 `-P<part:02>`；

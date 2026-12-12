@@ -110,10 +110,18 @@ impl Engine {
                     s.split_reason.as_deref(),
                     Some("discontinuity" | "interrupted")
                 );
+                // 清单累计位置：`.idx` 首行的 `timeline_start_ms`（`docs/02` §4.3）。
+                // 只读首行——24h 单文件会话的台账有几万行，合并只要 part 起点。
+                // 旧台账没有该字段 / 非 HLS 协议时是 `None`，合并侧自动回落墙钟口径。
+                let index = PathBuf::from(&s.index_path);
+                let timeline_start_ms = vigilrec_capture::read_index_head(&index)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.timeline_start_ms);
                 out.push(vigilrec_capture::PartFile {
                     part_no: s.part_no,
                     media,
-                    index: PathBuf::from(&s.index_path),
+                    index,
                     session_id: s.id,
                     started_ms: s.started_at,
                     duration_sec,
@@ -124,6 +132,7 @@ impl Engine {
                     // 缺片守卫的输入：声明片数 = 实到 + 缺口（`docs/03` §4.3）。
                     declared_frags: s.segment_count.saturating_add(s.missing_seqs),
                     missing_frags: s.missing_seqs,
+                    timeline_start_ms,
                 });
             }
         } else {
@@ -152,6 +161,8 @@ impl Engine {
                     // 扫目录兜底拿不到缺口台账：声明片数未知，守卫不触发。
                     declared_frags: 0,
                     missing_frags: 0,
+                    // 同上：没有会话台账就没有清单累计位置，合并侧回落墙钟口径。
+                    timeline_start_ms: None,
                 });
             }
         }

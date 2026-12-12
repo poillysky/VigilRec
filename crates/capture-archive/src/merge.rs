@@ -300,8 +300,9 @@ impl TimelineMode {
 
 /// `preserved` 口径的时间轴计划（纯计算，不碰文件、不启 ffmpeg）。
 ///
-/// 组内第 i 片的时间轴位置 = 前 i 片占用跨度的累计和；跨度优先取「本片起始 →
-/// 下一片起始」的墙钟跨度（含断流空洞），拿不到就退化成本片时长。
+/// 组内第 i 片的时间轴位置 = 前 i 片占用跨度的累计和；跨度按
+/// [`plan_preserved_by_timeline`]（清单累计位置）→ [`plan_preserved`]（墙钟跨度）
+/// → 按片时长累加 的优先级取（`docs/03` §4.0）。
 #[derive(Debug, Clone, PartialEq)]
 struct PreservedPlan {
     /// 每片 `tfdt` 的目标累计偏移（毫秒），与组内片数等长。
@@ -395,6 +396,106 @@ fn secs_to_ms(secs: f64) -> u64 {
         return 0;
     }
     (secs * 1000.0).round().max(0.0) as u64
+}
+
+/// 清单口径的偏移容忍度（毫秒）：下一片起点比本片终点早的量不超过它就不算矛盾。
+///
+/// 清单位置是录制侧按 `#EXTINF` 累加出来的，与 ffprobe 实测时长天然有几十~几百
+/// 毫秒的差（末片帧对齐、AAC 填充）。0.5s 足够容掉正常抖动，又能抓住「时钟回拨/
+/// 台账写错」这种秒级以上矛盾。
+const TIMELINE_TOLERANCE_MS: i64 = 500;
+
+/// 按**清单累计位置**算 `preserved` 偏移（最高优先级口径，`docs/03` §4.0）。
+///
+/// - `positions_ms[i]`：第 i 片首帧在清单时间轴上的累计位置（毫秒）；
+///   `None` = 该片没有清单台账（旧 `.idx` / 非 HLS 协议）。
+/// - `media_secs[i]`：第 i 片真实容器时长（秒）；调用方保证全部已知且 > 0。
+///
+/// 规则：
+/// 1. 只要有一片带位置就按清单口径，**整组统一**；缺的片用「相邻片位置 + 该片
+///    时长」补齐（向前/向后各补一段），补不出（全组都没有）返回 `None`；
+/// 2. 位置差即跨度，天然含缺口——录制侧已经把缺序号按目标时长补进累计；
+/// 3. **一致性校验**：不单调、或下一片起点比本片终点早超过
+///    [`TIMELINE_TOLERANCE_MS`] 判为矛盾 → 返回 `None` 让调用方回落墙钟口径，
+///    绝不产出倒退的时间轴。
+fn plan_preserved_by_timeline(
+    positions_ms: &[Option<u64>],
+    media_secs: &[Option<f64>],
+) -> Option<PreservedPlan> {
+    let n = media_secs.len();
+    if n == 0 || positions_ms.len() != n {
+        return None;
+    }
+    let media_ms: Vec<i64> = media_secs
+        .iter()
+        .map(|s| {
+            s.filter(|d| d.is_finite() && *d > 0.0)
+                .map(|d| secs_to_ms(d) as i64)
+        })
+        .collect::<Option<Vec<i64>>>()?;
+    if media_ms.iter().any(|ms| *ms <= 0) {
+        return None;
+    }
+    let anchor = positions_ms
+        .iter()
+        .position(Option::is_some)
+        .map(|i| (i, positions_ms[i].unwrap_or(0) as i64))?;
+
+    // 补齐：锚点之前按「减本片时长」倒推，锚点之后按「加本片时长」顺推。
+    let mut pos = vec![0i64; n];
+    pos[anchor.0] = anchor.1;
+    for i in (0..anchor.0).rev() {
+        pos[i] = pos[i + 1].saturating_sub(media_ms[i]);
+    }
+    for i in anchor.0 + 1..n {
+        pos[i] = match positions_ms[i] {
+            Some(v) => v as i64,
+            None => pos[i - 1].saturating_add(media_ms[i - 1]),
+        };
+    }
+
+    // 一致性校验：不单调 / 与片时长矛盾 → 整组回落（WARN 由调用方打）。
+    for i in 1..n {
+        if pos[i] < pos[i - 1] {
+            return None;
+        }
+    }
+    for i in 0..n - 1 {
+        if pos[i + 1] + TIMELINE_TOLERANCE_MS < pos[i].saturating_add(media_ms[i]) {
+            return None;
+        }
+    }
+
+    let base = pos[0];
+    let offsets_ms: Vec<u64> = pos
+        .iter()
+        .map(|p| u64::try_from(p.saturating_sub(base)).unwrap_or(0))
+        .collect();
+    let mut durations = Vec::with_capacity(n);
+    let mut gaps = 0usize;
+    for i in 0..n {
+        if i + 1 < n {
+            let span_ms = pos[i + 1].saturating_sub(pos[i]);
+            if span_ms > media_ms[i] + TIMELINE_TOLERANCE_MS {
+                gaps += 1;
+            }
+            durations.push(Some(span_ms as f64 / 1000.0));
+        } else {
+            durations.push(None);
+        }
+    }
+    let total_ms = offsets_ms
+        .last()
+        .map(|off| *off as i64)
+        .unwrap_or(0)
+        .saturating_add(media_ms[n - 1]);
+    Some(PreservedPlan {
+        offsets_ms,
+        durations,
+        total_secs: total_ms as f64 / 1000.0,
+        gaps,
+        degraded: 0,
+    })
 }
 
 /// 合并配置。
@@ -901,8 +1002,14 @@ pub fn merge_group(
 /// 由组内分片构造 `preserved` 时间轴计划。
 ///
 /// `probed_secs` 与 `kept` 一一对应（`merge_group` 里探测得到的真实容器时长）。
-/// 拿不到墙钟跨度（回退扫目录的旧记录、`started_ms` 全 0）时退化为按片时长累加，
-/// 此时成本 ≈ `compressed` 的时间轴，必须 WARN 让运维知道「这段没有按直播跨度对齐」。
+///
+/// 偏移口径按优先级取（`docs/03` §4.0）：
+/// 1. **清单累计位置**（`PartFile::timeline_start_ms`，来自 `.idx`）：HLS 有清单，
+///    缺口天然在位置差里，且不受系统时钟回拨影响；
+/// 2. **墙钟跨度**（`started_ms`）；
+/// 3. **按片时长累加**（拿不到任何起止时刻时退化，WARN）。
+///
+/// 三者一致时结果不变——正常网络下清单位置差与墙钟跨度逐片对齐。
 fn build_plan(kept: &[PartFile], probed_secs: &[Option<f64>]) -> Option<PreservedPlan> {
     if kept.is_empty() || probed_secs.len() != kept.len() {
         return None;
@@ -920,6 +1027,28 @@ fn build_plan(kept: &[PartFile], probed_secs: &[Option<f64>]) -> Option<Preserve
         );
         return None;
     }
+    // 1) 清单累计位置优先：整组任一片有值就全组按清单口径。
+    let positions: Vec<Option<u64>> = kept.iter().map(|p| p.timeline_start_ms).collect();
+    if positions.iter().any(Option::is_some) {
+        match plan_preserved_by_timeline(&positions, probed_secs) {
+            Some(plan) => {
+                if plan.gaps > 0 {
+                    tracing::info!(
+                        parts = kept.len(),
+                        gaps = plan.gaps,
+                        total_secs = plan.total_secs,
+                        "preserved 时间轴：按清单累计位置计算，组内存在断流空洞"
+                    );
+                }
+                return Some(plan);
+            }
+            None => tracing::warn!(
+                parts = kept.len(),
+                "清单累计位置不单调或与分片时长矛盾（台账异常），整组回落墙钟口径"
+            ),
+        }
+    }
+    // 2) 墙钟跨度；3) 墙钟也不可用时 `plan_preserved` 内部退化为按片时长累加。
     let starts: Vec<Option<i64>> = kept
         .iter()
         .map(|p| (p.started_ms > 0).then_some(p.started_ms))
@@ -1511,6 +1640,15 @@ mod tests {
             rollover: false,
             declared_frags: 0,
             missing_frags: 0,
+            timeline_start_ms: None,
+        }
+    }
+
+    /// 带清单累计位置的分片（HLS 口径）。
+    fn part_at(no: u32, started_ms: i64, dur: f64, timeline_ms: u64, path: &Path) -> PartFile {
+        PartFile {
+            timeline_start_ms: Some(timeline_ms),
+            ..part(no, started_ms, dur, path)
         }
     }
 
@@ -2217,6 +2355,137 @@ mod tests {
         let all_unknown = plan_preserved(&[], &[]);
         assert!(all_unknown.offsets_ms.is_empty());
         assert_eq!(all_unknown.total_secs, 0.0);
+    }
+
+    /// 长跑不变量：10,000 片的清单累计序列（含随机缺口）→
+    /// 偏移严格单调、末片总长误差 ≤ 1ms、同输入重复计算完全一致。
+    #[test]
+    fn playlist_timeline_long_run_stays_monotonic_and_exact() {
+        const N: usize = 10_000;
+        let seg_ms: i64 = 2_000;
+        // 确定性伪随机（LCG）：不引入 rand 依赖，失败可复现。
+        let mut seed: u64 = 0x5DEE_CE66_D1CE_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % 4
+        };
+        let mut positions = Vec::with_capacity(N);
+        let mut media = Vec::with_capacity(N);
+        let mut cursor = 0i64;
+        for _ in 0..N {
+            positions.push(Some(cursor as u64));
+            media.push(Some(seg_ms as f64 / 1000.0));
+            // 每片之间随机缺 0–3 片（按 2s 目标时长补进位置）。
+            cursor += seg_ms + (next() as i64) * seg_ms;
+        }
+        let expected_total_ms = positions[N - 1].unwrap_or(0) as i64 + seg_ms;
+
+        let plan = plan_preserved_by_timeline(&positions, &media).expect("清单口径应可用");
+        assert_eq!(plan.offsets_ms.len(), N);
+        assert_eq!(plan.offsets_ms[0], 0, "组内首片偏移归零");
+        for (i, w) in plan.offsets_ms.windows(2).enumerate() {
+            assert!(
+                w[0] < w[1],
+                "偏移必须严格单调：第 {i} 片 {} → {}",
+                w[0],
+                w[1]
+            );
+            assert_eq!(
+                w[1] - w[0],
+                positions[i + 1].unwrap_or(0) - positions[i].unwrap_or(0),
+                "跨度必须等于清单位置差（含缺口）"
+            );
+        }
+        let total_ms = plan.total_secs * 1000.0;
+        assert!(
+            (total_ms - expected_total_ms as f64).abs() <= 1.0,
+            "末片总长误差必须 ≤ 1ms：期望 {expected_total_ms}ms，实得 {total_ms:.3}ms"
+        );
+        // 相同输入重复计算结果一致（纯函数、无隐藏状态）。
+        let again = plan_preserved_by_timeline(&positions, &media).expect("重复计算");
+        assert_eq!(plan, again);
+    }
+
+    /// 清单口径的补齐与一致性校验：中间片缺位置用「相邻位置 + 本片时长」补，
+    /// 不单调则整组回落（返回 `None`，调用方据此走墙钟口径）。
+    #[test]
+    fn playlist_timeline_fills_holes_and_rejects_backwards_positions() {
+        let media = [Some(2.0f64), Some(2.0), Some(2.0)];
+        // 第 2 片缺位置：用第 1 片位置 + 2s 补齐。
+        let plan = plan_preserved_by_timeline(&[Some(0), None, Some(7_000)], &media).unwrap();
+        assert_eq!(plan.offsets_ms, vec![0, 2_000, 7_000]);
+        assert_eq!(plan.durations, vec![Some(2.0), Some(5.0), None]);
+        // 首片缺位置：向回倒推（仍单调），组内首片偏移仍归零。
+        let back = plan_preserved_by_timeline(&[None, Some(3_000), Some(5_000)], &media).unwrap();
+        assert_eq!(back.offsets_ms, vec![0, 2_000, 4_000]);
+        // 不单调 → 整组回落。
+        assert!(
+            plan_preserved_by_timeline(&[Some(5_000), Some(1_000), Some(7_000)], &media).is_none(),
+            "清单累计位置不单调必须整组回落，不得产出倒退时间轴"
+        );
+        // 与片时长明显矛盾（下一片起点比本片终点早 >0.5s）→ 整组回落。
+        assert!(
+            plan_preserved_by_timeline(&[Some(0), Some(1_000), Some(9_000)], &media).is_none(),
+            "下一片起点比本片终点早 >0.5s 说明台账异常，必须回落"
+        );
+        // 全组都没有清单位置 → 不参与本口径。
+        assert!(plan_preserved_by_timeline(&[None, None, None], &media).is_none());
+    }
+
+    /// 三种优先级各被选中一次；旧台账（`None`）走墙钟。
+    #[test]
+    fn build_plan_prefers_playlist_then_wall_clock_then_accumulation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |n: &str| dir.path().join(n);
+        let durs = [Some(2.0f64), Some(2.0)];
+
+        // ① 清单口径：清单位置 0 / 5s（中间缺 3s），墙钟跨度是 1s（时钟漂移）。
+        let playlist = vec![
+            part_at(1, 1_000, 2.0, 0, &path("a.mp4")),
+            part_at(2, 2_000, 2.0, 5_000, &path("b.mp4")),
+        ];
+        let plan = build_plan(&playlist, &durs).expect("清单口径应可用");
+        assert_eq!(plan.offsets_ms, vec![0, 5_000], "清单累计位置优先");
+        assert_eq!(plan.gaps, 1, "缺口由清单位置差体面地留了出来");
+        assert_eq!(plan.total_secs, 7.0);
+
+        // ② 旧台账（无清单位置）→ 墙钟跨度。
+        let wall = vec![
+            part(1, 1_000, 2.0, &path("c.mp4")),
+            part(2, 4_000, 2.0, &path("d.mp4")),
+        ];
+        let plan = build_plan(&wall, &durs).expect("墙钟口径应可用");
+        assert_eq!(plan.offsets_ms, vec![0, 3_000], "旧台账走墙钟跨度");
+        assert_eq!(plan.degraded, 0);
+
+        // ③ 墙钟也不可用（`started_ms <= 0`）→ 按片时长累加并记账退化。
+        let accum = vec![
+            part(1, 0, 2.0, &path("e.mp4")),
+            part(2, 0, 2.0, &path("f.mp4")),
+        ];
+        let plan = build_plan(&accum, &durs).expect("退化口径仍应给出计划");
+        assert_eq!(plan.offsets_ms, vec![0, 2_000], "末路退化：按片时长累加");
+        assert_eq!(plan.degraded, 1, "退化必须记账（调用方据此 WARN）");
+    }
+
+    /// 清单回退（人为插入不单调值）→ 整组回落墙钟口径，绝不产出倒退时间轴。
+    #[test]
+    fn build_plan_falls_back_to_wall_clock_on_backwards_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |n: &str| dir.path().join(n);
+        // 清单位置第 2 片比第 1 片还小（源侧重编号/台账写错）。
+        let parts = vec![
+            part_at(1, 1_000, 2.0, 8_000, &path("a.mp4")),
+            part_at(2, 4_000, 2.0, 3_000, &path("b.mp4")),
+        ];
+        let plan = build_plan(&parts, &[Some(2.0), Some(2.0)]).expect("应回落而不是放弃");
+        assert_eq!(
+            plan.offsets_ms,
+            vec![0, 3_000],
+            "清单不单调 → 回落墙钟跨度（1s→4s = 3s），且偏移不倒退"
+        );
+        assert_eq!(plan.degraded, 0, "回落墙钟后不再算退化");
+        assert_eq!(plan.gaps, 1, "墙钟口径下 1s 空洞照旧保留");
     }
 
     #[test]

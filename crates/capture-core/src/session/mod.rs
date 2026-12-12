@@ -141,6 +141,19 @@ pub struct SessionRunner {
     /// 完成可能滞后于它出现的清单轮次，那时该 seq 已滑出窗口，查清单只能拿到
     /// 0 秒 → tracker 永不累计时长 → part 无限增长直到 Stall（P02 36.7MB 未切分）。
     seg_durations: std::collections::HashMap<u64, u64>,
+    /// 清单时间轴游标（毫秒）：下一个应写出分片的起点。
+    ///
+    /// 与墙钟无关，只由 `#EXTINF` 累加推进（缺失序号按 `#EXT-X-TARGETDURATION`
+    /// 补），结果随分片写进 `.idx` 的 `timeline_start_ms`，合并侧据此算
+    /// `preserved` 偏移（`docs/02` §4.3 / `docs/03` §4.0）。
+    timeline_ms: u64,
+    /// 上一个计入时间轴的 seq（缺口按它与当前 seq 的差额补时长）。
+    timeline_prev_seq: Option<u64>,
+    /// 最近一份清单的 `#EXT-X-TARGETDURATION`（毫秒，0 = 未知）。
+    ///
+    /// 只用于给「缺失序号」补时长：缺了 k 片就按 `k × target_duration` 推进，
+    /// 这段空洞在归档成品里必须留出来，不能压掉。
+    target_duration_ms: u64,
 }
 
 impl SessionRunner {
@@ -198,6 +211,9 @@ impl SessionRunner {
             written_bytes: 0,
             tracker: None,
             seg_durations: std::collections::HashMap::new(),
+            timeline_ms: 0,
+            timeline_prev_seq: None,
+            target_duration_ms: 0,
             cfg,
             source,
             fetcher,
@@ -226,6 +242,14 @@ impl SessionRunner {
     /// 本 part 最后写出的分片序号（无写出时为 `None`）。
     pub fn last_seq(&self) -> Option<u64> {
         self.ordered.last_written()
+    }
+
+    /// 本 part 已消费到的清单时间轴位置（毫秒）。
+    ///
+    /// run 层切分续录时用它做下一 part 的时间轴基准，保证同一 run 内
+    /// `timeline_start_ms` 跨 part 单调接续（不因切分/重连归零）。
+    pub fn timeline_ms(&self) -> u64 {
+        self.timeline_ms
     }
 
     /// 取取消标志（外部停录用）。

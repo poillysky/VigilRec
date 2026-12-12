@@ -110,7 +110,7 @@ pub use stopline::{
     STALL_TIMEOUT_MS, TINY_SEGMENT_BYTES, WARM_REFRESH_INTERVAL_MS,
 };
 pub use writer::{
-    count_intact, read_index, Fragment, FragmentKind, FragmentMeta, ProgressCounters,
-    SessionWriter, WriteSummary, WriterConfig, WriterProgress, RAW_SESSION_FLUSH_BYTES,
-    SESSION_FLUSH_EVERY, WRITE_BUF_BYTES, WRITE_QUEUE_CAP,
+    count_intact, read_index, read_index_head, Fragment, FragmentKind, FragmentMeta,
+    ProgressCounters, SessionWriter, WriteSummary, WriterConfig, WriterProgress,
+    RAW_SESSION_FLUSH_BYTES, SESSION_FLUSH_EVERY, WRITE_BUF_BYTES, WRITE_QUEUE_CAP,
 };

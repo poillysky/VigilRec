@@ -595,6 +595,7 @@ mod tests {
                 len,
                 base_time: None,
                 tfdt_patched: false,
+                timeline_start_ms: None,
             },
             FragmentMeta {
                 seq: 2,
@@ -602,6 +603,7 @@ mod tests {
                 len: 100, // 超出媒体长度 → 不算
                 base_time: None,
                 tfdt_patched: false,
+                timeline_start_ms: None,
             },
         ];
         let text: String = rows
