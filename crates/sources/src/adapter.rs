@@ -42,12 +42,12 @@ pub struct AdapterCtx {
     /// URL 查询，并在 [`crate::types::Probe::set_source_id`] 里回填，编排层
     /// 下一轮就能带上（docs/04 §4）。
     pub known_source_id: Option<String>,
-    /// ECH 客户端（装配层按 `cfg.net.ech_hosts` 预建一次，全房间共享）。
+    /// ECH 客户端池（装配层按 `cfg.net.ech_hosts` 与每腿代理预建一次，全房间共享）。
     ///
-    /// 只给 CDN 竞速的第二条腿用：同一 URL 走 ECH 通道再打一次（延迟起跑），
-    /// 对齐 `refs/StripchatRecorder/.../cdn.rs` 的 `probe_cdn_ech`。`None` =
-    /// 没装配（测试/未配 `ech_hosts`），只跑直连基线。
-    pub ech: Option<Arc<vigilrec_net::EchClients>>,
+    /// 只给 CDN 竞速的兜底腿用：直连全部 TLD 失败后，同一 URL 走 ECH 通道再打
+    /// （对齐 `refs/StripchatRecorder/.../cdn.rs`）。取 Cdn 腿那份
+    /// （`for_leg(ProxyLeg::Cdn)`）。`None` = 没装配（测试），只跑直连基线。
+    pub ech: Option<Arc<vigilrec_net::EchByLeg>>,
 }
 
 /// 三条腿各自的出口客户端（装配层按本房间的域策略预建）。

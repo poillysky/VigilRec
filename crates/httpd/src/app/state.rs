@@ -132,9 +132,10 @@ pub struct AppState {
     /// 观测快照三处都要读它，而这三处只拿到 `AppState`。装配层用
     /// [`AppState::with_lifecycle`] 注入与调度器共享的同一份。
     pub lifecycle: Arc<Mutex<vigilrec_capture::LifecycleSet>>,
-    /// ECH 客户端集合（22§2.2）：base 兼 DoH 传输与 fail-open 回退，
-    /// 各目标主机的 ECHConfigList 由借用源域动态解析。
-    pub ech: Arc<vigilrec_net::EchClients>,
+    /// ECH 客户端池（22§2.2）：按腿各一份（base 带该腿代理），借用配置与
+    /// 各目标主机的 ECHConfigList 由借用源域动态解析。Api 腿常态 ECH，
+    /// CDN 腿只作竞速兜底。
+    pub ech: Arc<vigilrec_net::EchByLeg>,
     /// 运行态目录（`data/state/`）：`/api/cache` 靠它定位可再生的缓存文件。
     ///
     /// 不放进 `AppState::new` 的必填参数，是因为纯路由单测没有数据目录；
@@ -194,15 +195,16 @@ impl AppState {
         // 通知中枢的应用内接收端：告警既发外部渠道，也进通知中心（18§7）。
         notify.attach_sink(crate::notify_bridge::NotifyBridge::new(bus.clone()).shared());
         let full = config.store().load_full();
-        let ech = vigilrec_net::NetClient::build_ech_clients(
-            vigilrec_net::ClientProfile::browser(&full.net.browser_profile),
-            &full.net.ech_hosts,
-        );
+        let profile = vigilrec_net::ClientProfile::browser(&full.net.browser_profile);
+        // ECH 客户端池按腿各一份（base 带该腿代理）：Api 腿常态 ECH，CDN 腿只作
+        // 竞速兜底。`net.ech_hosts` 为空 = 关闭 ECH，池为空。
+        let ech = vigilrec_net::EchByLeg::from_net_config(&full.net, profile);
         let legs = Arc::new(
             vigilrec_net::LegRegistry::from_net_config(
                 &full.net,
-                vigilrec_net::ClientProfile::browser(&full.net.browser_profile),
+                profile,
                 None,
+                Some(ech.clone()),
                 vigilrec_net::HostLimiter::new(vigilrec_net::LimitConfig::from_net(
                     &full.net.limits,
                 )),
@@ -212,8 +214,9 @@ impl AppState {
                 // 页面都打不开。留三腿全直连，等用户改完配置触发热加载。
                 tracing::warn!("代理配置非法，三腿暂按直连：{e}");
                 vigilrec_net::LegRegistry::new(
-                    vigilrec_net::ClientProfile::browser(&full.net.browser_profile),
+                    profile,
                     None,
+                    Some(ech.clone()),
                     vigilrec_net::HostLimiter::new(vigilrec_net::LimitConfig::from_net(
                         &full.net.limits,
                     )),

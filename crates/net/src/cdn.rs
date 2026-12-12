@@ -13,8 +13,10 @@
 //! 1. **阶段 1（4s）**：源 URL 与该节点**首选 TLD** 改写两条腿并发。首选 TLD
 //!    是上次竞速的胜者记录，命中可绕开被干扰的源 TLD。**被超时砍断 ≠ 判负**：
 //!    未应答的源腿在阶段 2 重新参选一次。
-//! 2. **阶段 2（12s）**：其余 TLD 候选（形态感知改写）+ 源重试腿 + 每个候选
-//!    各挂一条 **ECH 腿（延迟 2s 起跑）**。12s 上限是因为判负必须快。
+//! 2. **阶段 2（12s）**：其余 TLD 候选（形态感知改写）+ 源重试腿。12s 上限是
+//!    因为判负必须快。
+//! 3. **阶段 3（ECH 兜底）**：直连**全部失败**后才对同样的候选 URL 逐条经 ECH
+//!    通道重试（对齐 refs `cdn_get`：直连优先，ECH 只在无路可走时）。
 //!
 //! ## 三条不能随手改的不变量
 //!
@@ -23,8 +25,9 @@
 //!   `content_length != Some(0)`。
 //! - **404 仲裁**：单腿 404 可能只是边缘未同步。只有 ≥2 条腿明确 404 且**无
 //!   一条非 404** 才判"资源不存在"；其余情况是"全灭"，要带逐腿错误上报。
-//! - **ECH 腿延迟起跑**：暖 ECH 通道返回已钉 IP 的现成客户端，同刻起跑会赢下
-//!   每场竞速，违背"直连优先、ECH 兜底"（钉 CF 任播 IP 会绕开 CDN 地理调度）。
+//! - **ECH 只在直连全灭后兜底**：钉 CF 任播 IP 会绕开 CDN 地理调度，直连成功
+//!   时绝不使用 ECH；ECH 腿的失败也不参与 404 仲裁（否则一条 ECH 网络错误会
+//!   把已成立的"资源不存在"降级成"全灭"）。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -41,8 +44,11 @@ pub const FIRST_TRY_TIMEOUT: Duration = Duration::from_secs(4);
 pub const RACE_COLLECT_TIMEOUT: Duration = Duration::from_secs(12);
 /// 判「资源不存在」所需的最少明确 404 腿数。
 pub const NOT_FOUND_QUORUM: usize = 2;
-/// ECH 腿延迟起跑（happy-eyeballs）。
-pub const ECH_LEG_DELAY: Duration = Duration::from_secs(2);
+/// 阶段 3（ECH 兜底）整体预算：分片窗口 30-60s，两阶段已占 16s，这里再给 8s。
+pub const ECH_FALLBACK_TIMEOUT: Duration = Duration::from_secs(8);
+/// 阶段 3 单条候选的上限：ECH 客户端已钉好 IP、连接池预热，慢的通常是死通道，
+/// 卡满整阶段等于让后面的候选没机会参选。
+pub const ECH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// CDN 请求失败的两类结局。
 ///
@@ -451,6 +457,8 @@ impl CdnRacer {
 
         // 阶段 2：全 TLD 兜底。阶段 1 已明确失败的腿不重发；被超时砍断的腿
         // 仍在候选里，会重新参选一次（与阶段 1 的「超时不等于判负」一致）。
+        // 这里**只有直连腿**：ECH 是阶段 3 的兜底，不参与本阶段（直连健康时
+        // 一秒流量都不该走 ECH）。
         let mut tasks = tokio::task::JoinSet::new();
         for (idx, cand) in candidates.iter().enumerate() {
             if settled.contains(&idx) {
@@ -461,38 +469,8 @@ impl CdnRacer {
             tasks.spawn(async move {
                 let started = vigilrec_config::clock::mono();
                 let got = leg.get(&cand.url).await;
-                (cand.tld, Some(got), started.elapsed().as_millis() as u64)
+                (cand.tld, got, started.elapsed().as_millis() as u64)
             });
-        }
-        if let Some(ech) = self.ech.clone() {
-            // 每条候选各挂一条 ECH 腿，延迟 2s 起跑：直连健康时零流量。
-            let referer = self.referer.clone();
-            for cand in candidates {
-                let Some(host) = crate::profile::https_host(&cand.url) else {
-                    continue;
-                };
-                let ech = ech.clone();
-                let referer = referer.clone();
-                let label = format!("{}+ech", cand.tld);
-                let target = cand.url.clone();
-                tasks.spawn(async move {
-                    let started = vigilrec_config::clock::mono();
-                    tokio::time::sleep(ECH_LEG_DELAY).await;
-                    let Some(client) = ech.ech_client_for(&host).await else {
-                        return (label, None, 0);
-                    };
-                    let got = ech_get(&client, &target, referer.as_deref()).await;
-                    match &got {
-                        Ok(g) if g.status >= 500 => ech.note_server_error(&host).await,
-                        Ok(g) if g.status == 403 => {
-                            ech.note_forbidden(&host).await;
-                        }
-                        Err(e) if e.contains("connect") => ech.evict(&host).await,
-                        _ => {}
-                    }
-                    (label, Some(got), started.elapsed().as_millis() as u64)
-                });
-            }
         }
 
         let mut hit: Option<(String, Got, u64)> = None;
@@ -502,8 +480,6 @@ impl CdnRacer {
                     let Ok((label, res, elapsed)) = joined else {
                         continue;
                     };
-                    // None = ECH 候选没拿到通道，没参选。
-                    let Some(res) = res else { continue };
                     if let Some(accepted) =
                         self.settle_leg(&label, res, elapsed, &mut verdict, &mut judge)
                     {
@@ -524,6 +500,28 @@ impl CdnRacer {
             });
         }
 
+        // 阶段 3：ECH 兜底。**直连全部候选都失败之后**才对同样的候选 URL 逐条
+        // 经 ECH 通道重试——钉 CF 任播 IP 会绕开 CDN 地理调度，直连成功时绝不
+        // 使用 ECH（对齐 refs `cdn_get` 的「直连优先、ECH 只在无路可走时」）。
+        // 404 仲裁成立时也照样兜底一次：ECH 通道可能落上另一批边缘。
+        if let Some(ech) = self.ech.as_ref() {
+            let targets: Vec<(String, String, String)> = candidates
+                .iter()
+                .filter_map(|c| {
+                    crate::profile::https_host(&c.url)
+                        .map(|host| (c.tld.clone(), host, c.url.clone()))
+                })
+                .collect();
+            if let Some((tld, got, elapsed)) = self.ech_fallback(ech, &targets, &mut judge).await {
+                self.note_tld_win(&node_id, &tld, &candidates[0].tld);
+                return Ok(RaceWin {
+                    tld,
+                    elapsed_ms: elapsed,
+                    response: got.into_http(),
+                });
+            }
+        }
+
         if verdict.is_not_found() {
             return Err(CdnError::NotFound(fallback_url.to_string()));
         }
@@ -534,6 +532,83 @@ impl CdnRacer {
             url: fallback_url.to_string(),
             errors: verdict.errors,
         })
+    }
+
+    /// 阶段 3：对给定目标逐条经 ECH 通道重试（直连已全灭）。
+    ///
+    /// `targets` = `(TLD 标签, 主机名, URL)`；主机名由调用方按 `https_host`
+    /// 过滤后给出（ECH 只对 https 域名有意义）。拿不到通道的候选直接跳过
+    /// （不参选，也不进错误清单——用 base 重发一遍已失败的直连只是浪费）。
+    ///
+    /// 结果反馈与 API 腿同一套语义：5xx → 该主机降级回普通连接；403 → 驱逐
+    /// 条目重掷边缘；连接层失败 → 驱逐条目。ECH 腿的失败**不参与 404 仲裁**
+    /// （仲裁结论在直连阶段已定），只作错误明细。
+    async fn ech_fallback<F>(
+        &self,
+        ech: &EchClients,
+        targets: &[(String, String, String)],
+        judge: &mut F,
+    ) -> Option<(String, Got, u64)>
+    where
+        F: FnMut(&str, Result<&HttpResponse, &str>, u64) -> bool,
+    {
+        let deadline = vigilrec_config::clock::mono() + ECH_FALLBACK_TIMEOUT;
+        for (tld, host, url) in targets {
+            let remaining = deadline.saturating_duration_since(vigilrec_config::clock::mono());
+            if remaining.is_zero() {
+                // 预算耗尽：剩下的候选没机会了，按全灭上报（直连结论已定）
+                break;
+            }
+            // 取通道也计入阶段预算：冷启动要走 DoH + 探活（10-20s），不能把兜底
+            // 阶段挂死；被砍断的借用仍在后台继续跑，下一次请求直接命中。
+            let client = match tokio::time::timeout(remaining, ech.ech_client_for(host)).await {
+                Ok(Some(c)) => c,
+                _ => continue,
+            };
+            let budget = deadline
+                .saturating_duration_since(vigilrec_config::clock::mono())
+                .min(ECH_ATTEMPT_TIMEOUT);
+            if budget.is_zero() {
+                break;
+            }
+            let label = format!("{tld}+ech");
+            let started = vigilrec_config::clock::mono();
+            let got =
+                match tokio::time::timeout(budget, ech_get(&client, url, self.referer.as_deref()))
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(format!("ECH 超时（{}ms）", budget.as_millis())),
+                };
+            let elapsed = started.elapsed().as_millis() as u64;
+            match &got {
+                Ok(g) if g.status >= 500 => ech.note_server_error(host).await,
+                Ok(g) if g.status == 403 => {
+                    ech.note_forbidden(host).await;
+                }
+                // 只有连接层失败才驱逐条目（超时等不动缓存，与 API 腿同一判据）
+                Err(e) if e.to_ascii_lowercase().contains("connect") => ech.evict(host).await,
+                _ => {}
+            }
+            match got {
+                Ok(got) if got.usable() => {
+                    let http = got.clone().into_http();
+                    if judge(&label, Ok(&http), elapsed) {
+                        return Some((tld.clone(), got, elapsed));
+                    }
+                }
+                Ok(got) => {
+                    let desc = got.describe();
+                    judge(&label, Err(&desc), elapsed);
+                    tracing::warn!(tld = %label, error = %desc, "cdn.echLegFailed");
+                }
+                Err(e) => {
+                    judge(&label, Err(&e), elapsed);
+                    tracing::warn!(tld = %label, error = %e, "cdn.echLegFailed");
+                }
+            }
+        }
+        None
     }
 
     /// 把一条已落地的腿交给调用方判定；返回 `Some((tld, got))` 表示胜出。
@@ -721,17 +796,212 @@ mod tests {
         .collect()
     }
 
+    /// 本地明文 HTTP 桩：固定回 200 + body，并统计收到的 TCP 连接数。
+    ///
+    /// 单测没法自建 TLS 证书，所以「ECH 是否参选」用连接数判定：只要 ECH 腿
+    /// 起跑，桩一定先收到一条连接（TLS 握手失败也在计数之后）。
+    fn stub_server(body: &'static str, hits: Arc<std::sync::atomic::AtomicUsize>) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 8192];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        port
+    }
+
+    /// 一条「已探活通过」的 ECH 通道：客户端把桩主机钉到本地明文桩端口。
+    async fn ech_with_ready_channel(port: u16) -> crate::ech::EchClients {
+        let ech_client = wreq::Client::builder()
+            .no_proxy()
+            .resolve_to_addrs(
+                "media-hls.doppiocdn.com",
+                [std::net::SocketAddr::from(([127, 0, 0, 1], port))],
+            )
+            .build()
+            .unwrap();
+        let base = wreq::Client::builder().build().unwrap();
+        let ech = crate::ech::EchClients::new(base.clone(), move |_t| Ok(base.clone()))
+            .with_hosts(["doppiocdn.com".to_string()]);
+        ech.seed_ready("media-hls.doppiocdn.com", ech_client).await;
+        ech
+    }
+
+    /// 假 CDN 直连腿：固定返回给定结果（不连网）。
+    struct FakeHttp {
+        result: Result<String, String>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    fn fake_http(result: Result<String, String>) -> Arc<dyn HttpClient> {
+        Arc::new(FakeHttp {
+            result,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for FakeHttp {
+        async fn get(
+            &self,
+            _url: &str,
+            _headers: &Headers,
+        ) -> Result<HttpResponse, crate::NetError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.result {
+                Ok(body) => Ok(HttpResponse {
+                    status: 200,
+                    body: body.clone().into_bytes(),
+                    headers: Vec::new(),
+                }),
+                Err(e) => Err(crate::NetError::Request(e.clone())),
+            }
+        }
+
+        async fn post(
+            &self,
+            url: &str,
+            headers: &Headers,
+            _body: Vec<u8>,
+        ) -> Result<HttpResponse, crate::NetError> {
+            self.get(url, headers).await
+        }
+
+        async fn head(&self, _url: &str, _headers: &Headers) -> Result<u16, crate::NetError> {
+            Ok(404)
+        }
+
+        async fn get_stream(
+            &self,
+            _url: &str,
+            _headers: &Headers,
+            _sink: &mut (dyn crate::ChunkSink + Send),
+        ) -> Result<crate::StreamHead, crate::NetError> {
+            Err(crate::NetError::Request("fake".into()))
+        }
+    }
+
     /// 超时参数必须保持"判负要快"的量级：直播分片窗口只有 30-60s。
     #[test]
     fn timeouts_stay_within_segment_window() {
         assert_eq!(FIRST_TRY_TIMEOUT.as_secs(), 4);
         assert_eq!(RACE_COLLECT_TIMEOUT.as_secs(), 12);
-        assert_eq!(ECH_LEG_DELAY.as_secs(), 2);
+        assert_eq!(ECH_FALLBACK_TIMEOUT.as_secs(), 8);
+        assert_eq!(ECH_ATTEMPT_TIMEOUT.as_secs(), 3);
         assert_eq!(NOT_FOUND_QUORUM, 2);
         // 两阶段总预算必须远小于分片窗口下限（30s）
         const { assert!(FIRST_TRY_TIMEOUT.as_secs() + RACE_COLLECT_TIMEOUT.as_secs() < 30) };
-        // ECH 腿必须在阶段 2 的收集窗口内还有时间干活
-        const { assert!(ECH_LEG_DELAY.as_secs() < RACE_COLLECT_TIMEOUT.as_secs()) };
+        // 加上 ECH 兜底也不能超出分片窗口下限：超了就等于分片必过期
+        const {
+            assert!(
+                FIRST_TRY_TIMEOUT.as_secs()
+                    + RACE_COLLECT_TIMEOUT.as_secs()
+                    + ECH_FALLBACK_TIMEOUT.as_secs()
+                    < 30
+            )
+        };
+        // 单条 ECH 候选必须能在兜底阶段里跑完至少一轮
+        const { assert!(ECH_ATTEMPT_TIMEOUT.as_secs() <= ECH_FALLBACK_TIMEOUT.as_secs()) };
+    }
+
+    /// 直连成功时**绝不动用 ECH**（钉 CF 任播 IP 会绕开 CDN 地理调度）。
+    ///
+    /// 用本地明文桩数 TCP 连接数：若 ECH 阶段真的起跑，桩一定先收到一条连接
+    /// （TLS 握手失败也在计数之后），因此 `hits == 0` 足以证伪「ECH 参选」。
+    #[tokio::test]
+    async fn direct_success_never_touches_ech() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let port = stub_server("ech", hits.clone());
+        let ech = ech_with_ready_channel(port).await;
+        let racer = CdnRacer::new(fake_http(Ok("direct".into())), Some(ech), tlds());
+        let cands = vec![CdnCandidate::new(
+            "doppiocdn.com",
+            "https://media-hls.doppiocdn.com/b-hls-1/hls/9/1.m3u8",
+        )];
+        let win = racer
+            .race(&cands, &Vec::new(), |_, res, _| res.is_ok())
+            .await
+            .expect("直连成功必须胜出");
+        assert_eq!(win.response.status, 200);
+        assert_eq!(win.tld, "doppiocdn.com");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "直连成功时 ECH 腿不得起跑"
+        );
+    }
+
+    /// 直连全灭后才走 ECH：ECH 通道拿到可用响应即胜出。
+    ///
+    /// 单元测试无法自建 TLS 证书，所以直接调阶段 3 并显式给出明文桩的主机/URL
+    /// （生产路径的主机名由 `https_host` 过滤后传入，过滤本身另有测试）。
+    #[tokio::test]
+    async fn ech_fallback_wins_after_all_direct_legs_fail() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let port = stub_server("from-ech", hits.clone());
+        let ech = ech_with_ready_channel(port).await;
+        let racer = CdnRacer::new(fake_http(Ok("direct".into())), Some(ech.clone()), tlds());
+        let targets = vec![(
+            "doppiocdn.com".to_string(),
+            "media-hls.doppiocdn.com".to_string(),
+            "http://media-hls.doppiocdn.com/b-hls-1/hls/9/1.m3u8".to_string(),
+        )];
+        let mut judged = Vec::new();
+        let win = racer
+            .ech_fallback(
+                &ech,
+                &targets,
+                &mut |label: &str, res: Result<&HttpResponse, &str>, _ms| {
+                    judged.push((label.to_string(), res.is_ok()));
+                    res.is_ok()
+                },
+            )
+            .await
+            .expect("ECH 通道可用时必须胜出");
+        assert_eq!(win.0, "doppiocdn.com");
+        assert_eq!(win.1.body, b"from-ech".to_vec());
+        assert_eq!(judged.len(), 1, "只有一条候选参与判定");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "ECH 通道应被请求一次"
+        );
+    }
+
+    /// 直连全灭 + 该主机无 ECH 通道 → 不参选，最终按全灭上报（错误清单来自直连）。
+    #[tokio::test]
+    async fn ech_fallback_skips_hosts_without_channel() {
+        let ech = {
+            let base = wreq::Client::builder().build().unwrap();
+            crate::ech::EchClients::new(base.clone(), move |_t| Ok(base.clone()))
+                .with_hosts(["doppiocdn.com".to_string()])
+        };
+        ech.seed_unavailable("media-hls.doppiocdn.com").await;
+        let racer = CdnRacer::new(fake_http(Err("blocked".into())), Some(ech), tlds());
+        let cands = vec![CdnCandidate::new(
+            "doppiocdn.com",
+            "https://media-hls.doppiocdn.com/b-hls-1/hls/9/1.m3u8",
+        )];
+        let err = racer
+            .race(&cands, &Vec::new(), |_, res, _| res.is_ok())
+            .await
+            .expect_err("无任何通道时必然全灭");
+        match err {
+            CdnError::AllFailed { errors, .. } => {
+                assert_eq!(errors.len(), 1, "只有直连腿进错误清单: {errors:?}");
+            }
+            other => panic!("应判全灭，实际: {other}"),
+        }
     }
 
     /// 空 200 必须判不可用——否则会写出空分片（`.media` 边缘的真实行为）。

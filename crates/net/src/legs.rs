@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 
+use crate::ech::EchByLeg;
 use crate::limit::HostLimiter;
 use crate::profile::{ClientProfile, EchTarget};
 use crate::proxy::{
@@ -41,6 +42,9 @@ struct Slot {
 pub struct LegRegistry {
     profile: ClientProfile,
     ech: Option<EchTarget>,
+    /// 按腿 ECH 客户端池：只挂到 **Api 腿**（对齐 refs「API 常态走 ECH」）。
+    /// CDN 腿的 ECH 由竞速兜底自行取用（`CdnRacer`），browse 腿不挂。
+    ech_pool: Option<Arc<EchByLeg>>,
     limiter: Arc<HostLimiter>,
     slots: RwLock<BTreeMap<ProxyLeg, Slot>>,
     fallback: RwLock<ProxyFallback>,
@@ -92,7 +96,14 @@ impl ReloadReport {
 
 impl LegRegistry {
     /// 新建：初始三腿全部直连（与「未配置代理」等价）。
-    pub fn new(profile: ClientProfile, ech: Option<EchTarget>, limiter: Arc<HostLimiter>) -> Self {
+    ///
+    /// `ech_pool` 为按腿 ECH 客户端池（`None` = 不启用），只在 Api 腿挂上。
+    pub fn new(
+        profile: ClientProfile,
+        ech: Option<EchTarget>,
+        ech_pool: Option<Arc<EchByLeg>>,
+        limiter: Arc<HostLimiter>,
+    ) -> Self {
         let mut slots = BTreeMap::new();
         for leg in ProxyLeg::ALL {
             // 直连客户端不会失败：`build_leg(None)` 只走 `no_proxy()`。
@@ -105,7 +116,7 @@ impl LegRegistry {
             slots.insert(
                 leg,
                 Slot {
-                    client,
+                    client: attach_ech_pool(client, leg, ech_pool.as_ref()),
                     config: ProxyConfig::default(),
                 },
             );
@@ -113,6 +124,7 @@ impl LegRegistry {
         Self {
             profile,
             ech,
+            ech_pool,
             limiter,
             slots: RwLock::new(slots),
             fallback: RwLock::new(ProxyFallback::Direct),
@@ -127,9 +139,10 @@ impl LegRegistry {
         cfg: &vigilrec_config::model::NetConfig,
         profile: ClientProfile,
         ech: Option<EchTarget>,
+        ech_pool: Option<Arc<EchByLeg>>,
         limiter: Arc<HostLimiter>,
     ) -> Result<Self, crate::NetError> {
-        let reg = Self::new(profile, ech, limiter);
+        let reg = Self::new(profile, ech, ech_pool, limiter);
         let legs = ProxyLegs::from(&cfg.proxies);
         let auth = auth_from_config(&cfg.proxy_auth);
         reg.apply(
@@ -189,30 +202,11 @@ impl LegRegistry {
                 // 空腿回退环境变量（22§2.2 第 5 条：`config.yml` 显式配置优先，
                 // 空则吃 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY`）。
                 //
-                // 早先 `resolve_leg_proxy` 写好了却**零调用**——用户在 shell 里
-                // 导了 `HTTPS_PROXY`，程序完全无视，与文档承诺相反。
-                //
                 // `NO_PROXY` 的 host 级判断在这里做不了：客户端是按腿建一个，
                 // 不是按 host 建。但 `NO_PROXY=*`（CI 与部分桌面环境用它关掉
                 // 一切代理）是 host 无关的，必须尊重，否则「本机调试时突然
                 // 所有请求都走代理」会变成玄学问题。
-                let mut cfg = match legs.get(leg) {
-                    Some(url) => ProxyConfig::new(url),
-                    None => match crate::proxy::resolve_leg_proxy(None, None) {
-                        Some(env_url) => ProxyConfig::new(&env_url),
-                        None => ProxyConfig::default(),
-                    },
-                };
-                if let Some(a) = auth.get(&leg) {
-                    if cfg.has_inline_userinfo() {
-                        // 两者都给时以独立字段为准（显式字段是后来改的）。
-                        cfg.username = Some(a.username.clone());
-                        cfg.password = Some(a.password.clone());
-                    } else {
-                        cfg.username = Some(a.username.clone());
-                        cfg.password = Some(a.password.clone());
-                    }
-                }
+                let cfg = leg_proxy_from(legs, auth, leg);
                 let unchanged = current.get(&leg).is_some_and(|s| s.config == cfg);
                 if cfg.is_direct() {
                     direct.push(leg);
@@ -224,13 +218,16 @@ impl LegRegistry {
                     (true, Some(old)) => old.client.clone(),
                     _ => {
                         changed.push(leg);
-                        NetClient::build_leg(
+                        let built = NetClient::build_leg(
                             self.profile,
                             Some(&cfg),
                             self.ech.as_ref(),
                             self.limiter.clone(),
                             leg,
-                        )?
+                        )?;
+                        // Api 腿常态 ECH：ECH 通道池随客户端一起换（池本身按腿
+                        // 预建，代理不变时复用同一份）。
+                        attach_ech_pool(built, leg, self.ech_pool.as_ref())
                     }
                 };
                 built.insert(
@@ -280,6 +277,9 @@ impl LegRegistry {
     /// **不登记、不缓存**：调用方按需构造，配置改了下次自然拿到新值。
     ///
     /// `proxy` 为 `None` 或空 URL 时是显式直连（不读环境变量）。
+    ///
+    /// **不挂按腿 ECH 池**：池的 base 客户端是按全局腿代理建的，给一个换过出口的
+    /// 客户端挂上它，会让「ECH 走全局出口、业务走域出口」，平台侧看到两个 IP。
     pub fn build_for(
         &self,
         proxy: Option<&ProxyConfig>,
@@ -420,6 +420,61 @@ pub fn auth_from_config(
         }
     }
     out
+}
+
+/// `net` 段里某腿**生效**的代理配置（装配期用）。
+///
+/// 与 [`LegRegistry::apply`] 同一口径：显式配置优先，空腿回退环境变量，
+/// 独立认证字段覆盖 URL 内嵌 userinfo。ECH 客户端池（`EchByLeg`）靠它让每腿
+/// 的 ECH base 客户端与业务腿同出口——两处各算一套会出现「ECH 走直连、
+/// 业务走代理」的裂缝。
+pub fn leg_proxy_config(cfg: &vigilrec_config::model::NetConfig, leg: ProxyLeg) -> ProxyConfig {
+    leg_proxy_from(
+        &ProxyLegs::from(&cfg.proxies),
+        &auth_from_config(&cfg.proxy_auth),
+        leg,
+    )
+}
+
+/// 由已解析的分腿表 + 认证表算某腿生效代理（[`LegRegistry::apply`] 与
+/// [`leg_proxy_config`] 共用）。
+fn leg_proxy_from(
+    legs: &ProxyLegs,
+    auth: &BTreeMap<ProxyLeg, ProxyAuth>,
+    leg: ProxyLeg,
+) -> ProxyConfig {
+    let mut cfg = match legs.get(leg) {
+        Some(url) => ProxyConfig::new(url),
+        None => match crate::proxy::resolve_leg_proxy(None, None) {
+            Some(env_url) => ProxyConfig::new(&env_url),
+            None => ProxyConfig::default(),
+        },
+    };
+    // 两者都给时以独立字段为准（显式字段是后来改的）。
+    if let Some(a) = auth.get(&leg) {
+        cfg.username = Some(a.username.clone());
+        cfg.password = Some(a.password.clone());
+    }
+    cfg
+}
+
+/// 给 **Api 腿**挂上 ECH 通道池（对齐 refs：API 常态走 ECH）。
+///
+/// 其余腿刻意不挂：CDN 腿的 ECH 只作竞速兜底（`CdnRacer` 自己取通道），
+/// browse 腿必须保持与直连一致的指纹与页面行为（挂 ECH 会钉 CF 任播 IP、
+/// 改 TLS 选项）。
+fn attach_ech_pool(
+    client: Arc<NetClient>,
+    leg: ProxyLeg,
+    pool: Option<&Arc<EchByLeg>>,
+) -> Arc<NetClient> {
+    if leg != ProxyLeg::Api {
+        return client;
+    }
+    match pool.and_then(|p| p.for_leg(leg)) {
+        Some(ech) => client.with_ech(ech.clone()),
+        None => client,
+    }
 }
 
 // ───────────────────────── PX-3 降级链执行器 ─────────────────────────
@@ -1014,6 +1069,7 @@ mod tests {
     fn registry() -> LegRegistry {
         LegRegistry::new(
             ClientProfile::Plain,
+            None,
             None,
             HostLimiter::new(crate::limit::LimitConfig::default()),
         )
@@ -1719,6 +1775,7 @@ mod tests {
         let reg = LegRegistry::from_net_config(
             &cfg,
             ClientProfile::Plain,
+            None,
             None,
             HostLimiter::new(crate::limit::LimitConfig::default()),
         )

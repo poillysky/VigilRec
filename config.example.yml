@@ -67,8 +67,16 @@ recorder:
     no_realtime: false
 net:
   browser_profile: chrome
+  # ECH 借用启用名单（docs/02 §1.2.1）：[] = 关闭 ECH；["*"] = 任意主机；
+  # 其余项为精确主机或后缀（stripchat.com 覆盖 *.stripchat.com）。命中后 API
+  # 腿常态走 ECH，CDN 腿只在直连全部 TLD 失败后兜底。
   ech_hosts:
   - stripchat.com
+  - doppiocdn.com
+  - doppiocdn.media
+  - doppiocdn.net
+  - doppiocdn.org
+  - doppiocdn.live
   proxies:
     api: ''
     cdn: ''

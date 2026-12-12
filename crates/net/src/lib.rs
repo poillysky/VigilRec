@@ -48,17 +48,17 @@ fn jitter_backoff(attempt: u32) -> Duration {
 }
 
 pub use cdn::{
-    CdnCandidate, CdnError, CdnHttp, CdnRacer, RaceWin, ECH_LEG_DELAY, FIRST_TRY_TIMEOUT,
-    NOT_FOUND_QUORUM, RACE_COLLECT_TIMEOUT,
+    CdnCandidate, CdnError, CdnHttp, CdnRacer, RaceWin, ECH_ATTEMPT_TIMEOUT, ECH_FALLBACK_TIMEOUT,
+    FIRST_TRY_TIMEOUT, NOT_FOUND_QUORUM, RACE_COLLECT_TIMEOUT,
 };
-pub use ech::{EchClients, EchTarget};
+pub use ech::{EchByLeg, EchClients, EchTarget};
 pub use gbdt::{
     Gbdt, GbdtError, Model as GbdtModel, ModelSlot, Node as GbdtNode, Task as GbdtTask,
     Tree as GbdtTree,
 };
 pub use legs::{
-    auth_from_config, run_chain, AttemptError, FallbackChain, FallbackClient, FallbackOutcome,
-    LegRegistry, ReloadReport,
+    auth_from_config, leg_proxy_config, run_chain, AttemptError, FallbackChain, FallbackClient,
+    FallbackOutcome, LegRegistry, ReloadReport,
 };
 pub use limit::{HostLimiter, LimitConfig};
 pub use predict::{
@@ -297,6 +297,10 @@ pub struct NetClient {
     /// 仅当本实例由 `ech: Some(...)` 构建时为 `Some`；base 自身的这个字段
     /// 恒为 `None`——回退链只有一级，结构上杜绝来回弹跳。
     ech_base: Option<Arc<NetClient>>,
+    /// ECH 通道池（按主机名按需探活）：**API 腿常态 ECH**（对齐 refs
+    /// `api_client_for`）。`None` = 本腿不挂 ECH（CDN 腿走竞速兜底、
+    /// browse 腿要保指纹与页面行为），或 `net.ech_hosts` 为空（ECH 关闭）。
+    ech: Option<Arc<EchClients>>,
     /// 该实例服务的平台（平台分组限流键）；全局腿为 `None`，由
     /// [`Self::with_platform`] 在按房间装配时钉上。
     platform: Option<String>,
@@ -311,6 +315,7 @@ impl std::fmt::Debug for NetClient {
             .field("leg", &self.leg)
             .field("tier", &self.tier)
             .field("ech_fallback", &self.ech_base.is_some())
+            .field("ech_pool", &self.ech.is_some())
             .finish()
     }
 }
@@ -367,6 +372,7 @@ impl NetClient {
             leg,
             tier,
             ech_base,
+            ech: None,
             platform: None,
         }))
     }
@@ -386,22 +392,51 @@ impl NetClient {
             leg: self.leg,
             tier: self.tier,
             ech_base: self.ech_base.clone(),
+            ech: self.ech.clone(),
             platform: Some(platform.to_string()),
         })
     }
 
-    /// 从浏览器指纹档构造 ECH 客户端集合（22§2.2 / L2-6）。
+    /// 给本腿挂上 ECH 通道池（装配层只对 Api 腿调用）。
+    ///
+    /// 与 [`Self::with_platform`] 同为「克隆一份换字段」：连接、限流器、
+    /// ECH 池都是 `Arc` 共享，不重建任何客户端。
+    #[must_use]
+    pub fn with_ech(self: &Arc<Self>, ech: Arc<EchClients>) -> Arc<Self> {
+        if self.ech.is_some() {
+            return self.clone();
+        }
+        Arc::new(Self {
+            inner: self.inner.clone(),
+            limiter: self.limiter.clone(),
+            leg: self.leg,
+            tier: self.tier,
+            ech_base: self.ech_base.clone(),
+            ech: Some(ech),
+            platform: self.platform.clone(),
+        })
+    }
+
+    /// 按腿构造 ECH 客户端集合（22§2.2 / L2-6）。
     ///
     /// `base` 走无 ECH 的同档客户端，兼作 DoH 传输与 fail-open 回退；`build` 用
     /// `ClientProfile::build_with_proxy` 保证 ECH 注入发生在 `emulation()` 之后
     /// （`tls_options` 整组替换，提前调会被模拟档覆盖）。
-    pub fn build_ech_clients(profile: ClientProfile, hosts: &[String]) -> Arc<EchClients> {
+    ///
+    /// `proxy` 为该腿生效代理——对齐 refs `build_api_client(proxy, Some(target))`：
+    /// ECH 腿必须与业务腿同出口，否则同一平台会看到两个 IP（业务走代理、ECH
+    /// 走直连），风控判定无法解释。`None`/直连配置 → 显式 `no_proxy()`。
+    pub fn build_ech_clients_for_leg(
+        profile: ClientProfile,
+        hosts: &[String],
+        proxy: Option<proxy::ProxyConfig>,
+    ) -> Arc<EchClients> {
         let base = profile
-            .build(None, None)
+            .build_with_proxy(proxy.as_ref(), None)
             .unwrap_or_else(|_| wreq::Client::new());
         Arc::new(
             EchClients::new(base, move |target| {
-                profile.build_with_proxy(None, Some(target))
+                profile.build_with_proxy(proxy.as_ref(), Some(target))
             })
             .with_hosts(hosts.iter().cloned()),
         )
@@ -473,6 +508,7 @@ impl NetClient {
             leg,
             tier,
             ech_base,
+            ech: None,
             platform: None,
         }))
     }
@@ -595,12 +631,23 @@ impl NetClient {
         }
     }
 
-    /// 单次「逻辑尝试」：本实例 → ECH 握手失败则只用 base 重发一次。
+    /// 单次「逻辑尝试」：API 腿 ECH 常态优先 → ECH 握手失败则只用 base 重发一次。
     async fn execute_attempt(
         &self,
         req: wreq::RequestBuilder,
         url: &str,
     ) -> Result<wreq::Response, NetError> {
+        // API 腿常态 ECH（对齐 refs `api_client_for`）：该主机在 `net.ech_hosts`
+        // 名单内且已探活出通道时优先走 ECH 腿。通道不可用（未命中/负缓存/
+        // 借用失败）时**不消费** req，原样走下面的直连逻辑（fail-open）。
+        if let Some(ech) = self.ech.as_deref() {
+            let host = host_of(url);
+            if ech.allows(&host) {
+                if let Some(client) = ech.ech_client_for(&host).await {
+                    return self.execute_over_ech(ech, &host, &client, req, url).await;
+                }
+            }
+        }
         let fallback = req.try_clone();
         match self.execute_once(&self.inner, req, url).await {
             Err(NetError::EchHandshake(detail)) => {
@@ -619,6 +666,57 @@ impl NetClient {
                 }
             }
             other => other,
+        }
+    }
+
+    /// 经 ECH 通道发一次请求，并把结果反馈给 ECH 缓存。
+    ///
+    /// 对齐 refs `api_get` + `note_ech_result`：
+    /// - 5xx（CF 边缘→源站失败，如 530 zone-miss）→ 该主机降级回普通连接；
+    /// - 403（CF WAF 按边缘标记）→ 驱逐条目，下次重掷边缘；
+    /// - 连接层失败（TLS/ECH 密钥轮换被拒）→ 驱逐条目，并**只用 base 重发一次**。
+    ///
+    /// 限流/超时/重试预算完全沿用 [`Self::execute`] 的外层循环——这里只替换
+    /// 「用哪个 client 发」，不改任何预算。
+    async fn execute_over_ech(
+        &self,
+        ech: &EchClients,
+        host: &str,
+        client: &wreq::Client,
+        req: wreq::RequestBuilder,
+        url: &str,
+    ) -> Result<wreq::Response, NetError> {
+        let fallback = req.try_clone();
+        match self.execute_once(client, req, url).await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if (500..=599).contains(&status) {
+                    ech.note_server_error(host).await;
+                } else if status == 403 {
+                    ech.note_forbidden(host).await;
+                }
+                Ok(resp)
+            }
+            Err(e) => {
+                // 只有连接层失败才驱逐条目：超时（慢边缘）不该把整条通道判死
+                // （与 refs 的 `e.is_connect()` 判据一致）。
+                if matches!(&e, NetError::Request(m) if m.to_ascii_lowercase().contains("connect"))
+                {
+                    ech.evict(host).await;
+                }
+                let safe = vigilrec_config::security::strip_userinfo(url);
+                match fallback {
+                    Some(retry) => {
+                        tracing::warn!(
+                            url = %safe,
+                            error = %e,
+                            "ech.apiLegFallbackToBase"
+                        );
+                        self.execute_once(&self.inner, retry, url).await
+                    }
+                    None => Err(e),
+                }
+            }
         }
     }
 
@@ -731,6 +829,7 @@ fn wrap_ech_base(
         leg,
         tier,
         ech_base: None,
+        ech: None,
         platform: None,
     })))
 }

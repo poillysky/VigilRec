@@ -1086,11 +1086,14 @@ async fn fetch_auto_playlist(
         .collect();
 
     // CDN TLD 竞速打的是 edge-hls.*，必须走 cdn 腿（代理/指纹/限流全在里面）。
-    // ECH 通道由 L2 装配；这里没有独立 ECH 客户端，传 None 保留 CdnRacer 的
-    // 延迟起跑与降级反馈逻辑，装配层挂上后即可生效。
+    // ECH 取 Cdn 腿那份通道池：只在直连全部 TLD 都失败后兜底重试（钉 CF 任播
+    // IP 会绕开 CDN 地理调度），未装配时传 None，只跑直连基线。
     let racer = CdnRacer::new(
         ctx.http_for(vigilrec_config::ProfileLeg::Cdn),
-        ctx.ech.as_ref().map(|e| (**e).clone()),
+        ctx.ech
+            .as_ref()
+            .and_then(|e| e.for_leg(vigilrec_net::ProxyLeg::Cdn))
+            .map(|e| (**e).clone()),
         vec![],
     );
     let hdrs = sc_headers(ctx);

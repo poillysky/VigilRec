@@ -342,7 +342,9 @@ pub struct FlvConfig {
 pub struct NetConfig {
     /// wreq 指纹档：chrome / safari / firefox。
     pub browser_profile: String,
-    /// 仅对声明支持的 host 启用 ECH。
+    /// ECH 借用启用名单（语义见 docs/02 §1.2.1）：`[]` = 关闭 ECH，
+    /// `"*"` = 任意主机，其余为精确主机或后缀（`stripchat.com` 覆盖
+    /// `*.stripchat.com`）。
     pub ech_hosts: Vec<String>,
     /// 代理分腿（api/cdn/browse），空=直连。
     pub proxies: ProxiesConfig,
@@ -364,7 +366,14 @@ impl Default for NetConfig {
     fn default() -> Self {
         Self {
             browser_profile: "chrome".into(),
-            ech_hosts: vec!["stripchat.com".into()],
+            ech_hosts: vec![
+                "stripchat.com".into(),
+                "doppiocdn.com".into(),
+                "doppiocdn.media".into(),
+                "doppiocdn.net".into(),
+                "doppiocdn.org".into(),
+                "doppiocdn.live".into(),
+            ],
             proxies: ProxiesConfig::default(),
             proxy_auth: ProxyAuthConfig::default(),
             proxy_fallback: "direct".into(),

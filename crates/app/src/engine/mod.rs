@@ -174,8 +174,8 @@ pub struct EngineParts {
     pub mouflon: Arc<parking_lot::RwLock<vigilrec_media::m3u8::MouflonKeys>>,
     /// CDN 主机选路器（L2-14/L2-15）。装配层造好并挂上预测引擎后传进来。
     pub cdn: Option<Arc<vigilrec_net::CdnSelector>>,
-    /// ECH 通道池（清单/分片竞速的兜底腿）。
-    pub ech: Arc<vigilrec_net::EchClients>,
+    /// ECH 通道池（按腿各一份；清单/分片竞速取 Cdn 腿，Api 腿已挂在客户端上）。
+    pub ech: Arc<vigilrec_net::EchByLeg>,
 }
 
 /// 录制引擎。
@@ -210,8 +210,8 @@ pub struct Engine {
     /// 存在（适配器上下文每次探测都要 `clone` 一份），而挂预测引擎是之后的事
     /// （`set_predictor` 内部走锁），所以生命周期与 `predictor` 不同。
     cdn: Option<Arc<vigilrec_net::CdnSelector>>,
-    /// ECH 通道池：HLS 清单/分片的竞速兜底腿。
-    ech: Arc<vigilrec_net::EchClients>,
+    /// ECH 通道池（按腿）：CDN 腿用于清单/分片的竞速兜底。
+    ech: Arc<vigilrec_net::EchByLeg>,
     /// 指向自己的弱引用。
     ///
     /// `RoomControl::start` 只拿到 `&self`，而启动录制要 `Arc<Self>`（后台任务必须持有引擎）。
@@ -908,8 +908,9 @@ impl Engine {
             // 平台内部 ID 来自运行态（首次探测回填、落 redb `rooms` 表）：
             // 有它适配器就走按 ID 查询的主路径（docs/04 §4）。
             known_source_id: self.runtime.get(&room_id_for(&room.url)).source_model_id,
-            // CDN 竞速的第二条腿：与录制层的 `CdnRacer` 共用同一份 ECH 客户端，
-            // 否则 master 直连被 CF 拦时会退化成「所有 TLD 都失败」。
+            // CDN 竞速的兜底腿：与录制层的 `CdnRacer` 共用同一份按腿 ECH 池
+            // （各取 `for_leg(Cdn)`），否则 master 直连被 CF 拦时会退化成
+            // 「所有 TLD 都失败」。
             ech: Some(self.ech.clone()),
         }
     }

@@ -14,7 +14,7 @@
 //! - **边缘重掷**：403/连接错误驱逐条目时记一次 strike，重建时把钉接地址左旋
 //!   该计数——同列表同序重建只会落回刚才失败的那条边缘。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -24,6 +24,8 @@ use tokio::sync::Mutex;
 
 use super::doh;
 use super::probe::{probe_addr_speed, probe_ech, ProbeOutcome};
+use crate::profile::ClientProfile;
+use crate::proxy::ProxyLeg;
 use crate::NetError;
 
 /// 借用配置整体解析失败后的冷却时长。
@@ -123,7 +125,8 @@ pub struct EchClients {
     map: Arc<Mutex<HashMap<String, Entry>>>,
     /// 同主机解析在飞去重表：host → 完成广播。
     inflight: Arc<Mutex<HashMap<String, tokio::sync::broadcast::Sender<()>>>>,
-    /// `net.ech_hosts` 白名单：只对声明支持的 host 启用 ECH；空集合 = 不限制。
+    /// `net.ech_hosts` 名单：空 = **关闭 ECH**（对齐 refs `ech_enabled=false`），
+    /// `"*"` = 任意主机，其余为精确主机或后缀。
     hosts: BTreeSet<String>,
 }
 
@@ -142,7 +145,7 @@ impl EchClients {
         }
     }
 
-    /// 注入 `net.ech_hosts` 白名单（22§2.2：仅对声明支持的 host 启用 ECH）。
+    /// 注入 `net.ech_hosts` 名单（语义见 docs/02 §1.2.1）。
     pub fn with_hosts(mut self, hosts: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.hosts = hosts
             .into_iter()
@@ -151,9 +154,24 @@ impl EchClients {
         self
     }
 
-    /// 该 host 是否允许启用 ECH（白名单为空表示不限）。
+    /// 该 host 是否允许启用 ECH。
+    ///
+    /// 对齐 refs 的 `ech_enabled`（默认关）+「开启后任意 host 按需构建」：
+    /// 空名单 = 关闭（全 false）；`"*"` = 任意主机；其余项按**精确或后缀**
+    /// 匹配——`stripchat.com` 覆盖 `stripchat.com` 与 `*.stripchat.com`，
+    /// 但 `notstripchat.com` 不命中（后缀必须以 `.` 开头对齐）。大小写不敏感。
     pub fn allows(&self, host: &str) -> bool {
-        self.hosts.is_empty() || self.hosts.contains(&host.to_ascii_lowercase())
+        if self.hosts.is_empty() {
+            return false;
+        }
+        let host = host.to_ascii_lowercase();
+        self.hosts.iter().any(|entry| {
+            entry == "*"
+                || host == *entry
+                || host
+                    .strip_suffix(entry.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
     }
 
     /// 基础客户端（回退用）。
@@ -466,6 +484,79 @@ impl EchClients {
     }
 }
 
+#[cfg(test)]
+impl EchClients {
+    /// 测试专用：写入一条「探活通过」的条目，跳过 DoH + 探活全链路（真网不可用）。
+    pub(crate) async fn seed_ready(&self, host: &str, client: wreq::Client) {
+        self.map.lock().await.insert(
+            host.to_ascii_lowercase(),
+            Entry {
+                client: Some(client),
+                expires: vigilrec_config::clock::mono() + ENTRY_TTL,
+            },
+        );
+    }
+
+    /// 测试专用：写入一条负缓存条目（该主机无 ECH 通道）。
+    pub(crate) async fn seed_unavailable(&self, host: &str) {
+        self.map.lock().await.insert(
+            host.to_ascii_lowercase(),
+            Entry {
+                client: None,
+                expires: vigilrec_config::clock::mono() + ENTRY_NEG_TTL,
+            },
+        );
+    }
+}
+
+/// 按腿分组的 ECH 客户端池。
+///
+/// 对齐 refs `StripchatApi::new`：API 与 CDN 各持一份 `EchClients`——两者的
+/// base 客户端在代理/超时/H2 参数上不同（ECH 腿必须与业务腿同一出口，否则
+/// 「ECH 走直连、业务走代理」会让平台侧看到两个 IP）。借用配置本身是进程级
+/// 槽位共享的，多份集合不会重复借用。
+///
+/// 策略：**API 腿常态走 ECH**（见 [`crate::NetClient::with_ech`]）；**CDN 腿只在
+/// 直连全部 TLD 失败后的兜底阶段使用**（见 [`crate::CdnRacer`]）；browse 腿不挂。
+pub struct EchByLeg {
+    by_leg: BTreeMap<ProxyLeg, Arc<EchClients>>,
+}
+
+impl EchByLeg {
+    /// 按 `net` 段构建三腿 ECH 客户端池（装配层调用一次，全进程共享）。
+    ///
+    /// `net.ech_hosts` 为空 = 关闭 ECH（对齐 refs `ech_enabled: false`）：一个
+    /// 客户端都不建，整池为空，调用方全部拿到 `None`，等价于「无 ECH 能力」。
+    pub fn from_net_config(
+        net: &vigilrec_config::model::NetConfig,
+        profile: ClientProfile,
+    ) -> Arc<Self> {
+        let mut by_leg: BTreeMap<ProxyLeg, Arc<EchClients>> = BTreeMap::new();
+        if net.ech_hosts.is_empty() {
+            return Arc::new(Self { by_leg });
+        }
+        for leg in ProxyLeg::ALL {
+            let proxy = crate::legs::leg_proxy_config(net, leg);
+            let proxy = if proxy.is_direct() { None } else { Some(proxy) };
+            by_leg.insert(
+                leg,
+                crate::NetClient::build_ech_clients_for_leg(profile, &net.ech_hosts, proxy),
+            );
+        }
+        Arc::new(Self { by_leg })
+    }
+
+    /// 某腿的 ECH 客户端集合；未构建（ECH 关闭）返回 `None`。
+    pub fn for_leg(&self, leg: ProxyLeg) -> Option<&Arc<EchClients>> {
+        self.by_leg.get(&leg)
+    }
+
+    /// 一个集合都没有 = ECH 关闭。
+    pub fn is_empty(&self) -> bool {
+        self.by_leg.is_empty()
+    }
+}
+
 /// 竞速后保留的钉接地址数（按实测速度排序）。
 const RACE_KEEP_ADDRS: usize = 8;
 /// 体数据达到该字节数即按真实吞吐计分，否则降级为握手延迟样本。
@@ -662,19 +753,35 @@ pub use crate::profile::ech_tls_options;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use crate::profile::BrowserEmulation;
-    /// `net.ech_hosts` 白名单只对列出的主机启用 ECH；空集合保持旧的「不限」语义。
+    /// `net.ech_hosts` 语义（docs/02 §1.2.1）：空 = 关闭、`*` = 任意主机、
+    /// 其余精确或后缀命中，非后缀不命中。
     #[test]
-    fn ech_hosts_whitelist_limits_targets() {
+    fn ech_hosts_semantics() {
         let base = wreq::Client::new();
         let ec = EchClients::new(base.clone(), move |_t| Ok(base.clone()))
             .with_hosts(["A.Example".to_string()]);
-        assert!(ec.allows("a.example"), "白名单应大小写无关");
-        assert!(ec.allows("A.EXAMPLE"));
-        assert!(!ec.allows("b.example"), "白名单外的主机不应启用 ECH");
+        assert!(ec.allows("a.example"), "精确命中应大小写无关");
+        assert!(ec.allows("A.EXAMPLE"), "精确命中应大小写无关");
+        assert!(ec.allows("cdn.a.example"), "后缀命中（*.a.example）");
+        assert!(!ec.allows("b.example"), "名单外的主机不应启用 ECH");
+        assert!(!ec.allows("nota.example"), "非 . 边界的后缀不算命中");
+        assert!(!ec.allows("a.example.evil"), "后缀只允许更深的子域");
+
+        // 空名单 = 关闭 ECH（对齐 refs `ech_enabled=false`）
+        let off = EchClients::new(wreq::Client::new(), |_t| {
+            Err(NetError::Request(String::new()))
+        })
+        .with_hosts(Vec::<String>::new());
+        assert!(!off.allows("anything.invalid"), "空名单必须关闭 ECH");
+        assert!(!off.allows("*"), "空名单下连 * 也不该放行");
+
+        // `*` = 任意主机
         let open = EchClients::new(wreq::Client::new(), |_t| {
             Err(NetError::Request(String::new()))
-        });
-        assert!(open.allows("anything.invalid"), "空集合 = 不限制");
+        })
+        .with_hosts(["*".to_string()]);
+        assert!(open.allows("anything.invalid"));
+        assert!(open.allows("EDGE-HLS.doppiocdn.net"));
     }
 
     use super::*;

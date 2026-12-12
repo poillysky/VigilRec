@@ -71,9 +71,12 @@ impl Engine {
             }
         }
         // 清单与分片共用同一个竞速器：首选 TLD 记忆跨两类请求生效。
+        // ECH 取 Cdn 腿那份通道池（只在直连全 TLD 失败后兜底）。
         let racer = Arc::new(vigilrec_net::CdnRacer::new(
             vigilrec_net::CdnHttp::Shared(c.client.clone()),
-            Some((*self.ech).clone()),
+            self.ech
+                .for_leg(vigilrec_net::ProxyLeg::Cdn)
+                .map(|e| (**e).clone()),
             Vec::new(),
         ));
         // 开播初期档位等待（D-02）：窗口内等目标档位，超时就近降级并发事件。
