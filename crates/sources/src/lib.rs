@@ -17,6 +17,7 @@ pub mod quality;
 pub mod registry;
 pub mod retry;
 pub mod roundoutcome;
+pub mod sidecar;
 
 pub use retry::RetryPolicy;
 pub mod status;

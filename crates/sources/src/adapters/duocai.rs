@@ -102,8 +102,8 @@ fn room_to_baoyu(r: &RoomInfo) -> BaoyuRoom {
         name: r.name.clone(),
         title: r.name.clone(),
         cover: cover_url_of(r).unwrap_or_default(),
-        // 多彩 ws 拿不到权威「真在播」(参考项目 live_in)，f28==2 只是真人房分类。
-        // 卡片用候选态：真人房且有人气才显示在线；真在播由 Agora 实测兜底。
+        // 真在播 = `f28==2`（真人房型）且 `f12==2`（服务端 onAir，§40 实测）。
+        // 旧注释说的「Agora 实测兜底」已不需要：缺少 f12 的房即便热度很高也未开播。
         online: r.online_hint(),
         // 界面热度 = f21 / 2（§35 实测对齐），不是原始 f21。
         viewers: r.heat as i64,

@@ -38,6 +38,29 @@ impl AdapterRegistry {
         ])
     }
 
+    /// 内置 + 声明式侧载：侧载插在 generic 之前（专有优先，generic 最后）。
+    ///
+    /// 侧载失败不改变内置注册表：`sidecar::load` 只返回能用的部分，
+    /// 目录缺失/清单损坏都在那里被吞成 `warn`。
+    pub fn builtin_with_sidecars(dir: &std::path::Path) -> Self {
+        let mut adapters = Self::builtin().adapters;
+        let reserved = Self::builtin_names();
+        let extra = crate::sidecar::load(dir, &reserved);
+        if !extra.is_empty() {
+            let at = adapters.len().saturating_sub(1);
+            adapters.splice(at..at, extra);
+        }
+        Self::new(adapters)
+    }
+
+    /// 内置平台名（侧载查重用）。
+    ///
+    /// 从 [`Self::builtin`] 现取而不是再抄一份清单：两份清单一旦漂移，
+    /// 侧载就可能覆盖某个新增内置平台，而这正是侧载最危险的失败方式。
+    pub fn builtin_names() -> Vec<&'static str> {
+        Self::builtin().names()
+    }
+
     /// 按平台名精确取适配器。
     pub fn for_platform(&self, platform: &str) -> Option<Arc<dyn SourceAdapter>> {
         self.adapters.iter().find(|a| a.name() == platform).cloned()

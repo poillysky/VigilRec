@@ -220,6 +220,15 @@ impl Engine {
         // 累加（分片重试、token 刷新、后处理 actor 明细）。
         let metrics = p.metrics.clone();
         vigilrec_config::metrics::set_global(metrics.clone());
+        // 声明式侧载目录取「配置文件所在目录 / data/adapters」：配置与数据都
+        // 跟着部署目录走，不引入新配置项（D-05）。目录不存在时等价于没有侧载。
+        let sidecar_dir = p
+            .store
+            .path()
+            .parent()
+            .map(|d| d.join(vigilrec_sources::sidecar::SIDECAR_DIR))
+            .unwrap_or_else(|| std::path::PathBuf::from(vigilrec_sources::sidecar::SIDECAR_DIR));
+        let adapters = AdapterRegistry::builtin_with_sidecars(&sidecar_dir);
         let engine = Arc::new(Self {
             store: p.store,
             repo: p.repo,
@@ -232,7 +241,7 @@ impl Engine {
             state_hub: p.state_hub,
             live_cache: Mutex::new(RoomCache::new()),
             rooms: RoomState::default(),
-            adapters: AdapterRegistry::builtin(),
+            adapters,
             post: p.post,
             mouflon: p.mouflon,
             predictor: OnceLock::new(),
