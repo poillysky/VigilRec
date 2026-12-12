@@ -834,14 +834,14 @@ where
                 ));
             }
             Ok(Err(e)) => {
-                return Err(StreamEnd::new(
+                return Err(StreamEnd::infra(
                     MediaEnd::Transient,
                     "agora.ws",
                     format!("WS 读失败：{e}"),
                 ));
             }
             Ok(Ok(None)) => {
-                return Err(StreamEnd::new(
+                return Err(StreamEnd::infra(
                     MediaEnd::Transient,
                     "agora.ws",
                     "edge 主动关闭连接".to_string(),

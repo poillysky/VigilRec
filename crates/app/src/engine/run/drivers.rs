@@ -30,11 +30,12 @@ impl Engine {
             None,
         );
         match session {
-            Err(e) => Err(StreamEnd::new(
-                MediaEnd::Fatal,
-                "store_failed",
-                format!("建会话失败：{e}"),
-            )),
+            Err(e) => {
+                Err(
+                    StreamEnd::storage(MediaEnd::Fatal, "store_failed", format!("建会话失败：{e}"))
+                        .with_recovery(Recovery::PausePermanent),
+                )
+            }
             Ok(session) => {
                 self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
                     v.current_session = Some(session.id);
@@ -186,11 +187,12 @@ impl Engine {
             None,
         );
         match session {
-            Err(e) => Err(StreamEnd::new(
-                MediaEnd::Fatal,
-                "store_failed",
-                format!("建会话失败：{e}"),
-            )),
+            Err(e) => {
+                Err(
+                    StreamEnd::storage(MediaEnd::Fatal, "store_failed", format!("建会话失败：{e}"))
+                        .with_recovery(Recovery::PausePermanent),
+                )
+            }
             Ok(session) => {
                 self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
                     v.current_session = Some(session.id);
@@ -358,11 +360,12 @@ impl Engine {
             None,
         );
         match session {
-            Err(e) => Err(StreamEnd::new(
-                MediaEnd::Fatal,
-                "store_failed",
-                format!("建会话失败：{e}"),
-            )),
+            Err(e) => {
+                Err(
+                    StreamEnd::storage(MediaEnd::Fatal, "store_failed", format!("建会话失败：{e}"))
+                        .with_recovery(Recovery::PausePermanent),
+                )
+            }
             Ok(session) => {
                 self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
                     v.current_session = Some(session.id);

@@ -192,7 +192,7 @@ impl Engine {
                         let streak = engine.rooms.bump_no_media(&id);
                         if streak == 1 {
                             engine.set_error(&id, &end.code, &end.message);
-                            engine.record_layer_failure(&end.code, &end.message);
+                            engine.record_layer_failure(&end);
                             let host = engine.runtime.get(&id).host_name;
                             engine
                                 .alert(
@@ -216,7 +216,7 @@ impl Engine {
                         // 重试，等人更新 Cookie 后手动恢复（对齐 docs/04 §2.3）。
                         let streak = engine.rooms.bump_auth_fail(&id);
                         engine.set_error(&id, &end.code, &end.message);
-                        engine.record_layer_failure(&end.code, &end.message);
+                        engine.record_layer_failure(&end);
                         let host = engine.runtime.get(&id).host_name;
                         if streak == 1 {
                             engine
@@ -271,7 +271,7 @@ impl Engine {
                     }
                     lifecycle::Action::Fail => {
                         engine.set_error(&id, &end.code, &end.message);
-                        engine.record_layer_failure(&end.code, &end.message);
+                        engine.record_layer_failure(&end);
                     }
                     // `run_room` 已把这两种动作转成 `Ok`（正常收尾），这里不会命中；
                     // 留分支是为了让「所有动作都有归属」在类型层成立。
@@ -303,18 +303,24 @@ impl Engine {
     ) -> Result<(), StreamEnd> {
         let cfg = self.store.load_full();
         let room = self.room_cfg(&cfg, room_id).ok_or_else(|| {
-            StreamEnd::new(
+            StreamEnd::control(
                 MediaEnd::Fatal,
                 "room_missing",
                 format!("房间不存在：{room_id}"),
             )
+            .with_retryable(false)
+            .with_metric_code("config_missing")
+            .with_recovery(Recovery::PausePermanent)
         })?;
         let adapter = self.adapters.for_platform(&room.platform).ok_or_else(|| {
-            StreamEnd::new(
+            StreamEnd::control(
                 MediaEnd::Fatal,
                 "unknown_platform",
                 format!("未知平台：{}", room.platform),
             )
+            .with_retryable(false)
+            .with_metric_code("config_missing")
+            .with_recovery(Recovery::PausePermanent)
         })?;
         // 同平台启动串行：每平台一把容量 1 的许可，不同平台天然并行。
         // 许可在本场进入 `Recording` 时释放（见 `set_state`），因此下一场一定
@@ -324,7 +330,7 @@ impl Engine {
         let sem = self.rooms.platform_start_sem(&platform);
         let permit = tokio::select! {
             p = sem.acquire_owned() => p.map_err(|e| {
-                StreamEnd::new(
+                StreamEnd::infra(
                     MediaEnd::Fatal,
                     "start_queue_closed",
                     format!("启动队列已关闭：{e}"),
@@ -514,7 +520,7 @@ impl Engine {
                 &format!("{why}，暂停新录制"),
             )
             .await;
-            return Err(StreamEnd::new(MediaEnd::Fatal, "disk_low", why));
+            return Err(StreamEnd::storage(MediaEnd::Fatal, "disk_low", why));
         }
         // 录制中周期复查：**只**看本房间落根的 staging 是否到 Stop。
         // archive 是全局单根、满了只由调度侧停新会话，绝不在这里掐在录会话——
@@ -585,11 +591,12 @@ impl Engine {
             )
         };
         if let Err(e) = std::fs::create_dir_all(&paths.dir) {
-            return Err(StreamEnd::new(
+            return Err(StreamEnd::storage(
                 MediaEnd::Fatal,
                 "io_failed",
                 format!("创建会话目录失败 {}: {e}", paths.dir.display()),
-            ));
+            )
+            .with_recovery(Recovery::PausePermanent));
         }
 
         self.metrics.room_started();
@@ -673,10 +680,14 @@ impl Engine {
                     match self.probe_status(room_id).await {
                         // 大厅/群秀在开录前是允许的，这里同样算「本该有流」。
                         Ok(s) => Some(s.is_live() || s == LiveStatus::GroupShow),
-                        Err((code, e)) => {
+                        Err(end) => {
                             // 探测不通时不硬判：按离线收尾，下一轮调度探测会把
                             // 真故障重新暴露出来。
-                            tracing::warn!(%code, error = %e, "会话结束但探测失败，按离线处理");
+                            tracing::warn!(
+                                code = %end.code,
+                                error = %end.message,
+                                "会话结束但探测失败，按离线处理"
+                            );
                             None
                         }
                     }
@@ -720,11 +731,13 @@ impl Engine {
                         // 平台说在播却拿不到视频：交给任务层按连续次数决定是否报警。
                         // 类别必须是 `LiveNoMedia`（而不是 `Fatal`），否则任务层会把它
                         // 当一次性真故障，丢掉 streak 与 5 分钟冷却。
-                        return Err(StreamEnd::new(
+                        return Err(StreamEnd::protocol(
                             MediaEnd::LiveNoMedia,
                             "agora.no_media_live",
                             end.message,
-                        ));
+                        )
+                        .with_retryable(false)
+                        .with_metric_code("no_media_live"));
                     }
                     // 软失败 / 鉴权失效：会话层不写面板错误，交给 `start()` 的
                     // 收尾按连续次数退避、告警与暂停。类别原样上抛，任务层据此分派。
@@ -779,9 +792,9 @@ impl Engine {
             &layout,
         )
         .await
-        // 收尾/归档错误码全是确定性故障（`io_failed`/`unplayable`/`artifact_*`），
-        // 类别在边界处一次给定为 `Fatal`，码与消息原样保留。
-        .map_err(|(code, message)| StreamEnd::new(MediaEnd::Fatal, code, message))?;
+        // 收尾/归档错误的层、可重试标记与恢复策略都由 finalize 侧（产生点）
+        // 随 `StreamEnd` 给出，这里只负责继续上抛。
+        ?;
         // 正常结束（主播下播/用户停止）：清零连续异常，并立刻刷新在线状态，
         // 面板不用等下一轮 30 秒探测就能从「在播」翻到「离线」。
         self.rooms.reset_no_media(room_id);

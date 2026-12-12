@@ -300,7 +300,8 @@ impl Engine {
                     split_reason,
                 )
                 .map_err(|e| {
-                    StreamEnd::new(MediaEnd::Fatal, "store_failed", format!("建会话失败：{e}"))
+                    StreamEnd::storage(MediaEnd::Fatal, "store_failed", format!("建会话失败：{e}"))
+                        .with_recovery(Recovery::PausePermanent)
                 })?;
             if run_id.is_none() {
                 run_id = Some(session.id);
@@ -316,11 +317,12 @@ impl Engine {
             // —— 组装本 part 的写线程与 runner ——
             let writer_cfg = writer_config(&session_cfg, &cur_paths.media);
             let writer = SessionWriter::spawn(writer_cfg).map_err(|e| {
-                StreamEnd::new(
+                StreamEnd::storage(
                     MediaEnd::Fatal,
                     "io_failed",
                     format!("打开写线程失败 {}: {e}", cur_paths.media.display()),
                 )
+                .with_recovery(Recovery::PausePermanent)
             })?;
             let runner = SessionRunner::new(
                 session_cfg.clone(),
@@ -515,7 +517,7 @@ impl Engine {
                     let media = cur_paths.dir.join(format!("{stem}.{container}"));
                     let index = cur_paths.dir.join(format!("{stem}.idx"));
                     if let Err(e) = std::fs::rename(&cur_paths.media, &media) {
-                        return Err(StreamEnd::new(
+                        return Err(StreamEnd::storage(
                             MediaEnd::Fatal,
                             "io_failed",
                             format!(
@@ -523,7 +525,8 @@ impl Engine {
                                 cur_paths.media.display(),
                                 media.display()
                             ),
-                        ));
+                        )
+                        .with_recovery(Recovery::PausePermanent));
                     }
                     // 索引跟着媒体一起改；缺失（异常断流）时忽略。
                     let old_index = cur_paths.index.clone();
@@ -567,11 +570,12 @@ impl Engine {
                     index,
                 };
                 if let Err(e) = std::fs::create_dir_all(&cur_paths.dir) {
-                    return Err(StreamEnd::new(
+                    return Err(StreamEnd::storage(
                         MediaEnd::Fatal,
                         "io_failed",
                         format!("创建 part 目录失败 {}: {e}", cur_paths.dir.display()),
-                    ));
+                    )
+                    .with_recovery(Recovery::PausePermanent));
                 }
                 // —— 滚动合并：已满组立即产出成品，不阻塞下一分片录制 ——
                 //
@@ -684,7 +688,7 @@ pub(super) fn zero_fragment_error(
     let reason = reason.unwrap_or("no_fragments");
     // 类别由阶段 Hook（错误码的产生点）一并给出：FC2 死 token 是自愈型瞬时错误，
     // 其余平台按真故障收口，这里不再按码字符串反查。
-    Some(StreamEnd::new(
+    Some(StreamEnd::infra(
         kind,
         code,
         format!("起录一帧未录到（{reason}），疑似死 token，退避重试"),

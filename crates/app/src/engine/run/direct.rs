@@ -26,7 +26,8 @@ impl Engine {
                 None,
             )
             .map_err(|e| {
-                StreamEnd::new(MediaEnd::Fatal, "store_failed", format!("建会话失败：{e}"))
+                StreamEnd::storage(MediaEnd::Fatal, "store_failed", format!("建会话失败：{e}"))
+                    .with_recovery(Recovery::PausePermanent)
             })?;
         self.set_state(c.room_id, "Recording");
         self.runtime.update(c.room_id, |v: &mut RoomRuntimeView| {
@@ -110,7 +111,7 @@ impl Engine {
                     )
                     .await
                     .map_err(|e| {
-                        StreamEnd::new(
+                        StreamEnd::protocol(
                             MediaEnd::Fatal,
                             "download_failed",
                             format!("直链下载失败：{e}"),
@@ -118,7 +119,7 @@ impl Engine {
                     })?
             }
             Err(e) => {
-                return Err(StreamEnd::new(
+                return Err(StreamEnd::protocol(
                     MediaEnd::Fatal,
                     "download_failed",
                     format!("直链分块下载失败：{e}"),

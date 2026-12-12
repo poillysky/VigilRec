@@ -23,7 +23,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::sleep;
-use vigilrec_contract::{MediaEnd, PartBoundary, PartRef, PartSealed, SplitReason, StreamEnd};
+use vigilrec_contract::{
+    MediaEnd, PartBoundary, PartRef, PartSealed, Recovery, SplitReason, StreamEnd,
+};
 use vigilrec_media::writer::{
     Fragment, ProgressCounters, SessionWriter, WriteSummary, WriterConfig, WRITE_QUEUE_CAP,
 };
@@ -219,11 +221,12 @@ struct NativeRecorder {
 impl NativeRecorder {
     fn new(job: &mut NativeJob) -> Result<Self, StreamEnd> {
         let writer = SessionWriter::spawn(writer_cfg(&job.media)).map_err(|e| {
-            StreamEnd::new(
+            StreamEnd::storage(
                 MediaEnd::Fatal,
                 "io_failed",
                 format!("打开写线程失败 {}: {e}", job.media.display()),
             )
+            .with_recovery(Recovery::PausePermanent)
         })?;
         if let Some(slot) = &job.progress {
             if let Ok(mut guard) = slot.lock() {
@@ -307,11 +310,10 @@ impl NativeRecorder {
     fn rotate(&mut self, started_ms: i64, reason: SplitReason) -> Result<(), StreamEnd> {
         let media_ms = self.mux.as_ref().map_or(0, |mux| mux.media_duration_ms());
         let Some(mux) = self.mux.take() else {
-            return Err(StreamEnd::new(
-                MediaEnd::Fatal,
-                "io_failed",
-                "BIGO 原生封装器已关闭",
-            ));
+            return Err(
+                StreamEnd::storage(MediaEnd::Fatal, "io_failed", "BIGO 原生封装器已关闭")
+                    .with_recovery(Recovery::PausePermanent),
+            );
         };
         let mut sink = mux.into_inner();
         let _ = sink.flush();
@@ -339,11 +341,12 @@ impl NativeRecorder {
             next
         };
         let writer = SessionWriter::spawn(writer_cfg(&next)).map_err(|e| {
-            StreamEnd::new(
+            StreamEnd::storage(
                 MediaEnd::Fatal,
                 "io_failed",
                 format!("BIGO 原生轮转开新文件失败 {}: {e}", next.display()),
             )
+            .with_recovery(Recovery::PausePermanent)
         })?;
         if let Some(slot) = &self.progress {
             if let Ok(mut guard) = slot.lock() {
@@ -439,11 +442,12 @@ impl NativeRecorder {
 pub async fn record_native(mut job: NativeJob) -> Result<NativeResult, StreamEnd> {
     if let Some(parent) = job.media.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
-            StreamEnd::new(
+            StreamEnd::storage(
                 MediaEnd::Fatal,
                 "io_failed",
                 format!("创建目录失败 {}: {e}", parent.display()),
             )
+            .with_recovery(Recovery::PausePermanent)
         })?;
     }
     let max_duration_ms = if job.max_duration_sec > 0 {
@@ -484,7 +488,7 @@ pub async fn record_native(mut job: NativeJob) -> Result<NativeResult, StreamEnd
     ) -> Result<bool, StreamEnd> {
         *failures = failures.saturating_add(1);
         if *failures >= limit {
-            return Err(StreamEnd::new(
+            return Err(StreamEnd::protocol(
                 MediaEnd::StreamEnded,
                 "native_dead",
                 format!("连续 {failures} 次{reason}"),
@@ -711,7 +715,7 @@ fn feed_frame(
                     tracing::warn!(error = %msg, "BIGO 原生媒体时钟跳变，重建媒体连接");
                     Ok(FeedOutcome::Reconnect)
                 }
-                Err(err) => Err(StreamEnd::new(
+                Err(err) => Err(StreamEnd::storage(
                     MediaEnd::Fatal,
                     "native_write",
                     format!("BIGO 原生 TS 写入失败：{err}"),
@@ -722,7 +726,7 @@ fn feed_frame(
             tracing::warn!(error = %msg, "BIGO 原生媒体时钟跳变，重建媒体连接");
             Ok(FeedOutcome::Reconnect)
         }
-        Err(err) => Err(StreamEnd::new(
+        Err(err) => Err(StreamEnd::storage(
             MediaEnd::Fatal,
             "native_write",
             format!("BIGO 原生 TS 写入失败：{err}"),

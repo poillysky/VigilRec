@@ -465,28 +465,32 @@ pub(super) fn plan_tag(plan: &StreamPlan) -> StreamPlanTag {
     }
 }
 
-/// 直链响应状态码 → 明确错误（码 + 类别）。
+/// 直链响应状态码 → 明确错误（码 + 类别 + 层 + 恢复策略）。
 ///
 /// 401/403 视为鉴权失效（→ orchestrator 暂停并提示换 Cookie）；
 /// 404/410 视为资源不存在（→ `upstream`，瞬时）；
 /// 其余 4xx 视为永久错误；
 /// 5xx/429 等可重试状态返回 `None`，交给分块下载器自身的重试逻辑。
 ///
-/// 结束类别在这里（产生点）直接给出，`engine/lifecycle::decide` 不再按码反查。
+/// 判定要素在这里（产生点）直接给出：`engine/lifecycle::decide` 不再按码反查
+/// 类别，编排层与指标也不再查「码 → 层 / 恢复策略」表。
 pub(super) fn classify_direct_status(status: u16) -> Option<StreamEnd> {
     match status {
-        401 | 403 => Some(StreamEnd::new(
-            MediaEnd::AuthExpired,
-            ErrCode::AuthExpired.as_str(),
-            format!("直链鉴权失败（HTTP {status}），可能 Cookie 失效"),
-        )),
-        404 | 410 => Some(StreamEnd::new(
+        401 | 403 => Some(
+            StreamEnd::sources(
+                MediaEnd::AuthExpired,
+                ErrCode::AuthExpired.as_str(),
+                format!("直链鉴权失败（HTTP {status}），可能 Cookie 失效"),
+            )
+            .with_retryable(false),
+        ),
+        404 | 410 => Some(StreamEnd::sources(
             MediaEnd::Transient,
             "upstream",
             format!("直链资源不存在（HTTP {status}）"),
         )),
         429 => None, // 限流：交给下载器退避重试
-        s if (400..500).contains(&s) => Some(StreamEnd::new(
+        s if (400..500).contains(&s) => Some(StreamEnd::protocol(
             MediaEnd::Fatal,
             "download_failed",
             format!("直链请求被拒绝（HTTP {s}）"),
@@ -495,99 +499,48 @@ pub(super) fn classify_direct_status(status: u16) -> Option<StreamEnd> {
     }
 }
 
-/// 错误码 → 架构层 + 稳定码 + 是否可重试。
+/// `SourceError` → 会话结束（类别 + 层 + 码 + 消息 + 恢复策略）。
 ///
-/// 这是「失败归口」的唯一分类表：引擎边界把 `(code, message)` 折成
-/// [`LayerError`] 时只查这一张表。未知码归 `Infra` 而不是 panic——线上
-/// 最怕的是「分类失败把录制进程带走」。
-pub(super) fn classify_layer(code: &str) -> (Layer, &'static str, bool) {
-    match code {
-        // L1 接入适配：探测、解析、平台私有密钥。
-        "offline" => (Layer::L1Sources, "offline", false),
-        "AUTH_EXPIRED" => (Layer::L1Sources, "AUTH_EXPIRED", false),
-        "rate_limited" => (Layer::L1Sources, "rate_limited", true),
-        "upstream" => (Layer::L1Sources, "upstream", true),
-        "unsupported" => (Layer::L1Sources, "unsupported", false),
-        "network" => (Layer::L1Sources, "network", true),
-        "decrypt_failed" => (Layer::L1Sources, "decrypt_failed", false),
-        "probe_failed" => (Layer::L1Sources, "probe_failed", true),
-        // L5 控制面：配置/调度层面根本找不到对象。
-        "room_missing" | "unknown_platform" => (Layer::L5Control, "config_missing", false),
-        // L2 协议取流。
-        "NET_TIMEOUT" => (Layer::L2Protocol, "NET_TIMEOUT", true),
-        "NET_RATE_LIMIT" => (Layer::L2Protocol, "NET_RATE_LIMIT", true),
-        "NET_FORBIDDEN" => (Layer::L2Protocol, "NET_FORBIDDEN", false),
-        "SEG_INVALID" => (Layer::L2Protocol, "SEG_INVALID", true),
-        "CDN_DOWN" => (Layer::L2Protocol, "CDN_DOWN", true),
-        "stream_ended" => (Layer::L2Protocol, "stream_ended", false),
-        // 平台在播、会话却没有任何视频：这才是需要报警的「在线但取不到流」。
-        "agora.no_media_live" => (Layer::L2Protocol, "no_media_live", false),
-        // Agora AP/edge 选路失败：网关临时不给节点，退避重试即可恢复，
-        // 不能归到 unclassified（旧行为既不退避、也每轮刷 ERROR）。
-        "agora.ap_unreachable"
-        | "agora.ap_empty_body"
-        | "agora.ap_bad_json"
-        | "agora.no_edge"
-        | "agora.join_timeout" => (Layer::L2Protocol, "agora_ap", true),
-        "download_failed" => (Layer::L2Protocol, "download_failed", true),
-        // BIGO 原生：连续重连拿不到帧，先重探一次区分下播与真故障。
-        "native_dead" => (Layer::L2Protocol, "native_dead", true),
-        // 原生 TS 封装写入失败是落盘问题，不是上游。
-        "native_write" => (Layer::L3aStorage, "native_write", true),
-        // L3a 热落盘。
-        "store_failed" => (Layer::L3aStorage, "store_failed", true),
-        "io_failed" => (Layer::L3aStorage, "io_failed", true),
-        "disk_low" => (Layer::L3aStorage, "disk_low", true),
-        "session_failed" => (Layer::L3aStorage, "session_failed", true),
-        // L3b 冷归档。
-        "artifact_missing" => (Layer::L3bArchive, "artifact_missing", false),
-        "artifact_rejected" => (Layer::L3bArchive, "artifact_rejected", false),
-        "unplayable" => (Layer::L3bArchive, "unplayable", false),
-        "merge_failed" => (Layer::L3bArchive, "merge_failed", true),
-        "artifact_commit_failed" => (Layer::L3bArchive, "artifact_commit_failed", true),
-        // L4 后处理。
-        "post_failed" => (Layer::L4Post, "post_failed", true),
-        _ => (Layer::Infra, "unclassified", false),
-    }
-}
-
-/// `SourceError` → (结束类别, 稳定错误码)。
-///
-/// 这是 L1 错误折成会话结束的**唯一**分类点：类别按变体给出（逐变体 `match`，
-/// 编译器保证不漏），编排层不再拿码字符串反查表。
-fn source_error_parts(e: &vigilrec_sources::SourceError) -> (MediaEnd, &'static str) {
-    use vigilrec_sources::SourceError as E;
-    match e {
-        // 平台说不在播：会话正常收尾（是否真下播由上层重探确认）。
-        E::Offline => (MediaEnd::StreamEnded, "offline"),
-        // 鉴权失效：平台不会自愈，需人更新凭据。
-        E::Auth(_) => (MediaEnd::AuthExpired, ErrCode::AuthExpired.as_str()),
-        // 限流：调度侧的 180s 退避由 `orchestrator::classify_start_error` 按码
-        // 精确处理（`RetryAfter`），会话层保持原有口径（面板留错误快照）。
-        E::RateLimited { .. } => (MediaEnd::Fatal, "rate_limited"),
-        E::Upstream(_) => (MediaEnd::Transient, "upstream"),
-        E::Network(_) => (MediaEnd::Transient, "network"),
-        // 未知/不支持/解密失败：确定性故障，退避无用。
-        E::Unknown(_) => (MediaEnd::Fatal, "unknown"),
-        E::Unsupported(_) => (MediaEnd::Fatal, "unsupported"),
-        E::Decrypt(_) => (MediaEnd::Fatal, "decrypt_failed"),
-    }
-}
-
-/// `SourceError` → 稳定错误码（前端按码分支，不解析中文）。
-pub(super) fn source_error_code(e: &vigilrec_sources::SourceError) -> String {
-    source_error_parts(e).1.to_string()
-}
-
-/// `SourceError` → 会话结束（类别 + 码 + 消息）。
-///
+/// 这是 L1 错误折成会话结束的**唯一**分类点：类别/层/恢复策略按变体给出
+/// （逐变体 `match`，编译器保证不漏），编排层与指标都不再拿码字符串反查。
 /// `message` 由调用点给：各处原有文案（「探测失败：…」「解析失败：…」）保持不变。
 pub(super) fn source_error_end(
     e: &vigilrec_sources::SourceError,
     message: impl Into<String>,
 ) -> StreamEnd {
-    let (kind, code) = source_error_parts(e);
-    StreamEnd::new(kind, code, message)
+    use vigilrec_sources::SourceError as E;
+    match e {
+        // 平台说不在播：会话正常收尾（是否真下播由上层重探确认）。
+        E::Offline => {
+            StreamEnd::sources(MediaEnd::StreamEnded, "offline", message).with_retryable(false)
+        }
+        // 鉴权失效：平台不会自愈，需人更新凭据（缺省恢复策略即「长暂停等换凭据」）。
+        E::Auth(_) => StreamEnd::sources(
+            MediaEnd::AuthExpired,
+            ErrCode::AuthExpired.as_str(),
+            message,
+        )
+        .with_retryable(false),
+        // 限流：调度侧按上游 `retry_after` 精确退避（旧行为就是 `RetryAfter(0)`），
+        // 会话层保持原有口径（面板留错误快照）。
+        E::RateLimited { .. } => StreamEnd::sources(MediaEnd::Fatal, "rate_limited", message)
+            .with_recovery(Recovery::RetryAfter(0)),
+        E::Upstream(_) => StreamEnd::sources(MediaEnd::Transient, "upstream", message),
+        E::Network(_) => StreamEnd::sources(MediaEnd::Transient, "network", message),
+        // 未知/不支持/解密失败：确定性故障，退避无用。
+        E::Unknown(_) => StreamEnd::infra(MediaEnd::Fatal, "unknown", message),
+        E::Unsupported(_) => {
+            StreamEnd::sources(MediaEnd::Fatal, "unsupported", message).with_retryable(false)
+        }
+        E::Decrypt(_) => StreamEnd::sources(MediaEnd::Fatal, "decrypt_failed", message)
+            .with_retryable(false)
+            .with_recovery(Recovery::Stop),
+    }
+}
+
+/// `SourceError` → 稳定错误码（前端按码分支，不解析中文）。
+pub(super) fn source_error_code(e: &vigilrec_sources::SourceError) -> String {
+    source_error_end(e, "").code
 }
 
 /// 判一个路径是不是媒体文件（后处理入队前用）。

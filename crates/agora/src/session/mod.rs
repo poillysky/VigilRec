@@ -47,7 +47,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use vigilrec_contract::{PartBoundary, PartRef, SplitReason, StreamEnd};
+use vigilrec_contract::{MediaEnd, PartBoundary, PartRef, SplitReason, StreamEnd};
 use vigilrec_media::CancelFlag;
 use vigilrec_net::HttpClient;
 
@@ -132,6 +132,27 @@ pub const PKT_CAP: usize = 1024;
 /// `NoPublisher`，断流/选路 → `Transient`，协议/封装 → `Fatal`），
 /// 编排层不再按原始码反查表。
 pub type DriveError = StreamEnd;
+
+/// 信令错误 → 会话结束（层 + 可重试 + 指标码都由产生点给）。
+///
+/// 分两组，判据是**变体**不是码字符串：
+/// - AP/edge 选路失败（`ApUnreachable` / `ApEmptyBody` / `ApBadJson` /
+///   `NoEdge` / `JoinTimeout`）：网关临时不给节点，退避重试即可恢复，归 L2
+///   协议层、可重试，指标归到 `agora_ap` 一处以控基数；
+/// - 其余（网关明拒、读超时）：无归属层，按兜底口径（不可重试、
+///   `unclassified`）。
+pub(super) fn signal_error_end(e: &crate::signal::SignalError) -> StreamEnd {
+    use crate::signal::SignalError as E;
+    match e {
+        E::ApUnreachable | E::ApEmptyBody | E::ApBadJson(_) | E::NoEdge(_) | E::JoinTimeout(_) => {
+            StreamEnd::protocol(MediaEnd::Transient, e.code(), e.to_string())
+                .with_metric_code("agora_ap")
+        }
+        E::JoinRejected { .. } | E::ReadTimeout(_) => {
+            StreamEnd::infra(MediaEnd::Transient, e.code(), e.to_string())
+        }
+    }
+}
 
 /// 一次 Agora 录制的产出。
 #[derive(Debug, Clone, Default)]

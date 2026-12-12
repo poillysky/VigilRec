@@ -43,6 +43,7 @@ use vigilrec_sources::LiveStatus;
 use vigilrec_state::room_id_for;
 
 use crate::engine::Engine;
+use vigilrec_contract::{MediaEnd, Recovery, StreamEnd};
 
 /// 调度器唤醒间隔（毫秒）。
 pub const SCHEDULER_WAKE_MS: u64 = 1_000;
@@ -130,9 +131,8 @@ pub const PAUSE_PERMANENT_MS: i64 = 5 * 60 * 1_000;
 /// 归一化后的「探测/启动失败」处理策略（对齐参考 capture `classify` → `Policy`）。
 ///
 /// 参考把 `ActorError` 分类成 Offline/Retry/Pause/Stop 四态；VigilRec 的
-/// engine 只回传 `(code, message)` 字符串，必须在编排层按 `code` 还原出同样的
-/// 语义，否则「token 失效」「429 限流」「解密失败」全被当成同一个 10 秒退避，
-/// 既加重风控、又在不可恢复错误上空转。
+/// engine 用 [`StreamEnd::recovery`] 把同样的语义**在产生点**给定，编排层只做
+/// 一对一映射——这里不再有「按错误码字符串分支」的判定表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrPolicy {
     /// 退避后按 `ERROR_RETRY_MS` 重试（网络抖动、上游瞬时错误）。
@@ -147,54 +147,17 @@ pub enum ErrPolicy {
     Stop,
 }
 
-/// 把 engine 返回的 `code` 归一到 [`ErrPolicy`]。
+/// 把 engine 给出的恢复策略映射成调度动作。
 ///
-/// `code` 口径见 `engine::source_error_code`：`AUTH_EXPIRED`（Auth 失效，
-/// 其告警键为 `cookie_invalid`）、`rate_limited`、`network`、`upstream`、
-/// `unsupported`、`decrypt_failed`，以及 engine 自身的 `probe_failed`/
-/// `download_failed`/`store_failed`/`io_failed` 等。`message` 里若带
-/// `retry_after`/`秒` 提示可进一步精确，这里保守只在明确码上分支。
-pub fn classify_start_error(code: &str) -> ErrPolicy {
-    use vigilrec_config::errcode::ErrCode;
-    // 先试统一错误码表（大小写不敏感：AUTH_EXPIRED / auth_expired 都认）。
-    let lowered = code.to_ascii_lowercase();
-    let mapped = match lowered.as_str() {
-        "auth_expired" | "cookie_invalid" => Some(ErrCode::AuthExpired),
-        "rate_limited" | "net_rate_limit" => Some(ErrCode::NetRateLimit),
-        "net_timeout" => Some(ErrCode::NetTimeout),
-        "net_forbidden" => Some(ErrCode::NetForbidden),
-        "cdn_down" => Some(ErrCode::CdnDown),
-        "stream_ended" | "room_offline" => Some(ErrCode::StreamEnded),
-        "seg_invalid" => Some(ErrCode::SegInvalid),
-        _ => None,
-    };
-    if let Some(ec) = mapped {
-        return match ec.class() {
-            vigilrec_config::errcode::ErrorClass::Normal => ErrPolicy::Retry,
-            vigilrec_config::errcode::ErrorClass::Fatal => ErrPolicy::PauseCookie,
-            vigilrec_config::errcode::ErrorClass::Permanent => ErrPolicy::PausePermanent,
-            vigilrec_config::errcode::ErrorClass::Retryable => {
-                if ec == ErrCode::NetRateLimit {
-                    ErrPolicy::RetryAfter(0)
-                } else {
-                    ErrPolicy::Retry
-                }
-            }
-        };
-    }
-    // decrypt_failed 语义上要停（材料损坏重试无意义），覆盖上面 seg_invalid 的默认。
-    match lowered.as_str() {
-        "decrypt_failed" => ErrPolicy::Stop,
-        // 探测/下载失败的瞬时错误：短退避重试。
-        "probe_failed" | "download_failed" | "network" | "upstream" | "unsupported" => {
-            ErrPolicy::Retry
-        }
-        // 存储/IO/平台未知/房间不存在等：长暂停而非疯狂重试。
-        "store_failed" | "io_failed" | "archive_failed" | "artifact_missing"
-        | "artifact_rejected" | "room_missing" | "room_not_found" | "unknown_platform" => {
-            ErrPolicy::PausePermanent
-        }
-        _ => ErrPolicy::Retry,
+/// 判据只有 [`StreamEnd::recovery`] 一个字段：函数体内**没有任何字符串比较**
+/// （错在哪一层、该退多快，都由产生点当场表态）。
+pub fn classify_start_error(end: &StreamEnd) -> ErrPolicy {
+    match end.recovery {
+        Recovery::Retry => ErrPolicy::Retry,
+        Recovery::RetryAfter(secs) => ErrPolicy::RetryAfter(secs),
+        Recovery::PauseAuth => ErrPolicy::PauseCookie,
+        Recovery::PausePermanent => ErrPolicy::PausePermanent,
+        Recovery::Stop => ErrPolicy::Stop,
     }
 }
 
@@ -240,16 +203,19 @@ pub const BREAKER_OPEN_MS: i64 = 60_000;
 
 /// 给跨层阶段加总超时；超时折成稳定错误码 `stage_timeout`。
 ///
-/// 只包 `Result<_, (code, message)>`：这是 engine 边界的统一形状，超时后
-/// 上游退避/熔断逻辑无需知道具体是哪一段卡住。
-async fn stage_timeout<T, F>(timeout_ms: u64, fut: F) -> Result<T, (String, String)>
+/// 只包 `Result<_, StreamEnd>`：这是 engine 边界的统一形状，超时后上游退避/
+/// 熔断逻辑无需知道具体是哪一段卡住。
+async fn stage_timeout<T, F>(timeout_ms: u64, fut: F) -> Result<T, StreamEnd>
 where
-    F: std::future::Future<Output = Result<T, (String, String)>>,
+    F: std::future::Future<Output = Result<T, StreamEnd>>,
 {
     match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), fut).await {
         Ok(result) => result,
-        Err(_) => Err((
-            "stage_timeout".to_string(),
+        // 超时不是任何真实业务错误：归兜底层（不可重试、`unclassified`），
+        // 恢复策略保持「退避重试」，与旧行为一致。
+        Err(_) => Err(StreamEnd::infra(
+            MediaEnd::Transient,
+            "stage_timeout",
             format!("阶段超时（{timeout_ms}ms）"),
         )),
     }
@@ -342,9 +308,9 @@ impl PlatformBreaker {
 ///
 /// 只计「重试可能自愈」的错误：配置缺失（房间被删、平台未知）与凭据失效
 /// 是房间/账号维度的问题，不该把同平台其它房间一起停掉。
-fn counts_toward_breaker(code: &str) -> bool {
+fn counts_toward_breaker(end: &StreamEnd) -> bool {
     matches!(
-        classify_start_error(code),
+        classify_start_error(end),
         ErrPolicy::Retry | ErrPolicy::RetryAfter(_)
     )
 }
@@ -1131,20 +1097,21 @@ impl Scheduler {
         for (room_id, outcome) in results {
             let mut state = self.rooms.lock().get(&room_id).cloned().unwrap_or_default();
             match outcome {
-                Err((code, message)) => {
+                Err(end) => {
                     report.failed += 1;
                     // 探测失败必须落到运行态：否则 live_status 一直是 unknown，
                     // 前端会永远显示「检测中」，用户看不到「需登录/检测失败」。
                     // 这里用 quiet 版本，避免每轮探测失败都刷事件和日志。
-                    self.engine.set_error_quiet(&room_id, &code, &message);
+                    self.engine
+                        .set_error_quiet(&room_id, &end.code, &end.message);
                     // 平台级熔断：只统计「重试可能自愈」的瞬时错误，避免一个房间的
                     // 配置问题把同平台其它房间一起停掉。
                     if let Some(platform) = platform_of(&cfg, &room_id) {
-                        if counts_toward_breaker(&code) && self.breaker_failure(platform, now) {
+                        if counts_toward_breaker(&end) && self.breaker_failure(platform, now) {
                             tracing::warn!(
                                 platform = %platform,
                                 room = %room_id,
-                                code = %code,
+                                code = %end.code,
                                 "平台连续探测失败，熔断打开"
                             );
                             self.engine.push_event(
@@ -1155,10 +1122,10 @@ impl Scheduler {
                             );
                         }
                     }
-                    // 按错误码分派处理策略（对齐参考 classify→Policy）：不再是所有错误
-                    // 一律 10 秒退避——那会让 token 失效/429 限流空转并加重风控、
-                    // 又让解密失败等不可恢复错误无限重试。
-                    match classify_start_error(&code) {
+                    // 按产生点给出的恢复策略分派（对齐参考 classify→Policy）：不再是
+                    // 所有错误一律 10 秒退避——那会让 token 失效/429 限流空转并加重
+                    // 风控、又让解密失败等不可恢复错误无限重试。
+                    match classify_start_error(&end) {
                         ErrPolicy::Retry => {
                             state.cool.on_failure(now);
                             state.next_due_ms = now.saturating_add(ERROR_RETRY_MS);
@@ -1460,7 +1427,7 @@ impl Scheduler {
         &self,
         now_u64: u64,
         report: &mut RoundReport,
-    ) -> Vec<(String, Result<LiveStatus, (String, String)>)> {
+    ) -> Vec<(String, Result<LiveStatus, StreamEnd>)> {
         let mut set = tokio::task::JoinSet::new();
         let mut out = Vec::new();
         let mut pending = 0usize;
@@ -1940,47 +1907,59 @@ mod tests {
 
     #[test]
     fn classify_start_error_follows_policy_table() {
-        // 凭据失效 → 长暂停 cookie_invalid（不是 10 秒空转）。
-        assert_eq!(classify_start_error("AUTH_EXPIRED"), ErrPolicy::PauseCookie);
-        assert_eq!(classify_start_error("auth_expired"), ErrPolicy::PauseCookie);
-        assert_eq!(
-            classify_start_error("cookie_invalid"),
-            ErrPolicy::PauseCookie
-        );
+        // 凭据失效 → 长暂停 cookie_invalid（不是 10 秒空转）：类别自带该策略。
+        for code in ["AUTH_EXPIRED", "cookie_invalid"] {
+            let e = StreamEnd::sources(MediaEnd::AuthExpired, code, "凭据失效");
+            assert_eq!(
+                classify_start_error(&e),
+                ErrPolicy::PauseCookie,
+                "code={code}"
+            );
+        }
         // 限流 → RetryAfter（读 retry_after 用的通道）。
-        assert_eq!(
-            classify_start_error("rate_limited"),
-            ErrPolicy::RetryAfter(0)
-        );
-        assert_eq!(
-            classify_start_error("NET_RATE_LIMIT"),
-            ErrPolicy::RetryAfter(0)
-        );
+        for code in ["rate_limited", "NET_RATE_LIMIT"] {
+            let e = StreamEnd::sources(MediaEnd::Fatal, code, "限流")
+                .with_recovery(Recovery::RetryAfter(0));
+            assert_eq!(
+                classify_start_error(&e),
+                ErrPolicy::RetryAfter(0),
+                "code={code}"
+            );
+        }
         // 解密材料损坏 → Stop（不空转）。
-        assert_eq!(classify_start_error("decrypt_failed"), ErrPolicy::Stop);
+        let decrypt = StreamEnd::sources(MediaEnd::Fatal, "decrypt_failed", "材料损坏")
+            .with_recovery(Recovery::Stop);
+        assert_eq!(classify_start_error(&decrypt), ErrPolicy::Stop);
         // 网络/上游/探测瞬时错误 → 短退避 Retry。
-        for c in [
+        for code in [
             "network",
             "upstream",
             "probe_failed",
             "download_failed",
             "NET_TIMEOUT",
         ] {
-            assert_eq!(classify_start_error(c), ErrPolicy::Retry, "code={c}");
+            let e = StreamEnd::sources(MediaEnd::Transient, code, "瞬时故障");
+            assert_eq!(classify_start_error(&e), ErrPolicy::Retry, "code={code}");
         }
-        // 存储/IO/平台未知 → 长暂停。
-        for c in [
+        // 存储/IO/平台未知/房间不存在 → 长暂停。
+        for code in [
             "store_failed",
             "io_failed",
             "unknown_platform",
             "room_not_found",
         ] {
+            let e = StreamEnd::storage(MediaEnd::Fatal, code, "持久故障")
+                .with_recovery(Recovery::PausePermanent);
             assert_eq!(
-                classify_start_error(c),
+                classify_start_error(&e),
                 ErrPolicy::PausePermanent,
-                "code={c}"
+                "code={code}"
             );
         }
+        // 防回归：未知码 + `Fatal` + 缺省恢复策略 → 仍按「退避重试」，
+        // 不能因为「看起来是致命错误」就凭空变成长暂停或本场停止。
+        let unknown = StreamEnd::infra(MediaEnd::Fatal, "something-new", "未知故障");
+        assert_eq!(classify_start_error(&unknown), ErrPolicy::Retry);
     }
 
     #[test]
@@ -2037,31 +2016,38 @@ mod tests {
 
     #[tokio::test]
     async fn stage_timeout_folds_hung_stage_into_error() {
-        let r: Result<(), (String, String)> = stage_timeout(10, async {
+        let r: Result<(), StreamEnd> = stage_timeout(10, async {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             Ok(())
         })
         .await;
-        let (code, _) = r.expect_err("超时必须被折成错误");
-        assert_eq!(code, "stage_timeout");
+        let end = r.expect_err("超时必须被折成错误");
+        assert_eq!(end.code, "stage_timeout");
+        // 超时不属于任何业务层：归兜底层，恢复策略保持「退避重试」。
+        assert_eq!(end.layer, vigilrec_contract::Layer::Infra);
+        assert_eq!(classify_start_error(&end), ErrPolicy::Retry);
 
         // 正常完成不被误伤。
-        let ok = stage_timeout(1_000, async { Ok::<_, (String, String)>(7) }).await;
+        let ok = stage_timeout(1_000, async { Ok::<_, StreamEnd>(7) }).await;
         assert_eq!(ok.unwrap(), 7);
     }
 
     #[test]
     fn only_transient_errors_count_toward_breaker() {
         for code in ["network", "upstream", "probe_failed", "NET_TIMEOUT"] {
-            assert!(counts_toward_breaker(code), "{code} 应计入");
+            let e = StreamEnd::sources(MediaEnd::Transient, code, "瞬时故障");
+            assert!(counts_toward_breaker(&e), "{code} 应计入");
         }
-        for code in [
-            "unknown_platform",
-            "room_not_found",
-            "AUTH_EXPIRED",
-            "decrypt_failed",
+        for e in [
+            StreamEnd::control(MediaEnd::Fatal, "unknown_platform", "平台未知")
+                .with_recovery(Recovery::PausePermanent),
+            StreamEnd::control(MediaEnd::Fatal, "room_not_found", "房间不存在")
+                .with_recovery(Recovery::PausePermanent),
+            StreamEnd::sources(MediaEnd::AuthExpired, "AUTH_EXPIRED", "凭据失效"),
+            StreamEnd::sources(MediaEnd::Fatal, "decrypt_failed", "材料损坏")
+                .with_recovery(Recovery::Stop),
         ] {
-            assert!(!counts_toward_breaker(code), "{code} 不该计入");
+            assert!(!counts_toward_breaker(&e), "{} 不该计入", e.code);
         }
     }
 

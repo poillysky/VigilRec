@@ -13,8 +13,13 @@ impl Engine {
         for sess in sessions {
             match self.finalize_one_startup(&cfg, &sess).await {
                 Ok(()) => done.push(sess.id),
-                Err((code, msg)) => {
-                    tracing::warn!(session_id = sess.id, %code, %msg, "启动收尾失败");
+                Err(end) => {
+                    tracing::warn!(
+                        session_id = sess.id,
+                        code = %end.code,
+                        msg = %end.message,
+                        "启动收尾失败"
+                    );
                     // 已经是 Completed（入库成功、只是台账回填没走到）就不该被
                     // 打成 Failed；其余情况终结成 Failed，避免下次重启又被
                     // `sessions_needing_finalize` 捞出来。
@@ -180,8 +185,14 @@ impl Engine {
                 .await
             {
                 Ok(()) => merged += 1,
-                Err((code, msg)) => {
-                    tracing::warn!(room_id, run_id, %code, %msg, "启动补合并失败，保留分片待下次重试");
+                Err(end) => {
+                    tracing::warn!(
+                        room_id,
+                        run_id,
+                        code = %end.code,
+                        msg = %end.message,
+                        "启动补合并失败，保留分片待下次重试"
+                    );
                 }
             }
         }
@@ -193,7 +204,7 @@ impl Engine {
         &self,
         cfg: &Arc<Config>,
         sess: &vigilrec_state::SessionRecord,
-    ) -> Result<(), (String, String)> {
+    ) -> Result<(), StreamEnd> {
         let media = PathBuf::from(&sess.media_path);
         let index = PathBuf::from(&sess.index_path);
 
@@ -216,8 +227,10 @@ impl Engine {
             limit_kbps: 0,
             ..SessionConfig::default()
         };
-        let writer = SessionWriter::spawn(writer_config(&session_cfg, &probe))
-            .map_err(|e| ("io_failed".to_string(), format!("收尾写线程失败：{e}")))?;
+        let writer = SessionWriter::spawn(writer_config(&session_cfg, &probe)).map_err(|e| {
+            StreamEnd::storage(MediaEnd::Fatal, "io_failed", format!("收尾写线程失败：{e}"))
+                .with_recovery(Recovery::PausePermanent)
+        })?;
         // ★ 生产调用点：断点续录的同一条 API 在这里被启动收尾复用。
         let runner = SessionRunner::new(
             session_cfg,
@@ -242,10 +255,13 @@ impl Engine {
         );
 
         if !media.exists() {
-            return Err((
-                "artifact_missing".to_string(),
+            return Err(StreamEnd::archive(
+                MediaEnd::Fatal,
+                "artifact_missing",
                 format!("媒体文件不存在：{}", media.display()),
-            ));
+            )
+            .with_retryable(false)
+            .with_recovery(Recovery::PausePermanent));
         }
 
         let paths = vigilrec_state::SessionPaths {
@@ -366,7 +382,7 @@ impl Engine {
         sess: &SessionRef<'_>,
         paths: &vigilrec_state::SessionPaths,
         layout: &vigilrec_state::Layout,
-    ) -> Result<(), (String, String)> {
+    ) -> Result<(), StreamEnd> {
         let SessionRef {
             cfg,
             room,
@@ -398,10 +414,13 @@ impl Engine {
                 }
                 return Ok(());
             }
-            return Err((
-                "artifact_missing".to_string(),
+            return Err(StreamEnd::archive(
+                MediaEnd::Fatal,
+                "artifact_missing",
                 format!("媒体文件不存在：{}", paths.media.display()),
-            ));
+            )
+            .with_retryable(false)
+            .with_recovery(Recovery::PausePermanent));
         }
         // 仅录音频（`recorder.audio_only`）：归档前把音轨抽出来替换 staging。
         // 抽失败就保留原文件——用户宁可拿到一份带画面的录像，也不该因为
@@ -466,10 +485,12 @@ impl Engine {
                 ),
             )
             .await;
-            return Err((
-                "unplayable".to_string(),
+            return Err(StreamEnd::archive(
+                MediaEnd::Fatal,
+                "unplayable",
                 format!("不可播放：{} 字节 / 容器无法识别 / 时长未知", bytes),
-            ));
+            )
+            .with_retryable(false));
         }
         let verdict = judge_keep(true, bytes, duration, rule);
         if verdict != KeepVerdict::Keep {
@@ -523,7 +544,13 @@ impl Engine {
                         }
                     }
                 }
-                return Err(("artifact_rejected".to_string(), verdict.reason()));
+                return Err(StreamEnd::archive(
+                    MediaEnd::Fatal,
+                    "artifact_rejected",
+                    verdict.reason(),
+                )
+                .with_retryable(false)
+                .with_recovery(Recovery::PausePermanent));
             }
         }
 
@@ -623,10 +650,12 @@ impl Engine {
 
             let dest = layout.archive_path_as(&vars, archive_container.as_str());
             let placed = place(&archive_src, &dest).map_err(|e| {
-                (
-                    "archive_failed".to_string(),
+                StreamEnd::infra(
+                    MediaEnd::Fatal,
+                    "archive_failed",
                     format!("归档失败 {}: {e}", dest.display()),
                 )
+                .with_recovery(Recovery::PausePermanent)
             })?;
             // 换封装成功时 staging 里的原始文件已经没用了；清源统一交给
             // 下方 `cleanup_staging_after_archive`（按 keep_source 决定）。
@@ -701,7 +730,14 @@ impl Engine {
         let artifact = artifact_record_from_ready(&ready, session_id, vec![session_id], false);
         self.repo
             .commit_artifact(&artifact, &[session_id])
-            .map_err(|e| ("store_failed".to_string(), format!("写产物记录失败：{e}")))?;
+            .map_err(|e| {
+                StreamEnd::storage(
+                    MediaEnd::Fatal,
+                    "store_failed",
+                    format!("写产物记录失败：{e}"),
+                )
+                .with_recovery(Recovery::PausePermanent)
+            })?;
         self.push_event(
             EventLevel::Info,
             NotifyCategory::Storage,
@@ -915,7 +951,11 @@ impl Engine {
                         }
                     }
                     failed += 1;
-                    self.record_layer_failure("merge_failed", &format!("第 {} 组：{e}", i + 1));
+                    self.record_layer_failure(&StreamEnd::archive(
+                        MediaEnd::Fatal,
+                        "merge_failed",
+                        format!("第 {} 组：{e}", i + 1),
+                    ));
                     if !sealed_only {
                         self.alert(
                             AlertKind::PermanentError,
@@ -942,10 +982,11 @@ impl Engine {
                         continue;
                     }
                     failed += 1;
-                    self.record_layer_failure(
+                    self.record_layer_failure(&StreamEnd::archive(
+                        MediaEnd::Fatal,
                         "merge_failed",
-                        &format!("第 {} 组合并任务异常：{e}", i + 1),
-                    );
+                        format!("第 {} 组合并任务异常：{e}", i + 1),
+                    ));
                     if !sealed_only {
                         self.alert(
                             AlertKind::PermanentError,
@@ -1013,7 +1054,11 @@ impl Engine {
             );
             if let Err(e) = self.repo.commit_artifact(&artifact, &source_sessions) {
                 // 成品已落盘，只是台账写失败：告警后继续，不回滚已产出的文件。
-                self.record_layer_failure("artifact_commit_failed", &e.to_string());
+                self.record_layer_failure(&StreamEnd::archive(
+                    MediaEnd::Fatal,
+                    "artifact_commit_failed",
+                    e.to_string(),
+                ));
                 self.alert(
                     AlertKind::PermanentError,
                     room_id,
@@ -1161,7 +1206,7 @@ impl Engine {
         self.metrics.record_post(ok);
         if !result.is_ok() {
             let detail = result.error.as_deref().unwrap_or("未知原因");
-            self.record_layer_failure("post_failed", detail);
+            self.record_layer_failure(&StreamEnd::post(MediaEnd::Fatal, "post_failed", detail));
             self.alert(
                 AlertKind::PermanentError,
                 &ready.room_id,

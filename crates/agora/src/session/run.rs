@@ -39,7 +39,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     tokio::fs::create_dir_all(&job.work_dir)
         .await
         .map_err(|e| {
-            StreamEnd::new(
+            StreamEnd::infra(
                 MediaEnd::Fatal,
                 "agora.io",
                 format!("创建工作目录失败：{e}"),
@@ -192,7 +192,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     tracing::debug!(msg = %msg, "发送信令报文");
                     if let Err(e) = send_text(&mut sess.ws, &msg).await {
                         // 发不出去说明 WS 已断，继续跑只会让心跳与订阅全部丢失。
-                        send_failed = Some(StreamEnd::new(
+                        send_failed = Some(StreamEnd::infra(
                             MediaEnd::Transient,
                             "agora.ws",
                             format!("WS 发送失败：{e}"),
@@ -398,7 +398,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 break Ok(RoundEnd::Rejoin);
                             }
                             SignalEvent::UserBanned { code } => {
-                                break Err(StreamEnd::new(
+                                break Err(StreamEnd::infra(
                                     MediaEnd::Fatal,
                                     "agora.banned",
                                     format!("网关封禁（error_code={code}）"),
@@ -820,7 +820,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 let no_publisher =
                                     last_video_stream.is_none() && current_video_ssrc.is_none();
                                 if no_publisher {
-                                    break Err(StreamEnd::new(MediaEnd::NoPublisher, "agora.no_publisher",
+                                    break Err(StreamEnd::infra(MediaEnd::NoPublisher, "agora.no_publisher",
                                         format!(
                                             "进房成功但频道内没有发布者（{} 秒内无视频 on_add），主播可能未开播",
                                             NO_PUBLISHER_TIMEOUT_SECS
@@ -861,7 +861,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     })
                                     .collect();
                                 tracing::warn!(?inbound, "无帧诊断：入站 RTP 流");
-                                break Err(StreamEnd::new(
+                                break Err(StreamEnd::infra(
                                     MediaEnd::StreamEnded,
                                     "agora.no_frame",
                                     format!("进房成功但 {FIRST_FRAME_TIMEOUT_SECS} 秒内没有视频帧"),
@@ -921,7 +921,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     }
                     rejoin_count = rejoin_count.saturating_add(1);
                     if rejoin_count > MAX_REJOIN {
-                        break 'rejoin Err(StreamEnd::new(
+                        break 'rejoin Err(StreamEnd::infra(
                             MediaEnd::Transient,
                             "agora.rejoin",
                             format!("连续 {rejoin_count} 次重进房仍未恢复画面"),
@@ -1003,7 +1003,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     outcome?;
 
     if parts.is_empty() {
-        return Err(StreamEnd::new(
+        return Err(StreamEnd::infra(
             MediaEnd::StreamEnded,
             "agora.empty",
             "会话结束但没有任何视频数据落盘".to_string(),
@@ -1076,11 +1076,7 @@ pub(super) fn signal_read_timeout_error(
         return None;
     }
     let err = SignalError::ReadTimeout(READ_TIMEOUT_SECS);
-    Some(StreamEnd::new(
-        MediaEnd::Transient,
-        err.code(),
-        err.to_string(),
-    ))
+    Some(super::signal_error_end(&err))
 }
 
 /// 连接阶段的上游瞬态错误：重新选路/重连即可恢复，不该结束整场录制。

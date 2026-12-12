@@ -34,7 +34,9 @@ use crate::flv_session::{
 use crate::{
     next_part_media_path, CancelFlag, Fragment, SessionWriter, WriterConfig, WRITE_QUEUE_CAP,
 };
-use vigilrec_contract::{MediaEnd, PartBoundary, PartRef, PartSealed, SplitReason, StreamEnd};
+use vigilrec_contract::{
+    MediaEnd, PartBoundary, PartRef, PartSealed, Recovery, SplitReason, StreamEnd,
+};
 use vigilrec_media::flv::{
     file_header_block, parse_audio_tag, parse_video_tag, write_tag, FlvSplicer, FlvTag, TagType,
 };
@@ -192,11 +194,12 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
     let max_bytes = vigilrec_config::units::mb_to_bytes_i64(job.max_size_mb);
     if let Some(parent) = job.media.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
-            StreamEnd::new(
+            StreamEnd::storage(
                 MediaEnd::Fatal,
                 "io_failed",
                 format!("创建目录失败 {}: {e}", parent.display()),
             )
+            .with_recovery(Recovery::PausePermanent)
         })?;
     }
     // 首片的文件**不在这里创建**：等第一个音视频 tag 到齐、确定有真实媒体后
@@ -277,7 +280,7 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
         // 会与新连接的文件头/script tag 错位。
         if let Err(e) = sink.flush_pending() {
             sink.close();
-            return Err(StreamEnd::new(
+            return Err(StreamEnd::infra(
                 MediaEnd::Fatal,
                 "flv_decode",
                 format!("FLV 收尾余量解析失败：{e}"),
@@ -303,18 +306,19 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
                 not_found_rounds += 1;
                 if not_found_rounds >= NOT_FOUND_LIMIT {
                     let (bytes, fragments) = sink.close();
-                    return Err(StreamEnd::new(
+                    return Err(StreamEnd::protocol(
                         MediaEnd::StreamEnded,
                         "stream_ended",
                         format!(
                             "连续 {not_found_rounds} 次 HTTP 404，流已撤下（已落盘 {bytes} 字节 / {fragments} 片）"
                         ),
-                    ));
+                    )
+                    .with_retryable(false));
                 }
             }
             Ok(head) => {
                 sink.close();
-                return Err(StreamEnd::new(
+                return Err(StreamEnd::infra(
                     MediaEnd::Fatal,
                     "flv_http_error",
                     format!("FLV 取流返回 {}", head.status),
@@ -338,7 +342,7 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
         }
         if idle_rounds >= idle_limit {
             let (bytes, fragments) = sink.close();
-            return Err(StreamEnd::new(
+            return Err(StreamEnd::protocol(
                 // 统一结束码：所有「媒体层没有流了」的收尾都用 `stream_ended`
                 // （与 HLS 会话一致），编排层据此重探区分下播与真故障；
                 // 自造码（旧 `flv_dead`）会被归成「未知事件」刷成房间错误。
@@ -347,7 +351,8 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
                 format!(
                     "连续 {idle_rounds} 次重连都没有数据，判定流已结束（已落盘 {bytes} 字节 / {fragments} 片）"
                 ),
-            ));
+            )
+            .with_retryable(false));
         }
         tokio::time::sleep(Duration::from_millis(backoff)).await;
         backoff = (backoff * 2).min(max_backoff_ms);

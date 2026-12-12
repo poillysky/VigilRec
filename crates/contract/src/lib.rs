@@ -11,7 +11,7 @@ use std::path::PathBuf;
 pub mod stream_end;
 pub mod streams;
 
-pub use stream_end::{MediaEnd, StreamEnd};
+pub use stream_end::{Layer, MediaEnd, Recovery, StreamEnd};
 pub use streams::{CdnCandidateFn, KeyDecoder, RoundOutcome};
 
 /// 切分动因（L2 产生，L3/L4 消费）。
@@ -263,56 +263,6 @@ impl PostOutcome {
     }
 }
 
-/// 架构分层（`docs/架构改造-分层解耦与故障隔离.md` §3.1 / §4.6）。
-///
-/// 错误、指标、日志都带这个维度：一旦故障发生，必须能直接回答「是哪一层
-/// 出的问题」，而不是从一行中文里猜。层名是稳定契约，不许改名。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Layer {
-    /// L1 接入适配：探测、签名、解析播放信息、平台私有密钥还原。
-    L1Sources,
-    /// L2 协议取流：HLS/DASH/FLV/RTMP/Agora 与安全切点。
-    L2Protocol,
-    /// L3a 热落盘：命名、Writer、part 台账、封口。
-    L3aStorage,
-    /// L3b 冷归档：分组、合并、校验、转移、清理。
-    L3bArchive,
-    /// L4 后处理：元数据、封面、上传、通知、重试。
-    L4Post,
-    /// L5 控制面：配置快照、调度、平台分桶、熔断、观测。
-    L5Control,
-    /// Infra 共享内核：网络、状态库、媒体、通知通道。
-    Infra,
-}
-
-impl Layer {
-    /// 稳定字符串（日志 / 事件 / 指标标签）。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::L1Sources => "l1_sources",
-            Self::L2Protocol => "l2_protocol",
-            Self::L3aStorage => "l3a_storage",
-            Self::L3bArchive => "l3b_archive",
-            Self::L4Post => "l4_post",
-            Self::L5Control => "l5_control",
-            Self::Infra => "infra",
-        }
-    }
-
-    /// 全部层（测试 / 文档自检遍历用）。
-    pub fn all() -> &'static [Layer] {
-        &[
-            Layer::L1Sources,
-            Layer::L2Protocol,
-            Layer::L3aStorage,
-            Layer::L3bArchive,
-            Layer::L4Post,
-            Layer::L5Control,
-            Layer::Infra,
-        ]
-    }
-}
-
 /// 带层标签的结构化错误（跨层传递统一形状）。
 ///
 /// 取代裸 `(String, String)`：`code` 是稳定标识，`retryable` 决定重试策略，
@@ -322,7 +272,10 @@ pub struct LayerError {
     /// 出错的层。
     pub layer: Layer,
     /// 稳定错误码（进日志 / 指标标签，不许改名）。
-    pub code: &'static str,
+    ///
+    /// 用 `String` 而不是 `&'static str`：会话结束的原始码可能由平台/上游动态
+    /// 拼出（例如后处理回传的码），跨层边界不该因为「不是字面量」就丢掉它。
+    pub code: String,
     /// 是否值得在稍后重试。
     pub retryable: bool,
     /// 可读上下文（脱敏后）。
@@ -333,25 +286,25 @@ impl LayerError {
     /// 新建。
     pub fn new(
         layer: Layer,
-        code: &'static str,
+        code: impl Into<String>,
         retryable: bool,
         context: impl Into<String>,
     ) -> Self {
         Self {
             layer,
-            code,
+            code: code.into(),
             retryable,
             context: context.into(),
         }
     }
 
     /// 可重试错误。
-    pub fn retryable(layer: Layer, code: &'static str, context: impl Into<String>) -> Self {
+    pub fn retryable(layer: Layer, code: impl Into<String>, context: impl Into<String>) -> Self {
         Self::new(layer, code, true, context)
     }
 
     /// 不可重试错误。
-    pub fn permanent(layer: Layer, code: &'static str, context: impl Into<String>) -> Self {
+    pub fn permanent(layer: Layer, code: impl Into<String>, context: impl Into<String>) -> Self {
         Self::new(layer, code, false, context)
     }
 }

@@ -350,16 +350,27 @@ impl Engine {
     /// （拿播放列表/播放地址），而 reconcile 每轮对每个房间只关心「要不要开录」；
     /// 真开录时 `run_room` 自己会 resolve。每轮多做一次 resolve 等于把探测请求量
     /// 翻倍，正是 `ProbeBudget` 要压下去的那部分。
-    pub(crate) async fn probe_status(&self, room_id: &str) -> Result<LiveStatus, (String, String)> {
+    pub(crate) async fn probe_status(&self, room_id: &str) -> Result<LiveStatus, StreamEnd> {
         let cfg = self.store.load_full();
-        let room = self
-            .room_cfg(&cfg, room_id)
-            .ok_or_else(|| ("room_missing".to_string(), format!("房间不存在：{room_id}")))?;
+        let room = self.room_cfg(&cfg, room_id).ok_or_else(|| {
+            StreamEnd::control(
+                MediaEnd::Fatal,
+                "room_missing",
+                format!("房间不存在：{room_id}"),
+            )
+            .with_retryable(false)
+            .with_metric_code("config_missing")
+            .with_recovery(Recovery::PausePermanent)
+        })?;
         let adapter = self.adapters.for_platform(&room.platform).ok_or_else(|| {
-            (
-                "unknown_platform".to_string(),
+            StreamEnd::control(
+                MediaEnd::Fatal,
+                "unknown_platform",
                 format!("未知平台：{}", room.platform),
             )
+            .with_retryable(false)
+            .with_metric_code("config_missing")
+            .with_recovery(Recovery::PausePermanent)
         })?;
         let client = self.client_for(&room, &cfg);
         let profile = self.profile_for(&room, &cfg);
@@ -394,7 +405,7 @@ impl Engine {
             // 传输失败（超时/重置/EOF）**不等于**账号不存在：代理抖动、平台风控
             // 挑战（403 挑战页）都只表现为「这一次请求没成」。`NotFound` 只由
             // 适配器在拿到明确证据（HTTP 404/410 或错误体）时给出。
-            Err(e) => return Err((source_error_code(&e), format!("探测失败：{e}"))),
+            Err(e) => return Err(source_error_end(&e, format!("探测失败：{e}"))),
         };
         self.metrics
             .record_probe(u64::try_from(started.elapsed().as_millis()).unwrap_or(0));

@@ -484,14 +484,14 @@ pub(super) fn json_str(v: &serde_json::Value, key: &str) -> String {
 
 pub(super) fn parse_server_ortc(json: &str) -> Result<ServerOrtc, DriveError> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.ortc",
             format!("服务端 ortc 不是合法 JSON：{e}"),
         )
     })?;
     let ice = v.get("iceParameters").ok_or_else(|| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.ortc",
             "服务端 ortc 缺 iceParameters".to_string(),
@@ -500,7 +500,7 @@ pub(super) fn parse_server_ortc(json: &str) -> Result<ServerOrtc, DriveError> {
     let ufrag = json_str(ice, "iceUfrag");
     let pwd = json_str(ice, "icePwd");
     if ufrag.is_empty() || pwd.is_empty() {
-        return Err(StreamEnd::new(
+        return Err(StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.ortc",
             "服务端 ortc 的 iceUfrag/icePwd 为空".to_string(),
@@ -531,7 +531,7 @@ pub(super) fn parse_server_ortc(json: &str) -> Result<ServerOrtc, DriveError> {
         .and_then(|a| a.first());
     let fingerprint = fp.map(|f| json_str(f, "fingerprint")).unwrap_or_default();
     if fingerprint.is_empty() {
-        return Err(StreamEnd::new(
+        return Err(StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.ortc",
             "服务端 ortc 缺 DTLS fingerprint".to_string(),
@@ -628,7 +628,7 @@ pub(super) async fn build_offerer(
     engine
         .register_codec(audio, RtpCodecKind::Audio)
         .map_err(|e| {
-            StreamEnd::new(
+            StreamEnd::infra(
                 MediaEnd::Fatal,
                 "agora.codec",
                 format!("注册 opus 失败：{e}"),
@@ -637,14 +637,14 @@ pub(super) async fn build_offerer(
     engine
         .register_codec(video, RtpCodecKind::Video)
         .map_err(|e| {
-            StreamEnd::new(
+            StreamEnd::infra(
                 MediaEnd::Fatal,
                 "agora.codec",
                 format!("注册 H264 失败：{e}"),
             )
         })?;
     let registry = register_default_interceptors(Registry::new(), &mut engine).map_err(|e| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.codec",
             format!("装配拦截器失败：{e}"),
@@ -658,7 +658,7 @@ pub(super) async fn build_offerer(
         }])
         .build();
     let runtime = webrtc::runtime::default_runtime().ok_or_else(|| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.runtime",
             "webrtc 未编译任何 async 运行时".to_string(),
@@ -680,7 +680,7 @@ pub(super) async fn build_offerer(
         .build()
         .await
         .map_err(|e| {
-            StreamEnd::new(
+            StreamEnd::infra(
                 MediaEnd::Fatal,
                 "agora.peer",
                 format!("建立 PeerConnection 失败：{e}"),
@@ -698,7 +698,7 @@ pub(super) async fn build_offerer(
         )
         .await
         .map_err(|e| {
-            StreamEnd::new(
+            StreamEnd::infra(
                 MediaEnd::Fatal,
                 "agora.peer",
                 format!("添加只收收发器失败：{e}"),
@@ -707,14 +707,14 @@ pub(super) async fn build_offerer(
     }
 
     let offer = pc.create_offer(None).await.map_err(|e| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.sdp",
             format!("生成 offer 失败：{e}"),
         )
     })?;
     pc.set_local_description(offer.clone()).await.map_err(|e| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.sdp",
             format!("设置本地描述失败：{e}"),
@@ -751,7 +751,7 @@ pub(super) async fn apply_remote_answer(
         .map(|(_, mid)| mid.clone())
         .filter(|m| !m.is_empty())
         .ok_or_else(|| {
-            StreamEnd::new(
+            StreamEnd::infra(
                 MediaEnd::Fatal,
                 "agora.sdp",
                 "本地 offer 缺 audio 的 a=mid".to_string(),
@@ -763,7 +763,7 @@ pub(super) async fn apply_remote_answer(
         .map(|(_, mid)| mid.clone())
         .filter(|m| !m.is_empty())
         .ok_or_else(|| {
-            StreamEnd::new(
+            StreamEnd::infra(
                 MediaEnd::Fatal,
                 "agora.sdp",
                 "本地 offer 缺 video 的 a=mid".to_string(),
@@ -782,21 +782,21 @@ pub(super) async fn apply_remote_answer(
         },
     )
     .map_err(|e| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.sdp",
             format!("构造服务端 answer SDP 失败：{e}"),
         )
     })?;
     let answer = RTCSessionDescription::answer(sdp).map_err(|e| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.sdp",
             format!("解析 answer SDP 失败：{e}"),
         )
     })?;
     pc.set_remote_description(answer).await.map_err(|e| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.sdp",
             format!("设置远端 answer 失败：{e}"),
@@ -902,7 +902,7 @@ pub(super) async fn establish_session(
         session_sid,
     )
     .await
-    .map_err(|e| StreamEnd::new(MediaEnd::Transient, e.code(), e.to_string()))?;
+    .map_err(|e| super::signal_error_end(&e))?;
     tracing::info!(
         edges = ?ap.edges,
         uid = ap.uid,
@@ -931,21 +931,21 @@ pub(super) async fn establish_session(
     });
     let (pc, offer_sdp) = build_offerer(hub).await?;
     let (ufrag, pwd) = local_ice_credentials(&offer_sdp).ok_or_else(|| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.sdp",
             "本地 offer 缺 a=ice-ufrag/a=ice-pwd".to_string(),
         )
     })?;
     let (algo, fingerprint) = local_dtls_fingerprint(&offer_sdp).ok_or_else(|| {
-        StreamEnd::new(
+        StreamEnd::infra(
             MediaEnd::Fatal,
             "agora.sdp",
             "本地 offer 缺 a=fingerprint".to_string(),
         )
     })?;
-    let local_ortc_json = local_ortc(&ufrag, &pwd, &fingerprint, &algo)
-        .map_err(|e| StreamEnd::new(MediaEnd::Transient, e.code(), e.to_string()))?;
+    let local_ortc_json =
+        local_ortc(&ufrag, &pwd, &fingerprint, &algo).map_err(|e| super::signal_error_end(&e))?;
 
     let conn_token = plan.token.clone();
     let (mut ws, server_ortc_json) = connect_and_join(
@@ -957,7 +957,7 @@ pub(super) async fn establish_session(
         &local_ortc_json,
     )
     .await
-    .map_err(|e| StreamEnd::new(MediaEnd::Transient, e.code(), e.to_string()))?;
+    .map_err(|e| super::signal_error_end(&e))?;
     let server = parse_server_ortc(&server_ortc_json)?;
     // 先收首轮 on_add_*：answer 里要带真实 SSRC，否则 webrtc-rs 无法把 RTP
     // 绑到 receiver track（见 collect_initial_adds 注释）。
@@ -1004,16 +1004,16 @@ pub(super) async fn establish_session(
     let default_stream = default_video_stream_json(crate::signal::STREAM_TYPE_HIGH);
     tracing::debug!(payload = %default_stream, "发送 default_video_stream（锁高流）");
     send_text(&mut ws, &default_stream).await.map_err(|e| {
-        StreamEnd::new(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
+        StreamEnd::infra(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
     })?;
     if let Some((stream_id, ssrc)) = adds.video.clone() {
         let sub = SubscribeRequest::video(stream_id.clone(), u64::from(ssrc)).to_json();
         tracing::debug!(payload = %sub, "发送视频订阅");
         send_text(&mut ws, &sub).await.map_err(|e| {
-            StreamEnd::new(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
+            StreamEnd::infra(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
         })?;
         send_video_lock(&mut ws, &stream_id).await.map_err(|e| {
-            StreamEnd::new(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
+            StreamEnd::infra(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
         })?;
         // 密语类频道是字符串身份，发布者 on_add 的 uid 为空串、身份只在 uint_id。
         // 参考实现 Pion 在 uid 为空时发的是 `stream_id: 0`；Web SDK 直接订阅
@@ -1025,10 +1025,18 @@ pub(super) async fn establish_session(
                     let sub = SubscribeRequest::video(alt.clone(), u64::from(ssrc)).to_json();
                     tracing::debug!(payload = %sub, "发送视频订阅（空 uid 兜底）");
                     send_text(&mut ws, &sub).await.map_err(|e| {
-                        StreamEnd::new(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
+                        StreamEnd::infra(
+                            MediaEnd::Transient,
+                            "agora.ws",
+                            format!("WS 发送失败：{e}"),
+                        )
                     })?;
                     send_video_lock(&mut ws, &alt).await.map_err(|e| {
-                        StreamEnd::new(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
+                        StreamEnd::infra(
+                            MediaEnd::Transient,
+                            "agora.ws",
+                            format!("WS 发送失败：{e}"),
+                        )
                     })?;
                 }
             }
@@ -1039,7 +1047,7 @@ pub(super) async fn establish_session(
         let sub = SubscribeRequest::audio(stream_id.clone(), u64::from(ssrc)).to_json();
         tracing::debug!(payload = %sub, "发送音频订阅");
         send_text(&mut ws, &sub).await.map_err(|e| {
-            StreamEnd::new(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
+            StreamEnd::infra(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
         })?;
         if let StreamId::Num(n) = &stream_id {
             if *n != 0 {
@@ -1047,7 +1055,11 @@ pub(super) async fn establish_session(
                     let sub = SubscribeRequest::audio(alt, u64::from(ssrc)).to_json();
                     tracing::debug!(payload = %sub, "发送音频订阅（空 uid 兜底）");
                     send_text(&mut ws, &sub).await.map_err(|e| {
-                        StreamEnd::new(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
+                        StreamEnd::infra(
+                            MediaEnd::Transient,
+                            "agora.ws",
+                            format!("WS 发送失败：{e}"),
+                        )
                     })?;
                 }
             }
@@ -1091,7 +1103,7 @@ pub(super) async fn warm_connection(
     loop {
         for mode in &uid_modes {
             if cancel.is_cancelled() {
-                return Err(StreamEnd::new(
+                return Err(StreamEnd::infra(
                     MediaEnd::Fatal,
                     "agora.cancel",
                     "用户取消录制".to_string(),
@@ -1108,7 +1120,7 @@ pub(super) async fn warm_connection(
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Err(last_err.unwrap_or_else(|| {
-                StreamEnd::new(
+                StreamEnd::infra(
                     MediaEnd::Fatal,
                     "agora.warm_timeout",
                     "热备连接在窗口内未建立".to_string(),
@@ -1134,10 +1146,10 @@ pub(super) async fn warm_pump(
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                return Err(StreamEnd::new(MediaEnd::Fatal, "agora.cancel", "用户取消录制".to_string()));
+                return Err(StreamEnd::infra(MediaEnd::Fatal, "agora.cancel", "用户取消录制".to_string()));
             }
             () = tokio::time::sleep_until(deadline) => {
-                return Err(StreamEnd::new(MediaEnd::Fatal, "agora.warm_timeout",
+                return Err(StreamEnd::infra(MediaEnd::Fatal, "agora.warm_timeout",
                     format!("热备连接 {HOT_STANDBY_SECS} 秒内没有收到关键帧"),
                 ));
             }
@@ -1164,10 +1176,10 @@ pub(super) async fn warm_pump(
                 match text {
                     Ok(Some(t)) => warm_handle_signal(&mut sess, &t).await,
                     Ok(None) => {
-                        return Err(StreamEnd::new(MediaEnd::Transient, "agora.ws", "热备连接被 edge 关闭".to_string()));
+                        return Err(StreamEnd::infra(MediaEnd::Transient, "agora.ws", "热备连接被 edge 关闭".to_string()));
                     }
                     Err(e) => {
-                        return Err(StreamEnd::new(MediaEnd::Transient, "agora.ws", format!("热备连接读失败：{e}")));
+                        return Err(StreamEnd::infra(MediaEnd::Transient, "agora.ws", format!("热备连接读失败：{e}")));
                     }
                 }
             }
@@ -1193,14 +1205,14 @@ pub(super) async fn warm_pump(
                     // 切换点之前的音频直接丢弃：切换后按 RTP 时间戳精确接续。
                     Some((false, _)) => {}
                     None => {
-                        return Err(StreamEnd::new(MediaEnd::Transient, "agora.ws", "热备连接收流通道关闭".to_string()));
+                        return Err(StreamEnd::infra(MediaEnd::Transient, "agora.ws", "热备连接收流通道关闭".to_string()));
                     }
                 }
             }
             e = sess.ended_rx.recv() => {
                 if let Some((true, ssrc)) = e {
                     if sess.current_video_ssrc == Some(ssrc) {
-                        return Err(StreamEnd::new(MediaEnd::Fatal, "agora.warm_track", "热备连接视频轨结束".to_string()));
+                        return Err(StreamEnd::infra(MediaEnd::Fatal, "agora.warm_track", "热备连接视频轨结束".to_string()));
                     }
                 }
             }

@@ -110,7 +110,7 @@ pub(super) use vigilrec_config::Config;
 pub(super) use vigilrec_config::ErrCode;
 pub(super) use vigilrec_config::ResolvedProfile;
 pub(super) use vigilrec_contract::{
-    ArtifactReady, Layer, LayerError, MediaEnd, PartBoundary, PartRef, PostOutcome, PostStatus,
+    ArtifactReady, LayerError, MediaEnd, PartBoundary, PartRef, PostOutcome, PostStatus, Recovery,
     StreamEnd,
 };
 pub(super) use vigilrec_httpd::events::{BusEvent, EventBus, EventLevel, NotifyCategory};
@@ -510,14 +510,23 @@ impl Engine {
     ///
     /// 只在**跨层边界**调用一次：同一失败若在多个地方打点，指标会翻倍，
     /// 运维看到的就是「一次故障、两次计数」。
-    fn record_layer_failure(&self, code: &str, context: &str) {
-        let raw_code = code;
-        let (layer, code, retryable) = classify_layer(code);
-        let err = LayerError::new(layer, code, retryable, context);
+    ///
+    /// 层、指标码、可重试标记全部来自 [`StreamEnd`]（产生点当场给出），
+    /// 这里**不再**有「原始码 → 层」的字符串表。
+    fn record_layer_failure(&self, end: &StreamEnd) {
+        let err = LayerError::new(
+            end.layer,
+            end.metric_code.clone(),
+            end.retryable,
+            end.message.clone(),
+        );
         // 「进房成功但没有发布者视频」是主播离线/未推流的常态，不是程序故障：
         // 半糖的 real_room_id 在主播离线后仍然存在，探测会继续报在播，若这里
         // 按 ERROR 打印，日志会被每轮重试刷满。调度侧另有 5 分钟冷却。
-        if matches!(raw_code, "agora.no_frame" | "agora.empty") {
+        //
+        // 这里按码判**日志级别**（不是判定策略）：同为「媒体层没流」的
+        // `stream_ended` 是正常下播收尾、不会走到这个函数，不能一并降级。
+        if matches!(end.code.as_str(), "agora.no_frame" | "agora.empty") {
             tracing::warn!(
                 layer = err.layer.as_str(),
                 code = err.code,
@@ -535,7 +544,7 @@ impl Engine {
             );
         }
         self.metrics
-            .record_layer_error(err.layer.as_str(), err.code, err.retryable);
+            .record_layer_error(err.layer.as_str(), &err.code, err.retryable);
     }
 
     /// 读取最近一次会话失败（错误码 + 时刻），供调度器判断「主播离线」冷却。

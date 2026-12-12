@@ -104,55 +104,87 @@ mod display_error_code_tests {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod classify_layer_tests {
-    use super::{classify_layer, Layer};
+mod layer_and_retryable_tests {
+    use super::*;
+    use vigilrec_contract::Layer;
 
     /// 验收口径：适配器/协议/落盘/后处理四类故障必须能定位到层。
+    ///
+    /// 层与可重试标记现在由**产生点**随 `StreamEnd` 给出，这里断言的就是
+    /// 产生点写下的值（不再有「码 → 层」的反查表）。
     #[test]
     fn four_failure_classes_map_to_expected_layers() {
-        for code in ["probe_failed", "network", "offline", "unsupported"] {
-            assert_eq!(classify_layer(code).0, Layer::L1Sources, "{code}");
+        for end in [
+            StreamEnd::sources(MediaEnd::Fatal, "probe_failed", "探测失败"),
+            StreamEnd::sources(MediaEnd::Transient, "network", "网络抖动"),
+            StreamEnd::sources(MediaEnd::StreamEnded, "offline", "已下播"),
+            StreamEnd::sources(MediaEnd::Fatal, "unsupported", "协议不支持"),
+        ] {
+            assert_eq!(end.layer, Layer::L1Sources, "{}", end.code);
         }
-        for code in ["download_failed", "NET_TIMEOUT", "SEG_INVALID", "CDN_DOWN"] {
-            assert_eq!(classify_layer(code).0, Layer::L2Protocol, "{code}");
+        for end in [
+            StreamEnd::protocol(MediaEnd::Fatal, "download_failed", "直链失败"),
+            StreamEnd::protocol(MediaEnd::Transient, "NET_TIMEOUT", "超时"),
+            StreamEnd::protocol(MediaEnd::Fatal, "SEG_INVALID", "分片非法"),
+            StreamEnd::protocol(MediaEnd::Transient, "CDN_DOWN", "CDN 不可用"),
+        ] {
+            assert_eq!(end.layer, Layer::L2Protocol, "{}", end.code);
         }
-        for code in ["store_failed", "io_failed", "disk_low"] {
-            assert_eq!(classify_layer(code).0, Layer::L3aStorage, "{code}");
+        for end in [
+            StreamEnd::storage(MediaEnd::Fatal, "store_failed", "建会话失败"),
+            StreamEnd::storage(MediaEnd::Fatal, "io_failed", "写盘失败"),
+            StreamEnd::storage(MediaEnd::Fatal, "disk_low", "磁盘低水位"),
+        ] {
+            assert_eq!(end.layer, Layer::L3aStorage, "{}", end.code);
         }
-        assert_eq!(classify_layer("post_failed").0, Layer::L4Post);
+        assert_eq!(
+            StreamEnd::post(MediaEnd::Fatal, "post_failed", "后处理失败").layer,
+            Layer::L4Post
+        );
     }
 
     #[test]
     fn archive_and_control_layers_are_distinguished() {
-        for code in [
-            "artifact_missing",
-            "artifact_rejected",
-            "unplayable",
-            "merge_failed",
+        for end in [
+            StreamEnd::archive(MediaEnd::Fatal, "artifact_missing", "产物缺失"),
+            StreamEnd::archive(MediaEnd::Fatal, "artifact_rejected", "产物不合格"),
+            StreamEnd::archive(MediaEnd::Fatal, "unplayable", "不可播放"),
+            StreamEnd::archive(MediaEnd::Fatal, "merge_failed", "合并失败"),
         ] {
-            assert_eq!(classify_layer(code).0, Layer::L3bArchive, "{code}");
+            assert_eq!(end.layer, Layer::L3bArchive, "{}", end.code);
         }
-        for code in ["room_missing", "unknown_platform"] {
-            assert_eq!(classify_layer(code).0, Layer::L5Control, "{code}");
+        for end in [
+            StreamEnd::control(MediaEnd::Fatal, "room_missing", "房间不存在"),
+            StreamEnd::control(MediaEnd::Fatal, "unknown_platform", "平台未知"),
+        ] {
+            assert_eq!(end.layer, Layer::L5Control, "{}", end.code);
         }
     }
 
     #[test]
     fn retryability_matches_error_semantics() {
-        assert!(classify_layer("NET_TIMEOUT").2);
-        assert!(!classify_layer("NET_FORBIDDEN").2);
-        assert!(!classify_layer("artifact_rejected").2);
-        assert!(classify_layer("merge_failed").2);
-        assert!(classify_layer("post_failed").2);
+        assert!(StreamEnd::protocol(MediaEnd::Transient, "NET_TIMEOUT", "超时").retryable);
+        assert!(
+            !StreamEnd::protocol(MediaEnd::Fatal, "NET_FORBIDDEN", "封禁")
+                .with_retryable(false)
+                .retryable
+        );
+        assert!(
+            !StreamEnd::archive(MediaEnd::Fatal, "artifact_rejected", "不合格")
+                .with_retryable(false)
+                .retryable
+        );
+        assert!(StreamEnd::archive(MediaEnd::Fatal, "merge_failed", "合并失败").retryable);
+        assert!(StreamEnd::post(MediaEnd::Fatal, "post_failed", "后处理失败").retryable);
     }
 
     /// 未知码不能 panic，归 Infra 并保留可读标识。
     #[test]
     fn unknown_code_falls_back_to_infra() {
-        let (layer, code, retryable) = classify_layer("something-new");
-        assert_eq!(layer, Layer::Infra);
-        assert_eq!(code, "unclassified");
-        assert!(!retryable);
+        let end = StreamEnd::infra(MediaEnd::Fatal, "something-new", "未知故障");
+        assert_eq!(end.layer, Layer::Infra);
+        assert_eq!(end.metric_code, "unclassified");
+        assert!(!end.retryable);
     }
 }
 
