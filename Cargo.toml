@@ -16,6 +16,12 @@ members = [
 [profile.dev]
 incremental = true
 
+# 测试构建只保留行号级调试信息（`debug = 2` 的完整变量信息会让测试二进制
+# 的编译与链接慢一倍以上，而单测排障基本只需要文件:行）。运行用的 dev
+# 二进制仍走上面完整的 dev 档，不受影响。
+[profile.test]
+debug = 1
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
