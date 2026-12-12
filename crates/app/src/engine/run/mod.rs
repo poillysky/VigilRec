@@ -180,106 +180,95 @@ impl Engine {
                 &id,
             );
             if let Err((code, message)) = result {
-                if code == "agora.no_media_live" {
-                    // 平台在播但拿不到视频：第一场报错 + 告警，后续只留 WARN
-                    // 和错误快照（供调度器 5 分钟冷却）。主播下播后平台状态
-                    // 常滞后，不能把这种不一致无限刷成 PermanentError。
-                    let streak = engine.rooms.bump_no_media(&id);
-                    if streak == 1 {
+                match lifecycle::decide(lifecycle::end_kind(&code), None) {
+                    lifecycle::Action::LiveNoMedia => {
+                        // 平台在播但拿不到视频：第一场报错 + 告警，后续只留 WARN
+                        // 和错误快照（供调度器 5 分钟冷却）。主播下播后平台状态
+                        // 常滞后，不能把这种不一致无限刷成 PermanentError。
+                        let streak = engine.rooms.bump_no_media(&id);
+                        if streak == 1 {
+                            engine.set_error(&id, &code, &message);
+                            engine.record_layer_failure(&code, &message);
+                            let host = engine.runtime.get(&id).host_name;
+                            engine
+                                .alert(
+                                    AlertKind::PermanentError,
+                                    &id,
+                                    &format!("{host} 在线但取不到视频流：{message}"),
+                                )
+                                .await;
+                        } else {
+                            engine.set_error_quiet(&id, &code, &message);
+                            tracing::warn!(
+                                streak,
+                                code = %code,
+                                "主播在线但无视频流，继续重试（不重复报警）"
+                            );
+                        }
+                    }
+                    lifecycle::Action::AuthPaused => {
+                        // 录制中凭据失效（Cookie 过期 / 直链 403）：平台不会自己好，
+                        // 无限退避只会静默空转。连续 N 次就告警并暂停该房间的自动
+                        // 重试，等人更新 Cookie 后手动恢复（对齐 docs/04 §2.3）。
+                        let streak = engine.rooms.bump_auth_fail(&id);
                         engine.set_error(&id, &code, &message);
                         engine.record_layer_failure(&code, &message);
                         let host = engine.runtime.get(&id).host_name;
-                        engine
-                            .alert(
-                                AlertKind::PermanentError,
-                                &id,
-                                &format!("{host} 在线但取不到视频流：{message}"),
-                            )
-                            .await;
-                    } else {
-                        engine.set_error_quiet(&id, &code, &message);
-                        tracing::warn!(
-                            streak,
-                            code = %code,
-                            "主播在线但无视频流，继续重试（不重复报警）"
-                        );
-                    }
-                } else if code == vigilrec_config::errcode::ErrCode::AuthExpired.as_str() {
-                    // 录制中凭据失效（Cookie 过期 / 直链 403）：平台不会自己好，
-                    // 无限退避只会静默空转。连续 N 次就告警并暂停该房间的自动
-                    // 重试，等人更新 Cookie 后手动恢复（对齐 docs/04 §2.3）。
-                    let streak = engine.rooms.bump_auth_fail(&id);
-                    engine.set_error(&id, &code, &message);
-                    engine.record_layer_failure(&code, &message);
-                    let host = engine.runtime.get(&id).host_name;
-                    if streak == 1 {
-                        engine
-                            .alert(
-                                AlertKind::CookieInvalid,
-                                &id,
-                                &format!("{host} 鉴权失效（Cookie/Token 过期）：{message}"),
-                            )
-                            .await;
-                    }
-                    if streak >= AUTH_FAIL_PAUSE_STREAK {
-                        // 暂停 = 取消武装：调度器不再自动开录，手动「开始录制」可恢复。
-                        engine.set_armed(&id, false);
-                        engine
-                            .alert(
-                                AlertKind::CookieInvalid,
-                                &id,
-                                &format!(
-                                    "{host} 连续 {streak} 次鉴权失败，已暂停自动重试；\
+                        if streak == 1 {
+                            engine
+                                .alert(
+                                    AlertKind::CookieInvalid,
+                                    &id,
+                                    &format!("{host} 鉴权失效（Cookie/Token 过期）：{message}"),
+                                )
+                                .await;
+                        }
+                        if streak >= AUTH_FAIL_PAUSE_STREAK {
+                            // 暂停 = 取消武装：调度器不再自动开录，手动「开始录制」可恢复。
+                            engine.set_armed(&id, false);
+                            engine
+                                .alert(
+                                    AlertKind::CookieInvalid,
+                                    &id,
+                                    &format!(
+                                        "{host} 连续 {streak} 次鉴权失败，已暂停自动重试；\
                                  请在配置里更新 Cookie/Token 后手动开始"
-                                ),
-                            )
-                            .await;
+                                    ),
+                                )
+                                .await;
+                            tracing::warn!(
+                                streak,
+                                code = %code,
+                                "鉴权连续失败达阈值，暂停该房间自动重试"
+                            );
+                        }
+                    }
+                    lifecycle::Action::Retry => {
+                        // 平台接口偶发失败 / AP 临时不给节点：这些会自愈，**不写
+                        // 面板错误**（否则一条过期红字会一直挂着），只记 WARN 和
+                        // 软失败时刻，由调度器按连续次数指数退避。
+                        let streak = engine.rooms.bump_resolve_fail(&id);
+                        engine.rooms.note_soft_error(&id);
+                        // 软失败不写面板红字（避免过期错误一直挂着），但运行态必须
+                        // 如实标成 Backoff：否则「在线 + 已武装」的房间在退避期间
+                        // 会一直显示「等待开播」，看起来像卡死。
+                        engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
+                            v.state = "Backoff".to_string();
+                        });
                         tracing::warn!(
                             streak,
                             code = %code,
-                            "鉴权连续失败达阈值，暂停该房间自动重试"
+                            context = %message,
+                            "上游/AP 暂时不可用，退避重试（不写面板错误）"
                         );
                     }
-                } else if matches!(
-                    code.as_str(),
-                    "upstream"
-                        | "network"
-                        | "probe_failed"
-                        | "agora.ap_unreachable"
-                        | "agora.ap_empty_body"
-                        | "agora.ap_bad_json"
-                        | "agora.no_edge"
-                        | "agora.join_timeout"
-                        | "agora.ws"
-                        | "agora.read_timeout"
-                        | "agora.rejoin"
-                        | "agora.join_rejected"
-                        // FC2 死 token：起录撞并发 control WS 的陪跑死 token，子清单
-                        // /分片全 403、0 字节收尾；退避后再起录通常即拿到活 token
-                        // 成功，属自愈型瞬时错误。走软失败（Backoff + WARN，不写面板
-                        // 红字、不 5 分钟冷却），避免闪红 PermanentError。
-                        | "fc2.dead_token"
-                ) {
-                    // 平台接口偶发失败 / AP 临时不给节点：这些会自愈，**不写
-                    // 面板错误**（否则一条过期红字会一直挂着），只记 WARN 和
-                    // 软失败时刻，由调度器按连续次数指数退避。
-                    let streak = engine.rooms.bump_resolve_fail(&id);
-                    engine.rooms.note_soft_error(&id);
-                    // 软失败不写面板红字（避免过期错误一直挂着），但运行态必须
-                    // 如实标成 Backoff：否则「在线 + 已武装」的房间在退避期间
-                    // 会一直显示「等待开播」，看起来像卡死。
-                    engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
-                        v.state = "Backoff".to_string();
-                    });
-                    tracing::warn!(
-                        streak,
-                        code = %code,
-                        context = %message,
-                        "上游/AP 暂时不可用，退避重试（不写面板错误）"
-                    );
-                } else {
-                    engine.set_error(&id, &code, &message);
-                    engine.record_layer_failure(&code, &message);
+                    lifecycle::Action::Fail => {
+                        engine.set_error(&id, &code, &message);
+                        engine.record_layer_failure(&code, &message);
+                    }
+                    // `run_room` 已把这两种动作转成 `Ok`（正常收尾），这里不会命中；
+                    // 留分支是为了让「所有动作都有归属」在类型层成立。
+                    lifecycle::Action::Offline | lifecycle::Action::EmptyChannel => {}
                 }
                 engine.metrics.room_stopped();
             } else {
@@ -659,38 +648,46 @@ impl Engine {
                 } else {
                     tracing::debug!(room_id, context = %message, "0 字节会话，跳过 finalize 直接退避");
                 }
-                if code == "agora.no_publisher" {
-                    // 频道里连发布者都没有：主播没开播/刚下播，属于正常情况。
-                    // 不打错误、不报警，只做 5 分钟冷却，避免对空频道反复进房。
-                    self.push_event(
-                        EventLevel::Info,
-                        NotifyCategory::Recording,
-                        "room.offline",
-                        room_id,
-                    );
-                    // 媒体事实优先：立刻把面板翻成离线，不等下一轮平台探测
-                    // 把滞后的「在线」再写回来（覆盖窗口见 NO_PUBLISHER_RETRY_MS）。
-                    self.set_live(room_id, LiveStatus::Offline, false);
-                    self.rooms.reset_no_media(room_id);
-                    self.clear_error(room_id);
-                    self.rooms.note_no_publisher(room_id);
-                    tracing::info!(code = %code, "频道内没有发布者，按未开播处理");
-                    return Ok(());
-                }
-                if is_no_media_end(&code) {
-                    // 会话以「没有媒体」结束：主播可能刚下播，也可能平台状态
-                    // 滞后（比如 449 频道还在但没人推流）。再探一次才能定性。
-                    let still_live = match self.probe_status(room_id).await {
+                // 统一识别：原始码 → 结束类别（唯一映射表在 `engine/lifecycle.rs`）。
+                let kind = lifecycle::end_kind(&code);
+                // 只有「媒体层没流了」需要重探平台：算正常下播还是真故障，
+                // 取决于平台此刻是否仍报在播；网络/鉴权/解码类不必重探。
+                let still_live = if kind == lifecycle::EndKind::StreamEnded {
+                    match self.probe_status(room_id).await {
                         // 大厅/群秀在开录前是允许的，这里同样算「本该有流」。
-                        Ok(s) => s.is_live() || s == LiveStatus::GroupShow,
+                        Ok(s) => Some(s.is_live() || s == LiveStatus::GroupShow),
                         Err((_, e)) => {
-                            // 探测不通时按「下线」处理：宁可漏报一次真故障，
-                            // 也不要把正常下播刷成 PermanentError。
+                            // 探测不通时不硬判：按离线收尾，下一轮调度探测会把
+                            // 真故障重新暴露出来。
                             tracing::warn!(error = %e, "会话结束但探测失败，按离线处理");
-                            false
+                            None
                         }
-                    };
-                    if !still_live {
+                    }
+                } else {
+                    None
+                };
+                match lifecycle::decide(kind, still_live) {
+                    lifecycle::Action::EmptyChannel => {
+                        // 频道里连发布者都没有：主播没开播/刚下播，属于正常情况。
+                        // 不打错误、不报警，只做冷却，避免对空频道反复进房。
+                        self.push_event(
+                            EventLevel::Info,
+                            NotifyCategory::Recording,
+                            "room.offline",
+                            room_id,
+                        );
+                        // 媒体事实优先：立刻把面板翻成离线，不等下一轮平台探测
+                        // 把滞后的「在线」再写回来（覆盖窗口见 NO_PUBLISHER_RETRY_MS）。
+                        self.set_live(room_id, LiveStatus::Offline, false);
+                        self.rooms.reset_no_media(room_id);
+                        self.clear_error(room_id);
+                        self.rooms.note_no_publisher(room_id);
+                        tracing::info!(code = %code, "频道内没有发布者，按未开播处理");
+                        return Ok(());
+                    }
+                    lifecycle::Action::Offline => {
+                        // 媒体层没流了、平台也确认离线：正常下播，素材照常归档，
+                        // 只留一条 info，不进错误通道。
                         self.push_event(
                             EventLevel::Info,
                             NotifyCategory::Recording,
@@ -702,16 +699,25 @@ impl Engine {
                         tracing::info!(code = %code, "主播已下线/不可录，结束本次录制");
                         return Ok(());
                     }
-                    // 平台说在播却拿不到视频：交给任务层按连续次数决定是否报警。
-                    return Err(("agora.no_media_live".to_string(), message));
+                    lifecycle::Action::LiveNoMedia => {
+                        // 平台说在播却拿不到视频：交给任务层按连续次数决定是否报警。
+                        return Err(("agora.no_media_live".to_string(), message));
+                    }
+                    // 软失败 / 鉴权失效：会话层不写面板错误，交给 `start()` 的
+                    // 收尾按连续次数退避、告警与暂停。
+                    lifecycle::Action::Retry | lifecycle::Action::AuthPaused => {
+                        return Err((code, message));
+                    }
+                    lifecycle::Action::Fail => {
+                        self.alert(
+                            AlertKind::PermanentError,
+                            room_id,
+                            &format!("{host} 录制失败：{message}"),
+                        )
+                        .await;
+                        return Err((code, message));
+                    }
                 }
-                self.alert(
-                    AlertKind::PermanentError,
-                    room_id,
-                    &format!("{host} 录制失败：{message}"),
-                )
-                .await;
-                return Err((code, message));
             }
         };
 

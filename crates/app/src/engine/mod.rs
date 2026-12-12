@@ -137,6 +137,7 @@ mod control;
 mod finalize;
 mod helpers;
 mod hooks;
+mod lifecycle;
 mod probe;
 mod room_state;
 mod run;

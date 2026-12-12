@@ -142,19 +142,26 @@ fn staging_stem_follows_merge_mode() {
 
 // ------------------------------------------------------------ 断流
 
-/// 断流收尾的两种归类：没有发布者/无媒体 → 按离线；真错误 → 交给任务层。
+/// 断流收尾的归类由统一识别表（`engine/lifecycle.rs`）决定，不在会话层各写一份。
 #[test]
 fn broken_stream_codes_are_classified_not_alerted() {
-    assert!(is_no_media_end("agora.no_frame"));
-    assert!(is_no_media_end("native_dead"));
-    assert!(
-        !is_no_media_end("agora.no_publisher"),
+    use super::super::lifecycle::{decide, end_kind, Action, EndKind};
+
+    assert_eq!(end_kind("agora.no_frame"), EndKind::StreamEnded);
+    assert_eq!(end_kind("native_dead"), EndKind::StreamEnded);
+    assert_eq!(
+        end_kind("agora.no_publisher"),
+        EndKind::NoPublisher,
         "无发布者有独立离线分支，不重复走「无媒体」复探"
     );
-    assert!(
-        !is_no_media_end("upstream"),
+    assert_eq!(
+        end_kind("upstream"),
+        EndKind::Transient,
         "上游 4xx 是瞬时错误，不能被当成主播下播吞掉"
     );
+    // 平台也离线 → 正常收尾；瞬时错误 → 退避且不写面板。
+    assert_eq!(decide(EndKind::StreamEnded, Some(false)), Action::Offline);
+    assert_eq!(decide(EndKind::Transient, None), Action::Retry);
 }
 
 /// 起录 0 分片：非取消必须走错误通道退避，取消则正常收尾。

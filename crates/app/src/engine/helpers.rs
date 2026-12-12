@@ -494,14 +494,6 @@ pub(super) fn classify_direct_status(status: u16) -> Option<(String, String)> {
 /// 这是「失败归口」的唯一分类表：引擎边界把 `(code, message)` 折成
 /// [`LayerError`] 时只查这一张表。未知码归 `Infra` 而不是 panic——线上
 /// 最怕的是「分类失败把录制进程带走」。
-/// 会话「没有媒体」结束码：需要重探一次区分正常下播与真故障。
-pub(super) fn is_no_media_end(code: &str) -> bool {
-    matches!(
-        code,
-        "agora.no_frame" | "agora.empty" | "stream_ended" | "offline" | "native_dead"
-    )
-}
-
 pub(super) fn classify_layer(code: &str) -> (Layer, &'static str, bool) {
     match code {
         // L1 接入适配：探测、解析、平台私有密钥。
