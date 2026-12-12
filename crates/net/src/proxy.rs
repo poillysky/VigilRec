@@ -10,7 +10,7 @@
 //! 环境变量只在 [`env_proxy_for`] 里**显式**读取，且优先级低于 config.yml
 //! （见 `docs/3-专题/22-代理与网络穿透.md` §2.2）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
@@ -539,15 +539,35 @@ pub struct ProxyDegradeEvent {
 /// 为什么计数与事件分开：计数是给 `/metrics` 与告警阈值用的（要能跨重启累加
 /// 到磁盘），事件是给人看的（要有原因与时间）。混在一起会让「只看计数的人」
 /// 丢掉原因、让「只看事件的人」丢掉趋势。
+/// 连续失败计数表：`(腿下标, 失败原因)` → `(连续次数, 最近一次时刻)`。
+type StreakTable = HashMap<(usize, &'static str), (u32, i64)>;
+
 #[derive(Debug, Default)]
 pub struct ProxyDegradeStats {
     per_leg: [AtomicU64; ProxyLeg::ALL.len()],
     total: AtomicU64,
     pending: Mutex<Vec<ProxyDegradeEvent>>,
+    /// `(腿下标, 失败原因)` → `(连续失败次数, 最近一次时刻)`。
+    ///
+    /// 用途是**事件层**的连续性抑制（不动 `per_leg/total` 累加指标）：代理拥塞
+    /// 窗口里几十个请求会同时超时，逐个上报就是刷屏，也让人误以为「代理彻底坏了」。
+    streaks: Mutex<StreakTable>,
 }
 
 /// 待处理事件上限（防止没人 drain 时无限增长）。
 pub const MAX_PENDING_DEGRADE_EVENTS: usize = 256;
+
+/// 同一腿同原因**连续**失败多少次才排一条事件。
+///
+/// 单次 `connect`/`timeout` 不报：那多半是同一拍抖动（7 路共用一个出口时代理
+/// 带宽被打满就会出现），下一轮就自愈。连续 3 次才说明该腿真的不可用。
+pub const DEGRADE_STREAK_THRESHOLD: u32 = 3;
+
+/// 多久没有同类失败就把连续计数清零（毫秒）。
+///
+/// 没有这个窗口，「一天里零散失败 3 次」也会凑成一条事件；有了它，只有短时间
+/// 内密集失败才算「持续故障」。
+pub const DEGRADE_STREAK_RESET_MS: i64 = 10 * 60 * 1000;
 
 impl ProxyDegradeStats {
     /// 新建。
@@ -555,10 +575,13 @@ impl ProxyDegradeStats {
         Self::default()
     }
 
-    /// 记一次降级并排队一条事件。
+    /// 记一次降级；累积计数，并按连续性决定是否排队一条事件。
     pub fn record(&self, leg: ProxyLeg, reason: AttemptFailure, step: &NextStep, ts: i64) {
         self.per_leg[leg_index(leg)].fetch_add(1, Ordering::Relaxed);
         self.total.fetch_add(1, Ordering::Relaxed);
+        if !self.should_publish(leg, reason, ts) {
+            return;
+        }
         let mut q = self.pending.lock();
         if q.len() < MAX_PENDING_DEGRADE_EVENTS {
             q.push(ProxyDegradeEvent {
@@ -568,6 +591,31 @@ impl ProxyDegradeStats {
                 ts,
             });
         }
+    }
+
+    /// 这次失败是否值得排一条事件。
+    ///
+    /// - `Config` / `Auth` 是**确定性**错误（URL 写错、密码错），第一次就要让人
+    ///   看到——等「连续 3 次」只是把必须人工修的问题延后 3 个请求；
+    /// - `Connect` / `Timeout` / `Dns` 是链路抖动，连续 `DEGRADE_STREAK_THRESHOLD`
+    ///   次才报，之后每满该次数再报一条（持续故障仍有周期性可见性）。
+    fn should_publish(&self, leg: ProxyLeg, reason: AttemptFailure, ts: i64) -> bool {
+        if reason.is_config_error() {
+            return true;
+        }
+        let mut map = self.streaks.lock();
+        let entry = map
+            .entry((leg_index(leg), reason.as_str()))
+            .or_insert((0, ts));
+        // 距上次同类失败太久：视为新一段，不把「早上的抖动」和「现在的抖动」拼一起。
+        if ts.saturating_sub(entry.1) > DEGRADE_STREAK_RESET_MS {
+            *entry = (0, ts);
+        }
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = ts;
+        let n = entry.0;
+        n >= DEGRADE_STREAK_THRESHOLD
+            && (n - DEGRADE_STREAK_THRESHOLD).is_multiple_of(DEGRADE_STREAK_THRESHOLD)
     }
 
     /// 某腿累计次数。
@@ -592,6 +640,11 @@ impl ProxyDegradeStats {
     /// `per_leg/total` 计数器——那是累加指标，回退会让曲线出现负增长。
     pub fn forgive(&self, leg: ProxyLeg) {
         self.pending.lock().retain(|e| e.leg != leg);
+        // 连续失败计数也清零：这次失败已判定「不是代理的问题」，不能让它继续
+        // 往阈值上凑，否则下一次真抖动会被上一次的假失败推过线、直接报出来。
+        self.streaks
+            .lock()
+            .retain(|(idx, _), _| *idx != leg_index(leg));
     }
 
     /// 是否超过告警阈值（`threshold` 次）。
@@ -738,6 +791,65 @@ impl ExitTracker {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// 单次链路抖动不报事件：7 路录公共用一个出口时，拥塞窗口里每个请求都会
+    /// 超时，逐次上报就是刷屏（线上表现为每 70 秒一条「代理不可用」）。
+    #[test]
+    fn transient_failures_need_streak_before_event() {
+        let s = ProxyDegradeStats::new();
+        let step = NextStep::GiveUp;
+        s.record(ProxyLeg::Api, AttemptFailure::Timeout, &step, 1_000);
+        s.record(ProxyLeg::Api, AttemptFailure::Timeout, &step, 2_000);
+        assert!(s.drain().is_empty(), "1~2 次抖动不该报");
+        s.record(ProxyLeg::Api, AttemptFailure::Timeout, &step, 3_000);
+        assert_eq!(s.drain().len(), 1, "连续 3 次才报一条");
+        for ts in [4_000, 5_000] {
+            s.record(ProxyLeg::Api, AttemptFailure::Timeout, &step, ts);
+        }
+        assert!(s.drain().is_empty(), "未满下一档不重复报");
+        s.record(ProxyLeg::Api, AttemptFailure::Timeout, &step, 6_000);
+        assert_eq!(s.drain().len(), 1, "持续故障每满 3 次报一条");
+        assert_eq!(s.total(), 6, "抑制事件不能丢累加指标");
+    }
+
+    /// 配置/认证错误是确定性的，第一次就必须报——等 3 次只是把「密码填错」
+    /// 这种必须人工修的问题延后。
+    #[test]
+    fn config_errors_publish_immediately() {
+        let s = ProxyDegradeStats::new();
+        s.record(ProxyLeg::Cdn, AttemptFailure::Auth, &NextStep::GiveUp, 1);
+        assert_eq!(s.drain().len(), 1);
+        s.record(ProxyLeg::Cdn, AttemptFailure::Config, &NextStep::GiveUp, 2);
+        assert_eq!(s.drain().len(), 1);
+    }
+
+    /// 长时间没有同类失败就从头计数，不把一天里零散的三次拼成一条事件。
+    #[test]
+    fn streak_resets_after_idle_window() {
+        let s = ProxyDegradeStats::new();
+        let step = NextStep::GiveUp;
+        s.record(ProxyLeg::Api, AttemptFailure::Timeout, &step, 0);
+        s.record(ProxyLeg::Api, AttemptFailure::Timeout, &step, 1_000);
+        s.record(
+            ProxyLeg::Api,
+            AttemptFailure::Timeout,
+            &step,
+            DEGRADE_STREAK_RESET_MS + 2_000,
+        );
+        assert!(s.drain().is_empty(), "跨过空闲窗口后重新计数");
+    }
+
+    /// `forgive` 既撤事件也清连续计数，避免「假失败」把下一次真抖动推过线。
+    #[test]
+    fn forgive_clears_streak() {
+        let s = ProxyDegradeStats::new();
+        let step = NextStep::GiveUp;
+        s.record(ProxyLeg::Api, AttemptFailure::Timeout, &step, 1);
+        s.record(ProxyLeg::Api, AttemptFailure::Timeout, &step, 2);
+        s.forgive(ProxyLeg::Api);
+        s.record(ProxyLeg::Api, AttemptFailure::Timeout, &step, 3);
+        assert!(s.drain().is_empty(), "清过计数后只剩 1 次，不该报");
+    }
 
     #[test]
     fn empty_means_direct_not_env_proxy() {
@@ -980,12 +1092,12 @@ mod tests {
         let s = ProxyDegradeStats::new();
         s.record(
             ProxyLeg::Cdn,
-            AttemptFailure::Timeout,
+            AttemptFailure::Config,
             &NextStep::DirectFallback,
             1,
         );
-        s.record(ProxyLeg::Cdn, AttemptFailure::Connect, &NextStep::GiveUp, 2);
-        s.record(ProxyLeg::Api, AttemptFailure::Connect, &NextStep::GiveUp, 3);
+        s.record(ProxyLeg::Cdn, AttemptFailure::Auth, &NextStep::GiveUp, 2);
+        s.record(ProxyLeg::Api, AttemptFailure::Auth, &NextStep::GiveUp, 3);
         assert_eq!(s.count(ProxyLeg::Cdn), 2);
         assert_eq!(s.count(ProxyLeg::Api), 1);
         assert_eq!(s.count(ProxyLeg::Browse), 0);
@@ -995,7 +1107,7 @@ mod tests {
         let events = s.drain();
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].leg, ProxyLeg::Cdn);
-        assert_eq!(events[0].reason, AttemptFailure::Timeout);
+        assert_eq!(events[0].reason, AttemptFailure::Config);
         assert_eq!(events[0].step, "direct");
         assert!(s.drain().is_empty(), "drain 后清空");
     }
@@ -1014,7 +1126,9 @@ mod tests {
     fn pending_events_are_capped() {
         let s = ProxyDegradeStats::new();
         for i in 0..(MAX_PENDING_DEGRADE_EVENTS as i64 + 50) {
-            s.record(ProxyLeg::Cdn, AttemptFailure::Connect, &NextStep::GiveUp, i);
+            // 用确定性错误（`Config`）绕开链路抖动的连续失败抑制：
+            // 本测试只验证队列上限，不验证去抖。
+            s.record(ProxyLeg::Cdn, AttemptFailure::Config, &NextStep::GiveUp, i);
         }
         assert_eq!(s.drain().len(), MAX_PENDING_DEGRADE_EVENTS);
         assert_eq!(

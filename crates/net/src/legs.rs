@@ -1547,8 +1547,11 @@ mod tests {
             "响应该来自第二环（Alive 回显 URL）"
         );
         let recs = client.stats.drain();
-        assert_eq!(recs.len(), 1, "应当恰好降级一次");
-        assert_eq!(recs[0].leg, ProxyLeg::Api);
+        // 单次 connect 失败不升级成「代理不可用」事件：计数（`count`）照记，
+        // 事件要连续 3 次才排一条，避免拥塞窗口里刷屏；切到第二环本身就证明了
+        // 降级链生效，这才是本测试的核心断言。
+        assert!(recs.is_empty(), "单次 connect 抖动不该产生事件");
+        assert!(client.stats.count(ProxyLeg::Api) >= 1, "计数照记");
     }
 
     /// 熔断：同一候选连续失败达到阈值后，后续请求**不再尝试它**。
@@ -1930,8 +1933,9 @@ mod tests {
         assert!(out.degraded);
         assert_eq!(out.failures.len(), 1);
         assert_eq!(stats.count(ProxyLeg::Cdn), 1);
-        let events = stats.drain();
-        assert_eq!(events[0].step, "direct");
+        // 单次 timeout 属于链路抖动：计数照记，但**不**排事件（连续 3 次才报，
+        // 见 `DEGRADE_STREAK_THRESHOLD`），否则代理拥塞窗口会刷屏。
+        assert!(stats.drain().is_empty(), "单次抖动不该产生事件");
     }
 
     #[tokio::test]
