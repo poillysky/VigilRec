@@ -130,7 +130,9 @@ async function setProfileField(field: string, value: unknown): Promise<void> {
   />
 
   <Teleport to="body">
+    <!-- 弹层由父级 v-if 控制挂载，Transition 只负责入场淡入。 -->
     <transition name="fade">
+      <!-- eslint-disable-next-line vue/require-toggle-inside-transition -->
       <div
         class="fixed inset-0 z-[90] flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] px-4"
         @click.self="emit('close')"

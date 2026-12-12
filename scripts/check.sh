@@ -40,8 +40,8 @@ else
 fi
 
 if [[ "$SKIP_WEB" != "1" && -d web/node_modules ]]; then
-  step "4/5 前端类型检查"
-  (cd web && npx vue-tsc --noEmit)
+  step "4/5 前端门禁（eslint + vue-tsc）"
+  (cd web && npm run --silent check)
 else
   echo "==> 4/5 已跳过（无 web/node_modules 或 SKIP_WEB=1）"
 fi
