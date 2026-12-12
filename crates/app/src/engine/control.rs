@@ -3,6 +3,30 @@ use super::*;
 
 #[async_trait]
 impl RoomControl for Engine {
+    /// 添加房间时的一次性预校验：只有 Stripchat 能「一次请求换回内部 ID」。
+    ///
+    /// 成功就把 ID 交给接入层写进运行态/`rooms` 表，之后探测直接走 v2 按 ID
+    /// 查询（改名也能跟随）；上游抖动/限流一律放行，不把用户挡在门外。
+    async fn precheck_room(
+        &self,
+        platform: &str,
+        url: &str,
+    ) -> Result<vigilrec_httpd::app::RoomPrecheck, ApiError> {
+        if platform != "stripchat" {
+            return Ok(vigilrec_httpd::app::RoomPrecheck::Skipped);
+        }
+        use vigilrec_httpd::app::RoomPrecheck;
+        let ctx = self.platform_ctx("stripchat")?;
+        match vigilrec_sources::adapters::stripchat::lookup_user_id(&ctx, url).await {
+            Ok(Some(id)) => Ok(RoomPrecheck::Confirmed(id.to_string())),
+            Ok(None) => Ok(RoomPrecheck::Missing),
+            Err(e) => {
+                tracing::warn!(platform, url, error = %e, "stripchat 用户名校验失败，放行添加");
+                Ok(RoomPrecheck::Skipped)
+            }
+        }
+    }
+
     async fn start(&self, room_id: &str) -> Result<(), ApiError> {
         // `start_room` 需要 `Arc<Self>`（后台任务要持有引擎），而 trait 只给 `&self`。
         // 用 `Arc::increment_strong_count` 这类手法拿 Arc 是不安全的（`forbid(unsafe_code)`），
@@ -236,6 +260,8 @@ impl RoomControl for Engine {
     async fn stripchat_rooms(
         &self,
         tab: &str,
+        sort: &str,
+        tag: &str,
         limit: u32,
         offset: u32,
     ) -> Result<
@@ -246,11 +272,11 @@ impl RoomControl for Engine {
         ApiError,
     > {
         let ctx = self.platform_ctx("stripchat")?;
-        vigilrec_sources::adapters::stripchat::Stripchat::list_rooms(&ctx, tab, limit, offset)
-            .await
-            .map_err(|e| {
-                ApiError::bad_request("stripchat.rooms_failed", format!("拉取房间失败：{e}"))
-            })
+        vigilrec_sources::adapters::stripchat::Stripchat::list_rooms(
+            &ctx, tab, sort, tag, limit, offset,
+        )
+        .await
+        .map_err(|e| ApiError::bad_request("stripchat.rooms_failed", format!("拉取房间失败：{e}")))
     }
 
     async fn fc2_rooms(

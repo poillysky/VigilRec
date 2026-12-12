@@ -420,11 +420,12 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             ],
         )
         // 上游 `/api/front/models?primaryTag=`：首页四分区，前端只渲染下拉。
+        // 合法值只有 girls/couples/men/trans——`guys` 会被上游 400（refs `list_models`）。
         .with_room_tabs(&[
             ("girls", "女生"),
             ("couples", "情侣"),
             ("trans", "跨性别"),
-            ("guys", "男生"),
+            ("men", "男生"),
         ])
         .with_capabilities(PlatformCapabilities {
             room_list: true,

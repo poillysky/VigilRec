@@ -6,12 +6,33 @@ use crate::error::ApiError;
 
 use super::types::{AgoraSignTestResult, ProbeResult};
 
+/// 添加房间时的平台预校验结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomPrecheck {
+    /// 该平台没有预校验能力（默认），照原流程添加。
+    Skipped,
+    /// 平台确认目标存在，附带内部 ID（落 `RoomRecord.source_model_id`）。
+    Confirmed(String),
+    /// 平台**精确**回答目标不存在（不是网络故障）——拒绝添加。
+    Missing,
+}
+
 /// 录制引擎接缝。
 ///
 /// 用 `#[async_trait]` 而非原生 `async fn`：`AppState` 里存的是 `Arc<dyn RoomControl>`，
 /// 原生 async trait 方法不是 dyn 兼容的，`Arc<dyn ...>` 直接编译失败。
 #[async_trait::async_trait]
 pub trait RoomControl: Send + Sync {
+    /// 添加房间前的轻量预校验（可选能力，默认跳过）。
+    ///
+    /// 只有实现了「一次请求换回内部 ID」的平台才值得做（当前是 Stripchat 的
+    /// `/api/front/users/user-ids/{username}`）。返回 [`RoomPrecheck::Missing`]
+    /// 才拒绝添加；上游抖动/限流一律 `Skipped` 放行——把用户挡在门外比加错
+    /// 一个名字更糟（docs/04 §5 硬规则 2）。
+    async fn precheck_room(&self, _platform: &str, _url: &str) -> Result<RoomPrecheck, ApiError> {
+        Ok(RoomPrecheck::Skipped)
+    }
+
     /// 开始录制一个房间。
     async fn start(&self, room_id: &str) -> Result<(), ApiError>;
     /// 停止录制一个房间。
@@ -160,10 +181,13 @@ pub trait RoomControl: Send + Sync {
         Err(ApiError::unavailable("录制引擎"))
     }
 
-    /// Stripchat 在线房间列表（`tab` 已由接入层校验过小写白名单）。
+    /// Stripchat 在线房间列表（`tab` 已由接入层校验过小写白名单；`sort` 已归一，
+    /// `tag` 已校验为字母数字或空串）。
     async fn stripchat_rooms(
         &self,
         _tab: &str,
+        _sort: &str,
+        _tag: &str,
         _limit: u32,
         _offset: u32,
     ) -> Result<

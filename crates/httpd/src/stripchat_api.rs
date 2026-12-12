@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::AppState;
 use crate::error::{codes, ApiError, ApiResult};
 use vigilrec_sources::adapters::stripchat::{
-    StripchatRoom, STRIPCHAT_ROOM_LIMIT_MAX, STRIPCHAT_ROOM_TABS,
+    StripchatRoom, STRIPCHAT_ROOM_LIMIT_MAX, STRIPCHAT_ROOM_SORTS, STRIPCHAT_ROOM_TABS,
 };
 
 /// 房间列表查询参数。
@@ -30,6 +30,10 @@ use vigilrec_sources::adapters::stripchat::{
 pub struct RoomsQuery {
     /// 分区（小写白名单）；缺省 `girls`。
     pub tab: Option<String>,
+    /// 排序（`stripRanking`/`trending`）；缺省或非法值都回落 `stripRanking`。
+    pub sort: Option<String>,
+    /// 标签筛选（只允许字母数字 slug）；缺省不筛。
+    pub tag: Option<String>,
     /// 主播名关键字，后端对当前页本地过滤（上游没有搜索参数）。
     pub q: Option<String>,
     /// 单页条数，0/缺省 = 上限 99（上游 `limit>=100` 会 400）。
@@ -67,7 +71,10 @@ async fn list_rooms(
     if !STRIPCHAT_ROOM_TABS.contains(&tab.as_str()) {
         return Err(ApiError::bad_request(
             codes::STRIPCHAT_BAD_TAB,
-            format!("未知 Stripchat 分区：{tab}（可用 girls/couples/trans/guys）"),
+            format!(
+                "未知 Stripchat 分区：{tab}（可用 {}）",
+                STRIPCHAT_ROOM_TABS.join("/")
+            ),
         ));
     }
     let limit = q
@@ -75,14 +82,31 @@ async fn list_rooms(
         .unwrap_or(STRIPCHAT_ROOM_LIMIT_MAX)
         .min(STRIPCHAT_ROOM_LIMIT_MAX);
     let offset = q.offset.unwrap_or(0);
+    // 排序：白名单外回落默认（docs/04 §4 第 8 条），归一成规范大小写让缓存键稳定。
+    let sort_input = q.sort.unwrap_or_default();
+    let sort = STRIPCHAT_ROOM_SORTS
+        .iter()
+        .copied()
+        .find(|s| s.eq_ignore_ascii_case(sort_input.trim()))
+        .unwrap_or("stripRanking");
+    // 标签：只放行字母数字 slug（防注入）；非法值明确 400，不静默丢弃。
+    let tag = q.tag.unwrap_or_default().trim().to_string();
+    if !tag.is_empty() && !tag.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(ApiError::bad_request(
+            codes::STRIPCHAT_BAD_TAG,
+            format!("非法 Stripchat 标签：{tag}（只允许字母数字）"),
+        ));
+    }
     let keyword = q.q.unwrap_or_default().trim().to_lowercase();
     if keyword.is_empty() {
         // 无关键字整页结果带 20s 微缓存：一次上游 200–800ms，重复打开不该重打。
-        let key = crate::rooms_cache::Key::new("stripchat", &tab, limit, offset);
+        // `sort|tag` 进 `variant`，否则换排序会命中旧页。
+        let key = crate::rooms_cache::Key::new("stripchat", &tab, limit, offset)
+            .with_variant(&format!("{sort}|{tag}"));
         let refresh = crate::rooms_cache::wants_refresh(q.refresh.as_deref());
         let (rooms, total) =
             crate::rooms_cache::cached(&st.stripchat_rooms_cache, key, refresh, || async {
-                st.stripchat_rooms(&tab, limit, offset).await
+                st.stripchat_rooms(&tab, sort, &tag, limit, offset).await
             })
             .await?;
         return Ok(Json(RoomsReply {
@@ -104,9 +128,10 @@ async fn list_rooms(
         |p| {
             let st = st.clone();
             let tab = tab.clone();
+            let tag = tag.clone();
             async move {
                 let off = p.saturating_mul(page);
-                st.stripchat_rooms(&tab, page, off).await
+                st.stripchat_rooms(&tab, sort, &tag, page, off).await
             }
         },
     )

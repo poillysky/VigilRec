@@ -712,11 +712,20 @@ export interface StripchatRoom {
   online: boolean
   status: string
   viewers: number
+  /** 卡片封面：实时快照优先，缺字段回退静态图。 */
   cover: string
+  /** 主播头像。 */
+  avatar: string
   country: string
   gender: string
+  gender_group: string
   is_new: boolean
   is_hd: boolean
+  is_vr: boolean
+  is_mobile: boolean
+  is_non_nude: boolean
+  /** 互动玩具（上游 isLovense 或 isKiiroo）。 */
+  has_toy: boolean
 }
 
 export interface StripchatRoomsReply {

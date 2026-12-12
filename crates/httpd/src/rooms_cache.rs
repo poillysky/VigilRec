@@ -39,6 +39,8 @@ pub struct Key {
     pub limit: u32,
     /// 上游偏移。
     pub offset: u32,
+    /// 平台私有的额外维度（当前只有 Stripchat 用：`sort|tag`；其它平台为空串）。
+    pub variant: String,
 }
 
 impl Key {
@@ -50,7 +52,15 @@ impl Key {
             tab: tab.to_string(),
             limit,
             offset,
+            variant: String::new(),
         }
+    }
+
+    /// 追加平台私有维度（`sort|tag`）；空串等于不区分。
+    #[must_use]
+    pub fn with_variant(mut self, variant: &str) -> Self {
+        self.variant = variant.to_string();
+        self
     }
 }
 

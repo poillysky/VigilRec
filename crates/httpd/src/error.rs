@@ -257,6 +257,8 @@ pub mod codes {
     // bigo.* / stripchat.* / nsfw.* / secret.*
     pub const BIGO_BAD_TAB: &str = "bigo.bad_tab";
     pub const STRIPCHAT_BAD_TAB: &str = "stripchat.bad_tab";
+    pub const STRIPCHAT_BAD_TAG: &str = "stripchat.bad_tag";
+    pub const STRIPCHAT_USER_NOT_FOUND: &str = "stripchat.user_not_found";
     pub const NSFW_NO_ROOM_LIST: &str = "nsfw.no_room_list";
     pub const SECRET_NOT_READABLE: &str = "secret.not_readable";
 }

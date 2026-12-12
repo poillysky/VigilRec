@@ -366,15 +366,24 @@ fn refine_group_show(base: LiveStatus, cam: Option<&CamInfo>) -> LiveStatus {
     if base != LiveStatus::GroupShow {
         return base;
     }
-    let kind = cam
-        .and_then(|c| c.show.as_ref())
-        .filter(|s| s.mode.eq_ignore_ascii_case("groupShow"))
-        .map(|s| s.details.group_show.kind.trim())
-        .unwrap_or("");
-    if kind.is_empty() {
-        base
-    } else {
-        LiveStatus::Ticket
+    let Some(show) = cam.and_then(|c| c.show.as_ref()) else {
+        return base;
+    };
+    // `cam.show.mode` 才是权威形态：群秀模式下才看 `details.groupShow.type`。
+    // refs `get_group_show_detail` 对 private / p2pVoice|p2p / virtualPrivate
+    // 分别落「私密秀 / P2P / 虚拟私密」，这里映射到同一套 `LiveStatus`。
+    match show.mode.trim().to_ascii_lowercase().as_str() {
+        "groupshow" => {
+            if show.details.group_show.kind.trim().is_empty() {
+                base
+            } else {
+                // `ticket`（门票）与 `perMinute`（计时）都是付费场，统一落 Ticket。
+                LiveStatus::Ticket
+            }
+        }
+        "private" | "virtualprivate" | "virtual_private" => LiveStatus::Private,
+        "p2p" | "p2pvoice" | "p2p_voice" => LiveStatus::P2P,
+        _ => base,
     }
 }
 
@@ -866,10 +875,14 @@ async fn fetch_cam(ctx: &AdapterCtx, uid: i64) -> Result<CamResp, SourceError> {
     serde_json::from_slice(&resp.body).map_err(|e| SourceError::Upstream(format!("cam 解析: {e}")))
 }
 
-// ===== 实时房间列表（对齐 girlcams `ListRooms`） =====
+// ===== 实时房间列表（对齐 `refs/StripchatRecorder/backend/src/platform/stripchat/api.rs::list_models`） =====
 
-/// 首页分区（对齐 girlcams：girls/couples/trans/guys）。
-pub const STRIPCHAT_ROOM_TABS: &[&str] = &["girls", "couples", "trans", "guys"];
+/// 首页分区。合法值只有 `girls`/`couples`/`men`/`trans`——refs 实测 `guys`
+/// 会被上游 400（`api.rs:373-378`），「男生」必须传 `men`。
+pub const STRIPCHAT_ROOM_TABS: &[&str] = &["girls", "couples", "trans", "men"];
+
+/// 排序口径白名单（refs `sort_by`）：`stripRanking`（默认）/`trending`。
+pub const STRIPCHAT_ROOM_SORTS: &[&str] = &["stripRanking", "trending"];
 
 /// 单页上限。girlcams 注释写「<=120」，但线上实测 `limit>=100` 直接返回
 /// 400 `invalid 'limit' value`（99 有效），故按线上实际限制取 99。
@@ -901,17 +914,64 @@ struct ModelItem {
     viewers_count: u64,
     #[serde(default, rename = "previewUrlThumbSmall")]
     preview_url: String,
+    /// 实时快照时间戳：上游给数字，个别镜像给字符串，两种都收。
+    #[serde(default, rename = "snapshotTimestamp")]
+    snapshot_timestamp: serde_json::Value,
+    /// 本场流的名字（拼实时快照封面用）。
+    #[serde(default, rename = "streamName")]
+    stream_name: String,
+    #[serde(default, rename = "avatarUrl")]
+    avatar_url: String,
     #[serde(default)]
     country: String,
     #[serde(default, rename = "broadcastGender")]
     broadcast_gender: String,
+    #[serde(default, rename = "genderGroup")]
+    gender_group: String,
     #[serde(default, rename = "isNew")]
     is_new: bool,
     #[serde(default, rename = "isHd")]
     is_hd: bool,
+    #[serde(default, rename = "isVr")]
+    is_vr: bool,
+    #[serde(default, rename = "isMobile")]
+    is_mobile: bool,
+    #[serde(default, rename = "isNonNude")]
+    is_non_nude: bool,
+    #[serde(default, rename = "isLovense")]
+    is_lovense: bool,
+    #[serde(default, rename = "isKiiroo")]
+    is_kiiroo: bool,
 }
 
-/// 在线房间条目（字段与 girlcams `RoomBrief` 对齐）。
+impl ModelItem {
+    /// 卡片封面：优先实时快照 `img.doppiocdn.net/thumbs/{snapshot_ts}/{stream_name}`
+    /// （与详情同一构造，卡片显示的是这一场的画面），缺字段才回退
+    /// `previewUrlThumbSmall`（静态旧图）。对齐 refs `list_models`。
+    fn cover_url(&self) -> String {
+        let ts = self
+            .snapshot_timestamp
+            .as_i64()
+            .or_else(|| {
+                self.snapshot_timestamp
+                    .as_str()
+                    .and_then(|s| s.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        if ts > 0 && !self.stream_name.is_empty() {
+            format!("https://img.doppiocdn.net/thumbs/{ts}/{}", self.stream_name)
+        } else {
+            self.preview_url.clone()
+        }
+    }
+
+    /// 互动玩具：上游 `isLovense` / `isKiiroo` 任一即视为有玩具（refs 同口径）。
+    fn has_toy(&self) -> bool {
+        self.is_lovense || self.is_kiiroo
+    }
+}
+
+/// 在线房间条目（字段对齐 refs `list_models` 的条目投影）。
 #[derive(Debug, Clone, Serialize)]
 pub struct StripchatRoom {
     pub username: String,
@@ -921,40 +981,107 @@ pub struct StripchatRoom {
     pub online: bool,
     pub status: String,
     pub viewers: u64,
+    /// 卡片封面（实时快照优先，回退静态图）。
     pub cover: String,
+    /// 主播头像。
+    pub avatar: String,
     pub country: String,
+    /// 本场播音 `broadcastGender`。
     pub gender: String,
+    /// 站点性别分组 `genderGroup`。
+    pub gender_group: String,
     pub is_new: bool,
     pub is_hd: bool,
+    pub is_vr: bool,
+    pub is_mobile: bool,
+    pub is_non_nude: bool,
+    /// 互动玩具（`isLovense || isKiiroo`）。
+    pub has_toy: bool,
+}
+
+/// 归一化分区值：白名单外 `None`（`guys` 上游 400，必须由前端用 `men`）。
+fn normalize_room_tab(tab: &str) -> Option<&'static str> {
+    let tab = tab.trim().to_ascii_lowercase();
+    STRIPCHAT_ROOM_TABS
+        .iter()
+        .copied()
+        .find(|t| *t == tab.as_str())
+}
+
+/// 归一化排序：白名单外回落 `stripRanking`（refs 同口径：`"trending"` 之外一律默认）。
+fn normalize_room_sort(sort: &str) -> &'static str {
+    let sort = sort.trim();
+    STRIPCHAT_ROOM_SORTS
+        .iter()
+        .copied()
+        .find(|s| s.eq_ignore_ascii_case(sort))
+        .unwrap_or("stripRanking")
+}
+
+/// 标签只放行字母数字 slug（refs 同口径，防注入）。
+fn sanitize_room_tag(tag: &str) -> Option<&str> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return None;
+    }
+    tag.chars()
+        .all(|c| c.is_ascii_alphanumeric())
+        .then_some(tag)
+}
+
+/// 拼 `/api/front/models` 的请求路径（含排序与标签筛选）。
+fn models_path(
+    tab: &str,
+    sort: &str,
+    tag: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<String, SourceError> {
+    let tab = normalize_room_tab(tab).ok_or_else(|| {
+        SourceError::Unsupported(format!(
+            "未知 stripchat 分区: {tab}（可用: {}）",
+            STRIPCHAT_ROOM_TABS.join("/")
+        ))
+    })?;
+    if !tag.trim().is_empty() && sanitize_room_tag(tag).is_none() {
+        return Err(SourceError::Unsupported(format!(
+            "非法 stripchat 标签: {tag}（只允许字母数字）"
+        )));
+    }
+    let mut path = format!(
+        "/api/front/models?limit={limit}&offset={offset}&primaryTag={tab}&sortBy={}",
+        normalize_room_sort(sort)
+    );
+    if let Some(t) = sanitize_room_tag(tag) {
+        path.push_str(&format!("&filterGroupTags=%5B%5B%22{t}%22%5D%5D"));
+    }
+    Ok(path)
 }
 
 impl Stripchat {
     /// 拉一页在线房间（`GET /api/front/models`）。
     ///
-    /// `tab` 必须是 [`STRIPCHAT_ROOM_TABS`] 之一；`limit=0` 表示取上限。
+    /// - `tab` 必须是 [`STRIPCHAT_ROOM_TABS`] 之一（`men` 不是 `guys`）；
+    /// - `sort` 走 [`STRIPCHAT_ROOM_SORTS`]，白名单外回落 `stripRanking`；
+    /// - `tag` 为空表示不筛标签，非空只接受字母数字 slug；
+    /// - `limit=0` 表示取上限。
+    ///
     /// 只保留 `isOnline && username` 的房间，返回（房间, 上游总数）。
     pub async fn list_rooms(
         ctx: &AdapterCtx,
         tab: &str,
+        sort: &str,
+        tag: &str,
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<StripchatRoom>, u64), SourceError> {
-        let tab = tab.trim().to_ascii_lowercase();
-        if !STRIPCHAT_ROOM_TABS.contains(&tab.as_str()) {
-            return Err(SourceError::Unsupported(format!(
-                "未知 stripchat 分区: {tab}（可用: girls/couples/trans/guys）"
-            )));
-        }
         let limit = if limit == 0 {
             STRIPCHAT_ROOM_LIMIT_MAX
         } else {
             limit.min(STRIPCHAT_ROOM_LIMIT_MAX)
         };
-        let url = format!(
-            "{}/api/front/models?primaryTag={}&limit={limit}&offset={offset}",
-            sc_host(ctx),
-            urlencode(&tab)
-        );
+        let path = models_path(tab, sort, tag, limit, offset)?;
+        let url = format!("{}{path}", sc_host(ctx));
         let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
         let resp = api
             .get(&url, &sc_headers(ctx))
@@ -976,18 +1103,28 @@ impl Stripchat {
             .models
             .into_iter()
             .filter(|m| m.is_online && !m.username.trim().is_empty())
-            .map(|m| StripchatRoom {
-                url: format!("{}/{}", sc_ref_host(ctx), m.username),
-                username: m.username,
-                model_id: m.id,
-                online: m.is_live,
-                status: m.status,
-                viewers: m.viewers_count,
-                cover: m.preview_url,
-                country: m.country,
-                gender: m.broadcast_gender,
-                is_new: m.is_new,
-                is_hd: m.is_hd,
+            .map(|m| {
+                let cover = m.cover_url();
+                let has_toy = m.has_toy();
+                StripchatRoom {
+                    url: format!("{}/{}", sc_ref_host(ctx), m.username),
+                    username: m.username,
+                    model_id: m.id,
+                    online: m.is_live,
+                    status: m.status,
+                    viewers: m.viewers_count,
+                    cover,
+                    avatar: m.avatar_url,
+                    country: m.country,
+                    gender: m.broadcast_gender,
+                    gender_group: m.gender_group,
+                    is_new: m.is_new,
+                    is_hd: m.is_hd,
+                    is_vr: m.is_vr,
+                    is_mobile: m.is_mobile,
+                    is_non_nude: m.is_non_nude,
+                    has_toy,
+                }
             })
             .collect();
         Ok((rooms, total))
@@ -1021,6 +1158,64 @@ fn is_gone_body(body: &[u8]) -> bool {
         return false;
     };
     BROADCAST_GONE_DESCRIPTIONS.contains(&desc.trim().to_ascii_lowercase().as_str())
+}
+
+/// 精确判定「用户不存在」响应体：`title==API_ERROR_TITLE` 且
+/// `description == "User {username} not found"`（不区分大小写）。
+///
+/// 这是 `/api/front/users/user-ids/{username}` 的判死口径（对齐 refs
+/// `fetch_model_id_by_username`）：宽松包含 `not found` 会把别的主语/别的错误
+/// 也当不存在，所以必须整串比较。
+fn is_user_missing_body(body: &[u8], username: &str) -> bool {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    if json.get("title").and_then(|v| v.as_str()) != Some(API_ERROR_TITLE) {
+        return false;
+    }
+    let Some(desc) = json.get("description").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    desc.trim()
+        .eq_ignore_ascii_case(&format!("User {username} not found"))
+}
+
+/// 按用户名查平台内部 `model_id`（`GET /api/front/users/user-ids/{username}`）。
+///
+/// 添加房间时的一次性预校验（对齐 refs `verify_user_exists`）：成功即回填
+/// `RoomRecord.source_model_id`，之后探测直接走 v2 按 ID 查询、改名也能跟随。
+///
+/// - `Ok(Some(id))`：存在；
+/// - `Ok(None)`：上游**精确**回答该用户不存在（`is_user_missing_body`）；
+/// - `Err(..)`：网络/限流/其它非 2xx——调用方应放行添加（docs/04 §5 硬规则 2，
+///   不因上游抖动把用户挡在门外），只记警告。
+pub async fn lookup_user_id(ctx: &AdapterCtx, room_url: &str) -> Result<Option<i64>, SourceError> {
+    let username = sc_username(room_url)?;
+    let path = format!("/api/front/users/user-ids/{username}");
+    let url = format!("{}{path}", sc_host(ctx));
+    let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let resp = api
+        .get(&url, &sc_api_headers(ctx, &path))
+        .await
+        .map_err(SourceError::Network)?;
+    if !resp.is_success() {
+        if is_user_missing_body(&resp.body, &username) {
+            return Ok(None);
+        }
+        return match resp.status {
+            429 => Err(SourceError::RateLimited {
+                message: "stripchat 用户名校验限流".into(),
+                retry_after: None,
+            }),
+            status => Err(SourceError::Upstream(format!("user-ids {status}"))),
+        };
+    }
+    let json: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| SourceError::Upstream(format!("user-ids 解析: {e}")))?;
+    json.get("id")
+        .and_then(|v| v.as_i64())
+        .map(Some)
+        .ok_or_else(|| SourceError::Upstream("user-ids 响应缺 id 字段".into()))
 }
 
 /// 竞速 CDN TLD 拉 `{model_id}_auto.m3u8` master，返回最先成功且含 STREAM-INF 的文本。
@@ -1215,6 +1410,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn models_path_uses_men_not_guys() {
+        // refs 实测 `guys` 上游 400，合法值只有 girls/couples/men/trans。
+        let p = models_path("men", "", "", 99, 0).unwrap();
+        assert!(p.contains("primaryTag=men"), "{p}");
+        assert!(p.contains("limit=99") && p.contains("offset=0"), "{p}");
+        assert!(models_path("guys", "", "", 99, 0).is_err());
+        assert!(models_path("GIRLS", "", "", 10, 0)
+            .unwrap()
+            .contains("primaryTag=girls"));
+    }
+
+    #[test]
+    fn models_path_normalizes_sort_and_tag() {
+        let p = models_path("girls", "", "", 20, 40).unwrap();
+        assert!(p.contains("sortBy=stripRanking"), "{p}");
+        assert!(!p.contains("filterGroupTags"), "{p}");
+        assert!(models_path("girls", "dice", "", 20, 0)
+            .unwrap()
+            .contains("sortBy=stripRanking"));
+        assert!(models_path("girls", "TRENDING", "", 20, 0)
+            .unwrap()
+            .contains("sortBy=trending"));
+        assert!(models_path("girls", "trending", "gaming", 20, 0)
+            .unwrap()
+            .contains("filterGroupTags=%5B%5B%22gaming%22%5D%5D"));
+        // 标签只放行字母数字 slug（refs 同口径），其余一律拒绝。
+        assert!(models_path("girls", "", "a b", 20, 0).is_err());
+        assert!(models_path("girls", "", "x%22%5D", 20, 0).is_err());
+    }
+
+    #[test]
+    fn list_cover_prefers_live_snapshot() {
+        let m: ModelItem = serde_json::from_str(
+            r#"{"id":1,"username":"a","snapshotTimestamp":1765000000,"streamName":"abc",
+                "previewUrlThumbSmall":"https://img.doppiocdn.net/previews/old"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            m.cover_url(),
+            "https://img.doppiocdn.net/thumbs/1765000000/abc"
+        );
+
+        // 字符串时间戳同样接受；两者都缺失才回退静态图。
+        let s: ModelItem =
+            serde_json::from_str(r#"{"snapshotTimestamp":"1765000001","streamName":"def"}"#)
+                .unwrap();
+        assert_eq!(
+            s.cover_url(),
+            "https://img.doppiocdn.net/thumbs/1765000001/def"
+        );
+        let f: ModelItem =
+            serde_json::from_str(r#"{"previewUrlThumbSmall":"https://x/old"}"#).unwrap();
+        assert_eq!(f.cover_url(), "https://x/old");
+    }
+
+    #[test]
+    fn list_item_flags_and_toy_are_mapped() {
+        let m: ModelItem = serde_json::from_str(
+            r#"{"isVr":true,"isMobile":true,"isNonNude":true,"isKiiroo":true,
+                "avatarUrl":"https://x/a.png","genderGroup":"female"}"#,
+        )
+        .unwrap();
+        assert!(m.is_vr && m.is_mobile && m.is_non_nude);
+        assert!(m.has_toy());
+        assert_eq!(m.avatar_url, "https://x/a.png");
+        assert_eq!(m.gender_group, "female");
+    }
+
+    #[test]
     fn public_requires_cam_available_and_active() {
         assert_eq!(
             resolve_status(LiveStatus::Public, false, true),
@@ -1307,6 +1571,58 @@ mod tests {
             refine_group_show(LiveStatus::GroupShow, None),
             LiveStatus::GroupShow
         );
+    }
+
+    /// `cam.show.mode` 的细分必须映射到同一套语义态（对齐 refs 的
+    /// private / p2pVoice|p2p / virtualPrivate 分支）。
+    #[test]
+    fn group_show_mode_refines_to_private_and_p2p() {
+        let cam = |json: &str| -> CamInfo { serde_json::from_str(json).unwrap() };
+        for mode in ["private", "virtualPrivate"] {
+            let c = cam(&format!(r#"{{"show":{{"mode":"{mode}"}}}}"#));
+            assert_eq!(
+                refine_group_show(LiveStatus::GroupShow, Some(&c)),
+                LiveStatus::Private,
+                "{mode}"
+            );
+        }
+        for mode in ["p2p", "p2pVoice"] {
+            let c = cam(&format!(r#"{{"show":{{"mode":"{mode}"}}}}"#));
+            assert_eq!(
+                refine_group_show(LiveStatus::GroupShow, Some(&c)),
+                LiveStatus::P2P,
+                "{mode}"
+            );
+        }
+        let other = cam(r#"{"show":{"mode":"whatever"}}"#);
+        assert_eq!(
+            refine_group_show(LiveStatus::GroupShow, Some(&other)),
+            LiveStatus::GroupShow,
+            "未知 mode 不瞎判"
+        );
+    }
+
+    #[test]
+    fn user_missing_body_requires_exact_description() {
+        let body = |s: &str| s.as_bytes().to_vec();
+        assert!(is_user_missing_body(
+            &body(r#"{"title":"An error occurred","description":"User alice not found"}"#),
+            "alice"
+        ));
+        // 大小写不敏感（上游会回显用户输入）。
+        assert!(is_user_missing_body(
+            &body(r#"{"title":"An error occurred","description":"user ALICE not found"}"#),
+            "alice"
+        ));
+        // 别的 not found 不能当「用户不存在」。
+        assert!(!is_user_missing_body(
+            &body(r#"{"title":"An error occurred","description":"Entity \"model\" not found"}"#),
+            "alice"
+        ));
+        assert!(!is_user_missing_body(
+            &body(r#"{"title":"Other","description":"User alice not found"}"#),
+            "alice"
+        ));
     }
 
     #[test]
@@ -1663,7 +1979,9 @@ mod tests {
             std::sync::Arc::new(vigilrec_config::Config::default()),
             "stripchat",
         );
-        let (rooms, total) = Stripchat::list_rooms(&ctx, "girls", 0, 0).await.unwrap();
+        let (rooms, total) = Stripchat::list_rooms(&ctx, "girls", "", "", 0, 0)
+            .await
+            .unwrap();
         assert_eq!(total, 321);
         assert_eq!(rooms.len(), 1);
         let r = &rooms[0];
@@ -1674,7 +1992,9 @@ mod tests {
         assert_eq!(r.gender, "female");
         assert!(r.online && r.is_hd && !r.is_new);
         // 未知分区在发请求前就被拒绝。
-        assert!(Stripchat::list_rooms(&ctx, "bogus", 0, 0).await.is_err());
+        assert!(Stripchat::list_rooms(&ctx, "bogus", "", "", 0, 0)
+            .await
+            .is_err());
     }
 
     #[test]

@@ -407,10 +407,21 @@ impl AppState {
         self.control.bigo_rooms(tab).await
     }
 
+    /// 添加房间前的平台预校验（委托录制引擎，见 `RoomControl::precheck_room`）。
+    pub async fn precheck_room(
+        &self,
+        platform: &str,
+        url: &str,
+    ) -> Result<crate::app::control::RoomPrecheck, ApiError> {
+        self.control.precheck_room(platform, url).await
+    }
+
     /// Stripchat 在线房间列表（委托录制引擎，见 `RoomControl::stripchat_rooms`）。
     pub async fn stripchat_rooms(
         &self,
         tab: &str,
+        sort: &str,
+        tag: &str,
         limit: u32,
         offset: u32,
     ) -> Result<
@@ -420,7 +431,9 @@ impl AppState {
         ),
         ApiError,
     > {
-        self.control.stripchat_rooms(tab, limit, offset).await
+        self.control
+            .stripchat_rooms(tab, sort, tag, limit, offset)
+            .await
     }
 
     /// FC2 在线房间列表（委托录制引擎，见 `RoomControl::fc2_rooms`）。

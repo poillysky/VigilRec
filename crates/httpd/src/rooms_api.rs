@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::app::{AgoraSignTestResult, AppState, RoomRuntimeView, StreamPlanTag};
+use crate::app::{AgoraSignTestResult, AppState, RoomPrecheck, RoomRuntimeView, StreamPlanTag};
 use crate::error::{codes, ApiError, ApiResult};
 use crate::state::{FieldUpdate, PlatformView, RoomView, UpdateError};
 use vigilrec_contract::RoomPhase;
@@ -370,6 +370,19 @@ async fn create_room(
         ));
     }
 
+    // 添加前的一次性预校验（当前只有 Stripchat 具备）：上游**精确**回答
+    // 「该用户不存在」才拒绝添加；网络/限流/5xx 一律放行——挡在门外比加错更糟。
+    let confirmed_source_id = match st.precheck_room(&platform, &url).await? {
+        RoomPrecheck::Missing => {
+            return Err(ApiError::bad_request(
+                codes::STRIPCHAT_USER_NOT_FOUND,
+                format!("Stripchat 上不存在这个主播：{url}"),
+            ));
+        }
+        RoomPrecheck::Confirmed(id) => Some(id),
+        RoomPrecheck::Skipped => None,
+    };
+
     let mut created_id = String::new();
     let mut existed = false;
     st.config.mutate(|cfg| {
@@ -405,6 +418,14 @@ async fn create_room(
 
     let cfg = st.config.store().load_full();
     sync_room_records(&st, &cfg);
+    // 预校验拿到的内部 ID 立刻进运行态：本轮之后的探测（含 `known_source_id`）
+    // 都走 v2 按 ID 查询，主播改名也能跟随；落库由 `RuntimeRegistry::remember`
+    // 在下一轮同步时写入 redb `rooms.source_model_id`。
+    if let Some(mid) = confirmed_source_id {
+        st.runtime.update(&created_id, |v| {
+            v.source_model_id = Some(mid);
+        });
+    }
     // 新加房间默认未武装（对齐参考实现）：显式解除一次武装，清掉同 URL 旧房间
     // 可能残留的武装状态——否则「删掉再添加」会带着旧武装立刻开录，表现为
     // 「刚添加就一瞬间变成录制中」。已存在的房间不动（幂等添加不应打断录制）。
