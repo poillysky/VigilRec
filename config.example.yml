@@ -48,6 +48,11 @@ recorder:
   stall_err_divisor: 3
   min_valid_duration: 0.0
   segment_concurrency: 4
+  # 开播初期档位等待（对齐 fc2-live-dl wait_for_quality_timeout）：只作用于首次选档，
+  # 窗口内清单出现目标档位就选它，超时按最近档位降级并发 hls.quality_downgraded 事件。
+  # 0 = 关闭等待（立刻按当前最近档位开录）。
+  quality_wait_secs: 15
+  quality_wait_poll_secs: 1
   max_size_mb: 500
   max_retries: 0
   file_template: '{site}/{host}/{date}/{host}_{date}_{time}.mp4'

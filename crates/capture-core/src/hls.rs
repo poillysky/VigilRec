@@ -24,7 +24,7 @@
 //! 整段录制拖死（09§6.5.3）。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,8 +34,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vigilrec_contract::KeyDecoder;
 use vigilrec_media::ingest::IngestError;
 use vigilrec_media::m3u8::{
-    parse_playlist, restore_bigo_web_protection, select_variant, HlsKey, KeyMethod, MouflonKeys,
-    Playlist, VariantPolicy, MAX_PLAYLIST_BYTES,
+    parse_playlist, restore_bigo_web_protection, select_variant, HlsKey, KeyMethod, MasterPlaylist,
+    MouflonKeys, Playlist, Variant, VariantPolicy, MAX_PLAYLIST_BYTES,
 };
 use vigilrec_net::{CdnCandidate, CdnRacer, Headers, HttpClient};
 
@@ -284,6 +284,13 @@ pub struct HttpPlaylistSource {
     /// 策略在不同档位间来回跳（这次 1080p 下次 720p），录制文件分辨率反复变化。
     /// 只有连续 `MAX_PIN_FAILURES` 次失败才允许重选。
     pin: Mutex<Option<VariantPin>>,
+    /// 开播初期档位等待策略（只在首次选档生效）。
+    quality_wait: QualityWait,
+    /// 首次选档是否已完成。窗口只作用于第一次选档：录制中重选必须立刻出结果，
+    /// 否则一次清单轮询被拖住就是实打实的缺口。
+    first_selection_done: AtomicBool,
+    /// 档位等待结果回调（装配层据此发事件）。
+    quality_notice: Option<QualityNoticeFn>,
 }
 
 /// 已钉住的变体。
@@ -295,6 +302,76 @@ struct VariantPin {
 
 /// 连续失败多少次才放弃钉住、重新选档。
 const MAX_PIN_FAILURES: u32 = 3;
+
+/// 开播初期档位等待参数（对齐 fc2-live-dl `wait_for_quality_timeout` / `wait_poll_interval`）。
+///
+/// 直播刚开播时 master 常常先只挂低档变体，高档要过几秒才发布。若立刻按
+/// 「最接近目标」选档开录，整场就只能录到低档；事后再切档又会在文件里留下
+/// 分辨率接缝。所以只在**首次选档**时等待：窗口内出现目标档位就选它，窗口
+/// 到期仍未出现则按最近可用档位降级（并回调 [`QualityOutcome::Downgraded`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QualityWait {
+    /// 等待窗口（毫秒）；`0` = 关闭等待，立即按当前最近档位开录。
+    pub window_ms: u64,
+    /// 窗口内重拉 master 清单的间隔（毫秒），最小按 1ms 处理。
+    pub poll_ms: u64,
+}
+
+impl QualityWait {
+    /// 关闭等待。
+    pub const OFF: Self = Self {
+        window_ms: 0,
+        poll_ms: 0,
+    };
+
+    /// 是否开启等待。
+    pub fn is_on(&self) -> bool {
+        self.window_ms > 0
+    }
+}
+
+/// 档位等待结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QualityOutcome {
+    /// 窗口内等到了目标档位（或首次选档即达标）。
+    TargetMet {
+        /// 实际选中的档位标签。
+        actual: String,
+    },
+    /// 窗口内没等到目标档位，已就近降级。
+    Downgraded {
+        /// 目标档位标签。
+        target: String,
+        /// 实际选中的档位标签。
+        actual: String,
+        /// 实际等待时长（毫秒）。
+        waited_ms: u64,
+    },
+}
+
+/// 档位等待结果回调（装配层据此发事件；`None` 时只写日志）。
+pub type QualityNoticeFn = Arc<dyn Fn(QualityOutcome) + Send + Sync>;
+
+/// 变体短标签：`720p@2500k`（有分辨率）/ `2500k`（无分辨率）。
+fn variant_label(variant: &Variant) -> String {
+    let kbps = variant.bandwidth / 1000;
+    match variant.short_side() {
+        Some(h) => format!("{h}p@{kbps}k"),
+        None => format!("{kbps}k"),
+    }
+}
+
+/// 选中变体是否已达目标档位（纯函数，便于离线单测）。
+///
+/// 只有 [`VariantPolicy::MaxHeight`] 带显式目标：选中变体短边 ≥ 目标才算到位；
+/// 变体没有 `RESOLUTION` 时无从判断，按到位处理（不为未知信息白等一个窗口）。
+/// `HighestBitrate` / `First` 没有目标档位概念，恒为到位、不进入等待。
+pub fn variant_meets_target(policy: VariantPolicy, variant: &Variant) -> bool {
+    match policy {
+        VariantPolicy::MaxHeight(target) => variant.short_side().is_none_or(|h| h >= target),
+        VariantPolicy::HighestBitrate | VariantPolicy::First => true,
+    }
+}
 
 impl HttpPlaylistSource {
     /// 新建。
@@ -317,7 +394,25 @@ impl HttpPlaylistSource {
             alternates: Vec::new(),
             failed_sources: Mutex::new(HashMap::new()),
             pin: Mutex::new(None),
+            quality_wait: QualityWait::OFF,
+            first_selection_done: AtomicBool::new(false),
+            quality_notice: None,
         }
+    }
+
+    /// 挂开播初期档位等待策略（`QualityWait::OFF` = 关闭）。
+    pub fn with_quality_wait(mut self, wait: QualityWait) -> Self {
+        self.quality_wait = wait;
+        self
+    }
+
+    /// 挂档位等待结果回调（装配层据此发事件）；不挂时只写日志。
+    pub fn with_quality_notice(
+        mut self,
+        f: impl Fn(QualityOutcome) + Send + Sync + 'static,
+    ) -> Self {
+        self.quality_notice = Some(Arc::new(f));
+        self
     }
 
     /// 挂平台重新解析器（预热刷新 / CDN 失败后换 URL）。
@@ -490,8 +585,8 @@ impl HttpPlaylistSource {
             Playlist::Master(master) => {
                 // 多码率：按策略选一条再拉一次。选中失败直接报错——退回「第一个
                 // 变体」看似宽容，实际会把 360p 当 1080p 录下来，事后才发现。
-                let variant = select_variant(&master, self.variant)
-                    .ok_or_else(|| IngestError::Playlist("master 清单没有可用变体".to_string()))?;
+                // 首次选档再叠一层「开播初期等目标档位」（见 [`QualityWait`]）。
+                let variant = self.choose_variant(url, master).await?;
                 let variant_url = variant.url.clone();
                 let text = self.fetch_text(&variant_url).await?;
                 let inner = parse_playlist(&text, &variant_url, self.keys.as_deref())
@@ -508,6 +603,98 @@ impl HttpPlaylistSource {
                     )),
                 }
             }
+        }
+    }
+
+    /// 在 master 上选档；首次选档且目标档位未发布时按 [`QualityWait`] 等待。
+    ///
+    /// 等待只在开播第一次选档发生：录制中重选（钉住失败 / 换源）必须立刻给
+    /// 结果，否则一轮清单轮询被拖住就是实打实的缺口。
+    async fn choose_variant(
+        &self,
+        master_url: &str,
+        master: MasterPlaylist,
+    ) -> Result<Variant, IngestError> {
+        let mut master = master;
+        let mut selected = select_variant(&master, self.variant)
+            .cloned()
+            .ok_or_else(|| IngestError::Playlist("master 清单没有可用变体".to_string()))?;
+        let first = !self.first_selection_done.load(Ordering::Relaxed);
+        if !first || !self.quality_wait.is_on() || variant_meets_target(self.variant, &selected) {
+            self.first_selection_done.store(true, Ordering::Relaxed);
+            return Ok(selected);
+        }
+
+        let started = vigilrec_config::clock::mono();
+        let deadline = started + Duration::from_millis(self.quality_wait.window_ms);
+        tracing::info!(
+            target = %self.target_label(),
+            available = %variant_label(&selected),
+            window_ms = self.quality_wait.window_ms,
+            "开播初期等待目标档位"
+        );
+        loop {
+            if vigilrec_config::clock::mono() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(self.quality_wait.poll_ms.max(1))).await;
+            match self.refetch_master(master_url).await {
+                Ok(Playlist::Master(next)) => {
+                    master = next;
+                    if let Some(v) = select_variant(&master, self.variant).cloned() {
+                        selected = v;
+                        if variant_meets_target(self.variant, &selected) {
+                            break;
+                        }
+                    }
+                }
+                // 清单退化成 media：没有变体可选，按当前选中继续。
+                Ok(Playlist::Media(_)) => break,
+                Err(err) => {
+                    tracing::warn!(error = %err, "档位等待期间重拉 master 失败，继续等待");
+                }
+            }
+        }
+        self.first_selection_done.store(true, Ordering::Relaxed);
+        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let outcome = if variant_meets_target(self.variant, &selected) {
+            tracing::info!(actual = %variant_label(&selected), waited_ms, "目标档位已到位");
+            QualityOutcome::TargetMet {
+                actual: variant_label(&selected),
+            }
+        } else {
+            let outcome = QualityOutcome::Downgraded {
+                target: self.target_label(),
+                actual: variant_label(&selected),
+                waited_ms,
+            };
+            tracing::warn!(
+                target = %self.target_label(),
+                actual = %variant_label(&selected),
+                waited_ms,
+                "档位等待超时，就近降级"
+            );
+            outcome
+        };
+        if let Some(notice) = &self.quality_notice {
+            notice(outcome);
+        }
+        Ok(selected)
+    }
+
+    /// 重拉一次 master（档位等待用）。
+    async fn refetch_master(&self, url: &str) -> Result<Playlist, IngestError> {
+        let text = self.fetch_text(url).await?;
+        parse_playlist(&text, url, self.keys.as_deref())
+            .map_err(|e| IngestError::Playlist(e.to_string()))
+    }
+
+    /// 目标档位标签（只有 `MaxHeight` 有显式目标）。
+    fn target_label(&self) -> String {
+        match self.variant {
+            VariantPolicy::MaxHeight(h) => format!("≤{h}p"),
+            VariantPolicy::HighestBitrate => "最高码率".to_string(),
+            VariantPolicy::First => "首个变体".to_string(),
         }
     }
 
@@ -1126,6 +1313,88 @@ seg1.m4s\n\
         format!("#EXTM3U\n{body}")
     }
 
+    /// 按脚本依次返回 master（超出取最后一个），其它 URL 一律回固定 media。
+    ///
+    /// 模拟「开播初期 master 只有低档、几秒后高档才挂上来」。
+    struct ScriptClient {
+        masters: Vec<String>,
+        master_hits: AtomicUsize,
+    }
+
+    impl ScriptClient {
+        fn new(masters: Vec<String>) -> Self {
+            Self {
+                masters,
+                master_hits: AtomicUsize::new(0),
+            }
+        }
+
+        fn next_master(&self) -> String {
+            let idx = self
+                .master_hits
+                .fetch_add(1, Ordering::Relaxed)
+                .min(self.masters.len().saturating_sub(1));
+            self.masters.get(idx).cloned().unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl HttpClient for ScriptClient {
+        async fn get(&self, url: &str, _headers: &Headers) -> Result<HttpResponse, NetError> {
+            let body = if url.ends_with("master.m3u8") {
+                self.next_master()
+            } else {
+                MEDIA.to_string()
+            };
+            Ok(HttpResponse {
+                status: 200,
+                body: body.into_bytes(),
+                headers: Vec::new(),
+            })
+        }
+
+        async fn post(
+            &self,
+            _url: &str,
+            _headers: &Headers,
+            _body: Vec<u8>,
+        ) -> Result<HttpResponse, NetError> {
+            Ok(HttpResponse {
+                status: 200,
+                body: Vec::new(),
+                headers: Vec::new(),
+            })
+        }
+
+        async fn head(&self, _url: &str, _headers: &Headers) -> Result<u16, NetError> {
+            Ok(200)
+        }
+
+        async fn get_stream(
+            &self,
+            url: &str,
+            _headers: &Headers,
+            sink: &mut (dyn ChunkSink + Send),
+        ) -> Result<StreamHead, NetError> {
+            let body = if url.ends_with("master.m3u8") {
+                self.next_master().into_bytes()
+            } else {
+                MEDIA.as_bytes().to_vec()
+            };
+            let head = StreamHead {
+                status: 200,
+                headers: vec![("content-length".to_string(), body.len().to_string())],
+            };
+            sink.on_head(&head).await?;
+            sink.chunk(&body).await?;
+            Ok(head)
+        }
+    }
+
+    const LOW_ONLY: &str = "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8\n";
+    const LOW_AND_720: &str = "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\nmid.m3u8\n";
+
     #[tokio::test]
     async fn media_playlist_is_returned_as_is() {
         let client = Arc::new(FakeClient::new().with("https://cdn/x.m3u8", 200, MEDIA));
@@ -1202,6 +1471,143 @@ seg1.m4s\n\
         );
         let got = src.fetch().await.unwrap();
         assert_eq!(got.url, "https://cdn/low.m3u8");
+    }
+
+    /// 目标档位判定（纯函数）：只有 `MaxHeight` 有显式目标。
+    #[test]
+    fn target_variant_predicate_covers_policies() {
+        fn variant(resolution: Option<(u32, u32)>) -> Variant {
+            Variant {
+                url: "https://cdn/v.m3u8".into(),
+                bandwidth: 1_000_000,
+                average_bandwidth: None,
+                resolution,
+                codecs: None,
+                frame_rate: None,
+            }
+        }
+        assert!(variant_meets_target(
+            VariantPolicy::HighestBitrate,
+            &variant(Some((640, 360)))
+        ));
+        assert!(variant_meets_target(
+            VariantPolicy::First,
+            &variant(Some((640, 360)))
+        ));
+        assert!(variant_meets_target(
+            VariantPolicy::MaxHeight(720),
+            &variant(Some((1280, 720)))
+        ));
+        assert!(!variant_meets_target(
+            VariantPolicy::MaxHeight(720),
+            &variant(Some((640, 360)))
+        ));
+        assert!(
+            variant_meets_target(VariantPolicy::MaxHeight(720), &variant(None)),
+            "无 RESOLUTION 无从判断，按到位处理，不为未知信息白等窗口"
+        );
+    }
+
+    /// 开播初期目标档位未出现时进等待窗口；下一轮 master 挂上 720p 即选中。
+    #[tokio::test]
+    async fn quality_wait_picks_target_when_master_catches_up() {
+        let client = Arc::new(ScriptClient::new(vec![
+            master(LOW_ONLY),
+            master(LOW_AND_720),
+        ]));
+        let src = HttpPlaylistSource::new(
+            client,
+            "https://cdn/master.m3u8",
+            vec![],
+            VariantPolicy::MaxHeight(720),
+        )
+        .with_quality_wait(QualityWait {
+            window_ms: 2_000,
+            poll_ms: 5,
+        });
+        let got = src.fetch().await.unwrap();
+        assert_eq!(got.url, "https://cdn/mid.m3u8", "等到 720p 再开录");
+    }
+
+    /// 窗口结束仍没有目标档位：就近降级，并回调明确的降级结果（事件数据源）。
+    #[tokio::test]
+    async fn quality_wait_times_out_and_reports_downgrade() {
+        let client = Arc::new(ScriptClient::new(vec![master(LOW_ONLY)]));
+        let seen: Arc<Mutex<Vec<QualityOutcome>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let src = HttpPlaylistSource::new(
+            client,
+            "https://cdn/master.m3u8",
+            vec![],
+            VariantPolicy::MaxHeight(720),
+        )
+        .with_quality_wait(QualityWait {
+            window_ms: 120,
+            poll_ms: 20,
+        })
+        .with_quality_notice(move |o| sink.lock().push(o));
+        let got = src.fetch().await.unwrap();
+        assert_eq!(got.url, "https://cdn/low.m3u8");
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 1, "降级只回调一次");
+        match &seen[0] {
+            QualityOutcome::Downgraded {
+                target,
+                actual,
+                waited_ms,
+            } => {
+                assert_eq!(target, "≤720p");
+                assert_eq!(actual, "360p@800k");
+                assert!(*waited_ms >= 100, "必须真的等过窗口: {waited_ms}");
+            }
+            other => panic!("应为降级: {other:?}"),
+        }
+    }
+
+    /// `window_ms = 0` 关闭等待：一轮就选档开录，不多拉 master。
+    #[tokio::test]
+    async fn quality_wait_off_never_refetches_master() {
+        let client = Arc::new(ScriptClient::new(vec![
+            master(LOW_ONLY),
+            master(LOW_AND_720),
+        ]));
+        let src = HttpPlaylistSource::new(
+            client.clone(),
+            "https://cdn/master.m3u8",
+            vec![],
+            VariantPolicy::MaxHeight(720),
+        )
+        .with_quality_wait(QualityWait::OFF);
+        let got = src.fetch().await.unwrap();
+        assert_eq!(got.url, "https://cdn/low.m3u8");
+        assert_eq!(client.master_hits.load(Ordering::Relaxed), 1);
+    }
+
+    /// 等待只作用于首次选档：录制中重选（钉住失败）不再等待，避免拖出缺口。
+    #[tokio::test]
+    async fn quality_wait_only_applies_to_first_selection() {
+        let client = Arc::new(ScriptClient::new(vec![master(LOW_ONLY)]));
+        let src = HttpPlaylistSource::new(
+            client.clone(),
+            "https://cdn/master.m3u8",
+            vec![],
+            VariantPolicy::MaxHeight(720),
+        )
+        .with_quality_wait(QualityWait {
+            window_ms: 200,
+            poll_ms: 50,
+        });
+        let _ = src.fetch().await.unwrap();
+        let before = client.master_hits.load(Ordering::Relaxed);
+        assert!(before > 1, "首次选档必须真的重拉过 master: {before}");
+        src.clear_pin();
+        let got = src.fetch().await.unwrap();
+        assert_eq!(got.url, "https://cdn/low.m3u8");
+        assert_eq!(
+            client.master_hits.load(Ordering::Relaxed),
+            before + 1,
+            "录制中重选不再等待"
+        );
     }
 
     #[tokio::test]

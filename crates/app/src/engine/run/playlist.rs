@@ -76,6 +76,18 @@ impl Engine {
             Some((*self.ech).clone()),
             Vec::new(),
         ));
+        // 开播初期档位等待（D-02）：窗口内等目标档位，超时就近降级并发事件。
+        let quality_wait = vigilrec_capture::hls::QualityWait {
+            window_ms: u64::try_from(c.cfg.recorder.quality_wait_secs.max(0))
+                .unwrap_or(0)
+                .saturating_mul(1000),
+            poll_ms: u64::try_from(c.cfg.recorder.quality_wait_poll_secs.max(1))
+                .unwrap_or(1)
+                .saturating_mul(1000),
+        };
+        // 事件回调只拿事件总线与房间号：录制主循环里 `&self` 活不到 'static。
+        let bus = self.bus.clone();
+        let room_id = c.room_id.to_string();
         let mut source = HttpPlaylistSource::new(
             c.client.clone(),
             hls.url.clone(),
@@ -87,6 +99,28 @@ impl Engine {
             std::sync::Arc::new(vigilrec_sources::cdn::cdn_candidates_for),
             racer.clone(),
         )
+        .with_quality_wait(quality_wait)
+        .with_quality_notice(move |outcome| {
+            let vigilrec_capture::hls::QualityOutcome::Downgraded {
+                target,
+                actual,
+                waited_ms,
+            } = outcome
+            else {
+                return;
+            };
+            let ev = BusEvent::new(
+                EventLevel::Warn,
+                NotifyCategory::Platform,
+                "hls.quality_downgraded",
+                Engine::ts_ms(),
+            )
+            .with_room(&room_id)
+            .with_detail("target", &target)
+            .with_detail("actual", &actual)
+            .with_detail("waited_ms", &waited_ms.to_string());
+            bus.lock().publish(ev);
+        })
         .with_alternates(hls.alternates.clone());
         if let Some(resolver) = resolver {
             source = source.with_resolver(resolver);

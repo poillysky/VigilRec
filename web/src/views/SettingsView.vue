@@ -2004,6 +2004,14 @@ async function setSharedProxy(v: string): Promise<void> {
                 <input class="cfgnum" type="number" min="1" :value="draft('recorder.segment_concurrency', num('recorder', 'segment_concurrency', 4))"
                   @input="setDraft('recorder.segment_concurrency', ($event.target as HTMLInputElement).value)" />
               </FieldRow>
+              <FieldRow label="开播档位等待（秒）">
+                <input class="cfgnum" type="number" min="0" :value="draft('recorder.quality_wait_secs', num('recorder', 'quality_wait_secs', 15))"
+                  @input="setDraft('recorder.quality_wait_secs', ($event.target as HTMLInputElement).value)" />
+              </FieldRow>
+              <FieldRow label="档位等待重拉间隔（秒）">
+                <input class="cfgnum" type="number" min="1" :value="draft('recorder.quality_wait_poll_secs', num('recorder', 'quality_wait_poll_secs', 1))"
+                  @input="setDraft('recorder.quality_wait_poll_secs', ($event.target as HTMLInputElement).value)" />
+              </FieldRow>
               <FieldRow label="播放列表轮询（毫秒）">
                 <input class="cfgnum" type="number" min="200" :value="draft('record.poll_interval_ms', num('record', 'poll_interval_ms', 1200))"
                   @input="setDraft('record.poll_interval_ms', ($event.target as HTMLInputElement).value)" />

@@ -271,6 +271,13 @@ impl Config {
         if r.segment_concurrency <= 0 {
             r.segment_concurrency = 4;
         }
+        // 档位等待：负数为非法值 → 回落默认 15s；`0` 是「关闭等待」的显式语义，保留。
+        if r.quality_wait_secs < 0 {
+            r.quality_wait_secs = 15;
+        }
+        if r.quality_wait_poll_secs <= 0 {
+            r.quality_wait_poll_secs = 1;
+        }
         if r.file_template.is_empty() {
             r.file_template = "{platform}/{host}/{date}/{host}_{date}_{time}.mp4".into();
         }
@@ -514,6 +521,8 @@ mod tests {
         c.recorder.max_concurrent = 0;
         c.recorder.stall_err_divisor = 0;
         c.recorder.segment_concurrency = 0;
+        c.recorder.quality_wait_secs = -5;
+        c.recorder.quality_wait_poll_secs = 0;
         c.recorder.file_template.clear();
         c.post.workers = 0;
         c.monitor.heartbeat_timeout = 0;
@@ -531,6 +540,8 @@ mod tests {
         assert_eq!(c.recorder.max_concurrent, 4);
         assert_eq!(c.recorder.stall_err_divisor, 3);
         assert_eq!(c.recorder.segment_concurrency, 4);
+        assert_eq!(c.recorder.quality_wait_secs, 15, "负数回落默认窗口");
+        assert_eq!(c.recorder.quality_wait_poll_secs, 1, "0 走默认 1s");
         assert!(!c.recorder.file_template.is_empty());
         assert_eq!(c.post.workers, 2);
         assert_eq!(c.monitor.heartbeat_timeout, 10);
@@ -540,6 +551,18 @@ mod tests {
         assert_eq!(c.output.archive_merge_gap_sec, 5);
         assert_eq!(c.net.limits.per_host_rps, 8);
         assert_eq!(c.record.poll_interval_ms, 1200);
+    }
+
+    /// 档位等待的 `0` 是**显式关闭**语义：normalize 不能把它改回默认窗口，
+    /// 否则用户写了 `quality_wait_secs: 0` 却仍被拖 15s 才开录。
+    #[test]
+    fn quality_wait_zero_stays_off() {
+        let mut c = Config::default();
+        c.recorder.quality_wait_secs = 0;
+        c.recorder.quality_wait_poll_secs = 0;
+        c.normalize();
+        assert_eq!(c.recorder.quality_wait_secs, 0);
+        assert_eq!(c.recorder.quality_wait_poll_secs, 1);
     }
 
     /// 缺片守卫归一：非法策略收敛为 `warn`，比例夹到 `[0,1]`，非有限值给默认。

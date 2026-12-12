@@ -55,9 +55,9 @@ pub use flv_session::{
 };
 pub use gap::{fmt_seq_ranges, GapLedger, GapRange, GapReport};
 pub use hls::{
-    adaptive_concurrency, short_url, AdaptiveController, AdaptiveStats, HttpPlaylistSource,
-    HttpSegmentFetcher, ADAPTIVE_FAST_MS, ADAPTIVE_SLOW_MS, ADAPTIVE_WINDOW,
-    DEFAULT_SEGMENT_CONCURRENCY, PLAYLIST_ACCEPT,
+    adaptive_concurrency, short_url, variant_meets_target, AdaptiveController, AdaptiveStats,
+    HttpPlaylistSource, HttpSegmentFetcher, QualityOutcome, QualityWait, ADAPTIVE_FAST_MS,
+    ADAPTIVE_SLOW_MS, ADAPTIVE_WINDOW, DEFAULT_SEGMENT_CONCURRENCY, PLAYLIST_ACCEPT,
 };
 pub use limiter::{
     CancelFlag, DownloadRateLimiter, DownloadTimeouts, DEFAULT_METADATA_TIMEOUT_SECS,

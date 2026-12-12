@@ -78,6 +78,7 @@ const KEY_LABEL: Record<string, string> = {
   'platform.breaker_open': '平台熔断已触发',
   'mouflon.keys_updated': '密钥表已更新',
   'mouflon.unknown_pkey': '缺少分片密钥',
+  'hls.quality_downgraded': '画质档位降级',
   'title_changed': '直播间标题变更',
   'host_changed': '主播信息变更',
   'auth.password_set': '访问密码已设置',

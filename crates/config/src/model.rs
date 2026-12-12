@@ -272,6 +272,13 @@ pub struct RecorderConfig {
     pub min_valid_duration: f64,
     /// 原生 HLS 下载器分片并发数（1=串行）。
     pub segment_concurrency: i64,
+    /// 开播初期档位等待窗口（秒），0 = 关闭等待。
+    ///
+    /// 对齐 fc2-live-dl `wait_for_quality_timeout`：只作用于首次选档，
+    /// 窗口内清单出现目标档位就选它，超时按最近档位降级（见 `docs/02` §1.3）。
+    pub quality_wait_secs: i64,
+    /// 等待窗口内重拉 master 的间隔（秒），0 走默认 1。
+    pub quality_wait_poll_secs: i64,
     /// 单分片文件体积上限（MB），0 不限。
     pub max_size_mb: i64,
     /// 连续「零字节」重试上限，`0` 表示不设用户上限（仍保留内置 30 次兜底）。
@@ -304,6 +311,8 @@ impl Default for RecorderConfig {
             stall_err_divisor: 3,
             min_valid_duration: 0.0,
             segment_concurrency: 4,
+            quality_wait_secs: 15,
+            quality_wait_poll_secs: 1,
             max_size_mb: 500,
             max_retries: 0,
             file_template: "{platform}/{host}/{date}/{host}_{date}_{time}.mp4".into(),
