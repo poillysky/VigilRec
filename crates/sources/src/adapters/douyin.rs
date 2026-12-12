@@ -123,6 +123,9 @@ struct DyData {
     data: Vec<DyRoom>,
     #[serde(default)]
     user: DyUserObj,
+    /// 空 `data` 时的平台提示（如「VR 直播暂不支持」），只用于诊断日志，不参与判定。
+    #[serde(default)]
+    prompts: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -353,8 +356,10 @@ impl Douyin {
     }
 
     async fn enter(&self, ctx: &AdapterCtx, rid: &str) -> Result<DyResp, SourceError> {
+        // `is_need_double_stream=false` 与 `refs/ihmily_streamget` 一致：要求接口把
+        // FLV/HLS 双流一次性下发；不带该参数时部分房间只给单协议，另一协议档位缺失。
         let params = format!(
-            "aid=6383&app_name=douyin_web&live_id=1&device_platform=web&language=zh-CN&browser_language=zh-CN&browser_platform=Win32&browser_name=Chrome&browser_version=116.0.0.0&web_rid={rid}&msToken="
+            "aid=6383&app_name=douyin_web&live_id=1&device_platform=web&language=zh-CN&browser_language=zh-CN&browser_platform=Win32&browser_name=Chrome&browser_version=116.0.0.0&web_rid={rid}&is_need_double_stream=false&msToken="
         );
         let ab = crate::adapters::douyin_abogus::ab_sign(&params, DY_UA);
         let api = format!(
@@ -392,6 +397,14 @@ impl Douyin {
                                 )));
                             }
                             if r.data.data.is_empty() {
+                                // 空 data 不判离线（可能只是风控/VR 等不支持的类型）。
+                                // 平台若给了 `prompts`，记下来便于排障，状态仍交上层留白。
+                                if !r.data.prompts.trim().is_empty() {
+                                    tracing::debug!(
+                                        prompts = r.data.prompts.trim(),
+                                        "抖音空 data（平台提示）"
+                                    );
+                                }
                                 return Err(SourceError::Offline);
                             }
                             return Ok(r);
@@ -433,6 +446,17 @@ fn dy_quality(raw: &str) -> Option<crate::quality::Quality> {
         "ld" => Some(Quality::Ld),
         _ => Quality::from_name(raw),
     }
+}
+
+/// 给拉流地址补 `codec=<h264|h265>`（origin 档专用）。
+///
+/// 幂等：空地址、空 codec、URL 里已带 `codec=` 时原样返回，避免重复拼接。
+fn with_codec(url: String, codec: &str) -> String {
+    if url.is_empty() || codec.is_empty() || url.contains("codec=") {
+        return url;
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}codec={codec}")
 }
 
 fn dy_codec(sdk_params: &str) -> String {
@@ -482,7 +506,17 @@ impl SourceAdapter for Douyin {
         let has_pull = r.stream_url.has_any_pull();
         let status = match r.status {
             2 if has_pull => crate::types::LiveStatus::Public,
-            2 => crate::types::LiveStatus::Private,
+            // web 没流不等于不能录：抖音的 App-only 房间（游戏/VR 等）只经 amemv
+            // 通道下发地址。`resolve` 只在开录后调用，这里若直接判 GATED，这类房间
+            // 永远不会被触发开录（APP 兜底形同虚设）。先补一次 APP 探测：
+            // 拿到流仍算在播，拿不到才落私密/门票（GATED）。
+            2 => match self
+                .app_candidates(ctx, &rid, &r.id_str, &r.owner.sec_uid)
+                .await
+            {
+                Some(v) if !v.is_empty() => crate::types::LiveStatus::Public,
+                _ => crate::types::LiveStatus::Private,
+            },
             4 => crate::types::LiveStatus::Offline,
             _ => crate::types::LiveStatus::Unknown,
         };
@@ -577,16 +611,24 @@ impl Douyin {
                 continue;
             };
             for v in parsed.variants_desc() {
-                let mut hls = v.hls;
-                // origin 的 hls 不带 codec，补上（streamget 也只在 ORIGIN 上补）。
-                if v.name == "origin" && !hls.contains("codec=") && !v.codec.is_empty() {
-                    let sep = if hls.contains('?') { "&" } else { "?" };
-                    hls = format!("{hls}{sep}codec={}", v.codec);
-                }
+                // origin 的 FLV/HLS 都不自带 codec；`refs/ihmily_streamget` 对两者都补。
+                // 只补一个会拿到「HLS 有编码参数、FLV 没有」的不一致地址，FLV 侧可能
+                // 拉到非预期编码或无声轨。其它档位的 URL 本身已带 codec，不动。
+                let is_origin = v.name.eq_ignore_ascii_case("origin");
+                let hls = if is_origin {
+                    with_codec(v.hls, &v.codec)
+                } else {
+                    v.hls
+                };
+                let flv = if is_origin {
+                    with_codec(v.flv, &v.codec)
+                } else {
+                    v.flv
+                };
                 out.push(DyCandidate {
                     quality: v.name,
                     bitrate: v.bitrate,
-                    flv: v.flv,
+                    flv,
                     hls,
                 });
             }
@@ -876,6 +918,48 @@ mod tests {
         assert_eq!(v[0].name, "origin");
         assert_eq!(v[0].hls, "http://x/a.m3u8");
         assert_eq!(v[0].codec, "h264");
+    }
+
+    /// origin 的 codec 必须同时补到 FLV 和 HLS（streamget 对两者都补）。
+    #[test]
+    fn origin_codec_appended_to_both_flv_and_hls() {
+        let stream_data = serde_json::json!({
+            "data": {"origin": {"main": {
+                "hls": "http://x/a.m3u8?sign=1",
+                "flv": "http://x/a.flv",
+                "sdk_params": "{\"vbitrate\":9000,\"VCodec\":\"H265\"}"
+            }}}
+        })
+        .to_string();
+        let su = DyStreamUrl {
+            live_core_sdk_data: DySdkData {
+                pull_data: DyPullData { stream_data },
+            },
+            ..Default::default()
+        };
+        let c = Douyin::stream_candidates(&su);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].flv, "http://x/a.flv?codec=h265", "FLV 也要补 codec");
+        assert_eq!(
+            c[0].hls, "http://x/a.m3u8?sign=1&codec=h265",
+            "HLS 已有 query 时用 & 拼接"
+        );
+    }
+
+    #[test]
+    fn with_codec_is_idempotent() {
+        assert_eq!(
+            with_codec("http://x?codec=h264".into(), "h265"),
+            "http://x?codec=h264",
+            "已带 codec 不重复拼"
+        );
+        assert_eq!(with_codec(String::new(), "h264"), "");
+        assert_eq!(with_codec("http://x".into(), ""), "http://x");
+        assert_eq!(with_codec("http://x".into(), "h264"), "http://x?codec=h264");
+        assert_eq!(
+            with_codec("http://x?a=1".into(), "h264"),
+            "http://x?a=1&codec=h264"
+        );
     }
 
     /// 档位必须按 `vbitrate` 降序，不能靠 key 的字母序。
