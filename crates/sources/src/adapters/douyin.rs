@@ -25,6 +25,147 @@ fn user_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"live\.douyin\.com/([A-Za-z0-9_-]+)").expect("regex"))
 }
 
+/// 主页 HTML 里的唯一号（对齐 `refs/DouyinLiveRecorder-main/src/room.py::get_unique_id`）。
+///
+/// 抖音网页版主页是 `"uniqueId"`，`iesdouyin.com/share/user/` 分享页是
+/// `"unique_id"`（refs 用的就是后者），两种键都要认。
+fn unique_id_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#""unique_?[Ii]d":"([^"]+)""#).expect("regex"))
+}
+
+/// 最多跟随几跳重定向（分享短链常见 1–2 跳；给 3 跳留余量，防止环跳死循环）。
+const MAX_REDIRECTS: usize = 3;
+
+/// 抖音房间入口：链接最终落到哪条通道。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Entry {
+    /// 网页通道（`live.douyin.com/{rid}`）。
+    Web(String),
+    /// APP 通道（`webcast.amemv.com/webcast/room/reflow/info/`）。
+    ///
+    /// 分享短链落到 `reflow/` 时只有这两个 ID，没有 web rid：这类房间（VR/游戏等
+    /// 电脑端不支持的类型）**只能**走 APP 接口，不能先打 web `enter`。
+    App { room_id: String, sec_uid: String },
+}
+
+/// URL 拆分：`(host 小写, path)`，path 至少是 `/`。
+///
+/// 只做纯字符串定位（不引进 `url` crate）：调用方都是短链/主页这类已经拿到的
+/// 绝对 URL，需要的是「host 是不是 douyin.com」「path 是不是 /user/ 开头」。
+fn split_host_path(url: &str) -> Option<(String, String)> {
+    let after_scheme = url.trim().split_once("://").map(|x| x.1).unwrap_or("");
+    if after_scheme.is_empty() {
+        return None;
+    }
+    let mut parts = after_scheme.splitn(2, ['/', '?', '#']);
+    let authority = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = hostport
+        .split(':')
+        .next()
+        .unwrap_or(hostport)
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    Some((host, format!("/{path}")))
+}
+
+/// 是否为「主播主页」链接。
+///
+/// 两种真实形态：网页版 `douyin.com/user/{sec_uid}`，以及分享短链跳转后的
+/// `iesdouyin.com/share/user/{sec_uid}`（refs `get_unique_id` 抓的就是后者）。
+fn is_profile_url(url: &str) -> bool {
+    let Some((host, path)) = split_host_path(url) else {
+        return false;
+    };
+    let douyin = host == "douyin.com" || host.ends_with(".douyin.com");
+    let share = host == "iesdouyin.com" || host.ends_with(".iesdouyin.com");
+    (douyin && path.starts_with("/user/")) || (share && path.starts_with("/share/user/"))
+}
+
+/// 相对 `Location` → 绝对 URL（用当前 URL 的 origin 拼）。
+fn absolute_url(base: &str, location: &str) -> String {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return loc.to_string();
+    }
+    let after_scheme = base.trim().split_once("://");
+    let Some((scheme, rest)) = after_scheme else {
+        return loc.to_string();
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if loc.starts_with('/') {
+        format!("{scheme}://{host}{loc}")
+    } else {
+        format!("{scheme}://{host}/{loc}")
+    }
+}
+
+/// 百分号解码（只用于 query 参数值，非法转义按原样保留）。
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    None => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 取 query 中某个参数（已 URL 解码）。
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?')?.1.split('#').next().unwrap_or("");
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| percent_decode(v))
+    })
+}
+
+/// 从跟随后的最终 URL 判定入口（纯函数，便于单测）。
+///
+/// 对齐 `refs/DouyinLiveRecorder-main/src/room.py:52-100`：
+/// - 含 `reflow/` → APP 通道（query 里的 `room_id` + `sec_user_id`）；
+/// - `live.douyin.com/{rid}` → web 通道；
+/// - `douyin.com/user/...` 主页 → `None`（要再抓一次 HTML 取 `uniqueId`）。
+fn entry_from_url(url: &str) -> Option<Entry> {
+    let u = url.trim();
+    if u.contains("reflow/") {
+        let room_id = query_param(u, "room_id").filter(|s| !s.is_empty());
+        let sec_uid = query_param(u, "sec_user_id").filter(|s| !s.is_empty());
+        if let (Some(room_id), Some(sec_uid)) = (room_id, sec_uid) {
+            return Some(Entry::App { room_id, sec_uid });
+        }
+        return None;
+    }
+    web_rid(u).ok().map(Entry::Web)
+}
+
 /// 是否为 `v.douyin.com` 短链（需要先跟一次重定向拿到真实 `live.douyin.com/<rid>`）。
 fn is_short_link(url: &str) -> bool {
     // 取 scheme:// 之后到首个 '/' 之间的 authority，忽略 userinfo/端口。
@@ -35,50 +176,59 @@ fn is_short_link(url: &str) -> bool {
     host.eq_ignore_ascii_case("v.douyin.com")
 }
 
-/// 从 Location 头解析出最终可读的短号。
-/// VigilRec 的 `HttpResponse` 不带 `final_url`，故读重定向 `Location` 头；
-/// 相对路径用短链自身 origin 拼成绝对 URL（对齐 girlscam douyin `resolve_rid` 的 `web_rid(resp.final_url)`）。
-fn rid_from_location(short_url: &str, location: &str) -> Option<String> {
-    let loc = location.trim();
-    let abs = if loc.starts_with("http://") || loc.starts_with("https://") {
-        loc.to_string()
-    } else {
-        // 取短链的 scheme://host 作为基准拼相对路径。
-        let (scheme, rest) = short_url.trim().split_once("://")?;
-        let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        if loc.starts_with('/') {
-            format!("{scheme}://{host}{loc}")
-        } else {
-            format!("{scheme}://{host}/{loc}")
-        }
-    };
-    web_rid(&abs).ok()
+/// 手动跟随重定向（HTTP 客户端不自动跟随）：最多 [`MAX_REDIRECTS`] 跳。
+///
+/// 返回「最后一跳的 URL + 该页响应体」——主页要靠 HTML 里的 `uniqueId` 二次解析，
+/// 所以顺带把 body 交回去，避免多打一次页面。
+async fn follow_redirects(ctx: &AdapterCtx, start: &str) -> Result<(String, Vec<u8>), SourceError> {
+    let headers: vigilrec_net::Headers = vec![("user-agent".to_string(), DY_UA.to_string())];
+    let browse = ctx.http_for(vigilrec_config::ProfileLeg::Browse);
+    let mut cur = start.trim().to_string();
+    let mut resp = browse
+        .get(&cur, &headers)
+        .await
+        .map_err(|e| SourceError::Upstream(format!("抖音链接解析失败: {e}")))?;
+    for _ in 0..MAX_REDIRECTS {
+        let Some(loc) = resp.header("location").map(str::to_string) else {
+            return Ok((cur, resp.body));
+        };
+        cur = absolute_url(&cur, &loc);
+        resp = browse
+            .get(&cur, &headers)
+            .await
+            .map_err(|e| SourceError::Upstream(format!("抖音链接解析失败: {e}")))?;
+    }
+    Ok((cur, resp.body))
 }
 
-/// 解析房间短号：`live.douyin.com/<rid>` 直接取；`v.douyin.com` 短链先跟一次重定向。
-/// 对齐 girlscam douyin `resolve_rid`（douyin.rs:159-181）。
-async fn resolve_rid(ctx: &AdapterCtx, raw: &str) -> Result<String, SourceError> {
-    if is_short_link(raw) {
-        let headers: vigilrec_net::Headers = vec![("user-agent".to_string(), DY_UA.to_string())];
-        let short_http = ctx.http_for(vigilrec_config::ProfileLeg::Browse);
-        let resp = short_http
-            .get(raw.trim(), &headers)
-            .await
-            .map_err(|e| SourceError::Upstream(format!("抖音短链解析失败: {e}")))?;
-        // 3xx 才带 Location；若上游已直接返回 200 且落到了 live.douyin.com，也可从 body 之外兜底。
-        if let Some(loc) = resp.header("location") {
-            if let Some(rid) = rid_from_location(raw, loc) {
-                return Ok(rid);
+/// 解析房间入口：直播间链接/裸房间号直接走 web，短链与主页先跟随跳转再判通道。
+///
+/// 对齐 `refs/DouyinLiveRecorder-main/src/room.py:52-100`：短链落到 `reflow/` → APP
+/// 通道（只有 APP 侧才有流）；落到直播间 → web；落到主播主页 → 抓 HTML 取
+/// `uniqueId`，再按 `live.douyin.com/{unique_id}` 走 web。
+async fn resolve_entry(ctx: &AdapterCtx, raw: &str) -> Result<Entry, SourceError> {
+    let raw = raw.trim();
+    if !is_short_link(raw) && !is_profile_url(raw) {
+        return web_rid(raw).map(Entry::Web);
+    }
+    let (final_url, body) = follow_redirects(ctx, raw).await?;
+    if let Some(entry) = entry_from_url(&final_url) {
+        return Ok(entry);
+    }
+    if is_profile_url(&final_url) {
+        let html = String::from_utf8_lossy(&body);
+        if let Some(c) = unique_id_re().captures(&html) {
+            if !c[1].is_empty() {
+                return Ok(Entry::Web(c[1].to_string()));
             }
         }
-        if let Some(rid) = resp.header("location").and_then(|l| web_rid(l).ok()) {
-            return Ok(rid);
-        }
-        return Err(SourceError::Upstream(format!(
-            "抖音短链未返回可解析跳转: {raw}"
+        return Err(SourceError::Unsupported(format!(
+            "抖音主页链接未取到 uniqueId，请贴直播间链接: {raw}"
         )));
     }
-    web_rid(raw)
+    Err(SourceError::Upstream(format!(
+        "抖音链接未返回可解析跳转（既不是直播间也不是 reflow 分享链）: {raw}"
+    )))
 }
 
 /// 进程内 ttwid 缓存（失效自动重取）。
@@ -105,7 +255,6 @@ fn web_rid(url: &str) -> Result<String, SourceError> {
 #[derive(Debug, Default, Deserialize)]
 struct DyUrlList {
     #[serde(default)]
-    #[allow(dead_code)]
     url_list: Vec<String>,
 }
 
@@ -144,8 +293,8 @@ struct DyRoom {
     title: String,
     #[serde(default)]
     user_count: i64,
+    /// 房间截图（优先当封面，区别于主播头像）。
     #[serde(default)]
-    #[allow(dead_code)]
     cover: DyUrlList,
     #[serde(default)]
     stream_url: DyStreamUrl,
@@ -161,6 +310,9 @@ struct DyRoom {
 struct DyOwner {
     #[serde(default)]
     sec_uid: String,
+    /// 主播昵称（APP `reflow/info` 响应的 `owner.nickname` 是唯一可用的名字来源）。
+    #[serde(default)]
+    nickname: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -430,6 +582,35 @@ fn urlencode(s: &str) -> String {
     vigilrec_net::percent_encode(s)
 }
 
+/// 抖音状态码 + 是否有流 → 基础态（web / APP 两条通道共用同一张矩阵）。
+///
+/// 对齐 04§4：`status==2` 必须**同时有拉流地址**才算公开在播；有状态无地址说明
+/// **本端通道不支持该直播类型**（VR/游戏等只对 APP 下发的玩法）——那是
+/// [`crate::types::LiveStatus::Unsupported`]，**不是私密/门票**（判成私密会让用户
+/// 去查门票，永远查不到）。`status==4` 是平台明确的下播；其余码不兜底成离线。
+/// `app_has_pull` 只在 web 无流、APP 补探拿到流时为真。
+fn room_status(code: i64, has_pull: bool, app_has_pull: bool) -> crate::types::LiveStatus {
+    use crate::types::LiveStatus;
+    match code {
+        2 if has_pull || app_has_pull => LiveStatus::Public,
+        2 => LiveStatus::Unsupported,
+        4 => LiveStatus::Offline,
+        _ => LiveStatus::Unknown,
+    }
+}
+
+/// 封面口径：优先房间截图（`room.cover`），为空才回落主播头像（`avatar_thumb`）。
+///
+/// 头像是主播脸、不是这一场的画面，面板上区分度太低；APP 通道没有 `user` 节点，
+/// 只有 `room.cover`，所以头像按 `Option` 传入。
+fn cover_of(room: &DyRoom, avatar: Option<&str>) -> Option<String> {
+    room.cover
+        .url_list
+        .first()
+        .cloned()
+        .or_else(|| avatar.map(str::to_string))
+}
+
 /// 能力矩阵的 `quality` 取值（`origin`/`hd`/`sd`）→ 统一档位。
 ///
 /// 矩阵用的是平台侧口语（`origin`），而 [`crate::quality::Quality::from_name`]
@@ -479,96 +660,72 @@ impl SourceAdapter for Douyin {
         "douyin"
     }
     fn matches(&self, url: &str) -> bool {
-        user_re().is_match(url) || is_short_link(url)
+        user_re().is_match(url) || is_short_link(url) || is_profile_url(url)
     }
 
     async fn probe(&self, ctx: &AdapterCtx, room: &RoomRef<'_>) -> Result<Probe, SourceError> {
-        let rid = resolve_rid(ctx, room.url).await?;
-        let resp = match self.enter(ctx, &rid).await {
-            Ok(r) => r,
-            // 下播时接口返回空 `data`，但这与「房间被删/风控空体」无法区分，
-            // 不能直接判离线（docs/04 §4：空 data 属未知，需连续确认）。
-            // 返回 Unknown 让上层保留上次状态；当成 Err 会虚增探测失败次数。
-            Err(SourceError::Offline) => {
-                return Ok(Probe::offline("", crate::types::LiveStatus::Unknown))
-            }
-            // 限流同理：落状态按 180s 退避，比每轮当上游错误重试更稳。
-            Err(SourceError::RateLimited { .. }) => {
-                return Ok(Probe::offline("", crate::types::LiveStatus::RateLimited))
-            }
-            Err(e) => return Err(e),
-        };
-        let r = &resp.data.data[0];
-        let host = resp.data.user.nickname.clone();
-        // 对齐 04§4 矩阵：`status==2` 必须**同时有拉流地址**才算公开在播；
-        // 有状态无地址是门票/私密（GATED）。`status==4` 是平台明确的下播；
-        // 其余码（含空 data 之外的未知值）不兜底成离线。
-        let has_pull = r.stream_url.has_any_pull();
-        let status = match r.status {
-            2 if has_pull => crate::types::LiveStatus::Public,
-            // web 没流不等于不能录：抖音的 App-only 房间（游戏/VR 等）只经 amemv
-            // 通道下发地址。`resolve` 只在开录后调用，这里若直接判 GATED，这类房间
-            // 永远不会被触发开录（APP 兜底形同虚设）。先补一次 APP 探测：
-            // 拿到流仍算在播，拿不到才落私密/门票（GATED）。
-            2 => match self
-                .app_candidates(ctx, &rid, &r.id_str, &r.owner.sec_uid)
-                .await
-            {
-                Some(v) if !v.is_empty() => crate::types::LiveStatus::Public,
-                _ => crate::types::LiveStatus::Private,
-            },
-            4 => crate::types::LiveStatus::Offline,
-            _ => crate::types::LiveStatus::Unknown,
-        };
-        Ok(Probe {
-            status,
-            raw_status: Some(format!("status={}", r.status)),
-            flags: crate::types::ProbeFlags::NONE,
-            title: r.title.clone(),
-            streamer: host,
-            cover: resp.data.user.avatar_thumb.url_list.first().cloned(),
-            opaque: Some(ProbeData(
-                serde_json::json!({"rid": rid, "user_count": r.user_count}),
-            )),
-        })
+        match resolve_entry(ctx, room.url).await? {
+            Entry::Web(rid) => self.probe_web(ctx, &rid).await,
+            // 分享短链落到 `reflow/`：只有 APP 侧有流，不能先打 web enter。
+            Entry::App { room_id, sec_uid } => self.probe_app(ctx, &room_id, &sec_uid).await,
+        }
     }
 
     async fn resolve(&self, ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
         if !probe.live() {
             return Err(SourceError::Offline);
         }
-        let rid = probe
-            .opaque
-            .as_ref()
-            .and_then(|d| d.0.get("rid").and_then(|v| v.as_str()))
-            .ok_or_else(|| SourceError::Upstream("probe 缺少 rid".into()))?
-            .to_string();
-        let resp = self.enter(ctx, &rid).await?;
-        let r = &resp.data.data[0];
-        if r.status != 2 {
-            return Err(SourceError::Offline);
+        let opaque = probe.opaque.as_ref().map(|d| &d.0);
+        let field = |k: &str| {
+            opaque
+                .and_then(|v| v.get(k))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let rid = field("rid");
+        let room_id = field("room_id");
+        let sec_uid = field("sec_uid");
+        if rid.is_empty() && room_id.is_empty() {
+            return Err(SourceError::Upstream("probe 缺少 rid/room_id".into()));
         }
+        let headers = Self::headers(&Self::host(ctx), &rid);
         // 对齐 girlscam douyin `extract_streams` + 取流段：每档保留 (flv,hls) 两条，
         // 按 vbitrate 降序；选档后优先 FLV（拉流更省），FLV 无则 HLS；再 HEAD 预检降档，
         // 全不可达退回首选交录制层重试。web 无任何流时回退 APP(amemv) 通道补取。
-        let headers = Self::headers(&Self::host(ctx), &rid);
-        let candidates = Self::stream_candidates(&r.stream_url);
-
-        // web 无流 → APP(amemv) reflow/info 通道兜底（需数字 room_id + sec_uid）。
-        let candidates = if candidates.is_empty() {
-            match self
-                .app_candidates(ctx, &rid, &r.id_str, &r.owner.sec_uid)
+        let candidates = if rid.is_empty() {
+            // 分享短链入口：没有 web rid，只能走 APP `reflow/info`。
+            let room = self
+                .app_room(ctx, "", &room_id, &sec_uid)
                 .await
-            {
-                Some(v) if !v.is_empty() => v,
-                _ => {
-                    return Err(SourceError::Upstream(
-                        "抖音未返回可用的 FLV/HLS 流(web+app 均失败)".into(),
-                    ))
-                }
+                .ok_or_else(|| SourceError::Upstream("抖音 APP 通道未返回房间信息".into()))?;
+            if room.status != 2 {
+                return Err(SourceError::Offline);
             }
+            Self::stream_candidates(&room.stream_url)
         } else {
-            candidates
+            let resp = self.enter(ctx, &rid).await?;
+            let r = &resp.data.data[0];
+            if r.status != 2 {
+                return Err(SourceError::Offline);
+            }
+            let cands = Self::stream_candidates(&r.stream_url);
+            if cands.is_empty() {
+                // web 无流 → APP(amemv) reflow/info 通道兜底（需数字 room_id + sec_uid）。
+                match self
+                    .app_candidates(ctx, &rid, &r.id_str, &r.owner.sec_uid)
+                    .await
+                {
+                    Some(v) if !v.is_empty() => v,
+                    _ => {
+                        return Err(SourceError::Upstream(
+                            "抖音未返回可用的 FLV/HLS 流(web+app 均失败)".into(),
+                        ))
+                    }
+                }
+            } else {
+                cands
+            }
         };
 
         // 选档：`platforms_cfg.douyin.quality` 决定起始档，可达性校验往下探。
@@ -579,7 +736,7 @@ impl SourceAdapter for Douyin {
             .unwrap_or(crate::quality::Quality::Od);
 
         // 按起始质量重排：从起始档开始（更清晰→更糊），起始档之前（更清晰）不再探。
-        let ordered = order_from_quality(candidates.clone(), quality);
+        let ordered = order_from_quality(candidates, quality);
 
         let mut fallback: Option<StreamPlan> = None;
         for cand in &ordered {
@@ -597,6 +754,92 @@ impl SourceAdapter for Douyin {
             tracing::debug!(quality = %cand.quality, "抖音画质预检失败，降档");
         }
         fallback.ok_or_else(|| SourceError::Upstream("抖音无可选清晰度".into()))
+    }
+}
+
+impl Douyin {
+    /// web 通道探测（`live.douyin.com/{rid}`）。
+    async fn probe_web(&self, ctx: &AdapterCtx, rid: &str) -> Result<Probe, SourceError> {
+        let resp = match self.enter(ctx, rid).await {
+            Ok(r) => r,
+            // 下播时接口返回空 `data`，但这与「房间被删/风控空体」无法区分，
+            // 不能直接判离线（docs/04 §4：空 data 属未知，需连续确认）。
+            // 返回 Unknown 让上层保留上次状态；当成 Err 会虚增探测失败次数。
+            Err(SourceError::Offline) => {
+                return Ok(Probe::offline("", crate::types::LiveStatus::Unknown))
+            }
+            // 限流同理：落状态按 180s 退避，比每轮当上游错误重试更稳。
+            Err(SourceError::RateLimited { .. }) => {
+                return Ok(Probe::offline("", crate::types::LiveStatus::RateLimited))
+            }
+            Err(e) => return Err(e),
+        };
+        let r = &resp.data.data[0];
+        let has_pull = r.stream_url.has_any_pull();
+        // web 没流不等于不能录：抖音的 App-only 房间（游戏/VR 等）只经 amemv 通道
+        // 下发地址。`resolve` 只在开录后调用，这里若直接判 GATED，这类房间永远不会
+        // 被触发开录（APP 兜底形同虚设）。先补一次 APP 探测：拿到流仍算在播，
+        // 拿不到才落 `Unsupported`。
+        let app_has_pull = if r.status == 2 && !has_pull {
+            matches!(
+                self.app_candidates(ctx, rid, &r.id_str, &r.owner.sec_uid)
+                    .await,
+                Some(v) if !v.is_empty()
+            )
+        } else {
+            false
+        };
+        let status = room_status(r.status, has_pull, app_has_pull);
+        Ok(Probe {
+            status,
+            raw_status: Some(format!("status={}", r.status)),
+            flags: crate::types::ProbeFlags::NONE,
+            title: r.title.clone(),
+            streamer: resp.data.user.nickname.clone(),
+            cover: cover_of(
+                r,
+                resp.data
+                    .user
+                    .avatar_thumb
+                    .url_list
+                    .first()
+                    .map(String::as_str),
+            ),
+            opaque: Some(ProbeData(serde_json::json!({
+                "rid": rid,
+                "room_id": r.id_str,
+                "sec_uid": r.owner.sec_uid,
+                "user_count": r.user_count,
+            }))),
+        })
+    }
+
+    /// APP 通道探测（分享短链落到 `reflow/info`，没有 web rid）。
+    async fn probe_app(
+        &self,
+        ctx: &AdapterCtx,
+        room_id: &str,
+        sec_uid: &str,
+    ) -> Result<Probe, SourceError> {
+        let room = self
+            .app_room(ctx, "", room_id, sec_uid)
+            .await
+            .ok_or_else(|| {
+                SourceError::Upstream(format!("抖音 APP 通道未返回房间信息: room_id={room_id}"))
+            })?;
+        let status = room_status(room.status, room.stream_url.has_any_pull(), false);
+        Ok(Probe {
+            status,
+            raw_status: Some(format!("app_status={}", room.status)),
+            flags: crate::types::ProbeFlags::NONE,
+            title: room.title.clone(),
+            streamer: room.owner.nickname.clone(),
+            cover: cover_of(&room, None),
+            opaque: Some(ProbeData(serde_json::json!({
+                "room_id": room_id,
+                "sec_uid": sec_uid,
+            }))),
+        })
     }
 }
 
@@ -670,8 +913,8 @@ impl Douyin {
         out
     }
 
-    /// APP(amemv) 通道：web 无流时用 `webcast/room/reflow/info` 补取。需要数字
-    /// room_id + sec_uid；缺失时先跟分享短链重定向解析。失败返回 None（交上层报错）。
+    /// APP(amemv) 通道：web 无流时用 `webcast/room/reflow/info` 补取候选。需要数字
+    /// room_id + sec_uid；任一缺失直接 None（交上层报错）。失败也返回 None。
     async fn app_candidates(
         &self,
         ctx: &AdapterCtx,
@@ -680,13 +923,29 @@ impl Douyin {
         sec_uid: &str,
     ) -> Option<Vec<DyCandidate>> {
         let (room_id, sec_uid) = self.resolve_app_ids(ctx, rid, room_id, sec_uid).await?;
-        let query = app_query(&room_id, &sec_uid);
+        let room = self.app_room(ctx, rid, &room_id, &sec_uid).await?;
+        let out = Self::stream_candidates(&room.stream_url);
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// 请求 APP(amemv) `reflow/info`，返回 `data.room`（签名/ttwid 与 web 通道共用）。
+    ///
+    /// `referer_rid` 只用于 Referer 头：web 通道传 web rid；分享短链入口没有 rid
+    /// 就传空（Referer 退化成 `https://live.douyin.com/`，与参考实现一致）。
+    async fn app_room(
+        &self,
+        ctx: &AdapterCtx,
+        referer_rid: &str,
+        room_id: &str,
+        sec_uid: &str,
+    ) -> Option<DyRoom> {
+        let query = app_query(room_id, sec_uid);
         let ab = crate::adapters::douyin_abogus::ab_sign(&query, DY_UA);
         let url = format!(
             "https://webcast.amemv.com/webcast/room/reflow/info/?{query}&a_bogus={}",
             urlencode(&ab)
         );
-        let mut h = Self::headers(&Self::host(ctx), rid);
+        let mut h = Self::headers(&Self::host(ctx), referer_rid);
         let ck = self.ensure_ttwid(ctx).await;
         if !ck.is_empty() {
             h.push(("cookie".into(), ck));
@@ -704,13 +963,7 @@ impl Douyin {
             );
             return None;
         }
-        let room = parsed.data.room?;
-        let out = Self::stream_candidates(&room.stream_url);
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
+        parsed.data.room
     }
 
     /// 解析数字 room_id / sec_uid：web 响应里 `id_str` + `owner.sec_uid` 通常都有，
@@ -1006,6 +1259,7 @@ mod tests {
         let d = Douyin;
         assert!(d.matches("https://v.douyin.com/iAbCdEf/"));
         assert!(d.matches("https://v.douyin.com/xyz"));
+        assert!(d.matches("https://www.douyin.com/user/MS4wLjABAAAAabc"));
         assert!(!d.matches("https://example.com/a.m3u8"));
     }
 
@@ -1018,22 +1272,116 @@ mod tests {
     }
 
     #[test]
-    fn rid_from_location_absolute_and_relative() {
-        // 绝对 Location（真实短链跳转形态：落到 live.douyin.com/<rid>）
+    fn is_profile_url_only_user_path() {
+        assert!(is_profile_url(
+            "https://www.douyin.com/user/MS4wLjABAAAAabc"
+        ));
+        assert!(is_profile_url(
+            "https://douyin.com/user/MS4wLjABAAAAabc?from=x"
+        ));
+        // 分享短链跳转后的落地页也是主页，同样要抓 HTML 取 uniqueId。
+        assert!(is_profile_url(
+            "https://www.iesdouyin.com/share/user/MS4wLjABAAAAabc?u_code=1"
+        ));
+        // 直播间 / 主页以外的路径都不算主页
+        assert!(!is_profile_url("https://live.douyin.com/778899"));
+        assert!(!is_profile_url("https://www.douyin.com/discover"));
+        assert!(!is_profile_url("https://notdouyin.com/user/x"));
+    }
+
+    /// refs `room.py:52-76`：短链最终落到 `reflow/` 时，从 query 取 room_id/sec_user_id 走 APP。
+    #[test]
+    fn reflow_redirect_becomes_app_entry() {
+        let url = "https://webcast.amemv.com/webcast/room/reflow/info/?type_id=0&live_id=1&room_id=7389000000000000000&sec_user_id=MS4wLjABAAAAu%2Dx_y&version_code=99.99.99";
         assert_eq!(
-            rid_from_location("https://v.douyin.com/abc", "https://live.douyin.com/778899")
-                .as_deref(),
-            Some("778899")
+            entry_from_url(url),
+            Some(Entry::App {
+                room_id: "7389000000000000000".into(),
+                sec_uid: "MS4wLjABAAAAu-x_y".into(),
+            }),
+            "room_id 取数字房号，sec_user_id 必须 URL 解码"
         );
-        // 相对 Location 只会解析到同一 v.douyin.com 主机，无法得到 live.douyin.com 短号 → None
+        // 缺 sec_user_id 时不能瞎猜：返回 None，由调用方报 Upstream。
         assert_eq!(
-            rid_from_location("https://v.douyin.com/abc", "/5566?enter_from=x"),
+            entry_from_url(
+                "https://webcast.amemv.com/webcast/room/reflow/info/?room_id=7389000000000000000"
+            ),
             None
         );
-        // 无 live.douyin.com 无法解析
+    }
+
+    #[test]
+    fn live_redirect_becomes_web_entry() {
         assert_eq!(
-            rid_from_location("https://v.douyin.com/abc", "https://example.com/x"),
-            None
+            entry_from_url("https://live.douyin.com/778899"),
+            Some(Entry::Web("778899".into()))
         );
+    }
+
+    /// refs `room.py:78-100`：主页 HTML 里的 `uniqueId` / `unique_id` 是唯一的二次解析依据。
+    #[test]
+    fn profile_html_yields_unique_id() {
+        let html =
+            r#"<script>window.__DATA__ = {"user":{"uniqueId":"my_unique_id","nickname":"主播"}}"#;
+        let c = unique_id_re()
+            .captures(html)
+            .expect("uniqueId 段必须能取到");
+        assert_eq!(&c[1], "my_unique_id");
+        // iesdouyin 分享页是 snake_case，refs 抓的就是这一段。
+        let share = r#"{"unique_id":"share_id","verification_type":1}"#;
+        assert_eq!(
+            &unique_id_re().captures(share).expect("unique_id 段")[1],
+            "share_id"
+        );
+        // 取不到时返回 None（调用方据此报「请贴直播间链接」）。
+        assert!(unique_id_re().captures("<html>无数据</html>").is_none());
+    }
+
+    /// 「无流」不能再伪装成私密：`status==2` + web/APP 都无流 = 本端不支持。
+    #[test]
+    fn status_two_without_any_stream_is_unsupported() {
+        assert_eq!(
+            room_status(2, false, false),
+            crate::types::LiveStatus::Unsupported
+        );
+        // web 有流、APP 兜底拿到流，都算公开在播。
+        assert_eq!(
+            room_status(2, true, false),
+            crate::types::LiveStatus::Public
+        );
+        assert_eq!(
+            room_status(2, false, true),
+            crate::types::LiveStatus::Public
+        );
+        assert_eq!(
+            room_status(4, false, false),
+            crate::types::LiveStatus::Offline
+        );
+        assert_eq!(
+            room_status(1, false, false),
+            crate::types::LiveStatus::Unknown
+        );
+    }
+
+    /// 封面优先房间截图，空才回落主播头像（APP 通道没有头像 → None）。
+    #[test]
+    fn cover_prefers_room_shot_over_avatar() {
+        let room: DyRoom = serde_json::from_str(
+            r#"{"cover":{"url_list":["http://shot"]},"owner":{"nickname":"主播A"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cover_of(&room, Some("http://avatar")).as_deref(),
+            Some("http://shot")
+        );
+        assert_eq!(cover_of(&room, None).as_deref(), Some("http://shot"));
+        let no_cover: DyRoom = serde_json::from_str(r#"{"cover":{"url_list":[]}}"#).unwrap();
+        assert_eq!(
+            cover_of(&no_cover, Some("http://avatar")).as_deref(),
+            Some("http://avatar")
+        );
+        assert_eq!(cover_of(&no_cover, None), None);
+        // APP `reflow/info` 的 owner.nickname 是唯一名字来源。
+        assert_eq!(room.owner.nickname, "主播A");
     }
 }

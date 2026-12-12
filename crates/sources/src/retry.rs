@@ -58,6 +58,9 @@ impl RetryPolicy {
             LiveStatus::Restricted | LiveStatus::Blocked | LiveStatus::AuthRequired => {
                 Some(Duration::from_secs(self.restricted_secs))
             }
+            // 平台报在播但本端通道不支持（VR/游戏等）：重试也拿不到流，
+            // 按上游不支持口径慢探，别每轮都去撞同一个房间。
+            LiveStatus::Unsupported => Some(Duration::from_secs(self.upstream_secs)),
         }
     }
 

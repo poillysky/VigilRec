@@ -373,6 +373,12 @@ pub enum LiveStatus {
     Blocked,
     /// 需登录/需关注/需年龄验证，本机无有效凭据。
     AuthRequired,
+    /// 平台报在播，但本端所有通道都取不到流（VR/游戏等电脑端不支持的类型）。
+    ///
+    /// 与 [`Self::Private`] 的区别：私密/门票是「要授权才能看」，本状态是「给了
+    /// 授权也拿不到」——平台只对 APP 侧下发流，或该直播类型压根不支持电脑端。
+    /// 判成私密会让用户去查门票/币，永远查不到。
+    Unsupported,
     /// 无法判定（网络错/5xx/解析失败/未知状态串）。
     Unknown,
 }
@@ -410,12 +416,13 @@ impl LiveStatus {
             LiveStatus::Restricted => "restricted",
             LiveStatus::Blocked => "blocked",
             LiveStatus::AuthRequired => "auth_required",
+            LiveStatus::Unsupported => "unsupported",
             LiveStatus::Unknown => "unknown",
         }
     }
 
     /// 全部状态（固定顺序，供 `/api/meta/live-statuses` 遍历）。
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Public,
         Self::Private,
         Self::P2P,
@@ -429,6 +436,7 @@ impl LiveStatus {
         Self::Restricted,
         Self::Blocked,
         Self::AuthRequired,
+        Self::Unsupported,
         Self::Unknown,
     ];
 
@@ -445,7 +453,7 @@ impl LiveStatus {
             | Self::Stalled => "online",
             Self::Offline | Self::LongOffline => "offline",
             Self::Unknown | Self::RateLimited => "pending",
-            Self::Restricted | Self::Blocked | Self::AuthRequired => "blocked",
+            Self::Restricted | Self::Blocked | Self::AuthRequired | Self::Unsupported => "blocked",
             Self::NotFound => "terminal",
         }
     }
@@ -466,6 +474,7 @@ impl LiveStatus {
             Self::Restricted => "受限",
             Self::Blocked => "被封禁",
             Self::AuthRequired => "需登录",
+            Self::Unsupported => "不支持",
             Self::Unknown => "未知",
         }
     }
@@ -479,7 +488,7 @@ impl LiveStatus {
             Self::Stalled => "amber",
             Self::P2P => "indigo",
             Self::GroupShow => "cyan",
-            Self::Offline | Self::LongOffline | Self::NotFound => "slate",
+            Self::Offline | Self::LongOffline | Self::NotFound | Self::Unsupported => "slate",
             Self::RateLimited | Self::AuthRequired | Self::Unknown => "amber",
             Self::Restricted | Self::Blocked => "red",
         }
@@ -510,6 +519,7 @@ impl LiveStatus {
             | LiveStatus::Restricted
             | LiveStatus::Blocked
             | LiveStatus::AuthRequired
+            | LiveStatus::Unsupported
             | LiveStatus::Unknown => None,
         }
     }
@@ -549,6 +559,7 @@ impl LiveStatus {
             "restricted" => Some(LiveStatus::Restricted),
             "blocked" => Some(LiveStatus::Blocked),
             "auth_required" | "authrequired" | "auth" => Some(LiveStatus::AuthRequired),
+            "unsupported" => Some(LiveStatus::Unsupported),
             "unknown" => Some(LiveStatus::Unknown),
             _ => None,
         }
@@ -672,6 +683,11 @@ mod tests {
             LiveStatus::AuthRequired.backoff(),
             Some(Duration::from_secs(300))
         );
+        // 平台不支持的类型（VR/游戏）比 Unknown 更慢：重试也拿不到流。
+        assert_eq!(
+            LiveStatus::Unsupported.backoff(),
+            Some(Duration::from_secs(300))
+        );
         // 无法判定不硬塞退避：交给 ErrPolicy / 常规轮询。
         assert_eq!(LiveStatus::Unknown.backoff(), None);
     }
@@ -691,6 +707,7 @@ mod tests {
             LiveStatus::Blocked,
             LiveStatus::RateLimited,
             LiveStatus::AuthRequired,
+            LiveStatus::Unsupported,
             LiveStatus::Unknown,
         ] {
             assert!(!s.is_terminal(), "{s:?} 不应是终态");
@@ -755,6 +772,7 @@ mod tests {
             LiveStatus::Restricted,
             LiveStatus::Blocked,
             LiveStatus::AuthRequired,
+            LiveStatus::Unsupported,
             LiveStatus::Unknown,
         ] {
             assert_eq!(LiveStatus::parse(s.as_str()), Some(s), "{s:?} 不能往返");
@@ -824,6 +842,7 @@ mod tests {
             LiveStatus::Restricted,
             LiveStatus::Blocked,
             LiveStatus::AuthRequired,
+            LiveStatus::Unsupported,
             LiveStatus::Unknown,
         ] {
             assert_eq!(status.online_kind(), None, "{status:?} 不该有在线二级形态");
@@ -841,6 +860,7 @@ mod tests {
             LiveStatus::Ticket,
             LiveStatus::Private,
             LiveStatus::Unknown,
+            LiveStatus::Unsupported,
             LiveStatus::RateLimited,
             LiveStatus::NotFound,
         ] {

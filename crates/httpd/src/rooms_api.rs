@@ -221,6 +221,7 @@ fn is_known_live_status(s: &str) -> bool {
             | "restricted"
             | "blocked"
             | "auth_required"
+            | "unsupported"
             | "unknown"
     )
 }
