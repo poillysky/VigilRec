@@ -1,0 +1,1227 @@
+//! 信令面：AP 选路与票据、WS join、ORTC/SDP offer-answer、Live/Warm 会话。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::SinkExt;
+use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS};
+use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
+use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+use tokio_tungstenite::tungstenite::Message;
+use webrtc::media_stream::track_remote::TrackRemote;
+use webrtc::peer_connection::{
+    register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
+    PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceServer, RTCPeerConnectionState,
+    RTCSessionDescription, Registry, SettingEngineBuilder,
+};
+
+use crate::ortc::{attributes_json, local_ortc};
+use crate::rtp::{contains_idr, RtpPacket};
+use crate::sdp::{
+    build_remote_answer, local_dtls_fingerprint, local_ice_credentials, media_mids, IceParameters,
+    RemoteMedia,
+};
+use crate::signal::{
+    ap_request_json, ap_response_shape, ap_ticket_json, build_ap_response,
+    default_video_stream_json, gen_opid, host_uid_from_channel, is_join_rejection, join_envelope,
+    join_message_json, parse_ap_response, parse_ap_ticket, parse_signal, rand_hex,
+    video_high_stream_json, SignalError, SignalEvent, StreamId, SubscribeRequest, UidMode,
+    AP_TIMEOUT_SECS, AP_URLS, BROWSER_UA, EDGE_HANDSHAKE_SECS, JOIN_DEADLINE_SECS,
+};
+use vigilrec_media::CancelFlag;
+use vigilrec_net::{HttpClient, NetError};
+
+use super::*;
+
+use super::recv::{collect_initial_adds, spawn_poller};
+
+/// multipart 边界（AP 请求用）。
+pub(super) const AP_BOUNDARY: &str = "----VigilRecAgoraApBoundary";
+
+/// 构造 AP 请求的 multipart body 与 `Content-Type`。
+///
+/// 参考实现用 Go 的 `mime/multipart`（`pionrec.go:1678-1682`），Rust 侧手拼：
+/// 只有一个字段、没有文件、内容是不含换行的 JSON，手拼比引 `multer` 省一个依赖，
+/// 也避免「multipart 库把 JSON 里的换行当边界」这类边界问题。
+#[must_use]
+pub fn ap_multipart(request_json: &str) -> (Vec<u8>, String) {
+    let body = format!(
+        "--{AP_BOUNDARY}\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n{request_json}\r\n--{AP_BOUNDARY}--\r\n"
+    );
+    (
+        body.into_bytes(),
+        format!("multipart/form-data; boundary={AP_BOUNDARY}"),
+    )
+}
+
+/// AP 选路：遍历四个候选域名直到拿到可用 buffer（`pionrec.go:1684-1712`）。
+///
+/// 返回 `(buffer, detail["502"])`：502 是 AP 给 edge 的调度提示，必须继续
+/// 传给 [`connect_and_join`] 写进 `ap_response.detail["502"]`，否则 edge 会
+/// 把它当首次调度重新选路。
+///
+/// # Errors
+///
+/// 四个域名全部失败时报 [`SignalError::ApUnreachable`]；某一条返回了响应但
+/// 结构不对时报该条的具体错误（`ApBadJson` / `ApEmptyBody`）。
+pub async fn select_ap(
+    http: &dyn HttpClient,
+    app_id: &str,
+    channel: &str,
+    token: &str,
+    uid: &UidMode,
+    sid: &str,
+) -> Result<(crate::signal::ApBuffer, Option<serde_json::Value>), SignalError> {
+    let opid = gen_opid();
+    let json = ap_request_json(
+        app_id,
+        channel,
+        token,
+        uid,
+        vigilrec_config::obs::now_wall_ms() as i64,
+        opid,
+        sid,
+    );
+    let (body, content_type) = ap_multipart(&json);
+    let headers = vec![
+        ("Content-Type".to_string(), content_type),
+        ("User-Agent".to_string(), BROWSER_UA.to_string()),
+    ];
+    let mut last_err: Option<SignalError> = None;
+    let mut last_shape = String::new();
+    for url in AP_URLS {
+        let fut = http.post(url, &headers, body.clone());
+        let resp = match tokio::time::timeout(Duration::from_secs(AP_TIMEOUT_SECS), fut).await {
+            Err(_) => {
+                last_err = Some(SignalError::ApUnreachable);
+                continue;
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(url, error = %e, "AP 候选域名不可达");
+                last_err = Some(SignalError::ApUnreachable);
+                continue;
+            }
+            Ok(Ok(r)) => r,
+        };
+        if !(200..300).contains(&resp.status) {
+            last_shape = resp
+                .text()
+                .map(|t| ap_response_shape(&t))
+                .unwrap_or_default();
+            last_err = Some(SignalError::ApBadJson(format!(
+                "AP 返回状态 {}",
+                resp.status
+            )));
+            continue;
+        }
+        let text = match resp.text() {
+            Ok(t) => t,
+            Err(e) => {
+                last_err = Some(SignalError::ApBadJson(format!("AP 响应解码失败：{e}")));
+                continue;
+            }
+        };
+        match parse_ap_response(&text) {
+            Ok((buf, detail_502)) => {
+                tracing::info!(
+                    edge = buf.edges.len(),
+                    uid = buf.uid,
+                    hint = ?detail_502,
+                    detail_keys = buf.detail.len(),
+                    "AP 选路成功"
+                );
+                return Ok((buf, detail_502));
+            }
+            Err(e) => {
+                last_shape = ap_response_shape(&text);
+                tracing::debug!(url, error = %e, shape = %last_shape, "AP 响应不可用");
+                last_err = Some(e);
+            }
+        }
+    }
+    let err = last_err.unwrap_or(SignalError::ApUnreachable);
+    // 四次都失败时给一条 warn，带最后一条响应的结构摘要：区分「token 被拒」
+    // （有 code/msg）和「纯网络失败」（shape 为空），且不打印凭据。
+    tracing::warn!(error = %err, shape = %last_shape, "AP 选路失败");
+    Err(err)
+}
+
+/// 用新 token 向 AP 换续期 ticket（Web SDK `updateTicket` 内部的 `hA`）。
+///
+/// 续期报文必须带 ticket：只发 token 会被网关以 `error_code=110
+/// error to verify token permission` 拒绝。换 ticket 走 SDK 的 `hA`
+/// （`uri:28`）：`detail={"1":"", "6":stringUid, "12":"1"}`、`token` 放新
+/// token、`service_ids=[11]`、`uid` 用 join 时的 uid、`edges_services` 用
+/// 本轮 join 时 AP 返回的 edge 列表、`sid` 复用整场会话的 sid。
+pub(super) struct TicketReq<'a> {
+    pub(super) app_id: &'a str,
+    pub(super) channel: &'a str,
+    pub(super) string_uid: Option<&'a str>,
+    pub(super) new_token: &'a str,
+    pub(super) uid: u64,
+    pub(super) sid: &'a str,
+    pub(super) edges: &'a [(String, u16)],
+}
+
+pub(super) async fn fetch_ap_ticket(
+    http: &dyn HttpClient,
+    req: &TicketReq<'_>,
+) -> Result<String, String> {
+    let json = ap_ticket_json(&crate::signal::TicketAp {
+        app_id: req.app_id,
+        channel: req.channel,
+        string_uid: req.string_uid,
+        new_token: req.new_token,
+        uid: u32::try_from(req.uid).unwrap_or(0),
+        client_ts_ms: vigilrec_config::obs::now_wall_ms() as i64,
+        opid: gen_opid(),
+        sid: req.sid,
+        edges: req.edges,
+    });
+    let (body, content_type) = ap_multipart(&json);
+    let headers = vec![
+        ("Content-Type".to_string(), content_type),
+        ("User-Agent".to_string(), BROWSER_UA.to_string()),
+    ];
+    let mut last = String::from("没有可用 AP 域名");
+    for url in AP_URLS {
+        let fut = http.post(url, &headers, body.clone());
+        match tokio::time::timeout(Duration::from_secs(AP_TIMEOUT_SECS), fut).await {
+            Ok(Ok(resp)) => {
+                let status = resp.status;
+                match resp.text() {
+                    Ok(text) if (200..300).contains(&status) => match parse_ap_ticket(&text) {
+                        Ok(ticket) => return Ok(ticket),
+                        Err(e) => last = e,
+                    },
+                    Ok(text) => last = format!("status {status} {}", ap_response_shape(&text)),
+                    Err(e) => last = e.to_string(),
+                }
+            }
+            Ok(Err(e)) => last = e.to_string(),
+            Err(_) => last = format!("{url} 超时"),
+        }
+    }
+    Err(last)
+}
+
+/// 换 ticket 并等新 token 在 AP 侧生效（无感续期的核心）。
+///
+/// 平台 `token_refresh` 返回的新 token 不是立刻可用：Swag 实测 AP 约 14s 后才
+/// 接受，之前换 ticket 会回 `code=2010009`。此时旧 token 仍有约 30s 有效期，
+/// 所以在 [`TICKET_RETRY_WINDOW_SECS`] 内按 1s 节拍重试即可原地续期；只有
+/// `2010009` 值得重试，HTTP/协议类错误立即失败交给上层兜底。
+///
+/// 返回 `(结果, 尝试次数)`，尝试次数用于日志确认是否真的等到了生效。
+pub(super) async fn fetch_ap_ticket_with_retry(
+    http: &dyn HttpClient,
+    req: &TicketReq<'_>,
+) -> (Result<String, String>, u32) {
+    let deadline = vigilrec_config::clock::mono() + Duration::from_secs(TICKET_RETRY_WINDOW_SECS);
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        // 单次 AP 响应通常 <1s；给 3s 上限，避免慢请求吃掉整个续期窗口。
+        let one = tokio::time::timeout(Duration::from_secs(3), fetch_ap_ticket(http, req)).await;
+        match one {
+            Ok(Ok(ticket)) => return (Ok(ticket), attempt),
+            Ok(Err(e))
+                if e.contains("code=2010009") && vigilrec_config::clock::mono() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(Err(e)) => return (Err(e), attempt),
+            Err(_) => return (Err("换 ticket 超时".to_string()), attempt),
+        }
+    }
+}
+
+/// 建立 edge WS 连接并完成 join_v3 握手。
+///
+/// `ap_detail_502` 来自 [`select_ap`]，由 [`build_ap_response`] 写成
+/// `ap_response.detail["502"]`，不能传 `None` 丢掉 AP 的调度提示。
+///
+/// 返回 `(WS, 服务端 ortc JSON)`。逐个 edge 尝试，全部失败报
+/// [`SignalError::NoEdge`]；握手后 15 秒内没收到 `join_response` 报
+/// [`SignalError::JoinTimeout`]；被网关拒绝（`on_user_banned`）立刻报
+/// [`SignalError::JoinRejected`]——**不能干等超时**，否则一次被封要卡 15 秒。
+///
+/// `local_ortc_json` 必须是**本地 PeerConnection 的真实 ortc**（ICE 凭据 + DTLS
+/// 指纹）：网关只认 join 里这一份，自己再随机生成一套会让 STUN 校验
+/// `ErrMismatchUsername`、媒体永不开始。
+pub async fn connect_and_join(
+    plan: &SessionPlan,
+    ap: &crate::signal::ApBuffer,
+    ap_detail_502: Option<&serde_json::Value>,
+    uid: &UidMode,
+    cancel: &CancelFlag,
+    local_ortc_json: &str,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        String,
+    ),
+    SignalError,
+> {
+    let attributes = attributes_json()?;
+    let ap_response = build_ap_response(
+        ap,
+        &plan.channel,
+        ap_detail_502,
+        vigilrec_config::obs::now_wall_ms() as i64,
+        gen_opid(),
+    );
+    let message = join_message_json(
+        &plan.app_id,
+        &plan.channel,
+        &plan.token,
+        uid,
+        &ap_response,
+        local_ortc_json,
+        &attributes,
+        &rand_hex(16),
+        &format!(
+            "process-00102c87-{}-{}-{}",
+            rand_hex(5),
+            rand_hex(4),
+            rand_hex(4)
+        ),
+        vigilrec_config::obs::now_wall_ms() as i64,
+    );
+    let envelope = join_envelope(&message, &rand_hex(3));
+
+    let mut last: Option<SignalError> = None;
+    for idx in 0..ap.edges.len() {
+        let Some(url) = ap.edge_url(idx) else {
+            continue;
+        };
+        if cancel.is_cancelled() {
+            return Err(SignalError::NoEdge(idx));
+        }
+        let connect = tokio_tungstenite::connect_async(url.clone());
+        let ws = match tokio::time::timeout(Duration::from_secs(EDGE_HANDSHAKE_SECS), connect).await
+        {
+            Err(_) => {
+                tracing::debug!(%url, "edge 握手超时");
+                last = Some(SignalError::NoEdge(idx + 1));
+                continue;
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(%url, error = %e, "edge 连接失败");
+                last = Some(SignalError::NoEdge(idx + 1));
+                continue;
+            }
+            Ok(Ok((ws, _resp))) => ws,
+        };
+        let mut ws = ws;
+        if let Err(e) = send_text(&mut ws, &envelope).await {
+            tracing::debug!(%url, error = %e, "发送 join_v3 失败");
+            last = Some(SignalError::NoEdge(idx + 1));
+            continue;
+        }
+        match wait_join(&mut ws, cancel).await {
+            Ok(ortc) => return Ok((ws, ortc)),
+            Err(e @ SignalError::JoinRejected { .. }) => return Err(e),
+            Err(e) => {
+                tracing::debug!(%url, error = %e, "wait_join 失败");
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or(SignalError::NoEdge(ap.edges.len())))
+}
+
+/// 等 `join_response`（`pionrec.go:478-520`）。
+pub(super) async fn wait_join(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    cancel: &CancelFlag,
+) -> Result<String, SignalError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(JOIN_DEADLINE_SECS);
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SignalError::JoinTimeout(0));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(SignalError::JoinTimeout(JOIN_DEADLINE_SECS));
+        }
+        let next = tokio::time::timeout(deadline - now, ws.next_text());
+        match next.await {
+            Err(_) => return Err(SignalError::JoinTimeout(JOIN_DEADLINE_SECS)),
+            Ok(Err(e)) => {
+                return Err(SignalError::ApBadJson(format!("join 读失败：{e}")));
+            }
+            Ok(Ok(None)) => {
+                return Err(SignalError::ApBadJson("join 期间 WS 关闭".to_string()));
+            }
+            Ok(Ok(Some(text))) => {
+                tracing::debug!(msg = %&text[..text.len().min(400)], "join 入站报文");
+                if is_join_rejection(&text) {
+                    let code = crate::signal::extract_error_code(&text).unwrap_or(0);
+                    let err = SignalError::JoinRejected { code };
+                    if err.is_uid_rejection() {
+                        tracing::warn!(code, "Agora join 被判身份不匹配：检查平台适配器的 string_uid 标志与 join 报文 details/string_uid 是否齐全");
+                    }
+                    return Err(err);
+                }
+                match parse_signal(&text) {
+                    SignalEvent::Joined { ortc } => {
+                        // 临时诊断：join 响应里的 peers 携带发布者真实的 uid/uint_id
+                        // 与 video_ssrc/audio_ssrc，是判断「订阅哪个身份/哪个 ssrc」的依据。
+                        tracing::info!(
+                            raw = %text.chars().take(6000).collect::<String>(),
+                            "join 响应（诊断）"
+                        );
+                        return Ok(ortc);
+                    }
+                    SignalEvent::UserBanned { code } => {
+                        let err = SignalError::JoinRejected { code };
+                        if err.is_uid_rejection() {
+                            tracing::warn!(code, "Agora 在 join 后下发 user_banned：检查 string_uid 标志与 join 报文 details/string_uid");
+                        }
+                        return Err(err);
+                    }
+                    _ => continue,
+                }
+            }
+        }
+    }
+}
+
+/// 发一条文本帧。
+pub(super) async fn send_text(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    text: &str,
+) -> Result<(), NetError> {
+    ws.send(Message::Text(text.to_string().into()))
+        .await
+        .map_err(|e| NetError::Request(format!("WS 发送失败：{e}")))
+}
+
+/// 订阅视频后锁高流：`switch_video_stream 0` + `set_fallback_option 0`。
+///
+/// 只发 switch 不够：网关默认会在高流不可用时降级到低流（分辨率更低），
+/// 录制中就会出现 720x1280 / 540x960 反复切换。必须同时关闭降级。
+pub(super) async fn send_video_lock(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    stream_id: &StreamId,
+) -> Result<(), NetError> {
+    for msg in video_high_stream_json(stream_id) {
+        tracing::debug!(payload = %msg, "发送锁高流信令");
+        send_text(ws, &msg).await?;
+    }
+    Ok(())
+}
+
+/// WS 读一条文本的便捷封装（返回 `None` 表示对端正常关闭）。
+pub(super) trait NextText {
+    /// 下一条文本消息。
+    fn next_text(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<String>, NetError>> + Send;
+}
+
+impl<S> NextText for tokio_tungstenite::WebSocketStream<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    async fn next_text(&mut self) -> Result<Option<String>, NetError> {
+        use futures_util::StreamExt;
+        loop {
+            match self.next().await {
+                None => return Ok(None),
+                Some(Err(e)) => return Err(NetError::Request(format!("WS 读失败：{e}"))),
+                Some(Ok(Message::Text(t))) => return Ok(Some(t.to_string())),
+                Some(Ok(Message::Binary(_))) => continue,
+                Some(Ok(Message::Close(_))) => return Ok(None),
+                Some(Ok(_)) => continue,
+            }
+        }
+    }
+}
+
+// ─────────────────────── 第二段：PeerConnection 与收流 ───────────────────────
+
+/// 服务端 `ortc` 里 SDP 需要的四项。
+///
+/// 与 `crates/agora/src/sdp.rs` 的 `IceParameters` 刻意分开：那边是「拼 SDP 的
+/// 入参」，这边是「从 JSON 里取出来的原始素材」，中间隔一层解析能保证 JSON 形状
+/// 变化时错误信息指向字段名而不是指向 SDP 行号。
+#[derive(Debug, Clone)]
+pub(super) struct ServerOrtc {
+    pub(super) ufrag: String,
+    pub(super) pwd: String,
+    pub(super) fingerprint: String,
+    pub(super) algo: String,
+    pub(super) candidates: Vec<(String, u16, u32)>,
+}
+
+/// candidate 的缺省优先级（`pionsdp.go:60`）。
+///
+/// 服务端偶尔不给 `priority`，缺省值必须与参考实现一致：换一个值会让 ICE 排序
+/// 变化，表现为「偶尔连不上」，而这种问题在日志里看不出来。
+pub(super) const DEFAULT_CANDIDATE_PRIORITY: u32 = 2_103_266_323;
+
+pub(super) fn json_str(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+pub(super) fn parse_server_ortc(json: &str) -> Result<ServerOrtc, DriveError> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| {
+        (
+            "agora.ortc".to_string(),
+            format!("服务端 ortc 不是合法 JSON：{e}"),
+        )
+    })?;
+    let ice = v.get("iceParameters").ok_or_else(|| {
+        (
+            "agora.ortc".to_string(),
+            "服务端 ortc 缺 iceParameters".to_string(),
+        )
+    })?;
+    let ufrag = json_str(ice, "iceUfrag");
+    let pwd = json_str(ice, "icePwd");
+    if ufrag.is_empty() || pwd.is_empty() {
+        return Err((
+            "agora.ortc".to_string(),
+            "服务端 ortc 的 iceUfrag/icePwd 为空".to_string(),
+        ));
+    }
+    let mut candidates = Vec::new();
+    if let Some(list) = ice.get("candidates").and_then(serde_json::Value::as_array) {
+        for c in list {
+            let ip = json_str(c, "ip");
+            let Some(port) = c.get("port").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            if ip.is_empty() || port == 0 || port > u64::from(u16::MAX) {
+                continue;
+            }
+            let prio = c
+                .get("priority")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok())
+                .unwrap_or(DEFAULT_CANDIDATE_PRIORITY);
+            candidates.push((ip, u16::try_from(port).unwrap_or(0), prio));
+        }
+    }
+    let fp = v
+        .get("dtlsParameters")
+        .and_then(|d| d.get("fingerprints"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|a| a.first());
+    let fingerprint = fp.map(|f| json_str(f, "fingerprint")).unwrap_or_default();
+    if fingerprint.is_empty() {
+        return Err((
+            "agora.ortc".to_string(),
+            "服务端 ortc 缺 DTLS fingerprint".to_string(),
+        ));
+    }
+    let algo = fp.map(|f| json_str(f, "hashFunction")).unwrap_or_default();
+    let algo = if algo.is_empty() {
+        "sha-256".to_string()
+    } else {
+        algo
+    };
+    Ok(ServerOrtc {
+        ufrag,
+        pwd,
+        fingerprint,
+        algo,
+        candidates,
+    })
+}
+
+/// 把 `on_track` 里拿到的轨交给主循环。
+///
+/// 用 channel 而不是 `Mutex<Vec<..>>`：`on_track` 是 `&self` 的 async 回调，
+/// 里面拿锁再 await 会跨越 await 持有 `parking_lot` 守卫（编译不过），而
+/// `tokio::sync::Mutex` 又会在回调里引入不必要的等待。容量见 [`TRACK_EVENT_CAP`]。
+pub(super) struct TrackHub {
+    pub(super) tx: tokio::sync::mpsc::Sender<Arc<dyn TrackRemote>>,
+    /// PC 是否已进入 `Connected`（ICE+DTLS 完成）。
+    ///
+    /// 网关只对「已经建立媒体通道」的连接处理 `subscribe`；在 DTLS 完成前发订阅
+    /// 会被**静默丢弃**（没有 `_result` 响应），表现为「订阅看上去发了、网关一条
+    /// RTP 都不发」。Web SDK 的 `_subscribe` 也要求连接状态为 `CONNECTED`。
+    pub(super) connected: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl PeerConnectionEventHandler for TrackHub {
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        // 轨道事件偶发且必须及时交给主循环；用 `send().await` 背压而不是无界堆积。
+        if self.tx.send(track).await.is_err() {
+            tracing::debug!("轨道接收端已关闭，丢弃 on_track");
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        // `Failed`/`Disconnected` **不主动结束**：Agora 在主播短暂卡顿时会先断
+        // ICE 再重连，此时 WS 还活着、重连后同一 PC 能继续收包。判定交给主循环
+        // 的静默计时（`VIDEO_STALL_SEC`），那条判据才真正反映「有没有画面」。
+        if state == RTCPeerConnectionState::Connected {
+            self.connected
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        tracing::debug!(?state, "PeerConnection 状态变化");
+    }
+}
+
+/// 建一个只收的 **offerer** PeerConnection，返回 PC 与本地 offer SDP。
+///
+/// 为什么必须是 offerer：Agora Web SDK（`AgoraRTC_N-4.20.0.js` 的
+/// `REQUEST_P2P_CONNECTION_PARAMS` → `join_v3`）标准流程是客户端先
+/// `addTransceiver(recvonly)` + `createOffer`，把本地 offer 的 ICE 凭据、DTLS
+/// 指纹写进 join 的 `ortc`；网关 ortc 只当 **answer 素材**。反过来的做法
+/// （用服务端 ortc 伪造 offer 再本地 answer）网关拿不到本地真实参数，
+/// 实测表现为「ICE/DTLS 都通、订阅 ack 成功，但一条 RTP 都不来」。
+pub(super) async fn build_offerer(
+    hub: Arc<TrackHub>,
+) -> Result<(Arc<dyn PeerConnection>, String), DriveError> {
+    let mut engine = MediaEngine::default();
+    // payload type 必须与后续订阅的 pt 一致（111 opus / 102 H264）。我们的本地
+    // offer 会把这个 pt 写进 `m=` 段；网关的 answer 也按它回。
+    let audio = RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48_000,
+            channels: 2,
+            sdp_fmtp_line: String::new(),
+            rtcp_feedback: Vec::new(),
+        },
+        payload_type: 111,
+    };
+    let video = RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            // `packetization-mode=1` 是 FU-A 分片的前提，缺了服务端只会发单 NAL，
+            // 1080p 的关键帧根本装不进一个 MTU。
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
+                .to_owned(),
+            rtcp_feedback: Vec::new(),
+        },
+        payload_type: 102,
+    };
+    engine
+        .register_codec(audio, RtpCodecKind::Audio)
+        .map_err(|e| ("agora.codec".to_string(), format!("注册 opus 失败：{e}")))?;
+    engine
+        .register_codec(video, RtpCodecKind::Video)
+        .map_err(|e| ("agora.codec".to_string(), format!("注册 H264 失败：{e}")))?;
+    let registry = register_default_interceptors(Registry::new(), &mut engine)
+        .map_err(|e| ("agora.codec".to_string(), format!("装配拦截器失败：{e}")))?;
+
+    let config = RTCConfigurationBuilder::new()
+        .with_ice_servers(vec![RTCIceServer {
+            urls: vec!["stun:stun.l.google.com:19302".to_string()],
+            ..Default::default()
+        }])
+        .build();
+    let runtime = webrtc::runtime::default_runtime().ok_or_else(|| {
+        (
+            "agora.runtime".to_string(),
+            "webrtc 未编译任何 async 运行时".to_string(),
+        )
+    })?;
+    // Agora 网关的 DTLS 客户端证书用短 RSA 签名（Pion 走 Go crypto 默认接受），
+    // rtc-dtls 默认把它当「不安全签名算法」直接判失败，需显式打开才与 Go 行为一致。
+    let setting_engine = SettingEngineBuilder::new()
+        .with_allow_insecure_verification_algorithm(true)
+        .build();
+    let pc = PeerConnectionBuilder::new()
+        .with_configuration(config)
+        .with_media_engine(engine)
+        .with_interceptor_registry(registry)
+        .with_handler(hub as Arc<dyn PeerConnectionEventHandler>)
+        .with_runtime(runtime)
+        .with_setting_engine(setting_engine)
+        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+        .build()
+        .await
+        .map_err(|e| {
+            (
+                "agora.peer".to_string(),
+                format!("建立 PeerConnection 失败：{e}"),
+            )
+        })?;
+
+    // 只收收发器：顺序决定 offer 的 m= 顺序（audio 在前、video 在后）。
+    for kind in [RtpCodecKind::Audio, RtpCodecKind::Video] {
+        pc.add_transceiver_from_kind(
+            kind,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                ..Default::default()
+            }),
+        )
+        .await
+        .map_err(|e| ("agora.peer".to_string(), format!("添加只收收发器失败：{e}")))?;
+    }
+
+    let offer = pc
+        .create_offer(None)
+        .await
+        .map_err(|e| ("agora.sdp".to_string(), format!("生成 offer 失败：{e}")))?;
+    pc.set_local_description(offer.clone())
+        .await
+        .map_err(|e| ("agora.sdp".to_string(), format!("设置本地描述失败：{e}")))?;
+    let sdp = pc
+        .local_description()
+        .await
+        .map(|d| d.sdp)
+        .unwrap_or(offer.sdp);
+    Ok((Arc::new(pc) as Arc<dyn PeerConnection>, sdp))
+}
+
+/// 用网关 ortc 合成 answer SDP 并应用到本地 offerer。
+///
+/// m= 段必须与本地 offer 的 `a=mid:` 一一对应；方向 `sendonly`（本地 recvonly）。
+pub(super) async fn apply_remote_answer(
+    pc: &Arc<dyn PeerConnection>,
+    server: &ServerOrtc,
+    offer_sdp: &str,
+    audio_ssrc: Option<u32>,
+    video_ssrc: Option<u32>,
+    cname: &str,
+) -> Result<(), DriveError> {
+    let ice = IceParameters {
+        ufrag: server.ufrag.clone(),
+        pwd: server.pwd.clone(),
+        candidates: server.candidates.clone(),
+    };
+    let mids = media_mids(offer_sdp);
+    let audio_mid = mids
+        .iter()
+        .find(|(kind, _)| kind == "audio")
+        .map(|(_, mid)| mid.clone())
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            (
+                "agora.sdp".to_string(),
+                "本地 offer 缺 audio 的 a=mid".to_string(),
+            )
+        })?;
+    let video_mid = mids
+        .iter()
+        .find(|(kind, _)| kind == "video")
+        .map(|(_, mid)| mid.clone())
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            (
+                "agora.sdp".to_string(),
+                "本地 offer 缺 video 的 a=mid".to_string(),
+            )
+        })?;
+    let sdp = build_remote_answer(
+        &ice,
+        &server.fingerprint,
+        Some(&server.algo),
+        &audio_mid,
+        &video_mid,
+        &RemoteMedia {
+            audio_ssrc,
+            video_ssrc,
+            cname: cname.to_string(),
+        },
+    )
+    .map_err(|e| {
+        (
+            "agora.sdp".to_string(),
+            format!("构造服务端 answer SDP 失败：{e}"),
+        )
+    })?;
+    let answer = RTCSessionDescription::answer(sdp).map_err(|e| {
+        (
+            "agora.sdp".to_string(),
+            format!("解析 answer SDP 失败：{e}"),
+        )
+    })?;
+    pc.set_remote_description(answer).await.map_err(|e| {
+        (
+            "agora.sdp".to_string(),
+            format!("设置远端 answer 失败：{e}"),
+        )
+    })
+}
+
+/// edge WebSocket 连接类型。
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// 一条已建立、已订阅的 Agora 长连接。
+///
+/// 把它从主循环里抽出来是为了**双连接热备**：Swag(475) 每次续期都会换一枚新的
+/// 匿名 uid，旧连接上的 token 无法原地续；只能在新连接建好、收到首个关键帧后
+/// 瞬时切换。旧连接在切换前一直正常收流，录制空档为零。
+pub(super) struct LiveSession {
+    pub(super) ws: WsStream,
+    pub(super) pc: Arc<dyn PeerConnection>,
+    pub(super) pkt_tx: tokio::sync::mpsc::Sender<(bool, RtpPacket)>,
+    pub(super) pkt_rx: tokio::sync::mpsc::Receiver<(bool, RtpPacket)>,
+    pub(super) track_rx: tokio::sync::mpsc::Receiver<Arc<dyn TrackRemote>>,
+    pub(super) ended_tx: tokio::sync::mpsc::Sender<(bool, u32)>,
+    pub(super) ended_rx: tokio::sync::mpsc::Receiver<(bool, u32)>,
+    /// AP 分配的 join uid（换 ticket 要用）。
+    pub(super) join_uid: u64,
+    /// 本连接建立时使用的 token（区分「已刷新的新 token」与「已过期 token」）。
+    pub(super) conn_token: String,
+    /// 本轮 join 时 AP 返回的 edge 列表（换 ticket 的 `edges_services`）。
+    pub(super) edges: Vec<(String, u16)>,
+    /// 当前正在写的主播视频/音频 ssrc。
+    pub(super) current_video_ssrc: Option<u32>,
+    pub(super) current_audio_ssrc: Option<u32>,
+    pub(super) video_track: Option<Arc<dyn TrackRemote>>,
+    pub(super) media_ssrc: u32,
+    pub(super) last_video_stream: Option<StreamId>,
+    /// 频道名推出的主播 uid（on_add 过滤用）。
+    pub(super) host_uid: Option<u64>,
+}
+
+/// 建好的热备连接 + 切换点前缓冲的视频包（含首个 IDR 及其参数集）。
+pub(super) struct WarmSession {
+    pub(super) sess: LiveSession,
+    pub(super) buffered: Vec<(bool, RtpPacket)>,
+}
+
+/// 由取流计划推导 uid 表达方式（数字优先，被拒后回落字符串）。
+///
+/// **纯数字 uid 必须走数字身份，即使平台把它标成 `string_uid`**：
+/// 密语(474) 的 `encrypt_ext.uid = "457275987"` 被适配器标为字符串，走
+/// `UidMode::Text` 后 AP 会把它映射成一个随机内部 uid（选路响应里能直接看到
+/// 随机数），网关随后下发的 `on_add_*` 只有 `uid:"" + uint_id` 兼容格式，
+/// 订阅只回 keepalive、永远收不到 RTP。Web SDK 实测同一 token 用数字
+/// `457275987` join：AP 返回 `uid=457275987`，`on_add_video_stream.uid` 直接是
+/// 数字 `661151866`，订阅后立刻来流。所以纯数字一律先按数字试。
+pub(super) fn uid_modes_for(plan: &SessionPlan) -> Vec<UidMode> {
+    uid_modes_from(plan.uid, &plan.uid_str, plan.string_uid)
+}
+
+/// [`uid_modes_for`] 的纯逻辑本体（便于单测）。
+pub(super) fn uid_modes_from(uid: u64, uid_str: &str, string_uid: bool) -> Vec<UidMode> {
+    let uid_text = uid_str.trim().to_string();
+    if !uid_text.is_empty() {
+        if let Ok(n) = uid_text.parse::<u64>() {
+            // 纯数字：数字身份优先，字符串身份只作为 join 被拒后的回退。
+            return vec![
+                UidMode::Numeric(u32::try_from(n).unwrap_or(0)),
+                UidMode::Text(uid_text),
+            ];
+        }
+    }
+    if string_uid {
+        let raw = if uid_text.is_empty() {
+            uid.to_string()
+        } else {
+            uid_text
+        };
+        vec![UidMode::Text(raw)]
+    } else if !uid_text.is_empty() {
+        vec![UidMode::Text(uid_text)]
+    } else {
+        vec![UidMode::Numeric(u32::try_from(uid).unwrap_or(0))]
+    }
+}
+
+/// AP 选路 → 连 edge → join_v3 → 首轮 on_add → answer → 订阅。
+///
+/// 返回一条已经可以收包的长连接。首帧判活不在这里做：初始连接由主循环判，
+/// 热备连接由 [`warm_pump`] 判。
+pub(super) async fn establish_session(
+    plan: &SessionPlan,
+    uid: UidMode,
+    session_sid: &str,
+    http: &Arc<dyn HttpClient>,
+    cancel: &CancelFlag,
+) -> Result<LiveSession, DriveError> {
+    let (ap, ap_detail_502) = select_ap(
+        http.as_ref(),
+        &plan.app_id,
+        &plan.channel,
+        &plan.token,
+        &uid,
+        session_sid,
+    )
+    .await
+    .map_err(|e| (e.code().to_string(), e.to_string()))?;
+    tracing::info!(
+        edges = ?ap.edges,
+        uid = ap.uid,
+        hint = ?ap_detail_502,
+        "AP 选路完成"
+    );
+    // 诊断：平台 token 里的身份与最终 join 使用的 uid 表达，和发布者的
+    // uid/uint_id 对照，判断是否「用发布者身份进房」导致 SFU 不下发媒体。
+    tracing::info!(
+        plan_uid = plan.uid,
+        plan_uid_str = %plan.uid_str,
+        string_uid = plan.string_uid,
+        join_mode = ?uid,
+        channel = %plan.channel,
+        "Agora 身份（诊断）"
+    );
+    let join_uid = ap.uid;
+    let edges = ap.edges.clone();
+
+    // 先建本地 offerer：join_v3 里的 ortc 必须是它的真实 ICE 凭据与 DTLS 指纹。
+    let (track_tx, track_rx) = tokio::sync::mpsc::channel(TRACK_EVENT_CAP);
+    let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hub = Arc::new(TrackHub {
+        tx: track_tx,
+        connected: Arc::clone(&connected),
+    });
+    let (pc, offer_sdp) = build_offerer(hub).await?;
+    let (ufrag, pwd) = local_ice_credentials(&offer_sdp).ok_or_else(|| {
+        (
+            "agora.sdp".to_string(),
+            "本地 offer 缺 a=ice-ufrag/a=ice-pwd".to_string(),
+        )
+    })?;
+    let (algo, fingerprint) = local_dtls_fingerprint(&offer_sdp).ok_or_else(|| {
+        (
+            "agora.sdp".to_string(),
+            "本地 offer 缺 a=fingerprint".to_string(),
+        )
+    })?;
+    let local_ortc_json = local_ortc(&ufrag, &pwd, &fingerprint, &algo)
+        .map_err(|e| (e.code().to_string(), e.to_string()))?;
+
+    let conn_token = plan.token.clone();
+    let (mut ws, server_ortc_json) = connect_and_join(
+        plan,
+        &ap,
+        ap_detail_502.as_ref(),
+        &uid,
+        cancel,
+        &local_ortc_json,
+    )
+    .await
+    .map_err(|e| (e.code().to_string(), e.to_string()))?;
+    let server = parse_server_ortc(&server_ortc_json)?;
+    // 先收首轮 on_add_*：answer 里要带真实 SSRC，否则 webrtc-rs 无法把 RTP
+    // 绑到 receiver track（见 collect_initial_adds 注释）。
+    let host_uid = host_uid_from_channel(&plan.channel);
+    let adds = collect_initial_adds(&mut ws, host_uid, cancel).await?;
+    tracing::debug!(
+        local_ufrag = %ufrag,
+        remote_ufrag = %server.ufrag,
+        video_ssrc = ?adds.video.as_ref().map(|(_, s)| *s),
+        audio_ssrc = ?adds.audio.as_ref().map(|(_, s)| *s),
+        cname = ?adds.cname,
+        "ICE 凭据与首轮 SSRC"
+    );
+    apply_remote_answer(
+        &pc,
+        &server,
+        &offer_sdp,
+        adds.audio.as_ref().map(|(_, s)| *s).filter(|s| *s != 0),
+        adds.video.as_ref().map(|(_, s)| *s).filter(|s| *s != 0),
+        adds.cname.as_deref().unwrap_or(""),
+    )
+    .await?;
+
+    // 网关在 ICE/DTLS 建立前会静默丢弃 subscribe（无 `_result`），等 PC 进入
+    // Connected 再订阅。最多等 3 秒，超时也继续（后续静默重订阅会再补）。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !connected.load(std::sync::atomic::Ordering::Relaxed)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tracing::debug!(
+        connected = connected.load(std::sync::atomic::Ordering::Relaxed),
+        "订阅前等待媒体通道"
+    );
+
+    let (pkt_tx, pkt_rx) = tokio::sync::mpsc::channel(PKT_CAP);
+    let (ended_tx, ended_rx) = tokio::sync::mpsc::channel(1);
+    let current_video_ssrc = adds.video.as_ref().map(|(_, s)| *s).filter(|s| *s != 0);
+    let current_audio_ssrc = adds.audio.as_ref().map(|(_, s)| *s).filter(|s| *s != 0);
+    let mut last_video_stream = None;
+    // 首轮 on_add 已被 collect_initial_adds 消费，这里直接补发订阅。
+    // 每连接一次：把默认视频档位钉死在高流，避免网关按带宽自适应降档。
+    let default_stream = default_video_stream_json(crate::signal::STREAM_TYPE_HIGH);
+    tracing::debug!(payload = %default_stream, "发送 default_video_stream（锁高流）");
+    send_text(&mut ws, &default_stream)
+        .await
+        .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
+    if let Some((stream_id, ssrc)) = adds.video.clone() {
+        let sub = SubscribeRequest::video(stream_id.clone(), u64::from(ssrc)).to_json();
+        tracing::debug!(payload = %sub, "发送视频订阅");
+        send_text(&mut ws, &sub)
+            .await
+            .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
+        send_video_lock(&mut ws, &stream_id)
+            .await
+            .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
+        // 密语类频道是字符串身份，发布者 on_add 的 uid 为空串、身份只在 uint_id。
+        // 参考实现 Pion 在 uid 为空时发的是 `stream_id: 0`；Web SDK 直接订阅
+        // `e.uid`（也就是空串）。两种表达都补发一次，让网关按能匹配的那条走：
+        // 之前的「字符串化 uint_id」已被网关明确回 2021，不再发送。
+        if let StreamId::Num(n) = &stream_id {
+            if *n != 0 {
+                for alt in [StreamId::Num(0), StreamId::Text(String::new())] {
+                    let sub = SubscribeRequest::video(alt.clone(), u64::from(ssrc)).to_json();
+                    tracing::debug!(payload = %sub, "发送视频订阅（空 uid 兜底）");
+                    send_text(&mut ws, &sub)
+                        .await
+                        .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
+                    send_video_lock(&mut ws, &alt)
+                        .await
+                        .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
+                }
+            }
+        }
+        last_video_stream = Some(stream_id);
+    }
+    if let Some((stream_id, ssrc)) = adds.audio.clone() {
+        let sub = SubscribeRequest::audio(stream_id.clone(), u64::from(ssrc)).to_json();
+        tracing::debug!(payload = %sub, "发送音频订阅");
+        send_text(&mut ws, &sub)
+            .await
+            .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
+        if let StreamId::Num(n) = &stream_id {
+            if *n != 0 {
+                for alt in [StreamId::Num(0), StreamId::Text(String::new())] {
+                    let sub = SubscribeRequest::audio(alt, u64::from(ssrc)).to_json();
+                    tracing::debug!(payload = %sub, "发送音频订阅（空 uid 兜底）");
+                    send_text(&mut ws, &sub)
+                        .await
+                        .map_err(|e| ("agora.ws".to_string(), format!("WS 发送失败：{e}")))?;
+                }
+            }
+        }
+    }
+
+    Ok(LiveSession {
+        ws,
+        pc,
+        pkt_tx,
+        pkt_rx,
+        track_rx,
+        ended_tx,
+        ended_rx,
+        join_uid,
+        conn_token,
+        edges,
+        current_video_ssrc,
+        current_audio_ssrc,
+        video_track: None,
+        media_ssrc: 0,
+        last_video_stream,
+        host_uid,
+    })
+}
+
+/// 热备窗口（秒）：从平台换新身份到旧 token 到期之间，必须在这个窗口内建好
+/// 第二条连接并收到关键帧；超时就走原来的「到期后重进房」兜底。
+pub const HOT_STANDBY_SECS: u64 = 25;
+
+/// 用新身份并行建第二条连接，直到拿到首个关键帧。
+pub(super) async fn warm_connection(
+    plan: SessionPlan,
+    uid_modes: Vec<UidMode>,
+    session_sid: String,
+    http: Arc<dyn HttpClient>,
+    cancel: CancelFlag,
+    deadline: tokio::time::Instant,
+) -> Result<WarmSession, DriveError> {
+    let mut last_err: Option<DriveError> = None;
+    loop {
+        for mode in &uid_modes {
+            if cancel.is_cancelled() {
+                return Err(("agora.cancel".to_string(), "用户取消录制".to_string()));
+            }
+            match establish_session(&plan, mode.clone(), &session_sid, &http, &cancel).await {
+                Ok(sess) => return warm_pump(sess, &cancel, deadline).await,
+                Err(e) => {
+                    tracing::debug!(code = %e.0, context = %e.1, "热备连接建立失败，重试");
+                    last_err = Some(e);
+                }
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(last_err.unwrap_or_else(|| {
+                (
+                    "agora.warm_timeout".to_string(),
+                    "热备连接在窗口内未建立".to_string(),
+                )
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(800).min(deadline.saturating_duration_since(now)))
+            .await;
+    }
+}
+
+/// 热备预热：拉起轨道轮询，缓冲视频包，等到首个关键帧后连同连接一起交回主循环。
+pub(super) async fn warm_pump(
+    mut sess: LiveSession,
+    cancel: &CancelFlag,
+    deadline: tokio::time::Instant,
+) -> Result<WarmSession, DriveError> {
+    // 首个 IDR 之前的视频包也先留着：解包器要看到参数集（SPS/PPS）才能写出
+    // 完整片头；解包器会在 IDR 前丢弃 P 帧，所以多缓冲一小段没有副作用。
+    let mut buffered: Vec<(bool, RtpPacket)> = Vec::new();
+    let mut pli_at = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(("agora.cancel".to_string(), "用户取消录制".to_string()));
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                return Err((
+                    "agora.warm_timeout".to_string(),
+                    format!("热备连接 {HOT_STANDBY_SECS} 秒内没有收到关键帧"),
+                ));
+            }
+            t = sess.track_rx.recv() => {
+                if let Some(track) = t {
+                    let is_video = matches!(track.kind().await, RtpCodecKind::Video);
+                    let ssrcs = track.ssrcs().await;
+                    tracing::info!(is_video, ssrcs = ?ssrcs, "热备连接收到远端轨道");
+                    if is_video && sess.video_track.is_none() {
+                        sess.media_ssrc = ssrcs.first().copied().unwrap_or(0);
+                        sess.video_track = Some(track.clone());
+                        if sess.media_ssrc != 0 {
+                            let pli = PictureLossIndication {
+                                sender_ssrc: 0,
+                                media_ssrc: sess.media_ssrc,
+                            };
+                            let _ = track.write_rtcp(vec![Box::new(pli)]).await;
+                        }
+                    }
+                    spawn_poller(track, is_video, sess.pkt_tx.clone(), sess.ended_tx.clone());
+                }
+            }
+            text = sess.ws.next_text() => {
+                match text {
+                    Ok(Some(t)) => warm_handle_signal(&mut sess, &t).await,
+                    Ok(None) => {
+                        return Err(("agora.ws".to_string(), "热备连接被 edge 关闭".to_string()));
+                    }
+                    Err(e) => {
+                        return Err(("agora.ws".to_string(), format!("热备连接读失败：{e}")));
+                    }
+                }
+            }
+            p = sess.pkt_rx.recv() => {
+                match p {
+                    Some((true, pkt)) => {
+                        if sess.current_video_ssrc.is_some()
+                            && sess.current_video_ssrc != Some(pkt.ssrc)
+                        {
+                            continue;
+                        }
+                        let idr = contains_idr(&pkt.payload);
+                        buffered.push((true, pkt));
+                        if buffered.len() > 4000 {
+                            // 预热拖太久时只保留最近一段，避免无限占内存。
+                            buffered.drain(..1000);
+                        }
+                        if idr {
+                            tracing::info!(buffered = buffered.len(), "热备连接已收到关键帧，准备无感切换");
+                            return Ok(WarmSession { sess, buffered });
+                        }
+                    }
+                    // 切换点之前的音频直接丢弃：切换后按 RTP 时间戳精确接续。
+                    Some((false, _)) => {}
+                    None => {
+                        return Err(("agora.ws".to_string(), "热备连接收流通道关闭".to_string()));
+                    }
+                }
+            }
+            e = sess.ended_rx.recv() => {
+                if let Some((true, ssrc)) = e {
+                    if sess.current_video_ssrc == Some(ssrc) {
+                        return Err(("agora.warm_track".to_string(), "热备连接视频轨结束".to_string()));
+                    }
+                }
+            }
+            () = async move { tokio::time::sleep_until(pli_at).await } => {
+                pli_at = tokio::time::Instant::now() + Duration::from_millis(500);
+                if sess.media_ssrc != 0 {
+                    if let Some(track) = sess.video_track.as_ref() {
+                        let pli = PictureLossIndication {
+                            sender_ssrc: 0,
+                            media_ssrc: sess.media_ssrc,
+                        };
+                        let _ = track.write_rtcp(vec![Box::new(pli)]).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 热备连接上后续的 `on_add_*`：补发订阅（与主循环同一套过滤规则）。
+pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) {
+    match parse_signal(text) {
+        SignalEvent::AddVideo {
+            uid,
+            stream_id,
+            ssrc_id,
+        } => {
+            if let Some(want) = sess.host_uid {
+                if uid != want && sess.current_video_ssrc.is_some() {
+                    return;
+                }
+            }
+            let ssrc32 = u32::try_from(ssrc_id).unwrap_or(0);
+            if ssrc32 != 0 && sess.current_video_ssrc == Some(ssrc32) {
+                return;
+            }
+            let _ = send_text(
+                &mut sess.ws,
+                &SubscribeRequest::video(stream_id.clone(), ssrc_id).to_json(),
+            )
+            .await;
+            let _ = send_video_lock(&mut sess.ws, &stream_id).await;
+            sess.last_video_stream = Some(stream_id);
+            if ssrc32 != 0 && sess.current_video_ssrc.is_none() {
+                sess.current_video_ssrc = Some(ssrc32);
+            }
+        }
+        SignalEvent::AddAudio {
+            uid,
+            stream_id,
+            ssrc_id,
+        } => {
+            if let Some(want) = sess.host_uid {
+                if uid != want && sess.current_audio_ssrc.is_some() {
+                    return;
+                }
+            }
+            let ssrc32 = u32::try_from(ssrc_id).unwrap_or(0);
+            if ssrc32 != 0 && sess.current_audio_ssrc == Some(ssrc32) {
+                return;
+            }
+            let _ = send_text(
+                &mut sess.ws,
+                &SubscribeRequest::audio(stream_id, ssrc_id).to_json(),
+            )
+            .await;
+            if ssrc32 != 0 && sess.current_audio_ssrc.is_none() {
+                sess.current_audio_ssrc = Some(ssrc32);
+            }
+        }
+        _ => {}
+    }
+}

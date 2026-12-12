@@ -1,0 +1,1082 @@
+//! 主循环：`record` 的收流编排、重连、换轨判定与收尾。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
+use webrtc::media_stream::track_remote::TrackRemote;
+
+use crate::rtp::RtpPacket;
+use crate::segment::SEGMENT_CHECK_MS;
+use crate::signal::{
+    leave_json, parse_signal, ping_json, rand_hex, renew_token_json, video_high_stream_json,
+    SignalError, SignalEvent, StreamId, SubscribeRequest, PING_INTERVAL_SECS, READ_TIMEOUT_SECS,
+};
+use vigilrec_net::NetError;
+
+use super::*;
+
+use super::recv::{clamp_audio_drift, spawn_poller, AudioSink, FinishedVideo, VideoSink};
+use super::signal::NextText;
+use super::signal::{
+    establish_session, fetch_ap_ticket_with_retry, send_text, uid_modes_for, warm_connection,
+    TicketReq, WarmSession, HOT_STANDBY_SECS,
+};
+use super::split::{concat_muxed, emit_ready_parts, mux_all_parts, place_segments};
+
+/// 一轮连接的结束方式（`record` 的外层重进房循环用它区分）。
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RoundEnd {
+    /// 用户停止 / 取消。
+    Stop,
+    /// 换轨或静默未恢复，需要重连并续 part。
+    Rejoin,
+}
+
+pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
+    tokio::fs::create_dir_all(&job.work_dir)
+        .await
+        .map_err(|e| ("agora.io".to_string(), format!("创建工作目录失败：{e}")))?;
+    // Swag(475) 的 uid 可能是 UUID，密语(474) 则把数字 uid 按字符串签名。
+    // 对齐 Go（`pionrec.go:327-347`）：数字 uid 先走数字路径，join 被判身份
+    // 不匹配（error_code=14）再回退字符串；`string_uid` 直接走字符串。
+    let uid_attempts = uid_modes_for(&job.plan);
+    let mut uid_i = 0usize;
+    let mut uid = uid_attempts[0].clone();
+
+    // 落盘器跨「重进房」复用：换轨时只换连接，已经写出的 part 序号与音轨
+    // 序列必须继续，否则同一场直播会被拆成多个 run，归档也拼不回去。
+    let start_secs = vigilrec_config::obs::now_wall_ms() as i64 / 1000;
+    let mut video = VideoSink::new(
+        job.work_dir.clone(),
+        job.host.clone(),
+        start_secs,
+        job.limits(),
+    );
+    // 首片已在 `VideoSink::new` 里打开；这里补挂进度镜像并立即公布一次，
+    // 否则首片要等到第一次切片后面板才有字节数（不切片就永远是 0）。
+    video.progress_path = job.progress_path.clone();
+    if let Some(cur) = video.cur.clone() {
+        video.publish_progress(&cur);
+    }
+    let mut audio = AudioSink::new(job.work_dir.clone(), job.host.clone(), start_secs);
+    let mut rejoin_count = 0u32;
+
+    // 平台 token 会在 `will_expire` 时换成新签发的一枚；后续重连都用最新的。
+    let mut plan = job.plan.clone();
+    // AP 的 `sid` 必须整场复用：换 ticket 的请求要落在同一个客户端会话上，
+    // 每次随机会让 AP 认成新客户端，拿不回 ticket。
+    let session_sid = rand_hex(16);
+    // 续期用：`(新 token, AP ticket)`。ticket 在后台拉，不阻塞收流。
+    let (ticket_tx, mut ticket_rx) =
+        tokio::sync::mpsc::channel::<(String, Result<String, String>)>(1);
+    let mut ticket_inflight = false;
+    // 最近一次 `renew_token` 的 `_id`：网关的响应只回 `_id`，靠它确认续期
+    // 是否被接受（被拒时通常带 `error_code`/`_result`，必须打出来才知道）。
+    let mut renew_id: Option<String> = None;
+    // 刷新节流跨「重进房」轮次保留：拿到的 token 若仍被立刻提醒，不能 1 秒一轮。
+    let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::channel::<Result<SessionPlan, String>>(1);
+    let mut refresh_inflight = false;
+    let mut last_refresh_at: Option<tokio::time::Instant> = None;
+    // 双连接热备：平台换新身份后并行建第二条连接，收到关键帧再瞬时切换。
+    let mut warm_inflight = false;
+    let mut warm_task: Option<tokio::task::JoinHandle<()>> = None;
+    let (warm_tx, mut warm_rx) = tokio::sync::mpsc::channel::<Result<WarmSession, DriveError>>(1);
+    let outcome: Result<(), DriveError> = loop {
+        let attempt: Result<(), DriveError> = 'rejoin: loop {
+            // ── 建连（AP 选路 → join_v3 → 首轮 on_add → answer → 订阅）──
+            let mut sess =
+                match establish_session(&plan, uid.clone(), &session_sid, &job.http, &job.cancel)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if is_transient_connect(&e.0) && !job.cancel.is_cancelled() {
+                            rejoin_count = rejoin_count.saturating_add(1);
+                            if rejoin_count > MAX_REJOIN {
+                                break 'rejoin Err(e);
+                            }
+                            tracing::warn!(
+                                attempt = rejoin_count,
+                                code = %e.0,
+                                context = %e.1,
+                                "建连暂时失败，稍后重试"
+                            );
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            continue 'rejoin;
+                        }
+                        break 'rejoin Err(e);
+                    }
+                };
+
+            // 当前连接正在写的轨（按 ssrc 归属）。Go 用 `videoOwned/audioOwned`
+            // 保证同一场只写第一路，再用 hostSSRCs 判断换轨；这里两者合一：
+            // 不属于当前 ssrc 的包一律丢弃，收到新的主播 ssrc 先订阅再判定。
+            let mut current_video_ssrc = sess.current_video_ssrc;
+            let mut current_audio_ssrc = sess.current_audio_ssrc;
+            let mut video_ended = false;
+            let mut audio_ended = false;
+            // 新视频/音频 ssrc 到达后等 3 秒再判定（`pionrec.go:685-706`）。
+            let mut video_change_at: Option<tokio::time::Instant> = None;
+            let mut audio_change_at: Option<tokio::time::Instant> = None;
+            let mut video_track: Option<Arc<dyn TrackRemote>> = sess.video_track.clone();
+            let mut media_ssrc: u32 = sess.media_ssrc;
+            // establish 里已经发出首轮订阅；outbox 只留给后续要补发的报文。
+            let mut outbox: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+            let mut last_video_stream: Option<StreamId> = sess.last_video_stream.clone();
+            let mut last_signal_at = tokio::time::Instant::now();
+            let mut read_deadline_at = signal_read_deadline(last_signal_at);
+
+            let mut ping_at = tokio::time::Instant::now() + Duration::from_secs(PING_INTERVAL_SECS);
+            let mut pli_at = tokio::time::Instant::now() + Duration::from_secs(PLI_INTERVAL_SECS);
+            let mut check_at = tokio::time::Instant::now();
+            let mut resub_count = 0u32;
+            let mut first_frame_deadline =
+                tokio::time::Instant::now() + Duration::from_secs(FIRST_FRAME_TIMEOUT_SECS);
+            let mut publisher_deadline =
+                tokio::time::Instant::now() + Duration::from_secs(NO_PUBLISHER_TIMEOUT_SECS);
+            let mut started = false;
+            // 热备切换后若音频超前墙钟，跳过若干个包把漂移夹回 ±30ms。
+            let mut skip_audio_packets = 0u32;
+            // 提前续期：旧连接还在正常收流时就并行准备下一条连接（热备），
+            // 拿到新身份后不必等 `will_expire` 再动手。
+            let mut early_refresh_at: Option<tokio::time::Instant> =
+                Some(tokio::time::Instant::now() + Duration::from_secs(EARLY_REFRESH_SECS));
+            // 本轮是否已成功发出 renew_token（网关的 will_expire 可能晚于续期到达）。
+            let mut renewed_ok = false;
+
+            /// 触发一次平台 token 刷新（后台跑，不阻塞收流）。
+            macro_rules! trigger_refresh {
+                ($reason:expr) => {{
+                    if renewed_ok {
+                        tracing::debug!("本轮续期已完成，忽略重复的刷新提醒");
+                        continue;
+                    }
+                    let cooled = last_refresh_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(15))
+                        .unwrap_or(true);
+                    if refresh_inflight || !cooled {
+                        continue;
+                    }
+                    match job.token_refresh.clone() {
+                        Some(refresh) => {
+                            refresh_inflight = true;
+                            let tx = refresh_tx.clone();
+                            vigilrec_task::TaskSet::process_global().spawn(
+                                "agora-token-refresh",
+                                async move {
+                                    let _ = tx.send(refresh().await).await;
+                                },
+                            );
+                            tracing::info!(reason = $reason, "token 即将过期，正在向平台刷新");
+                        }
+                        None => {
+                            tracing::debug!("token 即将过期，但未挂刷新钩子");
+                            continue;
+                        }
+                    }
+                }};
+            }
+
+            let round: Result<RoundEnd, DriveError> = loop {
+                let mut send_failed: Option<DriveError> = None;
+                while let Some(msg) = outbox.pop_front() {
+                    tracing::debug!(msg = %msg, "发送信令报文");
+                    if let Err(e) = send_text(&mut sess.ws, &msg).await {
+                        // 发不出去说明 WS 已断，继续跑只会让心跳与订阅全部丢失。
+                        send_failed = Some(("agora.ws".to_string(), format!("WS 发送失败：{e}")));
+                        break;
+                    }
+                }
+                if let Some((code, msg)) = send_failed {
+                    // WS 已断，心跳与订阅都发不出去；按重进房恢复，part 继续。
+                    tracing::warn!(code = %code, context = %msg, "WS 发送失败，重新进房续录");
+                    break Ok(RoundEnd::Rejoin);
+                }
+                enum Ev {
+                    Text(Result<Option<String>, NetError>),
+                    Packet(Option<(bool, RtpPacket)>),
+                    Track(Option<Arc<dyn TrackRemote>>),
+                    Ended(Option<(bool, u32)>),
+                    Refresh(Option<Result<SessionPlan, String>>),
+                    Ticket(Option<(String, Result<String, String>)>),
+                    Warm(Option<Box<Result<WarmSession, DriveError>>>),
+                    EarlyRefresh,
+                    Tick,
+                    Cancel,
+                }
+                let ev = tokio::select! {
+                    biased;
+                    () = job.cancel.cancelled() => Ev::Cancel,
+                    r = sess.ws.next_text() => Ev::Text(r),
+                    p = sess.pkt_rx.recv() => Ev::Packet(p),
+                    t = sess.track_rx.recv() => Ev::Track(t),
+                    e = sess.ended_rx.recv() => Ev::Ended(e),
+                    r = refresh_rx.recv() => Ev::Refresh(r),
+                    t = ticket_rx.recv() => Ev::Ticket(t),
+                    w = warm_rx.recv() => Ev::Warm(w.map(Box::new)),
+                    () = async move {
+                        match early_refresh_at {
+                            Some(t) => tokio::time::sleep_until(t).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => Ev::EarlyRefresh,
+                    () = tokio::time::sleep_until(next_wake(
+                        ping_at,
+                        pli_at,
+                        check_at,
+                        read_deadline_at,
+                    )) => Ev::Tick,
+                };
+
+                match ev {
+                    Ev::Cancel => break Ok(RoundEnd::Stop),
+                    Ev::Text(Err(e)) => {
+                        // WS 断开是上游常态（edge 轮换、链路抖动、主播重推流都会
+                        // 触发，典型报文是 TLS unexpected-eof）。按重进房续录，
+                        // 不把整场判失败；恢复不了由外层 MAX_REJOIN 兜底。
+                        tracing::warn!(error = %e, "WS 读失败，重新进房续录");
+                        break Ok(RoundEnd::Rejoin);
+                    }
+                    Ev::Text(Ok(None)) => {
+                        tracing::warn!("edge 主动关闭连接，重新进房续录");
+                        break Ok(RoundEnd::Rejoin);
+                    }
+                    Ev::Text(Ok(Some(text))) => {
+                        tracing::debug!(msg = %&text[..text.len().min(200)], "信令入站报文");
+                        if let Some(rid) = renew_id.as_deref() {
+                            if text.contains(rid) {
+                                tracing::info!(
+                                    msg = %&text[..text.len().min(300)],
+                                    "renew_token 响应"
+                                );
+                                renew_id = None;
+                            }
+                        }
+                        // 只有真实 WS 入站报文才重置读超时；RTP 由视频静默逻辑单独管。
+                        let now = tokio::time::Instant::now();
+                        last_signal_at = now;
+                        read_deadline_at = signal_read_deadline(now);
+                        match parse_signal(&text) {
+                            SignalEvent::AddVideo {
+                                uid: uid_v,
+                                stream_id,
+                                ssrc_id,
+                            } => {
+                                if let Some(want) = sess.host_uid {
+                                    if uid_v != want {
+                                        // 连麦的其他人也会触发 `on_add_*`，全收会把别人的
+                                        // 画面混进录制（`pionrec.go:566`）。但当前一路都没
+                                        // 有时（主播换 uid / 频道名不等于 uid）必须放宽，
+                                        // 否则整场 0 字节。等到有轨后再恢复严格过滤。
+                                        if current_video_ssrc.is_some() {
+                                            tracing::debug!(uid_v, want, "跳过非主播视频流");
+                                            continue;
+                                        }
+                                        tracing::warn!(
+                                            uid_v,
+                                            want,
+                                            "视频发布者 uid 与频道不符，但当前无轨，先接受"
+                                        );
+                                    }
+                                }
+                                let ssrc32 = u32::try_from(ssrc_id).unwrap_or(0);
+                                if ssrc32 != 0 && current_video_ssrc == Some(ssrc32) {
+                                    continue;
+                                }
+                                // 新的主播 ssrc：可能是主播重推流（换轨），也可能是大小流
+                                // 重复轨。Go 先全部订阅，再由 OnTrack 在 3 秒后看旧轨是否
+                                // 已停来决定 rejoin（`pionrec.go:672-707`）。
+                                last_video_stream = Some(stream_id.clone());
+                                outbox.push_back(
+                                    SubscribeRequest::video(stream_id.clone(), ssrc_id).to_json(),
+                                );
+                                outbox.extend(video_high_stream_json(&stream_id));
+                                if ssrc32 == 0 {
+                                    tracing::debug!(
+                                        ?stream_id,
+                                        "on_add 未带 ssrcId，按 stream_id 订阅（ssrcId=null）"
+                                    );
+                                } else if current_video_ssrc.is_none() {
+                                    current_video_ssrc = Some(ssrc32);
+                                } else if video_change_at.is_none() {
+                                    tracing::warn!(
+                                        old = ?current_video_ssrc,
+                                        new = ssrc_id,
+                                        "主播视频轨出现新 ssrc，3 秒后确认旧轨是否已停"
+                                    );
+                                    video_change_at =
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                                }
+                            }
+                            SignalEvent::AddAudio {
+                                uid: uid_v,
+                                stream_id,
+                                ssrc_id,
+                            } => {
+                                if let Some(want) = sess.host_uid {
+                                    if uid_v != want {
+                                        if current_audio_ssrc.is_some() {
+                                            continue;
+                                        }
+                                        tracing::warn!(
+                                            uid_v,
+                                            want,
+                                            "音频发布者 uid 与频道不符，但当前无轨，先接受"
+                                        );
+                                    }
+                                }
+                                let ssrc32 = u32::try_from(ssrc_id).unwrap_or(0);
+                                if ssrc32 != 0 && current_audio_ssrc == Some(ssrc32) {
+                                    continue;
+                                }
+                                outbox.push_back(
+                                    SubscribeRequest::audio(stream_id.clone(), ssrc_id).to_json(),
+                                );
+                                if ssrc32 == 0 {
+                                    tracing::debug!(
+                                        ?stream_id,
+                                        "音频 on_add 未带 ssrcId，按 stream_id 订阅（ssrcId=null）"
+                                    );
+                                } else if current_audio_ssrc.is_none() {
+                                    current_audio_ssrc = Some(ssrc32);
+                                } else if audio_change_at.is_none() {
+                                    tracing::warn!(
+                                        old = ?current_audio_ssrc,
+                                        new = ssrc_id,
+                                        "主播音频轨出现新 ssrc，3 秒后确认旧轨是否已停"
+                                    );
+                                    audio_change_at =
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                                }
+                            }
+                            SignalEvent::TokenWillExpire => {
+                                // 平台 token 有效期约 60s：先向平台换一枚**新签发**
+                                // 的 token，再换 ticket 原地 renew。
+                                trigger_refresh!("will_expire");
+                            }
+                            SignalEvent::TokenExpired => {
+                                // 过期瞬间网关会立即断 WS。若之前 `will_expire` 已
+                                // 刷新出新身份（`plan` 已更新），直接用新身份重进即可；
+                                // 再刷一次会换掉刚生效的 uid，重连反而要等 10s+。
+                                if plan.token == sess.conn_token {
+                                    tracing::warn!("token 权限已过期，先向平台换新 token 再重进房");
+                                    if let Some(refresh) = job.token_refresh.clone() {
+                                        match tokio::time::timeout(
+                                            Duration::from_secs(8),
+                                            refresh(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(p)) => {
+                                                plan.token = p.token;
+                                                plan.uid_str = p.uid_str;
+                                                plan.uid = p.uid;
+                                                plan.string_uid = p.string_uid;
+                                            }
+                                            Ok(Err(e)) => {
+                                                tracing::warn!(error = %e, "token 过期后刷新失败")
+                                            }
+                                            Err(_) => tracing::warn!("token 过期后刷新超时"),
+                                        }
+                                    }
+                                } else {
+                                    tracing::info!("token 权限已过期，用已刷新的新身份重进房");
+                                }
+                                break Ok(RoundEnd::Rejoin);
+                            }
+                            SignalEvent::UserBanned { code } => {
+                                break Err((
+                                    "agora.banned".to_string(),
+                                    format!("网关封禁（error_code={code}）"),
+                                ));
+                            }
+                            SignalEvent::Joined { .. } | SignalEvent::Other => {}
+                        }
+                    }
+                    Ev::Refresh(Some(Ok(p))) => {
+                        refresh_inflight = false;
+                        last_refresh_at = Some(tokio::time::Instant::now());
+                        let token_changed = p.token != plan.token;
+                        let uid_changed = p.uid_str != plan.uid_str;
+                        tracing::info!(token_changed, uid_changed, "平台 token 已刷新");
+                        if !token_changed && !uid_changed {
+                            tracing::warn!("平台仍返回同一枚 token，等待到期后重进房");
+                            continue;
+                        }
+                        // 应用新身份：Swag(475) 每次刷新会换一枚新的匿名 uid，
+                        // token 与 uid 必须成对更新，否则 AP 回 `2010009`。
+                        plan.token = p.token.clone();
+                        plan.uid_str = p.uid_str.clone();
+                        plan.uid = p.uid;
+                        plan.string_uid = p.string_uid;
+                        let new_uid_modes = uid_modes_for(&plan);
+                        uid = new_uid_modes
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| uid.clone());
+                        if uid_changed {
+                            // 身份变了：旧会话的网关记录绑的是旧 uid，`renew_token`
+                            // 拿新 token 去续会被拒。旧连接继续收流，用新身份并行
+                            // 建第二条连接，收到首个关键帧后再瞬时切换（无空档）。
+                            if warm_inflight {
+                                tracing::debug!("热备连接正在建立，忽略重复刷新");
+                                continue;
+                            }
+                            warm_inflight = true;
+                            let tx = warm_tx.clone();
+                            let warm_plan = plan.clone();
+                            let http = job.http.clone();
+                            let cancel = job.cancel.clone();
+                            let sid = session_sid.clone();
+                            let deadline =
+                                tokio::time::Instant::now() + Duration::from_secs(HOT_STANDBY_SECS);
+                            warm_task = Some(vigilrec_task::TaskSet::process_global().spawn(
+                                "agora-warm-connection",
+                                async move {
+                                    let r = warm_connection(
+                                        warm_plan,
+                                        new_uid_modes,
+                                        sid,
+                                        http,
+                                        cancel,
+                                        deadline,
+                                    )
+                                    .await;
+                                    let _ = tx.send(r).await;
+                                },
+                            ));
+                            tracing::info!(
+                                window_secs = HOT_STANDBY_SECS,
+                                "平台已换新身份，开始并行建立热备连接（无感续期）"
+                            );
+                            continue;
+                        }
+                        if ticket_inflight {
+                            tracing::debug!("续期 ticket 请求仍在途，跳过本次");
+                            continue;
+                        }
+                        // ticket 在后台拉（AP 偶发 1-3s），不能阻塞收流/心跳。
+                        ticket_inflight = true;
+                        let string_uid = uid.detail_six().map(str::to_string);
+                        let http = job.http.clone();
+                        let app_id = plan.app_id.clone();
+                        let channel = plan.channel.clone();
+                        let sid = session_sid.clone();
+                        // `hA` 的 `uid` 对字符串身份固定传 0（SDK `e.uid || 0`）。
+                        let uid_now = if string_uid.is_some() {
+                            0
+                        } else {
+                            sess.join_uid
+                        };
+                        let token = p.token;
+                        // `hA` 必须带本轮 join 的 edge 列表，否则 AP 回 code!=0。
+                        let edges = sess.edges.clone();
+                        let tx = ticket_tx.clone();
+                        vigilrec_task::TaskSet::process_global().spawn(
+                            "agora-ticket-renew",
+                            async move {
+                                let (ticket, attempt) = fetch_ap_ticket_with_retry(
+                                    &*http,
+                                    &TicketReq {
+                                        app_id: &app_id,
+                                        channel: &channel,
+                                        string_uid: string_uid.as_deref(),
+                                        new_token: &token,
+                                        uid: uid_now,
+                                        sid: &sid,
+                                        edges: &edges,
+                                    },
+                                )
+                                .await;
+                                if attempt > 1 {
+                                    tracing::info!(
+                                        attempt,
+                                        ok = ticket.is_ok(),
+                                        "换 ticket 重试结束"
+                                    );
+                                }
+                                let _ = tx.send((token, ticket)).await;
+                            },
+                        );
+                        tracing::info!("已向 AP 申请续期 ticket（后台）");
+                    }
+                    Ev::Ticket(Some((token, result))) => {
+                        ticket_inflight = false;
+                        match result {
+                            Ok(ticket) => {
+                                plan.token = token;
+                                renewed_ok = true;
+                                let msg = renew_token_json(&plan.token, &ticket);
+                                renew_id = serde_json::from_str::<serde_json::Value>(&msg)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("_id").and_then(|x| x.as_str()).map(str::to_string)
+                                    });
+                                outbox.push_back(msg);
+                                tracing::info!(
+                                    ticket_len = ticket.len(),
+                                    "已发送 renew_token 原地续期（不中断收流）"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "续期 ticket 获取失败，改用 leave 后重进房"
+                                );
+                                plan.token = token;
+                                if let Err(err) = send_text(&mut sess.ws, &leave_json()).await {
+                                    tracing::debug!(error = %err, "主动 leave 发送失败");
+                                }
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                break Ok(RoundEnd::Rejoin);
+                            }
+                        }
+                    }
+                    Ev::Ticket(None) => {}
+                    Ev::EarlyRefresh => {
+                        early_refresh_at = None;
+                        trigger_refresh!("early");
+                    }
+                    Ev::Refresh(Some(Err(e))) => {
+                        refresh_inflight = false;
+                        tracing::warn!(error = %e, "平台 token 刷新失败，等待到期后重进房");
+                    }
+                    Ev::Refresh(None) => {
+                        refresh_inflight = false;
+                    }
+                    Ev::Warm(Some(w)) => {
+                        warm_inflight = false;
+                        warm_task = None;
+                        match *w {
+                            Ok(warm) => {
+                                let WarmSession {
+                                    sess: next_sess,
+                                    buffered,
+                                } = warm;
+                                // 旧连接已收到但还没来得及处理的音频先写完，避免切换
+                                // 瞬间丢掉 1~2 个包（音频漂移的主要来源）。
+                                for _ in 0..1024 {
+                                    match sess.pkt_rx.try_recv() {
+                                        Ok((false, pkt)) => {
+                                            if current_audio_ssrc == Some(pkt.ssrc) {
+                                                audio.push(&pkt);
+                                            }
+                                        }
+                                        Ok((true, _)) => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                                // 保持同一个裸流分片：解包器复位到「等新连接的 IDR」，
+                                // 保留已缓存的 SPS/PPS，切换前后是同一条 Annex-B 流。
+                                video.reset_for_switch();
+                                let old = std::mem::replace(&mut sess, next_sess);
+                                current_video_ssrc = sess.current_video_ssrc;
+                                current_audio_ssrc = sess.current_audio_ssrc;
+                                video_track = sess.video_track.clone();
+                                media_ssrc = sess.media_ssrc;
+                                last_video_stream = sess.last_video_stream.clone();
+
+                                let mut emit_err: Option<DriveError> = None;
+                                let mut split_seen = false;
+                                for (is_video, pkt) in buffered {
+                                    if is_video {
+                                        if current_video_ssrc != Some(pkt.ssrc) {
+                                            continue;
+                                        }
+                                        if video.push(pkt).is_some() {
+                                            split_seen = true;
+                                            audio.follow(
+                                                video.planner.index(),
+                                                video.current_name_secs(),
+                                            );
+                                            if let Err(e) = emit_ready_parts(
+                                                &job,
+                                                video.drain_sealed(),
+                                                &mut audio,
+                                                false,
+                                            ) {
+                                                emit_err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    } else if current_audio_ssrc == Some(pkt.ssrc) {
+                                        audio.push(&pkt);
+                                    }
+                                }
+                                if let Some(e) = emit_err {
+                                    break Err(e);
+                                }
+
+                                // 音频接续：两条连接的 RTP 基准随机、包边界不对齐，
+                                // 零转码下无法样本级拼缝；按墙钟把累计漂移夹回 ±30ms。
+                                // 若正好切了新分片，音轨已重置，直接从实时包开始。
+                                skip_audio_packets = 0;
+                                if !split_seen {
+                                    clamp_audio_drift(
+                                        &mut audio,
+                                        vigilrec_config::clock::mono(),
+                                        &mut skip_audio_packets,
+                                    );
+                                }
+
+                                // 新连接的定时器全部重起；旧连接只保留到这一刻。
+                                let now = tokio::time::Instant::now();
+                                last_signal_at = now;
+                                read_deadline_at = signal_read_deadline(now);
+                                ping_at = now + Duration::from_secs(PING_INTERVAL_SECS);
+                                pli_at = now + Duration::from_secs(PLI_INTERVAL_SECS);
+                                check_at = now;
+                                resub_count = 0;
+                                video_ended = false;
+                                audio_ended = false;
+                                video_change_at = None;
+                                audio_change_at = None;
+                                outbox.clear();
+                                renewed_ok = false;
+                                ticket_inflight = false;
+                                started = started || video.is_started();
+                                first_frame_deadline =
+                                    now + Duration::from_secs(FIRST_FRAME_TIMEOUT_SECS);
+                                publisher_deadline =
+                                    now + Duration::from_secs(NO_PUBLISHER_TIMEOUT_SECS);
+                                early_refresh_at =
+                                    Some(now + Duration::from_secs(EARLY_REFRESH_SECS));
+                                tracing::info!(
+                                    uid = sess.join_uid,
+                                    bytes = video.bytes,
+                                    "热备连接已接管，续期无空档"
+                                );
+                                let _ = old.pc.close().await;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    code = %e.0,
+                                    context = %e.1,
+                                    "热备连接建立失败，旧连接继续；到期后重进房兜底"
+                                );
+                            }
+                        }
+                    }
+                    Ev::Warm(None) => {
+                        warm_inflight = false;
+                        warm_task = None;
+                    }
+                    Ev::Track(Some(track)) => {
+                        let is_video = matches!(track.kind().await, RtpCodecKind::Video);
+                        let track_ssrcs = track.ssrcs().await;
+                        tracing::info!(is_video, ssrcs = ?track_ssrcs, "收到远端轨道");
+                        if is_video && video_track.is_none() {
+                            if let Some(s) = track_ssrcs.first() {
+                                media_ssrc = *s;
+                            }
+                            video_track = Some(track.clone());
+                        }
+                        spawn_poller(track, is_video, sess.pkt_tx.clone(), sess.ended_tx.clone());
+                    }
+                    Ev::Track(None) => {}
+                    Ev::Ended(Some((is_video, ssrc))) => {
+                        // 只认当前正在写的轨：其他 ssrc 的结束不影响录制。
+                        if is_video && current_video_ssrc == Some(ssrc) {
+                            video_ended = true;
+                            tracing::warn!(ssrc, "主播视频轨结束（等待新 ssrc 或重进房）");
+                        } else if !is_video && current_audio_ssrc == Some(ssrc) {
+                            audio_ended = true;
+                            tracing::warn!(ssrc, "主播音频轨结束（等待新 ssrc 或重进房）");
+                        }
+                    }
+                    Ev::Ended(None) => {}
+                    Ev::Packet(None) => {}
+                    Ev::Packet(Some((is_video, pkt))) => {
+                        if is_video {
+                            // 只写当前主播轨：多路 ssrc 混写会把文件写串
+                            // （Go 用 videoOwned/audioOwned 做同一件事）。
+                            if current_video_ssrc != Some(pkt.ssrc) {
+                                continue;
+                            }
+                            let split = video.push(pkt);
+                            if !started && video.is_started() {
+                                started = true;
+                                // 恢复出画面 = 上一轮断线/换轨已经恢复，连续重连计数清零。
+                                rejoin_count = 0;
+                                resub_count = 0;
+                                tracing::info!(bytes = video.bytes, "收到首个关键帧，开始录制");
+                            }
+                            if split.is_some() {
+                                // 音频跟着视频的片序号切，边界必须一致。
+                                audio.follow(video.planner.index(), video.current_name_secs());
+                                // 封口片立刻 mux + 登记，滚动合并才能按片数推进。
+                                if let Err(e) =
+                                    emit_ready_parts(&job, video.drain_sealed(), &mut audio, false)
+                                {
+                                    break Err(e);
+                                }
+                            }
+                            // 分辨率变化不在这里重进房：源已锁高流，参数变化只观测
+                            // （`ParamWatcher` 在 `push` 里告警），继续同片续写。
+                        } else {
+                            if current_audio_ssrc != Some(pkt.ssrc) {
+                                continue;
+                            }
+                            // 视频首帧（IDR）之前不写音频：否则音轨会比画面早
+                            // 几秒开始，封装后整场音画不同步。
+                            if !started {
+                                continue;
+                            }
+                            if skip_audio_packets > 0 {
+                                skip_audio_packets -= 1;
+                            } else {
+                                audio.push(&pkt);
+                            }
+                        }
+                    }
+                    Ev::Tick => {
+                        let now = tokio::time::Instant::now();
+                        if let Some((code, msg)) = signal_read_timeout_error(now, last_signal_at) {
+                            // 20s 无任何入站报文：TCP 未察觉但连接已死，同样按重进房恢复。
+                            tracing::warn!(code = %code, context = %msg, "信令读超时，重新进房续录");
+                            break Ok(RoundEnd::Rejoin);
+                        }
+                        // 新 ssrc 到达 3 秒后判定换轨（`pionrec.go:685-706`）：
+                        // 旧轨已结束或静默 >2s 才重进房，否则视为大小流重复轨。
+                        if let Some(at) = video_change_at {
+                            if now >= at {
+                                video_change_at = None;
+                                let now_std = vigilrec_config::clock::mono();
+                                let silent = video.last_seen().is_none_or(|t| {
+                                    now_std.duration_since(t) > Duration::from_secs(2)
+                                });
+                                if video_ended || silent {
+                                    tracing::warn!(
+                                        ssrc = ?current_video_ssrc,
+                                        video_ended,
+                                        silent,
+                                        "主播视频换轨，重新进房订阅"
+                                    );
+                                    break Ok(RoundEnd::Rejoin);
+                                }
+                                tracing::info!(ssrc = ?current_video_ssrc, "忽略重复视频轨（旧轨仍在出帧）");
+                            }
+                        }
+                        if let Some(at) = audio_change_at {
+                            if now >= at {
+                                audio_change_at = None;
+                                let now_std = vigilrec_config::clock::mono();
+                                let silent = audio.last_seen().is_none_or(|t| {
+                                    now_std.duration_since(t) > Duration::from_secs(2)
+                                });
+                                if audio_ended || silent {
+                                    tracing::warn!(
+                                        ssrc = ?current_audio_ssrc,
+                                        audio_ended,
+                                        silent,
+                                        "主播音频换轨，重新进房订阅"
+                                    );
+                                    break Ok(RoundEnd::Rejoin);
+                                }
+                                tracing::info!(ssrc = ?current_audio_ssrc, "忽略重复音频轨（旧轨仍在出包）");
+                            }
+                        }
+                        if now >= ping_at {
+                            outbox.push_back(ping_json());
+                            ping_at = now + Duration::from_secs(PING_INTERVAL_SECS);
+                        }
+                        if now >= pli_at {
+                            if let (Some(track), true) = (video_track.as_ref(), media_ssrc != 0) {
+                                // 定期请求关键帧：不请求时服务端 GOP 可能长达十几秒，
+                                // 首次对齐要等到下一个 IDR 才可能开始。
+                                let pli = PictureLossIndication {
+                                    sender_ssrc: 0,
+                                    media_ssrc,
+                                };
+                                if let Err(e) = track.write_rtcp(vec![Box::new(pli)]).await {
+                                    tracing::debug!(error = %e, "发送 PLI 失败");
+                                }
+                            }
+                            pli_at = now + Duration::from_secs(PLI_INTERVAL_SECS);
+                        }
+                        if now >= check_at {
+                            check_at = now + Duration::from_millis(SEGMENT_CHECK_MS);
+                            if !started && now >= publisher_deadline {
+                                // 连一路视频 on_add 都没收到：频道里根本没人推流，
+                                // 属于「主播未开播/已下播」，是正常情况，不该报错误。
+                                // 这个判断必须放在重进房计数之前：否则主播下播后
+                                // 会把「频道空」误当成「重进房没救回来」，白白重连
+                                // MAX_REJOIN 次再报 PermanentError（日志里的
+                                // 「连续 N 次重进房仍未恢复画面」就是这么来的）。
+                                let no_publisher =
+                                    last_video_stream.is_none() && current_video_ssrc.is_none();
+                                if no_publisher {
+                                    break Err((
+                                        "agora.no_publisher".to_string(),
+                                        format!(
+                                            "进房成功但频道内没有发布者（{} 秒内无视频 on_add），主播可能未开播",
+                                            NO_PUBLISHER_TIMEOUT_SECS
+                                        ),
+                                    ));
+                                }
+                            }
+                            if !started && now >= first_frame_deadline {
+                                if rejoin_count > 0 {
+                                    // 有人推流但重进房后仍没等到新画面：再重连一轮，直到次数上限。
+                                    break Ok(RoundEnd::Rejoin);
+                                }
+                                // 诊断：区分「网关没发 RTP」与「RTP 到了但绑不上/PT 不匹配」。
+                                let report = sess
+                                    .pc
+                                    .get_stats(
+                                        vigilrec_config::clock::mono(),
+                                        rtc::statistics::StatsSelector::None,
+                                    )
+                                    .await;
+                                if let Some(t) = report.transport() {
+                                    tracing::warn!(
+                                        rx_pkts = t.packets_received,
+                                        rx_bytes = t.bytes_received,
+                                        ice = ?t.ice_state,
+                                        dtls = ?t.dtls_state,
+                                        "无帧诊断：transport"
+                                    );
+                                }
+                                let inbound: Vec<_> = report
+                                    .inbound_rtp_streams()
+                                    .map(|s| {
+                                        (
+                                            s.mid.clone(),
+                                            s.received_rtp_stream_stats.rtp_stream_stats.ssrc,
+                                            s.received_rtp_stream_stats.packets_received,
+                                        )
+                                    })
+                                    .collect();
+                                tracing::warn!(?inbound, "无帧诊断：入站 RTP 流");
+                                break Err((
+                                    "agora.no_frame".to_string(),
+                                    format!("进房成功但 {FIRST_FRAME_TIMEOUT_SECS} 秒内没有视频帧"),
+                                ));
+                            }
+                            if let Some(at) = video.last_seen() {
+                                let idle = vigilrec_config::clock::mono()
+                                    .duration_since(at)
+                                    .as_secs_f64();
+                                if idle >= VIDEO_STALL_SEC {
+                                    if resub_count >= MAX_STALL_RESUB {
+                                        // 重订阅救不回来：换一整条连接。与换轨同一条
+                                        // 恢复路径，避免把「主播上下麦」误判成整场失败。
+                                        break Ok(RoundEnd::Rejoin);
+                                    }
+                                    resub_count = resub_count.saturating_add(1);
+                                    tracing::warn!(
+                                        idle,
+                                        resub_count,
+                                        "视频静默，重新请求关键帧并重订阅"
+                                    );
+                                    // 只置订阅标志不重发报文没用：网关不会因为我们「忘了」
+                                    // 就重发 `on_add_video_stream`。必须显式再要一次。
+                                    if let Some(stream_id) = &last_video_stream {
+                                        outbox.extend(video_high_stream_json(stream_id));
+                                    }
+                                    if media_ssrc != 0 {
+                                        if let Some(track) = video_track.as_ref() {
+                                            let pli = PictureLossIndication {
+                                                sender_ssrc: 0,
+                                                media_ssrc,
+                                            };
+                                            let _ = track.write_rtcp(vec![Box::new(pli)]).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            // 本轮连接收尾：先关 PC，再决定停止还是重进房。
+            let _ = sess.pc.close().await;
+            // 本轮结束就不再需要热备连接：下一轮会按最新 plan 重建。
+            if let Some(t) = warm_task.take() {
+                t.abort();
+            }
+            warm_inflight = false;
+            while warm_rx.try_recv().is_ok() {}
+            match round {
+                Ok(RoundEnd::Stop) => break 'rejoin Ok(()),
+                Ok(RoundEnd::Rejoin) => {
+                    // 用户主动停止时不能把普通停止当成换轨续录。
+                    if job.cancel.is_cancelled() {
+                        break 'rejoin Ok(());
+                    }
+                    rejoin_count = rejoin_count.saturating_add(1);
+                    if rejoin_count > MAX_REJOIN {
+                        break 'rejoin Err((
+                            "agora.rejoin".to_string(),
+                            format!("连续 {rejoin_count} 次重进房仍未恢复画面"),
+                        ));
+                    }
+                    let part = video.seal_for_rejoin();
+                    audio.follow(part, video.current_name_secs());
+                    if let Err(e) = emit_ready_parts(&job, video.drain_sealed(), &mut audio, false)
+                    {
+                        break 'rejoin Err(e);
+                    }
+                    tracing::warn!(rejoin_count, part, "Agora 换轨/静默，重新进房续录");
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue 'rejoin;
+                }
+                Err(e) => {
+                    // 网关偶发 `error_code=14`（UID_BANNED）不代表 token/身份失效：
+                    // 重新选路会分配新的内部 uid，通常立刻就能进（实测换一次 AP
+                    // 即成功）。数字 uid 还有「切字符串路径」这条外部回退，先让
+                    // 它接管；没有别的 uid 走法时在这里重试，不能把整场判失败。
+                    let has_alt_uid = uid_i + 1 < uid_attempts.len();
+                    if e.0 == "agora.join_rejected" && !has_alt_uid && !job.cancel.is_cancelled() {
+                        rejoin_count = rejoin_count.saturating_add(1);
+                        if rejoin_count > MAX_REJOIN {
+                            break 'rejoin Err(e);
+                        }
+                        tracing::warn!(
+                            attempt = rejoin_count,
+                            context = %e.1,
+                            "join 被网关拒绝，重新选路重试"
+                        );
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue 'rejoin;
+                    }
+                    break 'rejoin Err(e);
+                }
+            }
+        };
+        // 数字 uid 被网关判身份不匹配时，按 Go 的做法换字符串路径再试一次。
+        match attempt {
+            Err((code, msg)) if code == "agora.join_rejected" && uid_i + 1 < uid_attempts.len() => {
+                uid_i += 1;
+                uid = uid_attempts[uid_i].clone();
+                tracing::warn!(
+                    attempt = uid_i + 1,
+                    reason = %msg,
+                    "Agora 拒绝数字 uid，改用字符串 uid 路径重试"
+                );
+                continue;
+            }
+            other => break other,
+        }
+    };
+    if let Some(t) = warm_task.take() {
+        t.abort();
+    }
+
+    let finished = video.finish();
+    let FinishedVideo {
+        parts,
+        stats: part_stats,
+        sealed,
+        bytes: video_bytes,
+        session,
+    } = finished;
+    let frames = session.frames;
+    let rtp_first = session.rtp_first;
+    let rtp_last = session.rtp_last;
+    // 末片也要当场交给 engine（尾组不足 N 片时由合并收尾逻辑处理）。
+    if job.on_part.is_some() {
+        // 必须先把当前 Ogg 封口：末片没有下一次 rotate 去触发 `follow`，
+        // Ogg 还在打开的 writer 里、不在 `parts` 中，`emit_ready_parts`
+        // 按序号取不到它就只剩 `take_path_for -> None`，尾片被封成无声 mp4。
+        audio.close();
+        emit_ready_parts(&job, sealed, &mut audio, true)?;
+    }
+    let (audio_parts, audio_bytes) = audio.finish();
+    outcome?;
+
+    if parts.is_empty() {
+        return Err((
+            "agora.empty".to_string(),
+            "会话结束但没有任何视频数据落盘".to_string(),
+        ));
+    }
+    // 逐片封装：视频裸流 + 同序号 Ogg → 一个 mp4。
+    // 不能把所有 Ogg 直接拼起来（ffmpeg 的 ogg demuxer 会
+    // `failed to create or replace stream`，音轨只剩第一片）。
+    let expected = session.wall_span;
+    let streamed = job.on_part.is_some();
+    let (output, segments) = if streamed {
+        // 每片在封口时就 mux 并登记给 engine 了，收尾只剩清理。
+        for (_, p) in &audio_parts {
+            let _ = std::fs::remove_file(p);
+        }
+        (None, Vec::new())
+    } else {
+        let muxed = mux_all_parts(&job, &parts, &part_stats, &audio_parts, session)?;
+        for (_, p) in &audio_parts {
+            let _ = std::fs::remove_file(p);
+        }
+        // 配了切片阈值时，逐片就是最终 part——不再用 `-f segment` 二次切分：
+        // 二次切分出来的分片 `avg_frame_rate` 会抖动（短片段甚至被探成 10/60fps），
+        // 归档合并会误判「格式不一致」而拒绝合并，尾组永远留在 staging。
+        if job.max_segment_sec > 0 && !job.part0.as_os_str().is_empty() {
+            (None, place_segments(&job, &muxed)?)
+        } else {
+            (Some(concat_muxed(&job, &muxed, &parts[0])?), Vec::new())
+        }
+    };
+    let part_count = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+    Ok(AgoraResult {
+        parts,
+        output,
+        segments,
+        video_bytes,
+        audio_bytes,
+        frames,
+        rtp_first,
+        rtp_last,
+        wall_span_sec: expected,
+        streamed,
+        part_count,
+    })
+}
+
+pub(super) fn next_wake(
+    ping_at: tokio::time::Instant,
+    pli_at: tokio::time::Instant,
+    check_at: tokio::time::Instant,
+    read_deadline_at: tokio::time::Instant,
+) -> tokio::time::Instant {
+    ping_at.min(pli_at).min(check_at).min(read_deadline_at)
+}
+
+/// 信令读超时截止点。
+///
+/// 对齐 `pionrec.go:555` 的 `SetReadDeadline(now+20s)`：每次收到 WS 文本都重新
+/// 起算，ping 回包延迟几秒也不会因 5s 心跳间隔误判。
+pub(super) fn signal_read_deadline(last_inbound: tokio::time::Instant) -> tokio::time::Instant {
+    last_inbound + Duration::from_secs(READ_TIMEOUT_SECS)
+}
+
+/// 超过 20s 没有任何 WS 入站报文时返回稳定错误码，交给上层重建会话。
+pub(super) fn signal_read_timeout_error(
+    now: tokio::time::Instant,
+    last_inbound: tokio::time::Instant,
+) -> Option<DriveError> {
+    if now < signal_read_deadline(last_inbound) {
+        return None;
+    }
+    let err = SignalError::ReadTimeout(READ_TIMEOUT_SECS);
+    Some((err.code().to_string(), err.to_string()))
+}
+
+/// 连接阶段的上游瞬态错误：重新选路/重连即可恢复，不该结束整场录制。
+///
+/// `join_rejected` 不在这里：它要先交给「数字 uid → 字符串 uid」回退判断，
+/// 没有回退路径时才由调用方单独重试。
+pub(super) fn is_transient_connect(code: &str) -> bool {
+    matches!(
+        code,
+        "agora.ap_unreachable"
+            | "agora.ap_empty_body"
+            | "agora.ap_bad_json"
+            | "agora.no_edge"
+            | "agora.join_timeout"
+            | "agora.ws"
+            | "agora.read_timeout"
+    )
+}

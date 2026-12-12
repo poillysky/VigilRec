@@ -1,0 +1,590 @@
+//! `session` 的单测：报文构造、ORTC/SDP 解析、uid 模式、切片命名等。
+
+#![cfg(test)]
+#![allow(clippy::unwrap_used)]
+
+use std::time::Duration;
+
+use crate::rtp::RtpPacket;
+use crate::signal::READ_TIMEOUT_SECS;
+use crate::signal::{build_ap_response, join_message_json, UidMode};
+
+use super::recv::{AudioSink, VideoSink};
+use super::run::{next_wake, signal_read_timeout_error};
+use super::signal::{ap_multipart, parse_server_ortc, uid_modes_from, DEFAULT_CANDIDATE_PRIORITY};
+
+use super::*;
+use async_trait::async_trait;
+use vigilrec_net::{ChunkSink, Headers, HttpResponse, NetError, StreamHead};
+
+#[test]
+fn numeric_uid_beats_string_flag() {
+    // 密语 474：uid_str="457275987" 被适配器标成 string_uid=true，仍必须先按
+    // 数字身份 join。走字符串时 AP 会映射出随机内部 uid，网关随后把 on_add
+    // 降级成 uid:"" + uint_id，订阅只回 keepalive、永远没有 RTP。
+    let modes = uid_modes_from(457275987, "457275987", true);
+    assert_eq!(modes[0], UidMode::Numeric(457275987));
+    assert_eq!(modes[1], UidMode::Text("457275987".to_string()));
+}
+
+#[test]
+fn uuid_uid_stays_text() {
+    let modes = uid_modes_from(0, "a1b2c3d4-0000-1111-2222-333344445555", true);
+    assert_eq!(
+        modes,
+        vec![UidMode::Text(
+            "a1b2c3d4-0000-1111-2222-333344445555".to_string()
+        )]
+    );
+}
+
+#[test]
+fn empty_uid_uses_numeric_plan_uid() {
+    assert_eq!(uid_modes_from(42, "", false), vec![UidMode::Numeric(42)]);
+}
+
+/// 固定返回 AP 响应体的假客户端，用于验证 502 没在 select_ap 里丢。
+struct FakeApClient {
+    body: Vec<u8>,
+}
+
+#[async_trait]
+impl HttpClient for FakeApClient {
+    async fn get(&self, _url: &str, _headers: &Headers) -> Result<HttpResponse, NetError> {
+        unreachable!("AP 选路只走 POST")
+    }
+
+    async fn post(
+        &self,
+        _url: &str,
+        _headers: &Headers,
+        _body: Vec<u8>,
+    ) -> Result<HttpResponse, NetError> {
+        Ok(HttpResponse {
+            status: 200,
+            body: self.body.clone(),
+            headers: Vec::new(),
+        })
+    }
+
+    async fn head(&self, _url: &str, _headers: &Headers) -> Result<u16, NetError> {
+        unreachable!("AP 选路只走 POST")
+    }
+
+    async fn get_stream(
+        &self,
+        _url: &str,
+        _headers: &Headers,
+        _sink: &mut (dyn ChunkSink + Send),
+    ) -> Result<StreamHead, NetError> {
+        unreachable!("AP 选路只走 POST")
+    }
+}
+
+#[tokio::test]
+async fn select_ap_returns_detail_502_for_join() {
+    let body = r#"{
+            "response_body": [{
+                "buffer": {
+                    "cert": "CERT", "cid": 7, "flag": 4096, "uid": 42,
+                    "edges_services": [{"ip": "10.1.2.3", "port": 8443}]
+                }
+            }],
+            "detail": {"502": "edge-hint-502"}
+        }"#;
+    let http = FakeApClient {
+        body: body.as_bytes().to_vec(),
+    };
+    let (ap, detail_502) = select_ap(&http, "APP", "CHAN", "TOK", &UidMode::Numeric(42), "SID")
+        .await
+        .unwrap();
+    assert_eq!(ap.uid, 42);
+    assert_eq!(
+        detail_502.as_ref().and_then(serde_json::Value::as_str),
+        Some("edge-hint-502")
+    );
+
+    let ap_response = build_ap_response(&ap, "CHAN", detail_502.as_ref(), 1000, 77);
+    let join = join_message_json(
+        "APP",
+        "CHAN",
+        "TOK",
+        &UidMode::Numeric(42),
+        &ap_response,
+        "{}",
+        "{}",
+        "SESS",
+        "PROC",
+        1000,
+    );
+    assert!(
+        join.contains("\"ap_response\":{\"code\":0"),
+        "502 必须落在 ap_response 内：{join}"
+    );
+    assert!(
+        join.contains("\"detail\":{\"502\":\"edge-hint-502\"}"),
+        "join_v3 必须原样带回 AP 的 detail 502：{join}"
+    );
+}
+
+#[test]
+fn multipart_wraps_json_as_single_field() {
+    let (body, ct) = ap_multipart("{\"a\":1}");
+    let text = String::from_utf8(body).unwrap();
+    assert!(ct.starts_with("multipart/form-data; boundary="));
+    assert!(text.contains("name=\"request\""));
+    assert!(text.contains("{\"a\":1}"));
+    assert!(text.ends_with("--\r\n"));
+}
+
+#[test]
+fn job_limits_translate_mib_to_bytes() {
+    let plan = SessionPlan {
+        app_id: "app".into(),
+        channel: "1".into(),
+        token: "tok".into(),
+        uid: 1,
+        uid_str: "1".into(),
+        string_uid: false,
+    };
+    let job = AgoraJob::new(plan.clone(), "/tmp/x", "host").with_segment_limits(600, 2);
+    let l = job.limits();
+    assert_eq!(l.max_duration_sec, 600);
+    assert_eq!(l.max_bytes, 2 * 1024 * 1024);
+    let unlim = AgoraJob::new(plan, "/tmp/x", "host").limits();
+    assert!(unlim.is_unlimited());
+}
+
+#[test]
+fn result_totals_both_tracks() {
+    let r = AgoraResult {
+        video_bytes: 100,
+        audio_bytes: 40,
+        ..Default::default()
+    };
+    assert_eq!(r.total_bytes(), 140);
+}
+
+#[test]
+fn server_ortc_needs_ice_and_fingerprint() {
+    // 缺 iceParameters：必须报字段名，而不是让 SDP 拼出一段空的
+    // `a=ice-ufrag:` 再去握手，那样错误只会在 DTLS 阶段以「超时」出现。
+    let err = parse_server_ortc("{}").unwrap_err();
+    assert_eq!(err.0, "agora.ortc");
+    assert!(err.1.contains("iceParameters"), "{}", err.1);
+
+    let err = parse_server_ortc(r#"{"iceParameters":{"iceUfrag":"u","icePwd":"p"}}"#).unwrap_err();
+    assert!(err.1.contains("fingerprint"), "{}", err.1);
+}
+
+#[test]
+fn server_ortc_defaults_candidate_priority() {
+    let json = r#"{
+            "iceParameters": {
+                "iceUfrag": "ufrag", "icePwd": "pwd",
+                "candidates": [
+                    {"ip": "1.2.3.4", "port": 4000},
+                    {"ip": "", "port": 4001},
+                    {"ip": "5.6.7.8", "port": 0}
+                ]
+            },
+            "dtlsParameters": {"fingerprints": [{"hashFunction": "sha-256", "fingerprint": "AA:BB"}]}
+        }"#;
+    let o = parse_server_ortc(json).unwrap();
+    assert_eq!(o.ufrag, "ufrag");
+    assert_eq!(o.algo, "sha-256");
+    // 空 ip 与零端口的候选必须被丢掉：留着会让 ICE 对着一个不可达地址
+    // 反复重试，表现为「连上了但收不到包」。
+    assert_eq!(o.candidates.len(), 1);
+    assert_eq!(o.candidates[0].0, "1.2.3.4");
+    assert_eq!(o.candidates[0].2, DEFAULT_CANDIDATE_PRIORITY);
+}
+
+#[test]
+fn next_wake_picks_earliest_deadline() {
+    let base = tokio::time::Instant::now();
+    let ping_at = base + Duration::from_secs(5);
+    let pli_at = base + Duration::from_secs(2);
+    let check_at = base + Duration::from_secs(9);
+    assert_eq!(
+        next_wake(ping_at, pli_at, check_at, base + Duration::from_secs(30)),
+        pli_at,
+        "读超时较晚时不能改变 ping/PLI 节奏"
+    );
+    let read_deadline_at = base + Duration::from_secs(1);
+    assert_eq!(
+        next_wake(ping_at, pli_at, check_at, read_deadline_at),
+        read_deadline_at
+    );
+}
+
+#[test]
+fn read_timeout_fires_only_after_full_quiet_window() {
+    let last_inbound = tokio::time::Instant::now();
+    assert!(signal_read_timeout_error(
+        last_inbound + Duration::from_secs(READ_TIMEOUT_SECS - 1),
+        last_inbound
+    )
+    .is_none());
+    let err = signal_read_timeout_error(
+        last_inbound + Duration::from_secs(READ_TIMEOUT_SECS),
+        last_inbound,
+    )
+    .unwrap();
+    assert_eq!(err.0, "agora.read_timeout");
+    assert!(err.1.contains("20s"), "{}", err.1);
+}
+
+fn test_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "vigilrec-agora-{tag}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn split_writes_new_part_header_before_idr() {
+    let dir = test_dir("rotate");
+    let mut sink = VideoSink::new(
+        dir.clone(),
+        "host".into(),
+        1_700_000_000,
+        // 片头(B 22) + IDR(7) + P(7) < 40，下一个 IDR 才越过上限 → 恰好在它之前切。
+        SegmentLimits::new(0, 40),
+    );
+    let mut seq = 0u16;
+    let mut push = |sink: &mut VideoSink, payload: Vec<u8>, ts: u32| {
+        seq = seq.wrapping_add(1);
+        sink.push(RtpPacket {
+            sequence: seq,
+            timestamp: ts,
+            ssrc: 7,
+            marker: true,
+            payload,
+        })
+    };
+    // 参数集先到：没有 SPS/PPS 的首个 IDR 不会被对齐（片头缺参数集会导致封装失败）
+    push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 0);
+    push(&mut sink, vec![0x68, 0xce, 0x3c, 0x80], 0);
+    // p1：首个 IDR（片头 AUD + SPS + PPS + IDR）
+    push(&mut sink, vec![0x65, 0x88, 0x84], 0);
+    // P 帧把累计字节推过 20B 上限，等下一个 IDR 再切
+    push(&mut sink, vec![0x41, 1, 2, 3], 3_000);
+    // 新 IDR：必须在写入前换到 p2，且 p2 以 AUD 片头起头
+    push(&mut sink, vec![0x65, 0x99, 0x88], 6_000);
+
+    let parts = sink.finish().parts;
+    assert_eq!(parts.len(), 2, "到点后应切出两片");
+    let p2 = std::fs::read(&parts[1]).unwrap();
+    assert_eq!(&p2[..5], &[0, 0, 0, 1, 0x09], "新片必须以 AUD 起头");
+    assert!(
+        p2.windows(5).any(|w| w == [0, 0, 0, 1, 0x65]),
+        "新片首个 NAL 必须是 IDR"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn param_sets_are_flushed_with_next_picture() {
+    let dir = test_dir("parambuf");
+    let mut sink = VideoSink::new(
+        dir.clone(),
+        "host".into(),
+        1_700_000_000,
+        SegmentLimits::unlimited(),
+    );
+    let mut seq = 0u16;
+    let mut push = |sink: &mut VideoSink, payload: Vec<u8>, ts: u32| {
+        seq = seq.wrapping_add(1);
+        sink.push(RtpPacket {
+            sequence: seq,
+            timestamp: ts,
+            ssrc: 7,
+            marker: true,
+            payload,
+        })
+    };
+    push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 0); // SPS
+    push(&mut sink, vec![0x68, 0xce, 0x3c, 0x80], 0); // PPS
+    push(&mut sink, vec![0x65, 0x88, 0x84], 0); // IDR
+    push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 3_000); // SPS
+    push(&mut sink, vec![0x68, 0xce, 0x3c, 0x80], 6_000); // PPS
+    push(&mut sink, vec![0x06, 0x05, 0x01], 9_000); // SEI
+    push(&mut sink, vec![0x41, 1, 2, 3], 12_000); // P
+
+    let parts = sink.finish().parts;
+    let data = std::fs::read(&parts[0]).unwrap();
+    let pos = |nal: u8| {
+        data.windows(5)
+            .rposition(|w| w == [0, 0, 0, 1, nal])
+            .unwrap_or_else(|| panic!("缺少 NAL 0x{nal:02x}"))
+    };
+    assert!(pos(0x67) < pos(0x41), "SPS 必须紧贴下一帧之前落盘");
+    assert!(pos(0x68) < pos(0x41), "PPS 必须紧贴下一帧之前落盘");
+    assert!(pos(0x06) < pos(0x41), "SEI 必须紧贴下一帧之前落盘");
+    assert_eq!(
+        &data[data.len() - 8..],
+        &[0, 0, 0, 1, 0x41, 1, 2, 3],
+        "文件必须以图像帧结尾"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trailing_param_sets_do_not_end_part() {
+    let dir = test_dir("paramtail");
+    let mut sink = VideoSink::new(
+        dir.clone(),
+        "host".into(),
+        1_700_000_000,
+        SegmentLimits::unlimited(),
+    );
+    // 参数集先到，保证首个 IDR 能对齐
+    sink.push(RtpPacket {
+        sequence: 1,
+        timestamp: 0,
+        ssrc: 7,
+        marker: true,
+        payload: vec![0x67, 0x64, 0x00, 0x1f],
+    });
+    sink.push(RtpPacket {
+        sequence: 2,
+        timestamp: 0,
+        ssrc: 7,
+        marker: true,
+        payload: vec![0x68, 0xce, 0x3c, 0x80],
+    });
+    sink.push(RtpPacket {
+        sequence: 3,
+        timestamp: 0,
+        ssrc: 7,
+        marker: true,
+        payload: vec![0x65, 0x88, 0x84],
+    });
+    // 结尾单独来一组参数集：不能写进片尾，否则就是无图 AU。
+    sink.push(RtpPacket {
+        sequence: 4,
+        timestamp: 3_000,
+        ssrc: 7,
+        marker: true,
+        payload: vec![0x67, 0x64, 0x00, 0x1f],
+    });
+    let parts = sink.finish().parts;
+    let data = std::fs::read(&parts[0]).unwrap();
+    let sps = data
+        .windows(5)
+        .rposition(|w| w == [0, 0, 0, 1, 0x67])
+        .unwrap();
+    let idr = data
+        .windows(5)
+        .rposition(|w| w == [0, 0, 0, 1, 0x65])
+        .unwrap();
+    assert!(sps < idr, "片尾不应出现无图参数集 AU");
+    assert_eq!(&data[data.len() - 7..], &[0, 0, 0, 1, 0x65, 0x88, 0x84]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rotation_drops_pending_param_sets() {
+    let dir = test_dir("rotparam");
+    let mut sink = VideoSink::new(
+        dir.clone(),
+        "host".into(),
+        1_700_000_000,
+        SegmentLimits::new(0, 20),
+    );
+    let mut seq = 0u16;
+    let mut push = |sink: &mut VideoSink, payload: Vec<u8>, ts: u32| {
+        seq = seq.wrapping_add(1);
+        sink.push(RtpPacket {
+            sequence: seq,
+            timestamp: ts,
+            ssrc: 7,
+            marker: true,
+            payload,
+        })
+    };
+    push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 0); // SPS
+    push(&mut sink, vec![0x68, 0xce, 0x3c, 0x80], 0); // PPS
+    push(&mut sink, vec![0x65, 0x88, 0x84], 0); // 首片 IDR
+    push(&mut sink, vec![0x41, 1, 2, 3], 3_000); // 到点
+    push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 6_000); // SPS 挂起
+    push(&mut sink, vec![0x65, 0x99, 0x88], 9_000); // IDR 触发切分
+
+    let parts = sink.finish().parts;
+    assert_eq!(parts.len(), 2);
+    let p1 = std::fs::read(&parts[0]).unwrap();
+    let sps = p1
+        .windows(5)
+        .rposition(|w| w == [0, 0, 0, 1, 0x67])
+        .unwrap();
+    let idr = p1
+        .windows(5)
+        .rposition(|w| w == [0, 0, 0, 1, 0x65])
+        .unwrap();
+    assert!(sps < idr, "旧片不能以无图参数集收尾");
+    let p2 = std::fs::read(&parts[1]).unwrap();
+    assert_eq!(&p2[..5], &[0, 0, 0, 1, 0x09], "新片必须以 AUD 起头");
+    assert_eq!(&p1[p1.len() - 8..], &[0, 0, 0, 1, 0x41, 1, 2, 3]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejoin_resets_stream_state_so_new_gop_waits_for_idr() {
+    let dir = test_dir("reset");
+    let mut sink = VideoSink::new(
+        dir.clone(),
+        "host".into(),
+        1_700_000_000,
+        SegmentLimits::unlimited(),
+    );
+    sink.push(RtpPacket {
+        sequence: 1,
+        timestamp: 0,
+        ssrc: 7,
+        marker: true,
+        payload: vec![0x67, 0x64, 0x00, 0x1f],
+    });
+    sink.push(RtpPacket {
+        sequence: 2,
+        timestamp: 0,
+        ssrc: 7,
+        marker: true,
+        payload: vec![0x68, 0xce, 0x3c, 0x80],
+    });
+    sink.push(RtpPacket {
+        sequence: 3,
+        timestamp: 0,
+        ssrc: 7,
+        marker: true,
+        payload: vec![0x65, 0x88, 0x84],
+    });
+    assert!(sink.is_started());
+    sink.seal_for_rejoin();
+    assert!(!sink.is_started(), "新连接必须重新等首个 IDR");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audio_parts_keep_index_for_pairing() {
+    let dir = test_dir("audioidx");
+    let mut audio = AudioSink::new(dir.clone(), "host".into(), 1_700_000_000);
+    audio.push(&RtpPacket {
+        sequence: 1,
+        timestamp: 0,
+        ssrc: 9,
+        marker: false,
+        payload: vec![0x78, 0x00, 0x01, 0x02],
+    });
+    // 视频切到下一片，音频跟随；序号必须保留下来供收尾配对。
+    audio.follow(2, 1_700_000_020);
+    audio.push(&RtpPacket {
+        sequence: 2,
+        timestamp: 960,
+        ssrc: 9,
+        marker: false,
+        payload: vec![0x78, 0x00, 0x03, 0x04],
+    });
+    let (parts, bytes) = audio.finish();
+    assert!(bytes > 0);
+    let idx: Vec<u32> = parts.iter().map(|(n, _)| *n).collect();
+    assert_eq!(idx, vec![1, 2]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 只写了 Ogg 头（OpusHead/OpusTags/空页，~126B）、一帧音频都没采到的空片，
+/// `close()` 必须删掉、不进 parts 列表——否则 staging 里会堆一堆 126B 的
+/// `_pN.ogg` 空壳（metadata().len() > 0 骗过旧判据）。
+#[test]
+fn empty_audio_part_with_only_header_is_dropped() {
+    let dir = test_dir("audioempty");
+    let mut audio = AudioSink::new(dir.clone(), "host".into(), 1_700_000_000);
+    // 打开第一片（writer 建头 ~126B），但一帧都不写，然后跟随视频切到下一片。
+    audio.open(1, 1_700_000_000);
+    audio.follow(2, 1_700_000_020); // 关掉空片1、打开片2
+                                    // 片2 写真实音频，确保保留
+    audio.push(&RtpPacket {
+        sequence: 1,
+        timestamp: 0,
+        ssrc: 9,
+        marker: false,
+        payload: vec![0x78, 0x00, 0x01, 0x02],
+    });
+    let (parts, bytes) = audio.finish();
+    assert!(bytes > 0, "片2 有真实音频，bytes 应 >0");
+    let idx: Vec<u32> = parts.iter().map(|(n, _)| *n).collect();
+    assert_eq!(idx, vec![2], "空片1（仅头）必须被丢弃，只保留有音频的片2");
+    // 目录里确实没有片1残留
+    let stray = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains("_p1."));
+    assert!(!stray, "片1 空壳文件应已从磁盘删除");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 热落盘文件名必须跟着**本片**开始时间走，而不是整场第一片的时刻。
+///
+/// 回归：p2/p3 的 `.h264`/`.ogg` 全挂着 part0 的 `_175318_`，而收尾后的
+/// `-P02.mp4` 是 `175338`，同一片的两份文件时间对不上。
+#[test]
+fn segment_names_follow_each_parts_own_start() {
+    let dir = test_dir("segtime");
+    let start = 1_700_000_000;
+    let mut video = VideoSink::new(
+        dir.clone(),
+        "host".into(),
+        start,
+        SegmentLimits::unlimited(),
+    );
+    assert_eq!(video.current_name_secs(), start, "首片用会话开始时间");
+
+    // 模拟首片录了 20 秒后切到下一片：新文件名必须重取本片时间。
+    video.wall_first = Some(std::time::Instant::now() - std::time::Duration::from_secs(20));
+    video.open_current();
+    assert_eq!(video.current_name_secs(), start + 20);
+
+    let vname = video
+        .cur
+        .as_ref()
+        .expect("视频分片已创建")
+        .file_name()
+        .expect("文件名")
+        .to_string_lossy()
+        .into_owned();
+    assert!(vname.ends_with(".h264"), "{vname}");
+    let vtime = vname.rsplit_once("_p").expect("含片序号").0;
+
+    let mut audio = AudioSink::new(dir.clone(), "host".into(), start);
+    audio.follow(2, video.current_name_secs());
+    // 懒开：follow 只登记 index/时间，首个音频包到达才真正建文件、定 `cur`。
+    audio.push(&RtpPacket {
+        sequence: 1,
+        timestamp: 0,
+        ssrc: 9,
+        marker: false,
+        payload: vec![0x78, 0x00, 0x01, 0x02],
+    });
+    let aname = audio
+        .cur
+        .as_ref()
+        .expect("音频分片已创建")
+        .file_name()
+        .expect("文件名")
+        .to_string_lossy()
+        .into_owned();
+    assert!(aname.ends_with("_p2.ogg"), "{aname}");
+    assert_eq!(
+        aname.rsplit_once("_p").expect("含片序号").0,
+        vtime,
+        "同一片的音视频热文件必须共用本片时间"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

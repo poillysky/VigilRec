@@ -18,14 +18,15 @@ use std::path::{Path, PathBuf};
 /// 新增一条就同时更新 `docs/01` §7.1 的表；删掉通道的条目也会被下面的
 /// 「登记过期」检查逼着一起删。
 const REGISTERED: &[&str] = &[
-    "crates/media/src/writer.rs",    // 分片写队列 WRITE_QUEUE_CAP
-    "crates/post/src/runner.rs",     // ffmpeg 行事件（无界，仅 ()/行）
-    "crates/agora/src/session.rs",   // 轨道事件 / RTP / 结束信号 / 信令响应
-    "crates/app/src/relay.rs",       // 中继广播 + 停止信号
-    "crates/app/src/lifecycle.rs",   // 关闭阶段结果（单发）
-    "crates/bigo/src/native.rs",     // 启动帧 / 失败上报 / 取消信号
-    "crates/net/src/ech/clients.rs", // ECH 单飞解析广播占位
-    "crates/config/src/watch.rs",    // 配置变更通知（无界，仅 ()）
+    "crates/media/src/writer.rs",         // 分片写队列 WRITE_QUEUE_CAP
+    "crates/post/src/runner.rs",          // ffmpeg 行事件（无界，仅 ()/行）
+    "crates/agora/src/session/signal.rs", // 轨道事件 / RTP / 结束信号
+    "crates/agora/src/session/run.rs",    // 信令响应（refresh / warm / token）
+    "crates/app/src/relay.rs",            // 中继广播 + 停止信号
+    "crates/app/src/lifecycle.rs",        // 关闭阶段结果（单发）
+    "crates/bigo/src/native.rs",          // 启动帧 / 失败上报 / 取消信号
+    "crates/net/src/ech/clients.rs",      // ECH 单飞解析广播占位
+    "crates/config/src/watch.rs",         // 配置变更通知（无界，仅 ()）
 ];
 
 /// 判为「有界通道创建」的调用形态（`oneshot` 刻意不在列）。

@@ -1,0 +1,332 @@
+//! 切片面：part 命名与上报、封口规划、ffmpeg 收尾封装。
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::finalize::{
+    check_streams, segment_fps, single_output_name, AudioMode, StreamCheck, MUX_TIMEOUT_SECS,
+};
+use vigilrec_contract::{PartBoundary, PartRef, PartSealed};
+use vigilrec_state::layout::next_part_media_path;
+
+use super::*;
+
+use super::recv::{AudioSink, PartStat, SessionStat};
+
+/// 分片的最终 mp4 路径（与 engine 的 part0 命名规则一致）。
+///
+/// 流式模式下必须在“封口时”就算出路径，且与之后登记台账用的路径完全相同，
+/// 否则 `record_part_boundary` 找不到已打开的会话行。
+pub(super) fn part_dest(job: &AgoraJob, part_no: u32) -> PathBuf {
+    if part_no == 0 || job.part0.as_os_str().is_empty() {
+        return job.part0.clone();
+    }
+    let offset_ms = i64::from(part_no)
+        .saturating_mul(i64::try_from(job.max_segment_sec).unwrap_or(0))
+        .saturating_mul(1000);
+    next_part_media_path(
+        &job.part0,
+        job.started_ms.saturating_add(offset_ms),
+        part_no,
+    )
+}
+
+pub(super) fn part_ref(job: &AgoraJob, part_no: u32, started_ms: i64) -> PartRef {
+    let media_path = part_dest(job, part_no);
+    let index_path = media_path.with_extension("idx");
+    PartRef {
+        run_id: 0,
+        part_no,
+        media_path,
+        index_path,
+        started_ms,
+        container: "mp4".to_string(),
+    }
+}
+
+/// 把已封口分片 mux 到最终 mp4 并通知 engine（边录边合并的关键）。
+///
+/// 只有挂了 `on_part` 才走这条路；没挂时保持整场收尾再封装，便于离线测试。
+pub(super) fn emit_ready_parts(
+    job: &AgoraJob,
+    raws: Vec<ReadyPart>,
+    audio: &mut AudioSink,
+    final_seal: bool,
+) -> Result<u32, DriveError> {
+    let Some(hook) = job.on_part.as_ref() else {
+        return Ok(0);
+    };
+    let total = raws.len();
+    let mut done = 0u32;
+    for (i, raw) in raws.into_iter().enumerate() {
+        // 音频分片按 1 起的视频片号命名，台账 part_no 从 0 起，这里必须 +1，
+        // 否则首片取不到 Ogg → 封出无声 P01、且 Ogg 永远删不掉。
+        let audio_path = audio.take_path_for(raw.part_no.saturating_add(1));
+        // 只有 Ogg 头、没有任何 Opus 包的分片（换轨/重进房后音频订阅晚到时会出这种）
+        // 交给 ffmpeg 会直接 "Error opening input: End of file" 并让整场录制失败。
+        // 宁可按纯视频封装，也不能因为一条音轨没起来把视频丢了。
+        let audio_path = audio_path.filter(|p| {
+            let usable = std::fs::metadata(p).is_ok_and(|m| m.len() > 1024);
+            if !usable {
+                tracing::warn!(path = %p.display(), "音频分片无有效数据，按纯视频封装");
+                let _ = std::fs::remove_file(p);
+            }
+            usable
+        });
+        let dest = part_dest(job, raw.part_no);
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let fps = segment_fps(
+            raw.stat.frames,
+            raw.stat.wall_span_secs(),
+            raw.stat.rtp_first,
+            raw.stat.rtp_last,
+        );
+        mux_part(job, &raw.path, audio_path.as_ref(), &dest, fps)?;
+        // 分片已经封成 mp4 并交给 engine，裸流/临时 Ogg 再留着只会在 sta 里
+        // 越堆越多（用户看到的“p1..pN.h264 不删”）。成品校验通过后立刻删。
+        let _ = std::fs::remove_file(&raw.path);
+        if let Some(a) = &audio_path {
+            let _ = std::fs::remove_file(a);
+        }
+        let sealed = PartSealed {
+            run_id: 0,
+            part_no: raw.part_no,
+            media_path: dest.clone(),
+            index_path: dest.with_extension("idx"),
+            started_ms: raw.started_ms,
+            ended_ms: raw.ended_ms,
+            bytes: raw
+                .bytes
+                .max(std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0)),
+            duration_ms: u64::try_from(raw.ended_ms.saturating_sub(raw.started_ms)).unwrap_or(0),
+            container: "mp4".to_string(),
+            split_reason: raw.split_reason,
+        };
+        if final_seal && i + 1 == total {
+            hook(&PartBoundary::final_seal(sealed));
+        } else {
+            let next_start = raw.ended_ms.saturating_add(1);
+            hook(&PartBoundary::rotate(
+                sealed,
+                part_ref(job, raw.part_no.saturating_add(1), next_start),
+            ));
+        }
+        done = done.saturating_add(1);
+    }
+    Ok(done)
+}
+
+/// 逐片封装（视频裸流 + 同序号 Ogg），返回与 `parts` 同序的 mp4 临时路径。
+///
+/// 对齐 Go 的 `muxTo`：每片用自己的帧率封 mp4。不能把所有 Ogg 直接拼起来——
+/// ffmpeg 的 ogg demuxer 遇到连续逻辑流会报 `failed to create or replace
+/// stream`，音轨只剩第一片。
+pub(super) fn mux_all_parts(
+    job: &AgoraJob,
+    parts: &[PathBuf],
+    stats: &[PartStat],
+    audio_parts: &[(u32, PathBuf)],
+    session: SessionStat,
+) -> Result<Vec<PathBuf>, DriveError> {
+    let global_fps = segment_fps(
+        session.frames,
+        session.wall_span,
+        session.rtp_first.unwrap_or(0),
+        session.rtp_last.unwrap_or(0),
+    );
+    let mut inputs = Vec::with_capacity(parts.len());
+    for (i, raw) in parts.iter().enumerate() {
+        let no = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        let tmp = job.work_dir.join(format!(".agora-part-{no}.mp4"));
+        let audio = audio_parts
+            .iter()
+            .find(|(idx, _)| *idx == no)
+            .map(|(_, p)| p)
+            // 只有 Ogg 头、没有任何 Opus 包的空分片（126B 左右）不能交给 ffmpeg：
+            // 会 "Error opening input: End of file" 并可能拖垮整片封装。
+            // 命中即删，按纯视频封装（与 `emit_ready_parts` 的 >1024 判据一致）。
+            .filter(|p| {
+                let usable = std::fs::metadata(p).is_ok_and(|m| m.len() > 1024);
+                if !usable {
+                    tracing::warn!(path = %p.display(), "音频分片无有效数据，按纯视频封装");
+                    let _ = std::fs::remove_file(p);
+                }
+                usable
+            });
+        mux_part(job, raw, audio, &tmp, part_fps(stats, i, global_fps))?;
+        inputs.push(tmp);
+    }
+    Ok(inputs)
+}
+
+/// 把逐片 mp4 落到会话 part 路径（离线/未挂 hook 时用）。
+pub(super) fn place_segments(
+    job: &AgoraJob,
+    muxed: &[PathBuf],
+) -> Result<Vec<PartRef>, DriveError> {
+    let mut out = Vec::with_capacity(muxed.len());
+    for (i, src) in muxed.iter().enumerate() {
+        let part_no = u32::try_from(i).unwrap_or(u32::MAX);
+        let offset_ms = i64::from(part_no)
+            .saturating_mul(i64::try_from(job.max_segment_sec).unwrap_or(i64::MAX))
+            .saturating_mul(1000);
+        let started = job.started_ms.saturating_add(offset_ms);
+        let dest = part_dest(job, part_no);
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::rename(src, &dest).map_err(|e| {
+            (
+                "agora.segment".to_string(),
+                format!("搬移分片失败 {} -> {}: {e}", src.display(), dest.display()),
+            )
+        })?;
+        out.push(part_ref(job, part_no, started));
+    }
+    Ok(out)
+}
+
+/// 把逐片 mp4 零转码拼成整段，并做逐流校验。
+pub(super) fn concat_muxed(
+    job: &AgoraJob,
+    muxed: &[PathBuf],
+    first_raw: &Path,
+) -> Result<PathBuf, DriveError> {
+    let stem = first_raw
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agora.mp4".to_string());
+    let output = job.work_dir.join(single_output_name(&stem));
+    let first = muxed
+        .first()
+        .ok_or_else(|| ("agora.empty".to_string(), "没有视频分片".to_string()))?;
+    if muxed.len() == 1 {
+        std::fs::rename(first, &output).map_err(|e| {
+            (
+                "agora.mux".to_string(),
+                format!("搬移成品失败 {}: {e}", output.display()),
+            )
+        })?;
+    } else {
+        let list = job.work_dir.join(".agora-concat.txt");
+        vigilrec_media_ffmpeg::concat_copy(
+            &job.ffmpeg,
+            muxed,
+            &list,
+            &output,
+            Duration::from_secs(MUX_TIMEOUT_SECS),
+        )
+        .map_err(|e| ("agora.mux".to_string(), format!("合片失败：{e}")))?;
+        for t in muxed {
+            let _ = std::fs::remove_file(t);
+        }
+        let _ = std::fs::remove_file(&list);
+    }
+    if !output.exists() {
+        return Err((
+            "agora.mux".to_string(),
+            format!("ffmpeg 返回成功但没有产出 {}", output.display()),
+        ));
+    }
+    // 逐流校验：只有视频没有音频时（主播没开麦）要能说清楚，而不是让用户
+    // 打开一个没有声音的文件再回来问。
+    let probe = vigilrec_media_ffmpeg::probe(&job.ffprobe, &output)
+        .map_err(|e| ("agora.verify".to_string(), format!("校验成品失败：{e}")))?;
+    let video_n = probe.streams.iter().filter(|s| s.is_video()).count() as u32;
+    let audio_n = probe.streams.iter().filter(|s| s.is_audio()).count() as u32;
+    match check_streams(&[("video", video_n), ("audio", audio_n)]) {
+        StreamCheck::Complete => {}
+        other => {
+            tracing::warn!(code = other.code(), "Agora 成品流不完整");
+        }
+    }
+    Ok(output)
+}
+
+/// 单片帧率：优先用本片统计，缺失时回退全场。
+pub(super) fn part_fps(stats: &[PartStat], i: usize, fallback: Option<f64>) -> Option<f64> {
+    stats
+        .get(i)
+        .and_then(|s| segment_fps(s.frames, s.wall_span_secs(), s.rtp_first, s.rtp_last))
+        .or(fallback)
+}
+
+/// 把一片裸流（+ 同序号 Ogg）封成 mp4，`-c:v copy` 不动画面。
+pub(super) fn mux_part(
+    job: &AgoraJob,
+    raw: &Path,
+    audio: Option<&PathBuf>,
+    out: &Path,
+    fps: Option<f64>,
+) -> Result<(), DriveError> {
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    // 裸流没有时间戳，按本片统计出的帧率铺时间轴（`pionrec.go:1352-1382`）。
+    if let Some(f) = fps {
+        args.push("-r".into());
+        args.push(format!("{f:.3}"));
+    }
+    args.push("-f".into());
+    args.push("h264".into());
+    args.push("-i".into());
+    args.push(raw.to_string_lossy().into_owned());
+    if let Some(a) = audio {
+        args.push("-f".into());
+        args.push("ogg".into());
+        args.push("-i".into());
+        args.push(a.to_string_lossy().into_owned());
+        args.push("-map".into());
+        args.push("0:v:0".into());
+        args.push("-map".into());
+        args.push("1:a:0".into());
+    } else {
+        args.push("-map".into());
+        args.push("0:v:0".into());
+    }
+    args.push("-c:v".into());
+    args.push("copy".into());
+    if audio.is_some() {
+        match job.audio_mode {
+            AudioMode::Aac => {
+                args.push("-c:a".into());
+                args.push("aac".into());
+                args.push("-b:a".into());
+                args.push(crate::finalize::AAC_BITRATE.into());
+            }
+            AudioMode::Copy => {
+                args.push("-c:a".into());
+                args.push("copy".into());
+            }
+        }
+    }
+    args.push("-movflags".into());
+    args.push("+faststart".into());
+    args.push(out.to_string_lossy().into_owned());
+    run_ffmpeg(&job.ffmpeg, &args)
+}
+
+pub(super) fn run_ffmpeg(ffmpeg: &str, args: &[String]) -> Result<(), DriveError> {
+    use vigilrec_media_ffmpeg::{BoundaryGuard, FfmpegPurpose};
+    let _guard: BoundaryGuard = vigilrec_media_ffmpeg::global_boundary()
+        .enter(FfmpegPurpose::RemuxCopy, args)
+        .map_err(|e| {
+            (
+                "agora.mux".to_string(),
+                format!("ffmpeg 调用被边界守卫拒绝：{e}"),
+            )
+        })?;
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(args);
+    let out = vigilrec_media_ffmpeg::run_with_timeout(cmd, Duration::from_secs(MUX_TIMEOUT_SECS))
+        .map_err(|e| ("agora.mux".to_string(), format!("ffmpeg 封装失败：{e}")))?;
+    if !out.stderr_tail.trim().is_empty() {
+        tracing::debug!(stderr = %out.stderr_tail, "ffmpeg 收尾 stderr");
+    }
+    Ok(())
+}
