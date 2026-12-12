@@ -312,11 +312,18 @@ impl Engine {
             .stash_start_permit(room_id, &platform, permit, token);
         {
             // 兜底：启动阶段异常卡住时强制放行同平台下一场。
+            //
+            // 必须同时观察进程级取消：这条计时器睡满 60 秒才动作，关闭时若不
+            // 提前醒，退出清单里就会留一条「睡着的任务」（见 serve.rs 关闭第 0 段）。
             let eng = self.clone();
             let id = room_id.to_string();
             TaskSet::process_global().spawn("start-permit-release", async move {
-                tokio::time::sleep(Duration::from_millis(START_HANDOFF_TIMEOUT_MS)).await;
-                eng.rooms.release_start_if(&id, token);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(START_HANDOFF_TIMEOUT_MS)) => {
+                        eng.rooms.release_start_if(&id, token);
+                    }
+                    _ = TaskSet::process_global().cancelled() => {}
+                }
             });
         }
         let client = self.client_for(&room, &cfg);

@@ -496,6 +496,12 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     };
     tracing::info!(reason = reason.as_str(), "收到关闭信号，开始优雅关闭");
 
+    // 第 0 段：先广播组取消。常驻任务各自有 `CancelFlag`，但「兜底计时器」这类
+    // 短命任务没有自己的取消源（例：`start-permit-release` 要睡满 60 秒才放行
+    // 同平台下一场）。不广播的话，关闭前任何一次开录都会在退出清单里留下一条
+    // 睡着的任务，把「退出时登记表为空」这条判据变成噪声。
+    tasks.cancel();
+
     // 第 1 段：停止 accept（已建立的连接继续跑）。
     let _ = tx.send(());
 
@@ -561,6 +567,27 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
             "HTTP 连接未在超时内排空，放弃等待"
         );
         server_task.abort();
+    }
+
+    // 第 5 段：等登记任务真正退出。`stop_all` 只落取消标志，房间任务还要封片、
+    // flush 写队列、跑收尾 ffmpeg；`CANCEL_GRACE` 只够让它们在调度点醒来。
+    // 按 docs/01 §11.1 的关闭顺序：取消标志 → 组内统一预算等待 → 超预算才 abort。
+    // 不等这一步，「退出时仍有登记任务」会把「正在正常收尾」误报成异常。
+    let outcome = tasks.shutdown(DRAIN_TIMEOUT).await;
+    if outcome.aborted.is_empty() {
+        if outcome.finished > 0 {
+            tracing::info!(
+                finished = outcome.finished,
+                elapsed_ms = outcome.elapsed_ms,
+                "关闭时收拢残留任务"
+            );
+        }
+    } else {
+        tracing::warn!(
+            aborted = ?outcome.aborted,
+            elapsed_ms = outcome.elapsed_ms,
+            "任务未在关闭预算内退出，已中止"
+        );
     }
 
     // 退出前枚举登记表：残留任务意味着某条链没走完自己的收尾。这条日志是
