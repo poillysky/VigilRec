@@ -162,6 +162,21 @@ pub struct AppState {
     /// `AppState` 而不是某个 `Engine` 字段里，是因为它**与录制无关**：任何
     /// 页面渲染封面都走它，而 `Engine` 在只读路由单测里根本不存在。
     pub covers: Arc<crate::cover_cache::CoverCache>,
+    /// 通用房间列表微缓存（`/api/platforms/nsfw/rooms`，20s TTL）。
+    ///
+    /// 放 `AppState` 的理由与 `covers` 相同：列表端点只拿到 `AppState`，
+    /// 而且要跨请求共享——放 handler 里的 `static` 会让单测之间互相污染。
+    pub nsfw_rooms_cache: Arc<
+        crate::rooms_cache::RoomsCache<
+            crate::rooms_cache::Page<vigilrec_sources::adapters::RoomSummary>,
+        >,
+    >,
+    /// Stripchat 房间列表微缓存（`/api/platforms/stripchat/rooms`，20s TTL）。
+    pub stripchat_rooms_cache: Arc<
+        crate::rooms_cache::RoomsCache<
+            crate::rooms_cache::Page<vigilrec_sources::adapters::stripchat::StripchatRoom>,
+        >,
+    >,
 }
 
 impl std::fmt::Debug for AppState {
@@ -259,6 +274,8 @@ impl AppState {
             predictor: None,
             cdn: None,
             covers: Arc::new(crate::cover_cache::CoverCache::new()),
+            nsfw_rooms_cache: Arc::new(crate::rooms_cache::RoomsCache::new()),
+            stripchat_rooms_cache: Arc::new(crate::rooms_cache::RoomsCache::new()),
         }
     }
 

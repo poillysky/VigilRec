@@ -30,6 +30,7 @@ pub mod platform_health_api;
 pub mod proxy_api;
 pub mod room_search;
 pub mod rooms_api;
+pub mod rooms_cache;
 pub mod routes_sse;
 pub mod secret_api;
 pub mod state;

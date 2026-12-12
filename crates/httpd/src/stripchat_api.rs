@@ -1,13 +1,16 @@
 //! Stripchat 在线房间列表端点。
 //!
 //! 只有一个端点：
-//! - `GET /api/platforms/stripchat/rooms?tab=girls&q=&limit=99&offset=0`
+//! - `GET /api/platforms/stripchat/rooms?tab=girls&q=&limit=99&offset=0&refresh=1`
 //!
 //! 上游是 `GET /api/front/models?primaryTag={tab}&limit=&offset=`，必须走代理
 //! （本地 DNS 被污染 + 直连被封），由后端代取，前端只负责渲染。
 //!
 //! `tab` 是首页四分区，缺省 `girls`；非法值返回 400 而不是静默降级——
 //! 静默降级会让前端以为某个分区「没有房间」，实际是参数拼错了。
+//!
+//! `q` 为空时整页结果走 20s 微缓存（`crate::rooms_cache`）：一次上游 200–800ms，
+//! 重复打开弹窗/切回标签页不该重打；`refresh=1` 强制回源。
 
 use std::sync::Arc;
 
@@ -33,6 +36,8 @@ pub struct RoomsQuery {
     pub limit: Option<u32>,
     /// 翻页偏移。
     pub offset: Option<u32>,
+    /// `1` / `true` → 绕过 20s 微缓存强制回源。
+    pub refresh: Option<String>,
 }
 
 /// 房间列表响应。
@@ -72,7 +77,14 @@ async fn list_rooms(
     let offset = q.offset.unwrap_or(0);
     let keyword = q.q.unwrap_or_default().trim().to_lowercase();
     if keyword.is_empty() {
-        let (rooms, total) = st.stripchat_rooms(&tab, limit, offset).await?;
+        // 无关键字整页结果带 20s 微缓存：一次上游 200–800ms，重复打开不该重打。
+        let key = crate::rooms_cache::Key::new("stripchat", &tab, limit, offset);
+        let refresh = crate::rooms_cache::wants_refresh(q.refresh.as_deref());
+        let (rooms, total) =
+            crate::rooms_cache::cached(&st.stripchat_rooms_cache, key, refresh, || async {
+                st.stripchat_rooms(&tab, limit, offset).await
+            })
+            .await?;
         return Ok(Json(RoomsReply {
             tab,
             offset,

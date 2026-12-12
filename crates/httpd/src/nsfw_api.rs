@@ -1,10 +1,12 @@
 //! 通用在线房间列表端点。
 //!
-//! - `GET /api/platforms/nsfw/rooms?platform=chaturbate&q=&limit=60&offset=0`
+//! - `GET /api/platforms/nsfw/rooms?platform=chaturbate&q=&limit=60&offset=0&refresh=1`
 //!
 //! 只有**已实测有列表接口**的平台会命中（见 `supports_room_list`）：
 //! Chaturbate 走联盟 `onlinerooms` 全量接口、Cam4 走 `directoryCams` 分页接口。
 //! 其它平台返回 400 而不是空列表——空列表会被前端误读成「当前没有人在播」。
+//!
+//! `q` 为空时整页结果走 20s 微缓存（`crate::rooms_cache`）；`refresh=1` 强制回源。
 
 use std::sync::Arc;
 
@@ -30,6 +32,8 @@ pub struct RoomsQuery {
     pub limit: Option<u32>,
     /// 翻页偏移。
     pub offset: Option<u32>,
+    /// `1` / `true` → 绕过 20s 微缓存强制回源（默认刷新用）。
+    pub refresh: Option<String>,
 }
 
 /// 房间列表响应。
@@ -66,7 +70,15 @@ async fn list_rooms(
         .unwrap_or_else(|| "all".into());
     let keyword = q.q.unwrap_or_default().trim().to_lowercase();
     if keyword.is_empty() {
-        let (rooms, total) = st.nsfw_rooms(&platform, &tab, limit, offset).await?;
+        // 无关键字整页结果带 20s 微缓存：重复打开/切回标签页不再打上游，
+        // 上游报错不缓存（见 `rooms_cache`）。
+        let key = crate::rooms_cache::Key::new(&platform, &tab, limit, offset);
+        let refresh = crate::rooms_cache::wants_refresh(q.refresh.as_deref());
+        let (rooms, total) =
+            crate::rooms_cache::cached(&st.nsfw_rooms_cache, key, refresh, || async {
+                st.nsfw_rooms(&platform, &tab, limit, offset).await
+            })
+            .await?;
         return Ok(Json(RoomsReply {
             platform,
             tab,

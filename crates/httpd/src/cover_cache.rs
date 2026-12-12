@@ -444,14 +444,101 @@ impl Entry {
 
 /// 缓存键使用的规范化 URL。
 ///
+/// 两步归一化，其余 URL 原样：
+///
+/// 1. **剔除易变签名参数**（[`strip_preview_signature`]）。Stripchat 列表卡片
+///    的封面是 `https://static-proxy.strpst.com/previews/...?token=<签名>&p=stripchat`，
+///    `token` 每次下发都会变（`p` 只是来源标记）。URL 一变 `sha256` 键就变，
+///    7 天正缓存实际一条都命中不了，每次打开列表都要回源 40+ 张图。
+/// 2. **doppiocdn 缩略图时间戳分桶**（[`bucket_thumbs`]）。
+fn key_url(url: &str) -> String {
+    bucket_thumbs(&strip_preview_signature(url))
+}
+
+/// 是否是「签名参数每次下发都变」的预览图 URL。
+///
+/// 认两种：`static-proxy.strpst.com` 直接认平台域名；其它 CDN 必须路径含
+/// `/previews/` 且是 strpst / doppiocdn 系（它们的预览图同样带 token）。
+fn is_volatile_preview(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    if host == "static-proxy.strpst.com" {
+        return true;
+    }
+    let cdn = host.ends_with("strpst.com")
+        || host.ends_with("doppiocdn.net")
+        || host.ends_with("doppiocdn.com");
+    cdn && url_path(url).contains("/previews/")
+}
+
+/// 取 URL 的 host（去 userinfo 与端口，不做完整 URL 解析）。
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host.split_once(':').map_or(host, |(h, _)| h);
+    (!host.is_empty()).then_some(host)
+}
+
+/// 取 URL 的 path 段（不含 query / fragment）。
+fn url_path(url: &str) -> &str {
+    let Some(rest) = url.split_once("://").map(|(_, r)| r) else {
+        return "";
+    };
+    let Some(start) = rest.find('/') else {
+        return "";
+    };
+    let rest = &rest[start..];
+    match rest.find(['?', '#']) {
+        Some(end) => &rest[..end],
+        None => rest,
+    }
+}
+
+/// 剔除预览图里「每次下发都变」的签名参数（`token`、`p`），其余参数原样保留。
+///
+/// 只用于**做缓存键**；取图仍用原始 URL，签名 token 必须原样发给 CDN。
+fn strip_preview_signature(url: &str) -> String {
+    if !is_volatile_preview(url) {
+        return url.to_string();
+    }
+    let Some((head, tail)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, fragment) = match tail.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (tail, None),
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|kv| !kv.is_empty())
+        .filter(|kv| !matches!(kv.split('=').next(), Some("token" | "p")))
+        .collect();
+    let mut out = String::with_capacity(url.len());
+    out.push_str(head);
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// 把 doppiocdn 缩略图的时间戳按 10 分钟分桶。
+///
 /// Stripchat 的缩略图地址是 `https://img.doppiocdn.net/thumbs/<ts>/<id>`，
 /// 其中 `<ts>` 是「当前直播帧的 unix 秒」，平台每次刷新探测都会返回新的
 /// 时间戳。直接拿原始 URL 做键 → 每次刷新都是新 key，缓存永远 miss，
 /// 封面每次都要走外站（代理抖动时就是几秒白块）。
 ///
-/// 这里把时间戳按 10 分钟分桶：同一主播 10 分钟内复用同一张封面，跨桶
-/// 自然换新图，兼顾「秒开」和「画面不过期」。
-fn key_url(url: &str) -> String {
+/// 分桶后同一主播 10 分钟内复用同一张封面，跨桶自然换新图，兼顾「秒开」
+/// 和「画面不过期」。
+fn bucket_thumbs(url: &str) -> String {
     const BUCKET_SECS: u64 = 600;
     let Some(pos) = url.find("/thumbs/") else {
         return url.to_string();
@@ -1213,6 +1300,35 @@ mod tests {
     #[test]
     fn cache_key_differs_per_url() {
         assert_ne!(cache_key("https://x/a.png"), cache_key("https://x/b.png"));
+    }
+
+    #[test]
+    fn key_url_drops_strpst_preview_signature() {
+        // 同 path、不同签名 token → 同键（否则每次刷新都 miss，列表全量回源）。
+        let a = "https://static-proxy.strpst.com/previews/abc/def.jpg?token=aaa&p=stripchat";
+        let b = "https://static-proxy.strpst.com/previews/abc/def.jpg?token=bbb&p=stripchat";
+        assert_eq!(key_url(a), key_url(b));
+        // `p` 只是来源标记：有无都同键。
+        let c = "https://static-proxy.strpst.com/previews/abc/def.jpg?token=aaa";
+        assert_eq!(key_url(a), key_url(c));
+        // 其它参数照留（尺寸之类会真的换图）。
+        let d = "https://static-proxy.strpst.com/previews/abc/def.jpg?token=aaa&w=320";
+        assert_ne!(key_url(a), key_url(d));
+        // 路径不同 ≠ 同键。
+        let e = "https://static-proxy.strpst.com/previews/abc/xyz.jpg?token=aaa";
+        assert_ne!(key_url(a), key_url(e));
+        // doppiocdn 系的 `/previews/` 同样剔签名；`/thumbs/` 的时间戳分桶不受影响。
+        assert_eq!(
+            key_url("https://img.doppiocdn.net/previews/x.jpg?token=1"),
+            key_url("https://img.doppiocdn.net/previews/x.jpg?token=2")
+        );
+        assert_eq!(
+            key_url("https://img.doppiocdn.net/thumbs/1796570970/228118018"),
+            key_url("https://img.doppiocdn.net/thumbs/1796570980/228118018")
+        );
+        // 非预览图 URL（含 query）原样参与哈希。
+        let other = "https://p3.douyinpic.com/aweme/100x100/a.jpeg?from=1";
+        assert_eq!(key_url(other), other);
     }
 
     #[test]
