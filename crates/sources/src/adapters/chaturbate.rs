@@ -113,10 +113,13 @@ struct EdgeResp {
 }
 
 /// `room_status` → 语义态。认不出的串落 `Unknown`，不兜底成离线（docs/04 §5 规则 4）。
+///
+/// `password protected` 对齐 yt-dlp `_ERROR_MAP`：密码房是「要授权才能看」，
+/// 归 `Private`，不能落 `Unknown`（否则面板显示未知、用户无从下手）。
 fn map_status(raw: &str) -> LiveStatus {
     match raw.trim().to_ascii_lowercase().as_str() {
         "public" => LiveStatus::Public,
-        "private" | "hidden" => LiveStatus::Private,
+        "private" | "hidden" | "password protected" => LiveStatus::Private,
         "offline" | "away" => LiveStatus::Offline,
         "" => LiveStatus::Offline,
         _ => LiveStatus::Unknown,
@@ -435,6 +438,8 @@ mod tests {
         assert_eq!(map_status("public"), LiveStatus::Public);
         assert_eq!(map_status("private"), LiveStatus::Private);
         assert_eq!(map_status("hidden"), LiveStatus::Private);
+        // yt-dlp `_ERROR_MAP` 里的密码房（`password protected`）同样是私密。
+        assert_eq!(map_status("password protected"), LiveStatus::Private);
         assert_eq!(map_status("offline"), LiveStatus::Offline);
         assert_eq!(map_status("brand-new"), LiveStatus::Unknown);
     }
