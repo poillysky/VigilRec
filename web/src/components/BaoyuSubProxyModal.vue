@@ -1,6 +1,7 @@
 <!-- 聚合平台子平台代理二级弹窗。
      三态：跟随默认（继承平台「走网络代理」）/ 走代理 / 直连。
-     Hot51(473) 未显式配置时后端内置为「走代理」（RTMP 源站有地区 ACL）。 -->
+     唯一真相是 config.yml 的 sub_proxies：显式项优先，未配置跟随平台开关，
+     后端不内置任何子平台缺省（473 需要「走代理」由本弹窗显式配置）。 -->
 <script setup lang="ts">
 import type { BaoyuSubPlatform } from '../api/types'
 import SelDropdown from './SelDropdown.vue'

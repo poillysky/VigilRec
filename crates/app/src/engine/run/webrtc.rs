@@ -135,6 +135,8 @@ impl Engine {
                     // 音频模式从 config 来：默认 Copy 零转码，
                     // 只有 agora.audio_mode 显式写 aac 才转 AAC。
                     .with_audio_mode(agora_audio_mode(c.cfg))
+                    // 云代理可用性探测开关（docs/02 §1.2 表 16 `agora.cloud_proxy`）。
+                    .with_cloud_proxy(c.cfg.agora.cloud_proxy)
                     .with_segment_limits(
                         u64::try_from(c.cfg.recorder.max_duration.max(0)).unwrap_or(0),
                         u64::try_from(c.cfg.recorder.max_size_mb.max(0)).unwrap_or(0),

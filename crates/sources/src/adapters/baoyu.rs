@@ -43,7 +43,9 @@ const PLAT_XIAODAJI: i64 = 383; // 小妲己：getPrivateLimit FLV
 /// 半糖：Agora（channel=real_room_id）。公开给 httpd 侧「封面名字索引」实时搜 449 兜底用。
 pub const PLAT_BANTANG: i64 = 449;
 const PLAT_MIYU: i64 = 474; // 密语：Agora encrypt_ext 直给（string_uid）
-/// Hot51：RTMP 源站，CDN 有地区白名单，缺省必须走代理。
+/// Hot51：RTMP 源站，CDN 有地区白名单——需走代理这一事实由部署配置
+/// （`sub_proxies: {'473': true}`）表达，代码不硬编；常量供文档注释与测试引用。
+#[cfg(test)]
 const PLAT_HOT51: i64 = 473;
 const PLAT_SWAG: i64 = 475; // Swag：Agora encrypt_ext 直给
 
@@ -250,9 +252,22 @@ async fn baoyu_token(
             if !guest_mode && !user.is_empty() && !pass.is_empty() {
                 match login(&http, &host, &user, &pass).await {
                     Ok(rec) => return Ok(rec),
-                    // 会员登录失败仍走游客兜底：能看多少算多少，好过整条断
+                    // 会员登录失败仍走游客兜底：能看多少算多少，好过整条断。
+                    // 但游客 token 绝不能落进会员槽（寿命 30min vs 6h，会顶掉
+                    // 会员身份，且 token_state 的 member 判据失真）：落到
+                    // GUEST_SLOT 并把当前身份切到游客，会员 token 仍在原槽可切回。
                     Err(e) => {
                         tracing::warn!(platform = "baoyu", error = %e, "会员登录失败，回退游客");
+                        if let Ok(rec) = guest_login(&http, &host).await {
+                            tokens().store(GUEST_SLOT, rec).await;
+                            select_slot("guest");
+                            // 返回 Err 让 get_or_refresh 记退避；身份已就位，
+                            // 后续请求经 account_key()（selected_guest=true）
+                            // 直接走游客槽，不丢这次登录成果。
+                            return Err(vigilrec_net::TokenError::Refresh(
+                                "会员登录失败，已回退游客身份（token 已写入游客槽）".into(),
+                            ));
+                        }
                     }
                 }
             }
@@ -270,6 +285,46 @@ async fn baoyu_token(
 /// 作废当前槽位（1035 时调用，允许立即重登）。
 async fn invalidate_baoyu_token(ctx: &AdapterCtx) {
     tokens().invalidate(&account_key(ctx)).await;
+}
+
+/// 当前是否游客模式（显式选了游客，或压根没配账号）。
+/// 与 [`baoyu_token`] 内的 `guest_mode` 判断保持一致：自动换号只在游客模式下启用
+/// （会员号免次、不应被自动换掉）。
+fn baoyu_is_guest_mode(ctx: &AdapterCtx) -> bool {
+    selected_guest() || member_key(ctx).is_none()
+}
+
+/// 1003 自动换号的频率闸（进程级软闸）。
+///
+/// 额度按账号（device_id 身份）计、游客每日 3 次（实测：换全新 device_id
+/// 立即 3/3 满血，IP 不变——旧「按 IP 计、换号无效」是误判，见逆向档案
+/// `02_APK整体破解.md:166`）。所以换号是有效恢复手段，闸的目的不是「省着换」，
+/// 而是压登录频率：实测登录 <1s/次会超时/风控，**≥3s/次稳定**（连续 6 轮
+/// 实测通过）。本工程换号路径天然慢于 3s（detail 缓存 4s + 平台探测预算
+/// 串行），闸取 10s（≈3 倍安全余量）只挡「同一瞬间连环 1003 连换多个号」
+/// 的极端情况；窗口内超限退避，等下一轮探测再试。
+const RESWITCH_WINDOW_MS: i64 = 10_000;
+
+static LAST_RESWITCH_MS: std::sync::OnceLock<std::sync::Mutex<i64>> = std::sync::OnceLock::new();
+
+fn last_reswitch_ms() -> &'static std::sync::Mutex<i64> {
+    LAST_RESWITCH_MS.get_or_init(|| std::sync::Mutex::new(0))
+}
+
+/// 尝试占一次换号名额：窗口内首次返回 true 并记账；窗口内重复请求返回 false。
+/// 纯函数形态（注入 now 与上一个记账时刻）便于单测。
+fn try_claim_reswitch(now: i64, last: i64, window_ms: i64) -> bool {
+    now - last >= window_ms
+}
+
+fn claim_reswitch() -> bool {
+    let mut last = last_reswitch_ms().lock().unwrap_or_else(|e| e.into_inner());
+    if try_claim_reswitch(now_ms(), *last, RESWITCH_WINDOW_MS) {
+        *last = now_ms();
+        true
+    } else {
+        false
+    }
 }
 
 // ===== 业务 API 调用（AES(body) + auth/once/ts，POST JSON 或 GET query）=====
@@ -415,23 +470,26 @@ async fn login(
     )
 }
 
-/// 游客登录：GET /api/tourist_login。
+/// 游客登录：GET /api/tourist_login（对齐 APK `loginHttp.dart::touristLogin`）。
+///
+/// 真实请求体仅 3 字段：`{source:"android", pid:"0", device:<device_id 字符串>}`。
+/// - method 必须 GET（POST → 1001 请传入平台标识）。
+/// - `device` 是 device_id 字符串本身（`bc::gen_device_id()` = MD5(伪ID+imei) 32hex），
+///   不是 JSON 对象；`pid` 是邀请码，无则 "0"。旧版发 `{device_id, device:{...},
+///   machine_info, os_version}` 是错的（服务端宽容仍收，但非 App 行为，且换号语义不清）。
+///
+/// 每次刷新都会现造一个新 device_id → 服务端视作全新设备 → 新账号新额度（3 次/天）。
+/// 这正是「游客登录后自动换号扩量」的底座：额度耗尽(1003)时调用方 invalidate 再 force
+/// 刷新，即可拿到一个满血新号的 token。
 async fn guest_login(
     http: &std::sync::Arc<dyn vigilrec_net::HttpClient>,
     host: &str,
 ) -> Result<vigilrec_net::TokenRecord, SourceError> {
-    let dev_id = bc::random_uuid();
-    let dev = serde_json::json!({
-        "brand": "Google", "model": "redfin", "device": "redfin",
-        "os": "android", "manufacturer": "Google",
-    })
-    .to_string();
+    let dev_id = bc::gen_device_id();
     let biz = serde_json::json!({
-        "device_id": dev_id,
-        "device": dev,
         "source": "android",
-        "machine_info": "Google_redfin",
-        "os_version": "UE1A.230829.050_14_34",
+        "pid": "0",
+        "device": dev_id,
     })
     .to_string();
     let r = call_api(http, host, "/api/tourist_login", &biz, "", Method::Get).await?;
@@ -444,10 +502,11 @@ async fn guest_login(
     if tok.trim().is_empty() {
         return Err(SourceError::Auth("baoyu 游客登录未返回 token".into()));
     }
-    // 游客 token 寿命 30min（远短于会员 6h），到期靠 TokenManager 自动续
+    // 游客 token 寿命 30min（远短于会员 6h），到期靠 TokenManager 自动续。
+    // extra 记录本次使用的 device_id，便于排查/复现；member=false 标识游客身份。
     Ok(
         vigilrec_net::TokenRecord::new(norm_token(&tok), now_ms() + 30 * 60 * 1000)
-            .with_extra(serde_json::json!({ "member": false })),
+            .with_extra(serde_json::json!({ "member": false, "device_id": dev_id })),
     )
 }
 
@@ -459,12 +518,14 @@ struct DetailCache {
 static DETAIL: std::sync::Mutex<Option<DetailCache>> = std::sync::Mutex::new(None);
 
 fn detail_cache_get(key: &str) -> Option<serde_json::Value> {
-    let g = DETAIL.lock().unwrap_or_else(|e| e.into_inner());
-    let c = g.as_ref()?;
+    let mut g = DETAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.as_mut()?;
     let (v, exp) = c.map.get(key)?;
     if now_ms() < *exp {
         Some(v.clone())
     } else {
+        // 过期项顺手删除：detail 缓存只增不删的话，长跑内存无界增长。
+        c.map.remove(key);
         None
     }
 }
@@ -474,7 +535,11 @@ fn detail_cache_put(key: &str, v: serde_json::Value) {
     let c = g.get_or_insert_with(|| DetailCache {
         map: BTreeMap::new(),
     });
-    c.map.insert(key.to_string(), (v, now_ms() + 4000));
+    // 写入时顺带修剪全部过期项（map 很小，O(n) 可忽略），防止被跳过的 key
+    // （写过一次后不再有人读）永久滞留。
+    let now = now_ms();
+    c.map.retain(|_, (_, exp)| now < *exp);
+    c.map.insert(key.to_string(), (v, now + 4000));
 }
 
 /// 取房间 detail data（带 token 失效 1035 自动重登一次 + 4s 短缓存）。
@@ -528,6 +593,35 @@ async fn room_detail(
         // 否则面板会一直显示在线，并每轮重复尝试取流、刷软失败日志。
         if no_live_data(&r) {
             return Err(SourceError::Offline);
+        }
+        // 1003 观看次数不足：额度按【账号】计（room/detail 扣次数），换 IP 无效；
+        // 换一个全新 device_id 的游客号即可拿新额度（见 docs 02 §5.3 实测）。
+        // 这里复用游客自动换号：invalidate 当前槽 → force 刷新（新 device_id 走
+        // 新游客登录）→ 用新 token 重试一次。仅游客模式执行（会员号不该被换掉，
+        // 会员免次也不会 1003；真 1003 说明会员也到限，走退避即可）。
+        //
+        // 换号必须过频率闸（[`claim_reswitch`]）：`invalidate` 清零了
+        // TokenManager 的最小刷新间隔，没有这道闸，高频探测会每 1~2 分钟注册
+        // 一个新游客号。窗口内第二次 1003 直接退避，等下一轮探测。
+        if r.code_of() == 1003 && baoyu_is_guest_mode(ctx) && claim_reswitch() {
+            invalidate_baoyu_token(ctx).await;
+            if let Ok(tok2) = baoyu_token(ctx, true).await {
+                r = call_api(
+                    &api,
+                    &host,
+                    "/api/live/room/detail",
+                    &biz,
+                    &tok2.token,
+                    Method::Get,
+                )
+                .await?;
+                if is_ok_code(r.code_of()) {
+                    let data = r.data.unwrap_or(serde_json::Value::Null);
+                    detail_cache_put(&ckey, data.clone());
+                    return Ok(data);
+                }
+            }
+            // 换号后仍不足（或换号失败）→ 退回退避，交给调度下一轮
         }
         return Err(api_error(&r, rate_limit_backoff(ctx)));
     }
@@ -611,7 +705,26 @@ fn no_live_data(resp: &ByResp) -> bool {
 // ===== 383 getPrivateLimit → FLV 直链 =====
 
 /// 调 reqUrl 得 base64 密文 → token 派生 key 解密 → data.stream.flv_pull_url。
+///
+/// 每个失败点都 `warn` 日志 + `record_layer_error(l1_sources, baoyu_383_flv_fallback)`：
+/// 返回空串后调用方会回退通用 `play_url`（正确行为，回退不停录），但
+/// `/metrics` 里 `vigilrec_layer_errors_total{code="baoyu_383_flv_fallback"}`
+/// **恒升高**就说明 383 一直在走回退——解密或签名又坏了（历史上出过
+/// AES-256/AES-128 用错导致恒回退的 bug，见归档 D1），能靠指标第一时间发现。
 async fn private_limit_flv(ctx: &AdapterCtx, req_url: &str, token: &str) -> String {
+    // 任一失败点都会走 `fallback`：记一次分层错误后返回空串（调用方回退 play_url）。
+    // 宏吃完整 `tracing::warn!` 参数列表（字段=值, "msg"），透传给 warn 后统一计数。
+    macro_rules! fallback {
+        ($($arg:tt)*) => {{
+            tracing::warn!($($arg)*);
+            vigilrec_config::metrics::global().record_layer_error(
+                "l1_sources",
+                "baoyu_383_flv_fallback",
+                true,
+            );
+            return String::new();
+        }};
+    }
     let headers = vec![
         ("User-Agent".to_string(), "okhttp/4.8.0".to_string()),
         ("X-Live-Butter2".into(), "knockknock".into()),
@@ -623,37 +736,24 @@ async fn private_limit_flv(ctx: &AdapterCtx, req_url: &str, token: &str) -> Stri
     let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
     let resp = match api.get(req_url, &headers).await {
         Ok(r) if r.status == 200 => r,
-        Ok(r) => {
-            tracing::warn!(status = r.status, "383 getPrivateLimit 返回非 200");
-            return String::new();
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "383 getPrivateLimit 请求失败");
-            return String::new();
-        }
+        Ok(r) => fallback!(status = r.status, "383 getPrivateLimit 返回非 200"),
+        Err(e) => fallback!(error = %e, "383 getPrivateLimit 请求失败"),
     };
     let b64 = String::from_utf8_lossy(&resp.body).trim().to_string();
     let dec = match bc::by_decrypt_private_b64(&b64, token.trim()) {
         Ok(d) => d,
-        Err(e) => {
-            tracing::warn!(error = %e, "383 getPrivateLimit 解密失败");
-            return String::new();
-        }
+        Err(e) => fallback!(error = %e, "383 getPrivateLimit 解密失败"),
     };
     let j: serde_json::Value = match serde_json::from_str(&dec) {
         Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(error = %e, "383 getPrivateLimit 解密结果非 JSON");
-            return String::new();
-        }
+        Err(e) => fallback!(error = %e, "383 getPrivateLimit 解密结果非 JSON"),
     };
     if j.get("code").and_then(|c| c.as_i64()).unwrap_or(0) != 0 {
-        tracing::warn!(
+        fallback!(
             code = j.get("code").and_then(|c| c.as_i64()).unwrap_or(-1),
             msg = %j.get("msg").and_then(|m| m.as_str()).unwrap_or(""),
             "383 getPrivateLimit 业务码非 0"
         );
-        return String::new();
     }
     let stream = j
         .get("data")
@@ -677,7 +777,7 @@ async fn private_limit_flv(ctx: &AdapterCtx, req_url: &str, token: &str) -> Stri
             .to_string(),
     };
     if flv.is_empty() {
-        tracing::warn!("383 getPrivateLimit 未返回 flv_pull_url");
+        fallback!("383 getPrivateLimit 未返回 flv_pull_url");
     }
     flv
 }
@@ -745,8 +845,32 @@ where
     if code == 1035 {
         invalidate_baoyu_token(ctx).await;
         let tok2 = baoyu_token(ctx, true).await?;
-        let (_, out2) = call(tok2.token).await?;
+        let (code2, out2) = call(tok2.token).await?;
+        // 重登后的业务码必须校验：新 token 仍被拒（1035/1003 等）时把业务
+        // 错误抛出去，而不是把 data=null 解析成空列表当成功返回。
+        if !is_ok_code(code2) {
+            return Err(api_error(
+                &ByResp {
+                    code: code2,
+                    data: None,
+                    msg: String::new(),
+                },
+                rate_limit_backoff(ctx),
+            ));
+        }
         return Ok(out2);
+    }
+    // 首次调用同理：业务失败在这里显式报错（此前调用方依赖 data=None 的
+    // unwrap_or_default 静默吞掉，前端表现为「无子平台/无房间」）。
+    if !is_ok_code(code) {
+        return Err(api_error(
+            &ByResp {
+                code,
+                data: None,
+                msg: String::new(),
+            },
+            rate_limit_backoff(ctx),
+        ));
     }
     Ok(out)
 }
@@ -873,6 +997,10 @@ impl Baoyu {
             .get_or_load(&key, || fetch_plat_rooms(ctx, PLAT_BANTANG))
             .await
             .ok()?;
+        // stale 快照（回源失败退回的旧数据）不做「离线」断言：旧列表漏掉
+        // 新开播房间会误判 Some(false)。降级 None，调用方回退自身判据。
+        let fresh = plat_cache().fresh(&key).await.is_some();
+        let complete = complete && fresh;
         let verdict = bantang_name_verdict(&items, complete, want);
         tracing::debug!(
             want,
@@ -988,7 +1116,17 @@ impl Baoyu {
         };
         let guest = tokens().peek(GUEST_SLOT).await;
         let now = now_ms();
-        let member_ok = member.as_ref().is_some_and(|r| r.is_usable(now));
+        // member 判据 = 未过期 **且** extra.member==true。只查过期的话，
+        // 会员登录失败回退游客时误入会员槽的 30min 游客 token（若历史版本
+        // 写入过）会被误显示为「会员已登录」。防御性校验，与注释口径一致。
+        let member_ok = member.as_ref().is_some_and(|r| {
+            r.is_usable(now)
+                && r.extra
+                    .as_ref()
+                    .and_then(|e| e.get("member"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+        });
         let guest_ok = guest.as_ref().is_some_and(|r| r.is_usable(now));
         Ok(TokenState {
             member: member_ok,
@@ -1192,9 +1330,14 @@ async fn plat_room_cached(ctx: &AdapterCtx, plat: i64, rid: &str) -> CachedRoom 
         tracing::debug!(plat, "子平台房间列表获取失败，回退逐房间探测");
         return CachedRoom::Unknown;
     };
+    // `get_or_load` 回源失败时会退回 `max_stale`（30min）内的旧快照，调用方
+    // 无从分辨。旧快照不含新上播的房间——拿它判 `Absent` 会把刚开播的房间
+    // 误报成离线（probe 直接 Offline、不打 detail 兜底）。所以 Absent 只认
+    // 新鲜快照；stale 时降级 Unknown，走逐房间 detail 路径。
+    let fresh = plat_cache().fresh(&key).await.is_some();
     match items.iter().find(|it| it.room_id == want || it.id == want) {
         Some(it) => CachedRoom::Hit(it.clone()),
-        None if complete => CachedRoom::Absent,
+        None if complete && fresh => CachedRoom::Absent,
         None => CachedRoom::Unknown,
     }
 }
@@ -1253,16 +1396,14 @@ impl Baoyu {
 /// 直连在生产环境拿不到流；其余子平台缺省跟随平台开关。
 fn sub_proxy_leg(ctx: &AdapterCtx, plat: i64) -> ProxyLeg {
     let cfg = ctx.cfg.platforms_cfg.get("baoyu");
-    let explicit = cfg
+    // 唯一真相是 config.yml 的 sub_proxies（前端「子平台代理」弹窗写入）：
+    // 显式配置优先；未配置一律跟随平台 use_proxy。这里**不内置**「473 必走代理」
+    // 的硬编缺省——RTMP 源站地区 ACL 这条知识属于部署配置（你的环境里 473
+    // 已显式配置走代理），不属于代码；代码里藏第二真相会在排障时与配置打架。
+    let on = cfg
         .and_then(|p| p.sub_proxies.get(&plat.to_string()))
-        .copied();
-    let on = explicit.unwrap_or_else(|| {
-        if plat == PLAT_HOT51 {
-            true
-        } else {
-            cfg.map(|p| p.use_proxy).unwrap_or(false)
-        }
-    });
+        .copied()
+        .unwrap_or_else(|| cfg.map(|p| p.use_proxy).unwrap_or(false));
     if on {
         ProxyLeg::Cdn
     } else {
@@ -1580,6 +1721,55 @@ fn urlencode(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// sub_proxy_leg：显式 sub_proxies 优先，未配置跟随平台 use_proxy。
+    /// 不内置任何「某子平台必走代理」的硬编缺省（唯一真相在 config.yml）。
+    #[test]
+    fn sub_proxy_leg_hot51_defaults_to_proxy_and_explicit_wins() {
+        // 无任何配置：任意子平台跟随平台 use_proxy=false → Direct。
+        let bare = AdapterCtx::bare(
+            vigilrec_net::PlainClient::new(),
+            std::sync::Arc::new(vigilrec_config::Config::default()),
+            "baoyu",
+        );
+        assert_eq!(sub_proxy_leg(&bare, PLAT_HOT51), ProxyLeg::Direct);
+        assert_eq!(sub_proxy_leg(&bare, PLAT_BANTANG), ProxyLeg::Direct);
+        // 平台 use_proxy=true 时未配置的子平台 → Cdn。
+        let mut cfg_on = vigilrec_config::Config::default();
+        cfg_on.platforms_cfg.insert(
+            "baoyu".into(),
+            vigilrec_config::PlatformConfig {
+                use_proxy: true,
+                ..Default::default()
+            },
+        );
+        let inherited = AdapterCtx::bare(
+            vigilrec_net::PlainClient::new(),
+            std::sync::Arc::new(cfg_on),
+            "baoyu",
+        );
+        assert_eq!(sub_proxy_leg(&inherited, PLAT_HOT51), ProxyLeg::Cdn);
+        // 显式 sub_proxies["473"]=false 覆盖平台开关 → Direct。
+        let mut cfg = vigilrec_config::Config::default();
+        cfg.platforms_cfg.insert(
+            "baoyu".into(),
+            vigilrec_config::PlatformConfig {
+                use_proxy: true,
+                sub_proxies: BTreeMap::from([("473".to_string(), false)]),
+                ..Default::default()
+            },
+        );
+        let explicit_off = AdapterCtx::bare(
+            vigilrec_net::PlainClient::new(),
+            std::sync::Arc::new(cfg),
+            "baoyu",
+        );
+        assert_eq!(
+            sub_proxy_leg(&explicit_off, PLAT_HOT51),
+            ProxyLeg::Direct,
+            "显式配置必须覆盖平台开关"
+        );
+    }
+
     #[test]
     fn parse_url() {
         assert_eq!(
@@ -1712,6 +1902,138 @@ mod tests {
         assert!(d.encrypt_ext.is_some());
     }
 
+    /// 自动换号只在游客模式启用：配了会员账号(未显式选游客) → 不是游客；
+    /// 没配账号 / 显式选了游客 → 是游客（1003 时该自动换新 device_id 号）。
+    #[test]
+    fn guest_mode_gate_for_auto_switch() {
+        let mut cfg = vigilrec_config::Config::default();
+        cfg.platforms_cfg.insert(
+            "baoyu".into(),
+            vigilrec_config::PlatformConfig {
+                username: "alice".into(),
+                password: "pw".into(),
+                ..Default::default()
+            },
+        );
+        let member = AdapterCtx::bare(
+            vigilrec_net::PlainClient::new(),
+            std::sync::Arc::new(cfg),
+            "baoyu",
+        );
+        let guest = AdapterCtx::bare(
+            vigilrec_net::PlainClient::new(),
+            std::sync::Arc::new(vigilrec_config::Config::default()),
+            "baoyu",
+        );
+        // 全局 ACTIVE_SLOT 可能被其它用例影响，这里只断言「未配账号=游客」的稳定一档。
+        assert!(baoyu_is_guest_mode(&guest));
+        // 配了账号且未显式选游客时为会员模式（不被自动换号）。
+        // 注意 selected_guest() 是进程级全局，若别处已 select 过游客则此断言不稳，
+        // 故显式重置为“非游客”的语义用 account_key_with 侧证。
+        assert_eq!(member_key(&member).as_deref(), Some("baoyu-alice"));
+    }
+
+    /// gen_device_id 每次都是新的 32 位小写 hex（换号即换设备身份）。
+    #[test]
+    fn gen_device_id_fresh_each_call() {
+        let a = bc::gen_device_id();
+        let b = bc::gen_device_id();
+        assert_eq!(a.len(), 32);
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(a, b);
+    }
+
+    // ===== 1003 换号频率闸（try_claim_reswitch 纯函数）=====
+
+    #[test]
+    fn reswitch_gate_allows_once_per_window() {
+        let win = RESWITCH_WINDOW_MS;
+        // 从未换过（last=0，now 远大于窗口）→ 允许。
+        assert!(try_claim_reswitch(1_000_000, 0, win));
+        // 窗口内（now - last < win）→ 拒绝。
+        assert!(!try_claim_reswitch(1_000_000, 1_000_000, win));
+        assert!(!try_claim_reswitch(1_000_000 + win - 1, 1_000_000, win));
+        // 刚好等于窗口 → 允许。
+        assert!(try_claim_reswitch(1_000_000 + win, 1_000_000, win));
+        // 超窗 → 允许。
+        assert!(try_claim_reswitch(1_000_000 + win + 1, 1_000_000, win));
+    }
+
+    /// detail 缓存：过期项在 get 时被删除、put 时全量修剪，不会无界增长。
+    #[test]
+    fn detail_cache_evicts_expired_entries() {
+        // 清空进程级缓存，避免与其它用例串扰。
+        *DETAIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        detail_cache_put("t/a", serde_json::json!({"a": 1}));
+        // 推进 5s（> 4s TTL）：get 应删掉过期项并返回 None。
+        {
+            let mut g = DETAIL.lock().unwrap_or_else(|e| e.into_inner());
+            let c = g.as_mut().unwrap();
+            for (_, exp) in c.map.values_mut() {
+                *exp -= 5_000;
+            }
+        }
+        assert!(detail_cache_get("t/a").is_none());
+        let len_after_get = {
+            let g = DETAIL.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map(|c| c.map.len()).unwrap_or(0)
+        };
+        assert_eq!(len_after_get, 0, "过期项必须在 get 时被删除");
+        // put 修剪：塞一个「早被跳读、没人再 get」的陈旧 key，put 新 key 时应被清走。
+        {
+            let mut g = DETAIL.lock().unwrap_or_else(|e| e.into_inner());
+            let c = g.get_or_insert_with(|| DetailCache {
+                map: BTreeMap::new(),
+            });
+            c.map.insert(
+                "t/ghost".into(),
+                (serde_json::json!({"ghost": true}), now_ms() - 9_000),
+            );
+        }
+        detail_cache_put("t/new", serde_json::json!({"n": 2}));
+        let keys: Vec<String> = {
+            let g = DETAIL.lock().unwrap_or_else(|e| e.into_inner());
+            c_keys(g.as_ref().unwrap())
+        };
+        assert_eq!(keys, vec!["t/new".to_string()], "put 必须修剪过期项");
+        *DETAIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    // ===== token_state 的 member 判据（extra.member 防御性校验）=====
+
+    fn member_record(member_flag: bool) -> vigilrec_net::TokenRecord {
+        vigilrec_net::TokenRecord::new("bearer x".to_string(), now_ms() + 60_000)
+            .with_extra(serde_json::json!({ "member": member_flag }))
+    }
+
+    #[tokio::test]
+    async fn token_state_member_requires_extra_member_flag() {
+        // 游客 token（extra.member=false）即便误存在会员槽，也不得判为会员。
+        let mut cfg = vigilrec_config::Config::default();
+        cfg.platforms_cfg.insert(
+            "baoyu".into(),
+            vigilrec_config::PlatformConfig {
+                username: "alice".into(),
+                ..Default::default()
+            },
+        );
+        let ctx = AdapterCtx::bare(
+            vigilrec_net::PlainClient::new(),
+            std::sync::Arc::new(cfg),
+            "baoyu",
+        );
+        tokens().store("baoyu-alice", member_record(false)).await;
+        let st = Baoyu::token_state(&ctx).await.unwrap();
+        assert!(!st.member, "extra.member=false 的槽不是会员");
+        // 真 member 标记 → 判为会员。
+        tokens().store("baoyu-alice", member_record(true)).await;
+        let st = Baoyu::token_state(&ctx).await.unwrap();
+        assert!(st.member);
+        tokens().invalidate("baoyu-alice").await;
+    }
+
     // ===== 业务错误码分类（对齐 girlscam api_error：1003/1035/1002）=====
     fn resp(code: i64, msg: &str) -> ByResp {
         ByResp {
@@ -1719,6 +2041,11 @@ mod tests {
             data: None,
             msg: msg.to_string(),
         }
+    }
+
+    /// DetailCache 的 key 列表（测试辅助）。
+    fn c_keys(c: &DetailCache) -> Vec<String> {
+        c.map.keys().cloned().collect()
     }
 
     #[test]

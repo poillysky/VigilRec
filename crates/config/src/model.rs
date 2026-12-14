@@ -758,6 +758,8 @@ pub struct AgoraConfig {
     pub sign_timeout: i64,
     pub audio_mode: String,
     pub frame_rate_mode: String,
+    /// 云代理可用性探测开关（docs/02 §1.2 表 16）。
+    pub cloud_proxy: bool,
 }
 
 impl Default for AgoraConfig {
@@ -771,6 +773,7 @@ impl Default for AgoraConfig {
             sign_timeout: 15,
             audio_mode: String::new(),
             frame_rate_mode: String::new(),
+            cloud_proxy: false,
         }
     }
 }

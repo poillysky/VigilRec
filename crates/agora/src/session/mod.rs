@@ -63,7 +63,7 @@ mod split;
 mod tests;
 
 pub use run::record;
-pub use signal::{connect_and_join, select_ap};
+pub use signal::{connect_and_join, probe_cloud_proxy, select_ap};
 
 use recv::PartStat;
 
@@ -236,6 +236,8 @@ pub struct AgoraJob {
     /// 与调用方的 `started_ms` 可能差一秒，拼错就永远采不到文件。
     /// 落盘器每开一片就把真实路径写进来。
     pub progress_path: Option<Arc<std::sync::Mutex<PathBuf>>>,
+    /// 云代理可用性探测开关（config `agora.cloud_proxy`，docs/02 §1.2 表 16）。
+    pub cloud_proxy: bool,
 }
 
 /// 分片边界回调（同步调用，实现方只做一次库写入 + 拉起合并 worker）。
@@ -286,7 +288,15 @@ impl AgoraJob {
             on_part: None,
             token_refresh: None,
             progress_path: None,
+            cloud_proxy: false,
         }
+    }
+
+    /// 挂云代理可用性探测开关（config `agora.cloud_proxy`）。
+    #[must_use]
+    pub fn with_cloud_proxy(mut self, enabled: bool) -> Self {
+        self.cloud_proxy = enabled;
+        self
     }
 
     /// 挂当前裸流路径（engine 用它采样「正在录制」字节数）。

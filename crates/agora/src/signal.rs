@@ -33,6 +33,13 @@ pub const AP_WEBRTC_FLAG: i64 = 4096;
 pub const AP_URI: i32 = 22;
 /// `service_ids`（`pionrec.go:1678`）。
 pub const AP_SERVICE_IDS: [i32; 2] = [11, 26];
+/// 云代理选路服务号（Web SDK `_y.CLOUD_PROXY = 18`，`startProxyServer(3)`）。
+///
+/// AP 请求带 `service_ids=[11,18]` 时，响应会多一条 `flag=1048576` 的
+/// buffer：`edges_services` 即 TURN 节点（`wy()`/`Oy()`，AgoraRTC_N-4.20.0.js）。
+pub const CLOUD_PROXY_SERVICE_ID: i32 = 18;
+/// 云代理 buffer 的 `flag`（Web SDK `wy()`：`CLOUD_PROXY → n=1048576`）。
+pub const CLOUD_PROXY_FLAG: i64 = 1_048_576;
 /// 换 ticket 的 `uri`（Web SDK `hA`，4.20.0）。
 pub const AP_UPDATE_TICKET_URI: i32 = 28;
 /// `CHOOSE_SERVER` 服务号（Web SDK `_y.CHOOSE_SERVER`，换 ticket 用）。
@@ -159,6 +166,10 @@ impl SignalError {
 ///
 /// `opid` 是 11~12 位随机数、`sid` 是 32 位大写 hex——两者都必须由调用方
 /// 传入而不是内部生成，否则单测无法断言报文形状。
+///
+/// `service_ids` 默认 [`AP_SERVICE_IDS`]；云代理探测传
+/// `[AP_SERVICE_IDS[0], CLOUD_PROXY_SERVICE_ID]`（docs/04 §弱网）。
+#[allow(clippy::too_many_arguments)]
 pub fn ap_request_json(
     app_id: &str,
     channel: &str,
@@ -167,6 +178,7 @@ pub fn ap_request_json(
     client_ts_ms: i64,
     opid: i64,
     sid: &str,
+    service_ids: &[i32; 2],
 ) -> String {
     let mut detail = String::from("\"11\":\"CN,GLOBAL\",\"22\":\"CN,GLOBAL\"");
     if let Some(six) = uid.detail_six() {
@@ -187,8 +199,8 @@ pub fn ap_request_json(
         json_str(channel),
         detail,
         json_str(token),
-        AP_SERVICE_IDS[0],
-        AP_SERVICE_IDS[1],
+        service_ids[0],
+        service_ids[1],
         uid.ap_uid()
     )
 }
@@ -230,6 +242,39 @@ pub struct ApBuffer {
     /// join_v3 的 `ap_response.detail` 必须**以它为底**再合并顶层 `502`
     /// （`pionrec.go:392-410`）；丢掉这些字段 edge 会回 `error_code=110`。
     pub detail: serde_json::Map<String, serde_json::Value>,
+    /// 云代理 TURN 节点 `(ip, port)`（`flag=1048576` buffer 的
+    /// `edges_services[]`，`service_ids` 带 `CLOUD_PROXY(18)` 时才有）。
+    pub turn_nodes: Vec<(String, u16)>,
+}
+
+impl ApBuffer {
+    /// 云代理 TURN 凭据（Web SDK `Oy()` + `tg()`，`ENCRYPT_PROXY_USERNAME_AND_PSW`
+    /// 默认路径：HTTPS 下 `username = join_uid 十进制串`、`password = sha256hex(username)`）。
+    ///
+    /// `join_uid` 用 **flag=4096 buffer 的 uid**（AP 分配的 join uid）；
+    /// AP 响应里没有独立的 username/password 字段。
+    pub fn turn_credentials(&self, join_uid: u64) -> Option<(String, String)> {
+        let node = self.turn_nodes.first()?;
+        let username = join_uid.to_string();
+        let password = sha256_hex(username.as_bytes());
+        Some((
+            format!("turn:{}:{}", node.0, node.1),
+            format!("{username}:{password}"),
+        ))
+    }
+}
+
+/// SHA-256 小写 hex（Web SDK `tg()`）。
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let out = hasher.finalize();
+    let mut s = String::with_capacity(out.len() * 2);
+    for b in out {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
 }
 
 impl ApBuffer {
@@ -313,6 +358,10 @@ pub fn build_ap_response(
 /// 生成后传入——本项目不内嵌 `ortc_template.json`（那是 Web SDK 抓包产物，
 /// 会随 SDK 版本漂移），改为由 `crates/sources` 的 agora adapter 按平台
 /// 配置提供。
+///
+/// `cservice_map` 是云代理标志（Web SDK `getJoinMessage`：proxy3→"1"，
+/// proxy5→"2"，写进 `details`；**没有顶层 cloudProxyServer 字段**——那是
+/// RTM 的）。直连传 `None`。
 #[allow(clippy::too_many_arguments)]
 pub fn join_message_json(
     app_id: &str,
@@ -325,11 +374,16 @@ pub fn join_message_json(
     session_id: &str,
     process_id: &str,
     join_ts_ms: i64,
+    cservice_map: Option<&str>,
 ) -> String {
-    let details = match uid.detail_six() {
-        Some(six) => format!("{{\"6\":{}}}", json_str(six)),
-        None => "{}".to_string(),
-    };
+    let mut detail_pairs: Vec<String> = Vec::new();
+    if let Some(six) = uid.detail_six() {
+        detail_pairs.push(format!("\"6\":{}", json_str(six)));
+    }
+    if let Some(cs) = cservice_map {
+        detail_pairs.push(format!("\"cservice_map\":{}", json_str(cs)));
+    }
+    let details = format!("{{{}}}", detail_pairs.join(","));
     let string_uid = match uid.detail_six() {
         Some(six) => format!(",\"string_uid\":{}", json_str(six)),
         None => String::new(),
@@ -1097,6 +1151,23 @@ pub fn parse_ap_response(text: &str) -> Result<(ApBuffer, Option<serde_json::Val
             .and_then(serde_json::Value::as_object)
             .cloned()
             .unwrap_or_default();
+        // 云代理 TURN 节点与 join buffer 分属两条 buffer（flag 4096 / 1048576），
+        // 各自解析后由 pick 汇总。
+        let mut turn_nodes = Vec::new();
+        if flag == CLOUD_PROXY_FLAG {
+            if let Some(list) = obj.get("edges_services").and_then(|v| v.as_array()) {
+                for e in list {
+                    let ip = e.get("ip").and_then(|v| v.as_str()).unwrap_or_default();
+                    let port = e
+                        .get("port")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    if !ip.is_empty() && port > 0 && port <= u64::from(u16::MAX) {
+                        turn_nodes.push((ip.to_string(), port as u16));
+                    }
+                }
+            }
+        }
         candidates.push((
             flag,
             ApBuffer {
@@ -1106,12 +1177,73 @@ pub fn parse_ap_response(text: &str) -> Result<(ApBuffer, Option<serde_json::Val
                 uid,
                 edges,
                 detail,
+                turn_nodes,
             },
         ));
     }
-    let picked = pick_ap_buffer(&candidates).ok_or(SignalError::ApEmptyBody)?;
+    let mut picked = pick_ap_buffer(&candidates).ok_or(SignalError::ApEmptyBody)?;
+    if picked.flag == AP_WEBRTC_FLAG {
+        // join buffer 本身不带 TURN 节点；把同响应里云代理 buffer 的节点并进来，
+        // 调用方拿一个 ApBuffer 就有全部信息。
+        if let Some((_, cloud)) = candidates
+            .iter()
+            .find(|(flag, _)| *flag == CLOUD_PROXY_FLAG)
+        {
+            picked.turn_nodes = cloud.turn_nodes.clone();
+        }
+    }
     let detail_502 = root.get("detail").and_then(|d| d.get("502")).cloned();
     Ok((picked, detail_502))
+}
+
+/// 云代理探测结论（docs/04 §弱网「残余丢包的根治路」）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloudProxyProbe {
+    /// 项目是否已开通云代理（AP 响应含 `flag=1048576` buffer）。
+    pub available: bool,
+    /// TURN 节点 `(ip, port)`（开通时非空；端口即 SDK `Oy()` 的 tcpport/udpport）。
+    pub turn_nodes: Vec<(String, u16)>,
+}
+
+/// 从 AP 响应解析云代理探测结论。
+///
+/// 判据：`response_body[]` 里存在 `buffer.flag == CLOUD_PROXY_FLAG(1048576)`
+/// 的条目（Web SDK `wy()` 按 flag 挑 buffer），其 `edges_services[]` 即
+/// TURN 节点。注意探测 buffer 可能没有 `cert`/`edges`（`parse_ap_response`
+/// 会跳过它们），所以这里**不走** `parse_ap_response`，直接原样扫 flag。
+pub fn parse_cloud_proxy_probe(text: &str) -> Result<CloudProxyProbe, SignalError> {
+    let root: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| SignalError::ApBadJson(format!("{e}")))?;
+    let bodies = root
+        .get("response_body")
+        .and_then(|v| v.as_array())
+        .ok_or(SignalError::ApEmptyBody)?;
+    let mut probe = CloudProxyProbe {
+        available: false,
+        turn_nodes: Vec::new(),
+    };
+    for body in bodies {
+        let Some(buffer) = body.get("buffer") else {
+            continue;
+        };
+        if buffer.get("flag").and_then(serde_json::Value::as_i64) != Some(CLOUD_PROXY_FLAG) {
+            continue;
+        }
+        probe.available = true;
+        if let Some(list) = buffer.get("edges_services").and_then(|v| v.as_array()) {
+            for e in list {
+                let ip = e.get("ip").and_then(|v| v.as_str()).unwrap_or_default();
+                let port = e
+                    .get("port")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if !ip.is_empty() && port > 0 && port <= u64::from(u16::MAX) {
+                    probe.turn_nodes.push((ip.to_string(), port as u16));
+                }
+            }
+        }
+    }
+    Ok(probe)
 }
 
 /// 生成 `n` 位大写 hex（`pionrec.go:1721`，`randHex`）。
@@ -1185,6 +1317,7 @@ mod tests {
             uid,
             edges: vec![("10.1.2.3".into(), 8443), ("10.4.5.6".into(), 8444)],
             detail: serde_json::Map::new(),
+            turn_nodes: Vec::new(),
         }
     }
 
@@ -1193,7 +1326,16 @@ mod tests {
         let u = UidMode::parse("123456");
         assert_eq!(u.ap_uid(), 123456);
         assert!(u.detail_six().is_none());
-        let j = ap_request_json("app", "chan", "tok", &u, 1000, 123456789012, "ABCD");
+        let j = ap_request_json(
+            "app",
+            "chan",
+            "tok",
+            &u,
+            1000,
+            123456789012,
+            "ABCD",
+            &AP_SERVICE_IDS,
+        );
         assert!(j.contains("\"uid\":123456"));
         assert!(!j.contains("\"6\""));
     }
@@ -1204,7 +1346,7 @@ mod tests {
         let u = UidMode::parse("8f3a-uuid-string");
         assert_eq!(u.ap_uid(), 0);
         assert_eq!(u.detail_six(), Some("8f3a-uuid-string"));
-        let j = ap_request_json("app", "chan", "tok", &u, 1000, 1, "ABCD");
+        let j = ap_request_json("app", "chan", "tok", &u, 1000, 1, "ABCD", &AP_SERVICE_IDS);
         assert!(j.contains("\"uid\":0"), "字符串 uid 时 uid 必须是 0：{j}");
         assert!(j.contains("\"6\":\"8f3a-uuid-string\""), "{j}");
     }
@@ -1220,6 +1362,7 @@ mod tests {
             1700000000000,
             123456789012,
             "SID",
+            &AP_SERVICE_IDS,
         );
         for needle in [
             "\"appid\":\"APPID\"",
@@ -1240,7 +1383,7 @@ mod tests {
     #[test]
     fn json_escaping_protects_quotes_and_controls() {
         let u = UidMode::Text("a\"b\\c".into());
-        let j = ap_request_json("a\"b", "c\\d", "e\nf", &u, 0, 0, "s");
+        let j = ap_request_json("a\"b", "c\\d", "e\nf", &u, 0, 0, "s", &AP_SERVICE_IDS);
         assert!(j.contains("\\\""));
         assert!(j.contains("\\\\"));
         assert!(j.contains("\\n"));
@@ -1263,6 +1406,50 @@ mod tests {
     #[test]
     fn empty_candidates_yield_none() {
         assert!(pick_ap_buffer(&[]).is_none());
+    }
+
+    #[test]
+    fn cloud_proxy_probe_detects_flag_1048576() {
+        // Web SDK wy()：service_ids 带 18 时 AP 多回一条 flag=1048576 buffer。
+        let text = r#"{"response_body":[
+            {"uri":23,"buffer":{"flag":4096,"code":0,"cert":"C","cid":7,"uid":1,
+             "edges_services":[{"ip":"10.0.0.1","port":8443}]}},
+            {"uri":23,"buffer":{"flag":1048576,"code":0,"cert":"T",
+             "edges_services":[{"ip":"120.1.2.3","port":3433},{"ip":"bad","port":0}]}}
+        ]}"#;
+        let p = parse_cloud_proxy_probe(text).unwrap();
+        assert!(p.available);
+        assert_eq!(p.turn_nodes, vec![("120.1.2.3".to_string(), 3433)]);
+    }
+
+    #[test]
+    fn cloud_proxy_probe_reports_unavailable_without_flag() {
+        // 未开通时 AP 对 18 号服务不回 1048576 buffer（或直接报错 buffer）。
+        let text = r#"{"response_body":[
+            {"uri":23,"buffer":{"flag":4096,"code":0,"cert":"C","cid":7,"uid":1,
+             "edges_services":[{"ip":"10.0.0.1","port":8443}]}},
+            {"uri":23,"buffer":{"flag":1048576,"code":-1,"err":"not enabled"}}
+        ]}"#;
+        // flag 存在即视为开通（即使带错误码——真实可用性以 edges_services 为准）。
+        let p = parse_cloud_proxy_probe(text).unwrap();
+        assert!(p.available);
+        assert!(p.turn_nodes.is_empty());
+    }
+
+    #[test]
+    fn cloud_proxy_probe_tolerates_malformed_response() {
+        assert!(parse_cloud_proxy_probe("not json").is_err());
+        assert!(parse_cloud_proxy_probe("{}").is_err());
+        let p = parse_cloud_proxy_probe(r#"{"response_body":[]}"#).unwrap();
+        assert!(!p.available);
+    }
+
+    #[test]
+    fn cloud_proxy_service_id_goes_into_ap_request() {
+        let u = UidMode::Numeric(7);
+        let ids = [AP_SERVICE_IDS[0], CLOUD_PROXY_SERVICE_ID];
+        let j = ap_request_json("APP", "C", "T", &u, 0, 1, "S", &ids);
+        assert!(j.contains("\"service_ids\":[11,18]"), "{j}");
     }
 
     #[test]
@@ -1354,6 +1541,7 @@ mod tests {
             "SESS",
             "PROC",
             1000,
+            None,
         );
         assert!(
             join.contains("\"ap_response\":{\"code\":0"),
@@ -1380,6 +1568,7 @@ mod tests {
             "SESS",
             "proc",
             1000,
+            None,
         );
         assert!(m.contains("\"details\":{\"6\":\"uuid-abc\"}"), "{m}");
         assert!(m.contains("\"string_uid\":\"uuid-abc\""), "{m}");
@@ -1388,7 +1577,7 @@ mod tests {
     #[test]
     fn numeric_uid_join_has_empty_details() {
         let u = UidMode::Numeric(5);
-        let m = join_message_json("A", "C", "T", &u, "{}", "{}", "{}", "S", "p", 0);
+        let m = join_message_json("A", "C", "T", &u, "{}", "{}", "{}", "S", "p", 0, None);
         assert!(m.contains("\"details\":{}"));
         assert!(!m.contains("string_uid"));
     }
@@ -1397,7 +1586,7 @@ mod tests {
     fn join_message_has_all_documented_fields() {
         let u = UidMode::Numeric(1);
         let m = join_message_json(
-            "APP", "CHAN", "TOK", &u, "{}", "{}", "{}", "SID", "PROC", 777,
+            "APP", "CHAN", "TOK", &u, "{}", "{}", "{}", "SID", "PROC", 777, None,
         );
         for needle in [
             "\"p2p_id\":1",
@@ -1419,6 +1608,66 @@ mod tests {
         assert_eq!(
             e,
             "{\"_id\":\"ABC\",\"_type\":\"join_v3\",\"_message\":{\"a\":1}}"
+        );
+    }
+
+    #[test]
+    fn cloud_proxy_join_carries_cservice_map() {
+        // docs/04 §弱网：getJoinMessage 在 details 里写 cservice_map（proxy3→"1"），
+        // 没有顶层 cloudProxyServer 字段。
+        let u = UidMode::Numeric(5);
+        let m = join_message_json("A", "C", "T", &u, "{}", "{}", "{}", "S", "p", 0, Some("1"));
+        assert!(m.contains("\"cservice_map\":\"1\""), "{m}");
+        assert!(!m.contains("cloudProxyServer"), "{m}");
+    }
+
+    #[test]
+    fn turn_credentials_derived_from_join_uid() {
+        // docs/04 §弱网：username=join_uid 十进制串，password=sha256hex(username)。
+        let mut b = buf(AP_WEBRTC_FLAG, 42);
+        b.turn_nodes = vec![("1.2.3.4".into(), 443)];
+        let (url, creds) = b.turn_credentials(42).expect("有节点必有凭据");
+        assert_eq!(url, "turn:1.2.3.4:443");
+        let (username, password) = creds.split_once(':').unwrap();
+        assert_eq!(username, "42");
+        assert_eq!(
+            password,
+            sha256_hex(b"42"),
+            "password 必须是 username 的 sha256 小写 hex"
+        );
+        // 40 位小写 hex
+        assert_eq!(password.len(), 64);
+        assert!(password
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+        // 无节点 → None
+        assert!(buf(AP_WEBRTC_FLAG, 42).turn_credentials(42).is_none());
+    }
+
+    #[test]
+    fn cloud_proxy_ap_response_yields_turn_nodes() {
+        // service_ids=[11,18] 的响应：4096 join buffer + 1048576 TURN buffer。
+        let body = r#"{
+            "response_body": [
+                {"buffer": {"cert": "C1", "cid": 7, "flag": 4096, "uid": 42,
+                    "edges_services": [{"ip": "10.0.0.1", "port": 8443}],
+                    "detail": {"4": "enc4"}}},
+                {"buffer": {"cert": "C2", "cid": 7, "flag": 1048576, "uid": 0,
+                    "edges_services": [
+                        {"ip": "58.1.2.3", "port": 443},
+                        {"ip": "58.4.5.6", "port": 443}]}}
+            ],
+            "detail": {"502": "hint"}
+        }"#;
+        let (picked, _) = parse_ap_response(body).unwrap();
+        assert_eq!(picked.flag, AP_WEBRTC_FLAG, "join buffer 优先");
+        assert_eq!(
+            picked.turn_nodes,
+            vec![
+                ("58.1.2.3".to_string(), 443u16),
+                ("58.4.5.6".to_string(), 443)
+            ],
+            "TURN 节点必须从 1048576 buffer 并入 join buffer"
         );
     }
 

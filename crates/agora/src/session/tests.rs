@@ -96,9 +96,17 @@ async fn select_ap_returns_detail_502_for_join() {
     let http = FakeApClient {
         body: body.as_bytes().to_vec(),
     };
-    let (ap, detail_502) = select_ap(&http, "APP", "CHAN", "TOK", &UidMode::Numeric(42), "SID")
-        .await
-        .unwrap();
+    let (ap, detail_502) = select_ap(
+        &http,
+        "APP",
+        "CHAN",
+        "TOK",
+        &UidMode::Numeric(42),
+        "SID",
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(ap.uid, 42);
     assert_eq!(
         detail_502.as_ref().and_then(serde_json::Value::as_str),
@@ -117,6 +125,7 @@ async fn select_ap_returns_detail_502_for_join() {
         "SESS",
         "PROC",
         1000,
+        None,
     );
     assert!(
         join.contains("\"ap_response\":{\"code\":0"),

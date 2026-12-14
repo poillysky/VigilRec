@@ -49,6 +49,9 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                 format!("创建工作目录失败：{e}"),
             )
         })?;
+    // 云代理开关（`agora.cloud_proxy`）直接由 establish_session 在 AP 选路时
+    // 使用（service_ids=[11,18] + TURN relay + 失败回退直连），不再单独探测。
+
     // Swag(475) 的 uid 可能是 UUID，密语(474) 则把数字 uid 按字符串签名。
     // 对齐 Go（`pionrec.go:327-347`）：数字 uid 先走数字路径，join 被判身份
     // 不匹配（error_code=14）再回退字符串；`string_uid` 直接走字符串。
@@ -74,6 +77,30 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     let mut audio = AudioSink::new(job.work_dir.clone(), job.host.clone(), start_secs);
     let mut rejoin_count = 0u32;
 
+    // 「开录后」基线：首个关键帧对齐那一刻的累计计数。depack/reorder 的计数
+    // 跨重进房累计不清零，最终账目用增量 post_* 回答「开录之后链路是否干净」
+    // ——开局等 IDR 造成的 dropped 不计入（起始缺 1s 已豁免）。
+    #[derive(Default)]
+    struct PostStartBase {
+        depack: Option<(u64, u64, u64, u64)>,
+        reorder_rtx: Option<(u64, u64, u64)>,
+        at: Option<tokio::time::Instant>,
+    }
+    let mut post_start_base = PostStartBase::default();
+    macro_rules! mark_post_start {
+        () => {
+            if post_start_base.depack.is_none() {
+                post_start_base.depack = Some(video.depack.stats());
+                post_start_base.reorder_rtx = Some((
+                    video.reorder.gaps(),
+                    video.reorder.late(),
+                    super::recv::rtx_seen(),
+                ));
+                post_start_base.at = Some(tokio::time::Instant::now());
+            }
+        };
+    }
+
     // 平台 token 会在 `will_expire` 时换成新签发的一枚；后续重连都用最新的。
     let mut plan = job.plan.clone();
     // AP 的 `sid` 必须整场复用：换 ticket 的请求要落在同一个客户端会话上，
@@ -97,29 +124,35 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     let outcome: Result<(), DriveError> = loop {
         let attempt: Result<(), DriveError> = 'rejoin: loop {
             // ── 建连（AP 选路 → join_v3 → 首轮 on_add → answer → 订阅）──
-            let mut sess =
-                match establish_session(&plan, uid.clone(), &session_sid, &job.http, &job.cancel)
-                    .await
-                {
-                    Ok(s) => s,
-                    Err(e) => {
-                        if is_transient_connect(&e.code) && !job.cancel.is_cancelled() {
-                            rejoin_count = rejoin_count.saturating_add(1);
-                            if rejoin_count > MAX_REJOIN {
-                                break 'rejoin Err(e);
-                            }
-                            tracing::warn!(
-                                attempt = rejoin_count,
-                                code = %e.code,
-                                context = %e.message,
-                                "建连暂时失败，稍后重试"
-                            );
-                            tokio::time::sleep(Duration::from_millis(800)).await;
-                            continue 'rejoin;
+            let mut sess = match establish_session(
+                &plan,
+                uid.clone(),
+                &session_sid,
+                &job.http,
+                &job.cancel,
+                job.cloud_proxy,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    if is_transient_connect(&e.code) && !job.cancel.is_cancelled() {
+                        rejoin_count = rejoin_count.saturating_add(1);
+                        if rejoin_count > MAX_REJOIN {
+                            break 'rejoin Err(e);
                         }
-                        break 'rejoin Err(e);
+                        tracing::warn!(
+                            attempt = rejoin_count,
+                            code = %e.code,
+                            context = %e.message,
+                            "建连暂时失败，稍后重试"
+                        );
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        continue 'rejoin;
                     }
-                };
+                    break 'rejoin Err(e);
+                }
+            };
 
             // 当前连接正在写的轨（按 ssrc 归属）。Go 用 `videoOwned/audioOwned`
             // 保证同一场只写第一路，再用 hostSSRCs 判断换轨；这里两者合一：
@@ -133,6 +166,15 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
             let mut audio_change_at: Option<tokio::time::Instant> = None;
             let mut video_track: Option<Arc<dyn TrackRemote>> = sess.video_track.clone();
             let mut media_ssrc: u32 = sess.media_ssrc;
+            // NACK 的 sender_ssrc 必须非零随机（对齐 pion interceptor 的
+            // `rand.Uint32()`，generator_interceptor.go:157）：网关校验过 0，
+            // 会静默丢弃整条 NACK——实测 rtx=0 / gaps 无法愈合就是这个形态。
+            let nack_sender_ssrc: u32 = loop {
+                let v: u32 = rand::random();
+                if v != 0 {
+                    break v;
+                }
+            };
             // establish 里已经发出首轮订阅；outbox 只留给后续要补发的报文。
             let mut outbox: std::collections::VecDeque<String> = std::collections::VecDeque::new();
             let mut last_video_stream: Option<StreamId> = sess.last_video_stream.clone();
@@ -463,6 +505,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             let warm_plan = plan.clone();
                             let http = job.http.clone();
                             let cancel = job.cancel.clone();
+                            let job_cloud_proxy = job.cloud_proxy;
                             let sid = session_sid.clone();
                             let deadline =
                                 tokio::time::Instant::now() + Duration::from_secs(HOT_STANDBY_SECS);
@@ -476,6 +519,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         http,
                                         cancel,
                                         deadline,
+                                        job_cloud_proxy,
                                     )
                                     .await;
                                     let _ = tx.send(r).await;
@@ -675,6 +719,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 renewed_ok = false;
                                 ticket_inflight = false;
                                 started = started || video.is_started();
+                                mark_post_start!();
                                 first_frame_deadline =
                                     now + Duration::from_secs(FIRST_FRAME_TIMEOUT_SECS);
                                 publisher_deadline =
@@ -744,6 +789,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             }
                             if !started && video.is_started() {
                                 started = true;
+                                mark_post_start!();
                                 // 恢复出画面 = 上一轮断线/换轨已经恢复，连续重连计数清零。
                                 rejoin_count = 0;
                                 resub_count = 0;
@@ -885,7 +931,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 if !missing.is_empty() {
                                     let pairs = nack_pairs_from_sequence_numbers(&missing);
                                     let nack = TransportLayerNack {
-                                        sender_ssrc: 0,
+                                        sender_ssrc: nack_sender_ssrc,
                                         media_ssrc,
                                         nacks: pairs.into_iter().take(NACK_MAX_PAIRS).collect(),
                                     };
@@ -1108,6 +1154,28 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     let buffered = video.reorder.buffered();
     let rtx = super::recv::rtx_seen();
     let vbytes = video.bytes;
+    // 「开录后」增量：从首个关键帧对齐到收尾，链路本身丢了多少。
+    // 开录后 dropped/gaps 高 = 中途丢包且没被修复（要修 NACK/RTX）；
+    // 全 0 = 开录后链路干净，画面流畅成立（起始 1s 内的豁免不计）。
+    // 必须在 `video.finish()`（消费 video）之前取。
+    let (post_nalus, post_dropped, post_losses, post_recoveries, post_gaps, post_late, post_rtx) =
+        if let (Some((n, d, l, r)), Some((g, la, rt))) =
+            (post_start_base.depack, post_start_base.reorder_rtx)
+        {
+            let (n2, d2, l2, r2) = video.depack.stats();
+            (
+                n2 - n,
+                d2 - d,
+                l2 - l,
+                r2 - r,
+                video.reorder.gaps() - g,
+                video.reorder.late() - la,
+                super::recv::rtx_seen() - rt,
+            )
+        } else {
+            // 整场没有对齐出画面：增量无意义，全 0 由 nalus/dropped 总量说话。
+            (0, 0, 0, 0, 0, 0, 0)
+        };
     let finished = video.finish();
     let FinishedVideo {
         parts,
@@ -1129,11 +1197,18 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
         late,
         buffered,
         rtx,
+        post_nalus,
+        post_dropped,
+        post_losses,
+        post_recoveries,
+        post_gaps,
+        post_late,
+        post_rtx,
         bytes = vbytes,
         wall_span = format!("{:.2}", session.wall_span),
         rtp_first = ?rtp_first,
         rtp_last = ?rtp_last,
-        "会话帧账目（写入帧数 / 源头RTP跨度 / 丢包恢复计数）"
+        "会话帧账目（写入帧数 / 源头RTP跨度 / 丢包恢复计数 / 开录后增量）"
     );
     // 末片也要当场交给 engine（尾组不足 N 片时由合并收尾逻辑处理）。
     if job.on_part.is_some() {

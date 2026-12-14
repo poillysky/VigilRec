@@ -48,7 +48,7 @@ async fn main() {
 
     let uid = UidMode::parse(&uid_raw);
     for round in 0..2 {
-        match select_ap(http.as_ref(), &app_id, &channel, &token, &uid, "SID").await {
+        match select_ap(http.as_ref(), &app_id, &channel, &token, &uid, "SID", false).await {
             Ok((ap, hint)) => {
                 println!(
                     "AP#{round} ok uid={} edges={:?} hint={hint:?}",

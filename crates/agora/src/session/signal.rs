@@ -8,18 +8,19 @@ use futures_util::SinkExt;
 use rtc::peer_connection::configuration::media_engine::{
     MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_RTX,
 };
+use rtc::peer_connection::configuration::RTCIceTransportPolicy;
+use rtc::peer_connection::transport::RTCIceCandidateType;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
 use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use tokio_tungstenite::tungstenite::Message;
+use vigilrec_contract::{MediaEnd, StreamEnd};
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
     register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
     PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceServer, RTCPeerConnectionState,
     RTCSessionDescription, Registry, SettingEngineBuilder,
 };
-
-use vigilrec_contract::{MediaEnd, StreamEnd};
 
 use crate::ortc::{attributes_json, local_ortc};
 use crate::rtp::{contains_idr, RtpPacket};
@@ -30,9 +31,10 @@ use crate::sdp::{
 use crate::signal::{
     ap_request_json, ap_response_shape, ap_ticket_json, build_ap_response,
     default_video_stream_json, gen_opid, host_uid_from_channel, is_join_rejection, join_envelope,
-    join_message_json, parse_ap_response, parse_ap_ticket, parse_signal, rand_hex,
-    video_high_stream_json, SignalError, SignalEvent, StreamId, SubscribeRequest, UidMode,
-    AP_TIMEOUT_SECS, AP_URLS, BROWSER_UA, EDGE_HANDSHAKE_SECS, JOIN_DEADLINE_SECS,
+    join_message_json, parse_ap_response, parse_ap_ticket, parse_cloud_proxy_probe, parse_signal,
+    rand_hex, video_high_stream_json, CloudProxyProbe, SignalError, SignalEvent, StreamId,
+    SubscribeRequest, UidMode, AP_SERVICE_IDS, AP_TIMEOUT_SECS, AP_URLS, BROWSER_UA,
+    CLOUD_PROXY_SERVICE_ID, EDGE_HANDSHAKE_SECS, JOIN_DEADLINE_SECS,
 };
 use vigilrec_media::CancelFlag;
 use vigilrec_net::{HttpClient, NetError};
@@ -62,6 +64,11 @@ pub fn ap_multipart(request_json: &str) -> (Vec<u8>, String) {
 
 /// AP 选路：遍历四个候选域名直到拿到可用 buffer（`pionrec.go:1684-1712`）。
 ///
+/// `with_cloud_proxy=true` 时 `service_ids=[11,18]`（18=`CLOUD_PROXY`，对齐
+/// Web SDK `startProxyServer(3)`），响应会多一条 `flag=1048576` buffer，
+/// 其 `edges_services[]` 解析成 `ApBuffer::turn_nodes` 随 join buffer 返回；
+/// `false` 时维持 `service_ids=[11,26]` 纯直连。
+///
 /// 返回 `(buffer, detail["502"])`：502 是 AP 给 edge 的调度提示，必须继续
 /// 传给 [`connect_and_join`] 写进 `ap_response.detail["502"]`，否则 edge 会
 /// 把它当首次调度重新选路。
@@ -77,8 +84,14 @@ pub async fn select_ap(
     token: &str,
     uid: &UidMode,
     sid: &str,
+    with_cloud_proxy: bool,
 ) -> Result<(crate::signal::ApBuffer, Option<serde_json::Value>), SignalError> {
     let opid = gen_opid();
+    let service_ids: [i32; 2] = if with_cloud_proxy {
+        [AP_SERVICE_IDS[0], CLOUD_PROXY_SERVICE_ID]
+    } else {
+        AP_SERVICE_IDS
+    };
     let json = ap_request_json(
         app_id,
         channel,
@@ -87,6 +100,7 @@ pub async fn select_ap(
         vigilrec_config::obs::now_wall_ms() as i64,
         opid,
         sid,
+        &service_ids,
     );
     let (body, content_type) = ap_multipart(&json);
     let headers = vec![
@@ -150,6 +164,68 @@ pub async fn select_ap(
     // （有 code/msg）和「纯网络失败」（shape 为空），且不打印凭据。
     tracing::warn!(error = %err, shape = %last_shape, "AP 选路失败");
     Err(err)
+}
+
+/// 云代理可用性探测（docs/04 §弱网「残余丢包的根治路」）。
+///
+/// 只读不改媒体路径：按云代理服务号 `service_ids=[11,18]` 发一次 AP 请求，
+/// 响应含 `flag=1048576` buffer 即项目已开通（顺带记录 TURN 节点，供后续
+/// TURN relay 接入用）；AP 报错/无该 buffer 即未开通。任何失败都返回
+/// `available=false` 的结论而不是 Err——探测失败不代表录制失败，直连照旧。
+///
+/// 注意：探测与正式 join 用**同一个 token/sid 形状**（对齐 Web SDK `uA`：
+/// 两次请求完全独立，AP 侧不会把探测当 join，无副作用）。
+pub async fn probe_cloud_proxy(
+    http: &dyn HttpClient,
+    app_id: &str,
+    channel: &str,
+    token: &str,
+    uid: &UidMode,
+    sid: &str,
+) -> CloudProxyProbe {
+    let ids = [AP_SERVICE_IDS[0], CLOUD_PROXY_SERVICE_ID];
+    let json = ap_request_json(
+        app_id,
+        channel,
+        token,
+        uid,
+        vigilrec_config::obs::now_wall_ms() as i64,
+        gen_opid(),
+        sid,
+        &ids,
+    );
+    let (body, content_type) = ap_multipart(&json);
+    let headers = vec![
+        ("Content-Type".to_string(), content_type),
+        ("User-Agent".to_string(), BROWSER_UA.to_string()),
+    ];
+    let unavailable = CloudProxyProbe {
+        available: false,
+        turn_nodes: Vec::new(),
+    };
+    for url in AP_URLS {
+        let fut = http.post(url, &headers, body.clone());
+        let resp = match tokio::time::timeout(Duration::from_secs(AP_TIMEOUT_SECS), fut).await {
+            Err(_) => continue,
+            Ok(Err(e)) => {
+                tracing::debug!(url, error = %e, "云代理探测：AP 候选不可达");
+                continue;
+            }
+            Ok(Ok(r)) => r,
+        };
+        let Ok(text) = resp.text() else {
+            continue;
+        };
+        if !(200..300).contains(&resp.status) {
+            tracing::debug!(url, status = resp.status, "云代理探测：AP 返回非 2xx");
+            continue;
+        }
+        match parse_cloud_proxy_probe(&text) {
+            Ok(probe) => return probe,
+            Err(e) => tracing::debug!(url, error = %e, "云代理探测：响应不可解析"),
+        }
+    }
+    unavailable
 }
 
 /// 用新 token 向 AP 换续期 ticket（Web SDK `updateTicket` 内部的 `hA`）。
@@ -262,6 +338,7 @@ pub async fn connect_and_join(
     uid: &UidMode,
     cancel: &CancelFlag,
     local_ortc_json: &str,
+    cservice_map: Option<&str>,
 ) -> Result<
     (
         tokio_tungstenite::WebSocketStream<
@@ -295,6 +372,7 @@ pub async fn connect_and_join(
             rand_hex(4)
         ),
         vigilrec_config::obs::now_wall_ms() as i64,
+        cservice_map,
     );
     let envelope = join_envelope(&message, &rand_hex(3));
 
@@ -379,7 +457,7 @@ pub(super) async fn wait_join(
                         // 临时诊断：join 响应里的 peers 携带发布者真实的 uid/uint_id
                         // 与 video_ssrc/audio_ssrc，是判断「订阅哪个身份/哪个 ssrc」的依据。
                         tracing::info!(
-                            raw = %text.chars().take(6000).collect::<String>(),
+                            raw = %text.chars().take(20000).collect::<String>(),
                             "join 响应（诊断）"
                         );
                         return Ok(ortc);
@@ -567,6 +645,11 @@ pub(super) struct TrackHub {
     /// 会被**静默丢弃**（没有 `_result` 响应），表现为「订阅看上去发了、网关一条
     /// RTP 都不发」。Web SDK 的 `_subscribe` 也要求连接状态为 `CONNECTED`。
     pub(super) connected: Arc<std::sync::atomic::AtomicBool>,
+    /// 云代理模式下的 relay 候选通知（`on_ice_candidate` 且 `typ==Relay`）。
+    ///
+    /// `None` = 直连模式，不监听。TURN allocate 成功才会产出 relay 候选，
+    /// establish_session 用它做「TURN 就绪」判定。
+    pub(super) relay_ready: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 #[async_trait]
@@ -575,6 +658,21 @@ impl PeerConnectionEventHandler for TrackHub {
         // 轨道事件偶发且必须及时交给主循环；用 `send().await` 背压而不是无界堆积。
         if self.tx.send(track).await.is_err() {
             tracing::debug!("轨道接收端已关闭，丢弃 on_track");
+        }
+    }
+
+    async fn on_ice_candidate(&self, event: webrtc::peer_connection::RTCPeerConnectionIceEvent) {
+        // Relay 策略下只有 relay 候选；拿到第一个即视为 TURN allocation 就绪。
+        if let Some(tx) = &self.relay_ready {
+            if event.candidate.typ == RTCIceCandidateType::Relay {
+                tracing::debug!(
+                    address = %event.candidate.address,
+                    port = event.candidate.port,
+                    relay = ?event.candidate.relay_protocol,
+                    "TURN relay 候选就绪"
+                );
+                let _ = tx.send(());
+            }
         }
     }
 
@@ -590,6 +688,20 @@ impl PeerConnectionEventHandler for TrackHub {
     }
 }
 
+/// 云代理 TURN relay 配置（`agora.cloud_proxy=true` 时由 establish_session 构造）。
+pub(super) struct TurnRelay {
+    /// `turn:{ip}:443?transport=udp`（proxy3 = TURN over UDP 443）。
+    pub(super) url: String,
+    /// `username:password`（password = sha256hex(username)，见凭据推导）。
+    pub(super) credentials: String,
+}
+
+/// relay 候选就绪等待上限（秒）。
+///
+/// TURN allocate（UDP 443 一次往返）正常 <1s；给 5s 覆盖跨境慢链路。超时视为
+/// TURN 不可用，调用方整条重建直连 PC。
+pub(super) const TURN_READY_TIMEOUT_SECS: u64 = 5;
+
 /// 建一个只收的 **offerer** PeerConnection，返回 PC 与本地 offer SDP。
 ///
 /// 为什么必须是 offerer：Agora Web SDK（`AgoraRTC_N-4.20.0.js` 的
@@ -598,8 +710,15 @@ impl PeerConnectionEventHandler for TrackHub {
 /// 指纹写进 join 的 `ortc`；网关 ortc 只当 **answer 素材**。反过来的做法
 /// （用服务端 ortc 伪造 offer 再本地 answer）网关拿不到本地真实参数，
 /// 实测表现为「ICE/DTLS 都通、订阅 ack 成功，但一条 RTP 都不来」。
+///
+/// `turn` 是云代理 TURN relay（docs/02 §1.2 表 16 `agora.cloud_proxy`）：
+/// `Some` 时 ICE 强制 Relay——`turn:{ip}:443?transport=udp`（proxy3 = TURN
+/// over UDP 443）+ `username/password` 凭据（`ApBuffer::turn_credentials`，
+/// 客户端用 join uid 推导）；webrtc-rs turn_relayer 只支持 `turn:` UDP
+/// scheme，与 proxy3 正好匹配。`None` 时标准直连（Google STUN 打洞）。
 pub(super) async fn build_offerer(
     hub: Arc<TrackHub>,
+    turn: Option<&TurnRelay>,
 ) -> Result<(Arc<dyn PeerConnection>, String), DriveError> {
     let mut engine = MediaEngine::default();
     // payload type 必须与后续订阅的 pt 一致（111 opus / 102 H264）。我们的本地
@@ -682,12 +801,30 @@ pub(super) async fn build_offerer(
             )
         })?;
 
-    let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            ..Default::default()
-        }])
-        .build();
+    // 云代理：Relay 策略 + TURN server（去掉 STUN——Relay 模式下 host/srflx
+    // 都不收集，stun_gatherer 不参与）；直连：维持原 Google STUN 打洞。
+    let config = match turn {
+        Some(t) => {
+            let (username, password) = t
+                .credentials
+                .split_once(':')
+                .unwrap_or((t.credentials.as_str(), ""));
+            RTCConfigurationBuilder::new()
+                .with_ice_servers(vec![RTCIceServer {
+                    urls: vec![t.url.to_string()],
+                    username: username.to_string(),
+                    credential: password.to_string(),
+                }])
+                .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
+                .build()
+        }
+        None => RTCConfigurationBuilder::new()
+            .with_ice_servers(vec![RTCIceServer {
+                urls: vec!["stun:stun.l.google.com:19302".to_string()],
+                ..Default::default()
+            }])
+            .build(),
+    };
     let runtime = webrtc::runtime::default_runtime().ok_or_else(|| {
         StreamEnd::infra(
             MediaEnd::Fatal,
@@ -923,6 +1060,7 @@ pub(super) async fn establish_session(
     session_sid: &str,
     http: &Arc<dyn HttpClient>,
     cancel: &CancelFlag,
+    cloud_proxy: bool,
 ) -> Result<LiveSession, DriveError> {
     let (ap, ap_detail_502) = select_ap(
         http.as_ref(),
@@ -931,6 +1069,7 @@ pub(super) async fn establish_session(
         &plan.token,
         &uid,
         session_sid,
+        cloud_proxy,
     )
     .await
     .map_err(|e| super::signal_error_end(&e))?;
@@ -938,6 +1077,7 @@ pub(super) async fn establish_session(
         edges = ?ap.edges,
         uid = ap.uid,
         hint = ?ap_detail_502,
+        turn = ap.turn_nodes.len(),
         "AP 选路完成"
     );
     // 诊断：平台 token 里的身份与最终 join 使用的 uid 表达，和发布者的
@@ -953,19 +1093,70 @@ pub(super) async fn establish_session(
     let join_uid = ap.uid;
     let edges = ap.edges.clone();
 
+    // 云代理 TURN relay（docs/04 §弱网）：节点 + 凭据都拿到才走 Relay；
+    // 缺任一项（未开通/无节点）自动降级直连，不影响录制。
+    let turn = if cloud_proxy {
+        match ap.turn_credentials(join_uid) {
+            Some((url, credentials)) => {
+                tracing::info!(%url, "云代理 TURN relay：使用云代理节点（Relay 策略）");
+                Some(TurnRelay { url, credentials })
+            }
+            None => {
+                tracing::warn!("云代理已启用但 AP 未返回 TURN 节点，回退直连");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // 先建本地 offerer：join_v3 里的 ortc 必须是它的真实 ICE 凭据与 DTLS 指纹。
-    let (track_tx, track_rx) = tokio::sync::mpsc::channel(TRACK_EVENT_CAP);
-    let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let hub = Arc::new(TrackHub {
-        tx: track_tx,
-        connected: Arc::clone(&connected),
-    });
-    let (pc, offer_sdp) = build_offerer(hub).await?;
+    // TURN 模式先等 relay 候选就绪（TURN allocate 完成）；超时整条重建直连。
+    let new_hub = |relay_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>| {
+        let (track_tx, track_rx) = tokio::sync::mpsc::channel(TRACK_EVENT_CAP);
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hub = Arc::new(TrackHub {
+            tx: track_tx,
+            connected: Arc::clone(&connected),
+            relay_ready: relay_tx,
+        });
+        (hub, track_rx, connected)
+    };
+    let (pc, offer_sdp, track_rx, connected, turn_active) = if let Some(t) = turn {
+        let (relay_tx, mut relay_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (hub, track_rx, connected) = new_hub(Some(relay_tx));
+        let (pc, sdp) = build_offerer(hub, Some(&t)).await?;
+        // set_local_description 已触发 gathering；TURN allocate 成功会回调
+        // on_ice_candidate(typ=Relay)。等第一个 relay 候选，超时即判失败，
+        // 整条重建直连 PC（hub/track 通道不复用，旧 PC 直接丢弃）。
+        let wait = tokio::time::timeout(
+            Duration::from_secs(TURN_READY_TIMEOUT_SECS),
+            relay_rx.recv(),
+        )
+        .await;
+        match wait {
+            Ok(Some(())) => {
+                tracing::info!(url = %t.url, "云代理 TURN relay 就绪");
+                (pc, sdp, track_rx, connected, true)
+            }
+            _ => {
+                tracing::warn!(url = %t.url, "TURN 失败回退直连（relay 候选未就绪）");
+                let (hub2, track_rx2, connected2) = new_hub(None);
+                let (pc2, sdp2) = build_offerer(hub2, None).await?;
+                (pc2, sdp2, track_rx2, connected2, false)
+            }
+        }
+    } else {
+        let (hub, track_rx, connected) = new_hub(None);
+        let (pc, sdp) = build_offerer(hub, None).await?;
+        (pc, sdp, track_rx, connected, false)
+    };
     // 只打能力布尔值（不打 SDP 本体）：RTX/FU-A 是弱网帧完整性的前提，
     // 缺了会表现为「包在到、帧全丢、文件只有几帧」，必须能从日志一眼确认。
     tracing::info!(
         rtx = declares_rtx(&offer_sdp),
         fu_a = declares_fu_a(&offer_sdp),
+        turn_relay = turn_active,
         "本地 offer 媒体能力"
     );
     let (ufrag, pwd) = local_ice_credentials(&offer_sdp).ok_or_else(|| {
@@ -985,6 +1176,11 @@ pub(super) async fn establish_session(
     let local_ortc_json =
         local_ortc(&ufrag, &pwd, &fingerprint, &algo).map_err(|e| super::signal_error_end(&e))?;
 
+    // cservice_map 跟随实际连接形态：TURN relay 建连成功才声明；TURN 失败
+    // 回退直连后不能带（docs/04：网关按 cservice_map 选转发面，直连报了会
+    // 与 edge 侧状态不一致）。
+    let cservice_map = if turn_active { Some("1") } else { None };
+
     let conn_token = plan.token.clone();
     let (mut ws, server_ortc_json) = connect_and_join(
         plan,
@@ -993,6 +1189,7 @@ pub(super) async fn establish_session(
         &uid,
         cancel,
         &local_ortc_json,
+        cservice_map,
     )
     .await
     .map_err(|e| super::signal_error_end(&e))?;
@@ -1136,6 +1333,7 @@ pub(super) async fn warm_connection(
     http: Arc<dyn HttpClient>,
     cancel: CancelFlag,
     deadline: tokio::time::Instant,
+    cloud_proxy: bool,
 ) -> Result<WarmSession, DriveError> {
     let mut last_err: Option<DriveError> = None;
     loop {
@@ -1147,7 +1345,16 @@ pub(super) async fn warm_connection(
                     "用户取消录制".to_string(),
                 ));
             }
-            match establish_session(&plan, mode.clone(), &session_sid, &http, &cancel).await {
+            match establish_session(
+                &plan,
+                mode.clone(),
+                &session_sid,
+                &http,
+                &cancel,
+                cloud_proxy,
+            )
+            .await
+            {
                 Ok(sess) => return warm_pump(sess, &cancel, deadline).await,
                 Err(e) => {
                     tracing::debug!(code = %e.code, context = %e.message, "热备连接建立失败，重试");
