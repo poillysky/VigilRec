@@ -362,8 +362,9 @@ impl Engine {
                 ),
             }
         }
-        // 3. 只合并已封口的片。
-        if cfg.output.archive_merge_enabled {
+        // 3. 只合并已封口的片。分轨（`native_guest`）**恒不合并**：不同发言人的
+        //    时间轴互相穿插，拼起来既不能播也毁掉「只留某个人」的用途（docs/03 §6）。
+        if cfg.output.archive_merge_enabled && protocol != "native_guest" {
             self.spawn_rolling_merge(cfg, room, host, room_id, layout, part0_media);
         }
     }

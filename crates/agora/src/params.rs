@@ -31,13 +31,31 @@ pub const MAX_VIDEO_STALL_RESUB: u32 = 12;
 /// 首次视频等待放宽（主播可能晚来/切后台）。
 pub const VIDEO_START_SEC: f64 = 120.0;
 /// RTP 重排窗口。
-pub const RTP_REORDER_WINDOW: usize = 60;
+///
+/// 必须覆盖「NACK → RTX 重传」的往返：窗口 60 在 25fps/1200B 包下只有约
+/// 0.1–0.3s，重传往往在窗口 flush 之后才到，于是每次丢包都被判成永久空洞、
+/// 解包器进修复态只写 IDR（实测多彩 gaps 2/s、文件只有几帧）。512 包≈2–3s，
+/// 足够等到重传把洞补上；录制侧多这点缓冲延迟无影响。
+pub const RTP_REORDER_WINDOW: usize = 512;
 /// 最大重连失败次数。
 pub const MAX_RECONNECT_FAIL: u32 = 10;
 /// NACK 缓冲大小。
 pub const NACK_BUFFER: usize = 8192;
 /// 每包最多 NACK 重传请求数。
 pub const NACK_MAX_PER_PACKET: usize = 20;
+/// 主动 NACK 的发送间隔（毫秒）。
+///
+/// 参考实现用 pion `ConfigureNack` interceptor（`pionrec.go:632-641`，缓冲
+/// 8192 / 每包最多请求 20 次）；本实现按「窗口内现算缺失 + 定时节流」等价
+/// 实现：间隔太密会刷爆 RTCP，太疏则重传往返变长、窗口 flush 前补不齐。
+/// 100ms ≈ 每个洞在窗口（512 包 ≈ 2–3s）内能请求 20+ 次，正好对齐
+/// `NACK_MAX_PER_PACKET` 的语义。
+pub const NACK_INTERVAL_MS: u64 = 100;
+/// 单个 RTCP NACK 报文最多携带的序号对数（NackPair）。
+///
+/// RFC 3550 没有硬上限；取 64 对 = 最多报告约 1024 个连续缺失，足够覆盖
+/// 一个重排窗口的突发丢失，又不会让单个 UDP 报文过大。
+pub const NACK_MAX_PAIRS: usize = 64;
 
 /// codec 枚举（`11§6.5.9` 的「codec 映射」行）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -265,7 +283,9 @@ mod tests {
         assert!((o.video_stall_resub_gap_sec - 8.0).abs() < f64::EPSILON);
         assert_eq!(o.max_video_stall_resub, 12);
         assert!((o.video_start_sec - 120.0).abs() < f64::EPSILON);
-        assert_eq!(o.rtp_reorder, 60);
+        // 重排窗口覆盖 NACK→RTX 往返；60 会让重传总晚于窗口 flush（丢包被
+        // 误判成永久空洞 → 只写 IDR）。这里只校验非零与足够大。
+        assert!(o.rtp_reorder >= 256);
         assert_eq!(o.max_reconnect_fail, 10);
         assert_eq!(o.nack_buffer, 8192);
         assert_eq!(o.nack_max_per_packet, 20);

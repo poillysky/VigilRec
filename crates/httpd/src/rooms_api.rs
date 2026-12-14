@@ -443,7 +443,7 @@ async fn create_room(
         });
         // 添加即预热：后台把封面取下来落盘，列表第一次渲染就走本地缓存，
         // 不依赖「先渲染再取图」那一拍（代理慢时那一拍可能几秒甚至空白）。
-        crate::cover_cache::warm_cover(st.clone(), cover.to_string(), input.platform.clone());
+        crate::cover_cache::warm_cover(st.clone(), cover.to_string());
     }
     // 播种主播名/标题/在线状态：添加弹窗刚刚探测过（或来自子平台房间列表），
     // 直接写运行态，列表首次渲染就是真实信息，不必等下一轮后台探测。
@@ -886,6 +886,8 @@ async fn list_platforms(State(st): State<Arc<AppState>>) -> Json<Value> {
             "room_tabs": cap.room_tabs,
             // 两级分类（大洲 → 地区）；与 room_tabs 二选一，当前只有 BIGO 使用。
             "room_tab_groups": cap.room_tab_groups,
+            // 地区筛选（与分类正交；空数组表示该平台不支持按地区筛选）。
+            "room_regions": cap.room_regions,
             "needs_credential": cap.needs_credential,
             "priority": cap.priority.as_str(),
             "fields": cap.fields,

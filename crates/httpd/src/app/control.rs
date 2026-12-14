@@ -140,6 +140,35 @@ pub trait RoomControl: Send + Sync {
         Err(ApiError::unavailable("录制引擎"))
     }
 
+    /// Pandatv 强制账密登录（「账号登录」按钮）。
+    async fn pandatv_login(&self) -> Result<(), ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    /// Pandatv 登录态三态（`/v1/member/login_info`）。
+    async fn pandatv_state(
+        &self,
+    ) -> Result<vigilrec_sources::adapters::pandatv::LoginState, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    /// SOOP 强制账密登录（`LoginAction.php`，含官方复检）。
+    async fn soop_login(&self) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    /// SOOP 登录态两态+网络位（`get_private_info.php`）。
+    async fn soop_state(&self) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    /// SOOP 动态分类树（一级+二级分类，接口下发）。
+    async fn soop_categories(
+        &self,
+    ) -> Result<Vec<vigilrec_sources::adapters::soop::SoopCategoryTheme>, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
     /// 多采子平台列表（复用鲍鱼聚合平台；多彩=449 同一后端）。
     async fn duocai_platforms(
         &self,
@@ -217,6 +246,7 @@ pub trait RoomControl: Send + Sync {
         &self,
         _platform: &str,
         _tab: &str,
+        _region: &str,
         _limit: u32,
         _offset: u32,
     ) -> Result<(Vec<vigilrec_sources::adapters::RoomSummary>, u64), ApiError> {

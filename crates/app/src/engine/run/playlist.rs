@@ -674,6 +674,7 @@ impl Engine {
             bytes: total_bytes,
             fragments: total_fragments,
             final_media: part0_final,
+            guest_files: Vec::new(),
         })
     }
 }
@@ -733,6 +734,12 @@ impl vigilrec_capture::hls::PlaylistResolver for AdapterPlaylistResolver {
             url: &self.url,
             name: &self.name,
         };
+        // 轻量路径：适配器能凭已缓存的媒体凭据直接换址时只打一次换址接口
+        // （pandatv 的 `v1/live/url`），省掉完整 probe。不支持/无凭据时返回
+        // None，回退下面的「probe → resolve」慢路径。
+        if let Some(StreamPlan::Hls(h)) = self.adapter.refresh_stream(&self.ctx, &roomref).await {
+            return vigilrec_capture::PlaylistRefresh::Swapped(h.url);
+        }
         match self.adapter.probe(&self.ctx, &roomref).await {
             Ok(p) if p.live() => {
                 let current_room = p

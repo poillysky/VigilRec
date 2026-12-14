@@ -9,7 +9,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +19,7 @@ use super::pb::{parse_fields, parse_proto, pb_bytes, pb_int, pb_string, varint, 
 use super::ws::{WsClient, ENDPOINT_9648};
 use super::DuocaiIdentity;
 use super::KiwiError;
+use crate::adapters::list_cache::ListCache;
 
 /// 真人频道（`f2`）：
 /// - `202` = 星秀、`206` = 颜值、`216` = 舞蹈、`208` = 交友（对齐 `docs/04` 频道表）；
@@ -46,8 +46,8 @@ const DETAIL_BATCH: usize = 50;
 
 /// 频道列表「新鲜」窗口：窗口内直接返回内存快照，不回源。
 ///
-/// 过期不等于不可用——`stale_menu` 仍返回旧快照（SWR 首屏），由调用方
-/// 决定是否后台刷新。真正回源的阻塞路径只发生在「内存和磁盘都没有」时。
+/// 过期不等于不可用——`stale_menu` 仍返回旧快照（失败兜底），调用方应优先
+/// 回源刷新、刷新失败才用它，避免打开列表看到隔夜数据。
 const MENU_TTL: Duration = Duration::from_secs(120);
 
 /// 单房详情缓存 TTL：在线判定要求更新鲜，比列表短。
@@ -148,15 +148,13 @@ impl RoomInfo {
     }
 }
 
-struct CachedRooms {
-    rooms: Vec<RoomInfo>,
-    /// `None` = 进程启动时从磁盘快照灌入，一律视为过期（首屏可用，后台刷新）。
-    at: Option<Instant>,
+fn menu_cache() -> &'static ListCache<Vec<RoomInfo>> {
+    static C: OnceLock<ListCache<Vec<RoomInfo>>> = OnceLock::new();
+    C.get_or_init(|| ListCache::new(MENU_TTL, crate::adapters::list_cache::MAX_STALE))
 }
 
-fn menu_cache() -> &'static Mutex<HashMap<i64, CachedRooms>> {
-    static C: OnceLock<Mutex<HashMap<i64, CachedRooms>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(HashMap::new()))
+fn menu_key(menu_id: i64) -> String {
+    menu_id.to_string()
 }
 
 fn detail_cache() -> &'static Mutex<HashMap<i64, (Option<RoomInfo>, Instant)>> {
@@ -165,9 +163,7 @@ fn detail_cache() -> &'static Mutex<HashMap<i64, (Option<RoomInfo>, Instant)>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 磁盘快照是否已尝试灌入内存（只试一次）。
-static SNAPSHOT_LOADED: AtomicBool = AtomicBool::new(false);
-
+/// 磁盘快照是否已尝试灌入内存（由 `ensure_snapshot_loaded` 的 `OnceCell` 保证）。
 /// 快照文件路径：`<data_dir>/state/duocai_menus.json`。
 ///
 /// 不新增 config 字段：与 signer 的身份文件同款约定，`VIGILREC_DATA_DIR`
@@ -180,9 +176,18 @@ fn snapshot_path() -> PathBuf {
     PathBuf::from(base).join("state").join(SNAPSHOT_NAME)
 }
 
-fn read_snapshot() -> Option<HashMap<i64, Vec<RoomInfo>>> {
-    let raw = std::fs::read_to_string(snapshot_path()).ok()?;
-    serde_json::from_str(&raw).ok()
+fn read_snapshot() -> Option<(HashMap<i64, Vec<RoomInfo>>, Duration)> {
+    let path = snapshot_path();
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let map = serde_json::from_str(&raw).ok()?;
+    // 快照的真实年龄由文件 mtime 推算：进程重启后直接把「几小时前的列表」
+    // 当新鲜数据用，正是「打开还是昨晚列表」的根源。
+    let age = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| vigilrec_config::clock::wall().duration_since(t).ok())
+        .unwrap_or(Duration::ZERO);
+    Some((map, age))
 }
 
 fn write_snapshot(snapshot: &HashMap<i64, Vec<RoomInfo>>) {
@@ -201,59 +206,54 @@ fn write_snapshot(snapshot: &HashMap<i64, Vec<RoomInfo>>) {
     }
 }
 
-/// 首次访问缓存时把磁盘快照灌入内存；`at=None` 表示「旧数据，可先展示」。
-fn ensure_snapshot_loaded() {
-    if SNAPSHOT_LOADED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let Some(snap) = read_snapshot() else { return };
-    let mut g = menu_cache().lock().unwrap_or_else(|e| e.into_inner());
-    for (menu, rooms) in snap {
-        g.entry(menu).or_insert(CachedRooms { rooms, at: None });
-    }
+/// 首次访问缓存时把磁盘快照灌入内存。
+///
+/// 用 `seed` 按真实年龄写入：文件只有几秒前就算新鲜，几小时前则必然过期，
+/// 回源失败也不兜底（`ListCache::MAX_STALE` 之外宁可直接报错）。
+async fn ensure_snapshot_loaded() {
+    static LOADED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    LOADED
+        .get_or_init(|| async {
+            let Some((snap, age)) = read_snapshot() else {
+                return;
+            };
+            for (menu, rooms) in snap {
+                menu_cache().seed(&menu_key(menu), rooms, age).await;
+            }
+        })
+        .await;
 }
 
 /// 命中**新鲜**的频道快照。
-pub(crate) fn cached_menu(menu_id: i64) -> Option<Vec<RoomInfo>> {
-    ensure_snapshot_loaded();
-    let g = menu_cache().lock().unwrap_or_else(|e| e.into_inner());
-    g.get(&menu_id)
-        .filter(|c| c.at.is_some_and(|at| at.elapsed() <= MENU_TTL))
-        .map(|c| c.rooms.clone())
+pub(crate) async fn cached_menu(menu_id: i64) -> Option<Vec<RoomInfo>> {
+    ensure_snapshot_loaded().await;
+    menu_cache().fresh(&menu_key(menu_id)).await
 }
 
-/// 命中任意快照（含过期与磁盘恢复）：SWR 首屏先返回它，后台再刷新。
-pub(crate) fn stale_menu(menu_id: i64) -> Option<Vec<RoomInfo>> {
-    ensure_snapshot_loaded();
-    let g = menu_cache().lock().unwrap_or_else(|e| e.into_inner());
-    g.get(&menu_id).map(|c| c.rooms.clone())
+/// 任意快照（含过期与磁盘恢复）：调用方应先回源刷新，刷新失败才退回它。
+pub(crate) async fn stale_menu(menu_id: i64) -> Option<Vec<RoomInfo>> {
+    ensure_snapshot_loaded().await;
+    menu_cache().peek(&menu_key(menu_id)).await
 }
 
-pub(crate) fn store_menu(menu_id: i64, rooms: Vec<RoomInfo>) {
-    store_menus(vec![(menu_id, rooms)]);
+pub(crate) async fn store_menu(menu_id: i64, rooms: Vec<RoomInfo>) {
+    store_menus(vec![(menu_id, rooms)]).await;
 }
 
 /// 批量写入多个频道并**一次性**落盘（六频道刷新只写一次磁盘）。
-pub(crate) fn store_menus(batch: Vec<(i64, Vec<RoomInfo>)>) {
+pub(crate) async fn store_menus(batch: Vec<(i64, Vec<RoomInfo>)>) {
     if batch.is_empty() {
         return;
     }
-    let snapshot = {
-        let mut g = menu_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let now = vigilrec_config::clock::mono();
-        for (menu, rooms) in batch {
-            g.insert(
-                menu,
-                CachedRooms {
-                    rooms,
-                    at: Some(now),
-                },
-            );
-        }
-        g.iter()
-            .map(|(k, v)| (*k, v.rooms.clone()))
-            .collect::<HashMap<_, _>>()
-    };
+    for (menu, rooms) in batch {
+        menu_cache().put(&menu_key(menu), rooms).await;
+    }
+    let snapshot: HashMap<i64, Vec<RoomInfo>> = menu_cache()
+        .snapshot()
+        .await
+        .into_iter()
+        .filter_map(|(k, v)| k.parse::<i64>().ok().map(|k| (k, v)))
+        .collect();
     write_snapshot(&snapshot);
 }
 

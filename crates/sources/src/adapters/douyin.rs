@@ -1074,6 +1074,7 @@ fn plan_url(plan: &StreamPlan) -> &str {
         StreamPlan::Dash(p) => &p.url,
         StreamPlan::Rtmp(p) => &p.url,
         StreamPlan::Native(_) => "",
+        StreamPlan::NativeGuest(_) => "",
         StreamPlan::WebRtc(_) => "",
     }
 }

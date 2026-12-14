@@ -32,6 +32,7 @@ const CATEGORY_BY_ID: Record<string, PlatformCategoryKey> = {
   camsoda: 'overseas',
   amateurtv: 'overseas',
   pandatv: 'overseas',
+  soop: 'overseas',
   bigo: 'overseas',
   fc2: 'overseas',
   baoyu: 'private',

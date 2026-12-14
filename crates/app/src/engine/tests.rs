@@ -457,6 +457,15 @@ mod domain_leg_tests {
             proxy: vigilrec_sources::ProxyLeg::Api,
         });
         assert_eq!(plan_leg(&rtc), Some(ProfileLeg::Api));
+
+        // 分轨与单流共用 api 腿。
+        let guest = StreamPlan::NativeGuest(vigilrec_sources::NativeGuestPlan {
+            channel: vigilrec_bigo::PJoinChannelRes::default(),
+            owner_uid: 0,
+            kind: vigilrec_sources::GuestKind::Hybrid,
+            proxy: vigilrec_sources::ProxyLeg::Api,
+        });
+        assert_eq!(plan_leg(&guest), Some(ProfileLeg::Api));
     }
 
     #[test]

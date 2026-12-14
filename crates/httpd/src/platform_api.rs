@@ -25,6 +25,8 @@ pub fn routers() -> Vec<Router<Arc<AppState>>> {
         crate::stripchat_api::router(),
         crate::fc2_api::router(),
         crate::nsfw_api::router(),
+        crate::pandatv_api::router(),
+        crate::soop_api::router(),
     ]
 }
 

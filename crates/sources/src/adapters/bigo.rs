@@ -17,7 +17,7 @@
 //! `capture` 侧还原，适配器不参与字节处理。
 
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::{AdapterCtx, SourceAdapter};
 use crate::error::SourceError;
 use crate::types::{
-    HlsKeys, HlsPlan, LiveStatus, NativePlan, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan,
-    VariantPolicy,
+    GuestKind, HlsKeys, HlsPlan, LiveStatus, NativeGuestPlan, NativePlan, Probe, ProbeData,
+    ProxyLeg, RoomRef, StreamPlan, VariantPolicy,
 };
 use vigilrec_bigo::{
     BigoError, Hub, PJoinChannelRes, ProxyDialer, RoomKind, Session as LinkdSession, SessionSource,
@@ -297,9 +297,18 @@ fn native_ready(channel: &PJoinChannelRes) -> bool {
     if !ticket_ok || channel.media.is_empty() {
         return false;
     }
-    // 视频多嘉宾与普通房都至少需要一路 video 代理；语音多嘉宾没有视频，
-    // 标准 Native 会话无法承载（需按嘉宾分轨，见 P3）。
+    // 普通房与视频多嘉宾都至少需要一路 video 代理（单流会话按视频路由建流）。
+    // 语音多嘉宾没有视频，走 [`guest_ready`] 的分轨路径。
     !channel.video.is_empty()
+}
+
+/// pJoin 响应能否支撑多嘉宾分轨订阅。
+///
+/// 对齐参考 `OriginStream`（`refs/bigo-live-recorder/internal/bigo/native.go:54-63`）：
+/// 多嘉宾房只要求票据 `cookie` 非空（≤64KB）且 `media` 非空，**视频代理列表允许为空**
+/// ——语音多嘉宾本来就没有视频，混合多嘉宾也可能一个摄像头都没开。
+fn guest_ready(channel: &PJoinChannelRes) -> bool {
+    !channel.cookie.is_empty() && channel.cookie.len() <= 65535 && !channel.media.is_empty()
 }
 
 /// BIGO API 请求串行门。
@@ -573,13 +582,13 @@ struct StudioResp {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct StudioData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64_or_zero")]
     alive: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_lenient")]
     nick_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_lenient")]
     nickname: String,
-    #[serde(default, rename = "roomTopic")]
+    #[serde(default, rename = "roomTopic", deserialize_with = "de_string_lenient")]
     room_topic: String,
     #[serde(default)]
     hls_src: Option<String>,
@@ -594,7 +603,7 @@ struct StudioData {
     /// 更老的响应把头像放在 `ogImage`。
     #[serde(default, rename = "ogImage")]
     og_image: Option<String>,
-    #[serde(default, rename = "needLogin")]
+    #[serde(default, rename = "needLogin", deserialize_with = "de_bool_or_false")]
     need_login: bool,
     /// 本次直播的房间号。主播重新开播时会变化，用于断流恢复时判断换房。
     /// 上游可能给字符串或数字，两种都要接受。
@@ -830,7 +839,7 @@ struct RoomListResp {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RoomListData {
-    #[serde(default, rename = "resCode")]
+    #[serde(default, rename = "resCode", deserialize_with = "de_string_lenient")]
     res_code: String,
     /// 只有数组才算合法；`null` 与对象都会在这里被当作上游结构变化。
     #[serde(default)]
@@ -843,19 +852,19 @@ struct RoomListItem {
     /// 实测是字符串，但容忍数字形态，避免上游换类型时整个列表报错。
     #[serde(default, deserialize_with = "de_id_string")]
     bigo_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_lenient")]
     nick_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_lenient")]
     room_topic: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_or_zero")]
     user_count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_lenient")]
     cover_m: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_lenient")]
     cover_l: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_lenient")]
     data1: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64_or_zero")]
     is_locked: i64,
 }
 
@@ -872,6 +881,61 @@ where
         serde_json::Value::Null => Ok(String::new()),
         _ => Err(D::Error::custom("bigo_id 类型非法")),
     }
+}
+
+/// 展示字符串：字符串/数字/`null` 都接受，其它形态报错。
+///
+/// BIGO 不同地区下发的字段完整度不一致（实测部分地区 `nick_name` /
+/// `room_topic` / `cover_*` 直接给 `null`），用普通 `String` 会让**整个列表**
+/// 解析失败，所以展示字段一律走这个宽松版本，`null` 落成空串。
+fn de_string_lenient<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Ok(s.trim().to_string()),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        serde_json::Value::Null => Ok(String::new()),
+        _ => Err(D::Error::custom("字符串字段类型非法")),
+    }
+}
+
+/// 计数类字段：数字/数字字符串/`null` 都接受，非法值当 0。
+fn de_u64_or_zero<'de, D>(d: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+/// 整数类字段：数字/数字字符串/`null` 都接受，非法值当 0。
+fn de_i64_or_zero<'de, D>(d: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+/// 布尔字段：`true`/`false`/0/1/`null` 都接受，其它当 false。
+fn de_bool_or_false<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Bool(b) => b,
+        serde_json::Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
+        serde_json::Value::String(s) => matches!(s.trim(), "1" | "true" | "True"),
+        _ => false,
+    })
 }
 
 /// `Option<String>`：字符串/数字都接受，`null`/缺失为 `None`。
@@ -917,81 +981,103 @@ impl Bigo {
                 "未知 BIGO 地区: {tab}（可用分类以官网地区列表为准）"
             )));
         }
-        let url = format!(
-            "{API_BASE}/OInterfaceWeb/vedioList/5?tabType={}&fetchNum={BIGO_ROOM_FETCH_NUM}",
-            urlencode(tab)
-        );
-        let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
-        wait_turn().await;
-        let resp = api
-            .get(&url, &list_headers(ctx.platform_cfg()))
+        // 统一缓存：同地区 60s 内直读；过期必回源（准）；失败才退旧快照（快）。
+        list_cache()
+            .get_or_load(tab, || list_rooms_uncached(ctx, tab))
             .await
-            .map_err(SourceError::Network)?;
-        if !resp.is_success() {
-            if matches!(resp.status, 429 | 403) {
-                return Err(rate_limited(&resp, "列表接口").await);
-            }
-            return Err(SourceError::Upstream(format!(
-                "BIGO 列表接口返回 HTTP {}",
-                resp.status
-            )));
-        }
-
-        let parsed: RoomListResp = serde_json::from_slice(&resp.body)
-            .map_err(|e| SourceError::Upstream(format!("BIGO 列表响应解析失败: {e}")))?;
-        if parsed.code != 0 {
-            return Err(SourceError::Upstream(format!(
-                "BIGO 列表接口 code={}",
-                parsed.code
-            )));
-        }
-        let data = parsed
-            .data
-            .ok_or_else(|| SourceError::Upstream("BIGO 列表响应缺少 data".into()))?;
-        // resCode=1 表示该地区当前没有在播房间（如澳门/新西兰），不是接口故障。
-        // 直接返回空列表，让前端显示「共 0 个」，而不是弹一条上游错误。
-        if data.res_code != "0" && data.res_code != "1" {
-            return Err(SourceError::Upstream(format!(
-                "BIGO 列表接口 resCode={}",
-                data.res_code
-            )));
-        }
-        let items = match data.data {
-            Some(items) => items,
-            None if data.res_code == "1" => Vec::new(),
-            None => return Err(SourceError::Upstream("BIGO 列表 data 不是数组".into())),
-        };
-
-        let mut seen = HashSet::new();
-        let mut out = Vec::with_capacity(items.len().min(BIGO_ROOM_FETCH_NUM));
-        for it in items {
-            let Ok(id) = it.bigo_id.trim().parse::<u64>() else {
-                continue;
-            };
-            if !seen.insert(id) {
-                continue;
-            }
-            let cover = [&it.cover_m, &it.data1, &it.cover_l]
-                .into_iter()
-                .map(|s| s.trim())
-                .find(|s| !s.is_empty())
-                .unwrap_or_default()
-                .to_string();
-            out.push(BigoRoom {
-                room_id: id,
-                name: it.nick_name.trim().to_string(),
-                title: it.room_topic.trim().to_string(),
-                cover,
-                online: true,
-                viewers: it.user_count,
-                locked: it.is_locked != 0,
-            });
-            if out.len() >= BIGO_ROOM_FETCH_NUM {
-                break;
-            }
-        }
-        Ok(out)
     }
+}
+
+/// BIGO 列表缓存（统一 [`crate::adapters::list_cache::ListCache`]）：按地区缓存 60s。
+static LIST_CACHE: OnceLock<crate::adapters::list_cache::ListCache<Vec<BigoRoom>>> =
+    OnceLock::new();
+const LIST_TTL: Duration = Duration::from_secs(60);
+
+fn list_cache() -> &'static crate::adapters::list_cache::ListCache<Vec<BigoRoom>> {
+    LIST_CACHE.get_or_init(|| {
+        crate::adapters::list_cache::ListCache::new(
+            LIST_TTL,
+            crate::adapters::list_cache::MAX_STALE,
+        )
+    })
+}
+
+/// 不带缓存的列表拉取（统一缓存的回源实现）。
+async fn list_rooms_uncached(ctx: &AdapterCtx, tab: &str) -> Result<Vec<BigoRoom>, SourceError> {
+    let url = format!(
+        "{API_BASE}/OInterfaceWeb/vedioList/5?tabType={}&fetchNum={BIGO_ROOM_FETCH_NUM}",
+        urlencode(tab)
+    );
+    let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    wait_turn().await;
+    let resp = api
+        .get(&url, &list_headers(ctx.platform_cfg()))
+        .await
+        .map_err(SourceError::Network)?;
+    if !resp.is_success() {
+        if matches!(resp.status, 429 | 403) {
+            return Err(rate_limited(&resp, "列表接口").await);
+        }
+        return Err(SourceError::Upstream(format!(
+            "BIGO 列表接口返回 HTTP {}",
+            resp.status
+        )));
+    }
+
+    let parsed: RoomListResp = serde_json::from_slice(&resp.body)
+        .map_err(|e| SourceError::Upstream(format!("BIGO 列表响应解析失败: {e}")))?;
+    if parsed.code != 0 {
+        return Err(SourceError::Upstream(format!(
+            "BIGO 列表接口 code={}",
+            parsed.code
+        )));
+    }
+    let data = parsed
+        .data
+        .ok_or_else(|| SourceError::Upstream("BIGO 列表响应缺少 data".into()))?;
+    // resCode=1 表示该地区当前没有在播房间（如澳门/新西兰），不是接口故障。
+    // 直接返回空列表，让前端显示「共 0 个」，而不是弹一条上游错误。
+    if data.res_code != "0" && data.res_code != "1" {
+        return Err(SourceError::Upstream(format!(
+            "BIGO 列表接口 resCode={}",
+            data.res_code
+        )));
+    }
+    let items = match data.data {
+        Some(items) => items,
+        None if data.res_code == "1" => Vec::new(),
+        None => return Err(SourceError::Upstream("BIGO 列表 data 不是数组".into())),
+    };
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len().min(BIGO_ROOM_FETCH_NUM));
+    for it in items {
+        let Ok(id) = it.bigo_id.trim().parse::<u64>() else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        let cover = [&it.cover_m, &it.data1, &it.cover_l]
+            .into_iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        out.push(BigoRoom {
+            room_id: id,
+            name: it.nick_name.trim().to_string(),
+            title: it.room_topic.trim().to_string(),
+            cover,
+            online: true,
+            viewers: it.user_count,
+            locked: it.is_locked != 0,
+        });
+        if out.len() >= BIGO_ROOM_FETCH_NUM {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn map_post_error(e: vigilrec_net::NetError) -> SourceError {
@@ -1408,10 +1494,25 @@ impl SourceAdapter for Bigo {
                             );
                         } else {
                             let kind = channel.room_kind();
-                            if kind == RoomKind::AudioMultiGuest {
-                                return Err(SourceError::Unsupported(
-                                    "BIGO 语音多嘉宾房需要按嘉宾分轨，当前版本暂不支持".into(),
-                                ));
+                            if kind.is_multi_guest() {
+                                // 多嘉宾房把每个发言人当独立流，网页混流不可信，
+                                // 强制原生分轨（docs/04 §4）。
+                                if !guest_ready(&channel) {
+                                    return Err(SourceError::Upstream(
+                                        "BIGO 多嘉宾房必须使用原生取流，但平台未下发完整媒体票据"
+                                            .into(),
+                                    ));
+                                }
+                                return Ok(StreamPlan::NativeGuest(NativeGuestPlan {
+                                    channel,
+                                    owner_uid,
+                                    kind: match kind {
+                                        RoomKind::AudioMultiGuest => GuestKind::Audio,
+                                        _ => GuestKind::Hybrid,
+                                    },
+                                    // 与单流同因：原生媒体按源 IP 限地域，必须走 api 腿。
+                                    proxy: ProxyLeg::Api,
+                                }));
                             }
                             if native_ready(&channel) {
                                 let plan = NativePlan {
@@ -1421,16 +1522,10 @@ impl SourceAdapter for Bigo {
                                     // IP 限地域，直连必超时/被取消（与 Linkd 同因）。
                                     proxy: ProxyLeg::Api,
                                 };
-                                // 多嘉宾房网页混流不可信，始终原生优先。
-                                if kind.is_multi_guest() || !web_first {
+                                if !web_first {
                                     return Ok(StreamPlan::Native(plan));
                                 }
                                 native_candidate = Some(plan);
-                            } else if kind.is_multi_guest() {
-                                return Err(SourceError::Upstream(
-                                    "BIGO 多嘉宾房必须使用原生取流，但平台未下发完整媒体票据"
-                                        .into(),
-                                ));
                             }
                         }
                     }
@@ -1965,6 +2060,30 @@ mod tests {
     }
 
     #[test]
+    fn guest_ready_needs_ticket_and_audio_routes_only() {
+        let proxy = vigilrec_bigo::MediaProxy {
+            ip: 0x7f00_0001,
+            tcp: vec![443],
+            udp: Vec::new(),
+        };
+        let mut channel = PJoinChannelRes {
+            cookie: b"ticket".to_vec(),
+            ..Default::default()
+        };
+        assert!(!guest_ready(&channel), "缺少音频代理不能分轨");
+        channel.media = vec![proxy.clone()];
+        // 语音多嘉宾本来就没有视频代理，`video` 为空不能否决分轨。
+        assert!(guest_ready(&channel));
+        // 混合多嘉宾即使有视频代理也照常通过。
+        channel.video = vec![proxy];
+        assert!(guest_ready(&channel));
+        channel.cookie.clear();
+        assert!(!guest_ready(&channel), "缺少票据不能分轨");
+        channel.cookie = vec![b'x'; 65536];
+        assert!(!guest_ready(&channel), "票据超过 64KB 不能分轨");
+    }
+
+    #[test]
     fn playback_candidates_prefer_pjoin_hls_and_dedupe() {
         let cdn = vec!["https://cdn.example/c.m3u8".to_string()];
         let got = playback_candidates(
@@ -2085,7 +2204,9 @@ mod tests {
         let body = r#"{"code":0,"data":{"resCode":"1001","data":[]}}"#;
         let client = std::sync::Arc::new(FakeBigo::new(200, "").with_get(body));
         let ctx = ctx_with(client, "");
-        let err = Bigo::list_rooms(&ctx, "ALL").await.unwrap_err();
+        // 用不与其它用例共享的 tab：`list_rooms` 走统一 ListCache，同一 key
+        // 的成功结果会缓存 60s，复用 "ALL" 会让「期望报错」的用例读到缓存。
+        let err = Bigo::list_rooms(&ctx, "HK").await.unwrap_err();
         assert!(matches!(err, SourceError::Upstream(_)), "{err:?}");
         assert!(err.to_string().contains("1001"));
     }
@@ -2157,12 +2278,32 @@ mod tests {
         assert!(rooms.is_empty());
     }
 
+    /// 部分地区字段整条给 `null`：不能因为一个 null 让整个列表解析失败。
+    #[tokio::test]
+    async fn list_rooms_tolerates_null_fields() {
+        let body = r#"{"code":0,"data":{"resCode":"0","data":[
+            {"bigo_id":"100","nick_name":null,"room_topic":null,"user_count":null,
+             "cover_m":null,"cover_l":null,"data1":null,"is_locked":null},
+            {"bigo_id":"200","nick_name":"Bob","room_topic":"t","user_count":"7",
+             "cover_m":"https://img/c.jpg"}
+        ]}}"#;
+        let client = std::sync::Arc::new(FakeBigo::new(200, "").with_get(body));
+        let ctx = ctx_with(client, "");
+        let rooms = Bigo::list_rooms(&ctx, "TH").await.unwrap();
+        assert_eq!(rooms.len(), 2);
+        assert_eq!(rooms[0].room_id, 100);
+        assert_eq!(rooms[0].name, "");
+        assert_eq!(rooms[0].cover, "");
+        assert_eq!(rooms[1].viewers, 7);
+        assert_eq!(rooms[1].cover, "https://img/c.jpg");
+    }
+
     #[tokio::test]
     async fn list_rooms_non_array_data_is_upstream() {
         let body = r#"{"code":0,"data":{"resCode":"0","data":null}}"#;
         let client = std::sync::Arc::new(FakeBigo::new(200, "").with_get(body));
         let ctx = ctx_with(client, "");
-        let err = Bigo::list_rooms(&ctx, "ALL").await.unwrap_err();
+        let err = Bigo::list_rooms(&ctx, "TW").await.unwrap_err();
         assert!(matches!(err, SourceError::Upstream(_)), "{err:?}");
     }
 

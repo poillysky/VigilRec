@@ -411,6 +411,12 @@ pub struct SubscribeRequest {
     pub stream_type: &'static str,
     /// SSRC。
     pub ssrc_id: u64,
+    /// 是否让网关按 NACK 重传（Agora 自己的 `rtx` 开关）。
+    ///
+    /// 参考实现写 `false`，但实测写 `false` 时网关**一个重传包都不发**
+    /// （`rtx` 计数恒 0），弱网丢包只能靠等下一个 IDR，表现为长时间卡住、
+    /// 文件只有几帧。视频订阅置 `true`，配合本端 PT 103 的 RTX 还原。
+    pub rtx: bool,
 }
 
 impl SubscribeRequest {
@@ -420,6 +426,7 @@ impl SubscribeRequest {
             stream_id,
             stream_type: "video",
             ssrc_id,
+            rtx: true,
         }
     }
 
@@ -429,6 +436,7 @@ impl SubscribeRequest {
             stream_id,
             stream_type: "audio",
             ssrc_id,
+            rtx: false,
         }
     }
 
@@ -445,12 +453,13 @@ impl SubscribeRequest {
             concat!(
                 "{{\"_id\":\"{}\",\"_type\":\"subscribe\",\"_message\":{{",
                 "\"stream_id\":{},\"stream_type\":\"{}\",\"mode\":\"live\",",
-                "\"codec\":\"h264\",\"p2p_id\":1,\"twcc\":false,\"rtx\":false,",
+                "\"codec\":\"h264\",\"p2p_id\":1,\"twcc\":false,\"rtx\":{},",
                 "\"extend\":\"\",\"ssrcId\":{}}}}}"
             ),
             rand_hex(3),
             self.stream_id.json(),
             self.stream_type,
+            self.rtx,
             ssrc
         )
     }
@@ -1423,7 +1432,9 @@ mod tests {
         assert!(js.contains("\"ssrcId\":222"));
         assert!(js.contains("\"p2p_id\":1"));
         assert!(js.contains("\"twcc\":false"));
-        assert!(js.contains("\"rtx\":false"));
+        // 视频订阅必须开 rtx：写 false 时网关不发任何重传包，弱网只能等下一个
+        // IDR（实测卡几十秒、文件只有几帧）。音频不需要重传。
+        assert!(js.contains("\"rtx\":true"));
         assert!(js.contains("\"extend\":\"\""));
         assert!(js.contains("\"_id\":\""));
         let a = SubscribeRequest::audio(StreamId::Num(11), 333);

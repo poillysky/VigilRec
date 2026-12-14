@@ -9,7 +9,7 @@
 //! `tab` 是首页四分区，缺省 `girls`；非法值返回 400 而不是静默降级——
 //! 静默降级会让前端以为某个分区「没有房间」，实际是参数拼错了。
 //!
-//! `q` 为空时整页结果走 20s 微缓存（`crate::rooms_cache`）：一次上游 200–800ms，
+//! `q` 为空时整页结果走 3s 瞬时防抖（`crate::rooms_cache`，语义缓存由 `ListCache` 负责）：
 //! 重复打开弹窗/切回标签页不该重打；`refresh=1` 强制回源。
 
 use std::sync::Arc;
@@ -40,7 +40,7 @@ pub struct RoomsQuery {
     pub limit: Option<u32>,
     /// 翻页偏移。
     pub offset: Option<u32>,
-    /// `1` / `true` → 绕过 20s 微缓存强制回源。
+    /// `1` / `true` → 绕过 3s 防抖并强制回源。
     pub refresh: Option<String>,
 }
 
@@ -99,7 +99,7 @@ async fn list_rooms(
     }
     let keyword = q.q.unwrap_or_default().trim().to_lowercase();
     if keyword.is_empty() {
-        // 无关键字整页结果带 20s 微缓存：一次上游 200–800ms，重复打开不该重打。
+        // 无关键字整页结果带 3s 瞬时防抖；60s 语义缓存与单飞在平台 ListCache 里。
         // `sort|tag` 进 `variant`，否则换排序会命中旧页。
         let key = crate::rooms_cache::Key::new("stripchat", &tab, limit, offset)
             .with_variant(&format!("{sort}|{tag}"));

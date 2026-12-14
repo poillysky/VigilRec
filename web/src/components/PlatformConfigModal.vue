@@ -4,8 +4,9 @@
      中文标签是展示层的事：后端只给 key，翻译表放在本文件。 -->
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { BaoyuSubPlatform, BaoyuTokenState, Platform, PlatformField } from '../api/types'
+import type { BaoyuSubPlatform, BaoyuTokenState, PandatvStateReply, SoopStateReply, Platform, PlatformField } from '../api/types'
 import { api } from '../api/client'
+import { useAppStore } from '../stores/app'
 import { describeError, ui } from '../stores/ui'
 import SelDropdown from './SelDropdown.vue'
 import SwToggle from './SwToggle.vue'
@@ -174,8 +175,17 @@ const allFields = computed<PlatformField[]>(() => props.platform?.fields ?? [])
  * `/api/mouflon/keys`（`has_mouflon` 为真时才出现）。
  */
 const fields = computed<PlatformField[]>(() =>
-  allFields.value.filter((f) => f.key !== 'mouflon_keys'),
+  allFields.value.filter(
+    (f) =>
+      f.key !== 'mouflon_keys' &&
+      // 账密登录平台（Pandatv / SOOP）的账号/密码收进「登录」栏，与登录按钮
+      // 同一个操作区：在字段网格里再渲染一份会有两个输入框写同一个 key，
+      // 用户不知道该填哪个。
+      !(isCredentialLogin.value && (f.key === 'username' || f.key === 'password')),
+  ),
 )
+
+const store = useAppStore()
 
 /** 该平台是否用 MOUFLON 加密（矩阵里声明了 `mouflon_keys` 就是）。 */
 const hasMouflon = computed(() => allFields.value.some((f) => f.key === 'mouflon_keys'))
@@ -412,12 +422,14 @@ async function baoyuLogin(kind: 'member' | 'guest'): Promise<void> {
     const r = kind === 'member' ? await aggEp.value.login() : await aggEp.value.guest()
     if (r.ok) ui.ok(r.message)
     else ui.err(r.message)
-    await loadBaoyuState()
   } catch (e) {
     ui.err(describeError(e))
   } finally {
+    // 只让「登录请求本身」占用按钮：状态/子平台列表的刷新可能因上游慢而
+    // 耗时，若在这里 await，按钮会一直停在「登录中…」。
     baoyuBusy.value = null
   }
+  void loadBaoyuState()
 }
 
 /** 登录态胶囊：未登录 / 游客 / 会员。 */
@@ -427,6 +439,110 @@ const baoyuBadge = computed(() => {
   if (st.active === 'member') return { text: '会员已登录', cls: 'bg-emerald-50 text-emerald-600' }
   return { text: '游客模式', cls: 'bg-amber-50 text-amber-600' }
 })
+
+// ---------------------------------------------------------------- Pandatv 登录
+
+/**
+ * 账密登录平台（pandalive.co.kr / SOOP）。
+ *
+ * 与鲍鱼/多彩的聚合平台登录完全不同构：无游客槽、无子平台列表。
+ * 两家的登录态口径不同（docs/04）：
+ * - Pandatv 三态 `is_login/is_adult/net_fail`（19+ 可见性 = is_adult）；
+ * - SOOP 两态+网络位 `is_login/login_id/nick/net_fail`（19+/限区房要登录态）。
+ * `net_fail` 都是网络/风控失败，不等于未登录。
+ * 登录区按平台身份渲染（能力位缺失时不能让账号/密码输入框跟着消失）。
+ */
+const isPandatv = computed(() => props.platform?.id === 'pandatv')
+const isSoop = computed(() => props.platform?.id === 'soop')
+/** 是否渲染账密登录区（两家共用一套模板）。 */
+const isCredentialLogin = computed(() => isPandatv.value || isSoop.value)
+const pandatvState = ref<PandatvStateReply | null>(null)
+const soopState = ref<SoopStateReply | null>(null)
+const credLoginBusy = ref(false)
+
+async function loadPandatvState(): Promise<void> {
+  if (!isPandatv.value) return
+  try {
+    pandatvState.value = await api.pandatvState()
+  } catch {
+    // 读不到登录态不挡配置本身；null 徽标显示「未检查」。
+    pandatvState.value = null
+  }
+}
+
+async function loadSoopState(): Promise<void> {
+  if (!isSoop.value) return
+  try {
+    soopState.value = await api.soopState()
+  } catch {
+    soopState.value = null
+  }
+}
+
+/**
+ * 登录前先把账号/密码落盘。
+ *
+ * 后端 `/api/platforms/{id}/login` 读的是**已保存**配置：不先写盘，
+ * 用户刚在登录栏敲的新账号密码不会生效。密码仍是后端下发的遮码串
+ * （用户没动过）时跳过，避免把 `***` 写回去冲掉旧密码。
+ */
+async function persistCredential(platformId: string): Promise<void> {
+  const saved = flatten(props.value)
+  const username = str(draft.value.username ?? '').trim()
+  if (username && !isMasked(username) && username !== str(saved.username ?? '').trim()) {
+    await store.updateField(`platforms_cfg.${platformId}.username`, username)
+  }
+  const pw = draft.value.password
+  if (typeof pw === 'string' && pw.trim() && !isMasked(pw) && pw.trim() !== str(saved.password ?? '')) {
+    await store.updateField(`platforms_cfg.${platformId}.password`, pw.trim())
+  }
+}
+
+async function credentialLogin(): Promise<void> {
+  const platformId = props.platform?.id
+  if (!platformId) return
+  credLoginBusy.value = true
+  try {
+    await persistCredential(platformId)
+    const r =
+      platformId === 'soop' ? await api.soopLogin() : await api.pandatvLogin()
+    if (r.ok) ui.ok(r.message)
+    else ui.err(r.message)
+    if (platformId === 'soop') await loadSoopState()
+    else await loadPandatvState()
+  } catch (e) {
+    ui.err(describeError(e))
+  } finally {
+    credLoginBusy.value = false
+  }
+}
+
+/** 登录态胶囊（Pandatv）：未登录 / 已登录·19+ / 已登录·未认证 / 检查失败。 */
+const pandatvBadge = computed(() => {
+  const st = pandatvState.value
+  if (!st) return { text: '未检查', cls: 'bg-slate-100 text-slate-500' }
+  if (st.net_fail) return { text: '检查失败', cls: 'bg-amber-50 text-amber-600' }
+  if (!st.is_login) return { text: '未登录', cls: 'bg-slate-100 text-slate-500' }
+  return st.is_adult
+    ? { text: '已登录 · 19+', cls: 'bg-emerald-50 text-emerald-600' }
+    : { text: '已登录 · 未 19+ 认证', cls: 'bg-amber-50 text-amber-600' }
+})
+
+/** 登录态胶囊（SOOP）：未登录 / 已登录·昵称 / 检查失败。 */
+const soopBadge = computed(() => {
+  const st = soopState.value
+  if (!st) return { text: '未检查', cls: 'bg-slate-100 text-slate-500' }
+  if (st.net_fail) return { text: '检查失败', cls: 'bg-amber-50 text-amber-600' }
+  if (!st.is_login) return { text: '未登录', cls: 'bg-slate-100 text-slate-500' }
+  const who = st.nick || st.login_id
+  return {
+    text: who ? `已登录 · ${who}` : '已登录',
+    cls: 'bg-emerald-50 text-emerald-600',
+  }
+})
+
+/** 账密登录区当前用的徽标（按平台分派）。 */
+const credLoginBadge = computed(() => (isSoop.value ? soopBadge.value : pandatvBadge.value))
 
 function onBaoyuPick(items: Array<{ url: string; name: string }>): void {
   baoyuOpen.value = false
@@ -445,7 +561,11 @@ watch(
   () => props.platform?.id,
   () => {
     baoyuState.value = null
+    pandatvState.value = null
+    soopState.value = null
     void loadBaoyuState()
+    void loadPandatvState()
+    void loadSoopState()
   },
   { immediate: true },
 )
@@ -678,9 +798,11 @@ watch(
               </button>
             </div>
 
-            <!-- 聚合平台：先登录，再按「子平台 → 房间」两级挑房间 -->
+            <!-- 聚合平台：先登录，再按「子平台 → 房间」两级挑房间。
+                 账密登录平台（Pandatv / SOOP）走下面的专用登录区，这里必须排除，
+                 否则会出现两个「登录」区块。 -->
             <section
-              v-if="caps?.login"
+              v-if="caps?.login && !isCredentialLogin"
               class="rounded-xl border border-slate-200/80 overflow-hidden"
             >
               <div class="px-4 py-2.5 bg-slate-50/70 border-b border-slate-200/70 flex items-center gap-2">
@@ -717,6 +839,87 @@ watch(
                   @click="baoyuOpen = true"
                 >
                   浏览房间
+                </button>
+              </div>
+            </section>
+
+            <!-- 账密登录平台（Pandatv：19+ 可见性；SOOP：19+/限区/密码房）。
+                 两家共用一套账号/密码 + 登录按钮模板，登录态徽标按平台分派。
+                 条件只认平台身份：能力位缺失时不能让账号/密码输入框跟着消失。 -->
+            <section
+              v-if="isCredentialLogin"
+              class="rounded-xl border border-slate-200/80 overflow-hidden"
+            >
+              <div class="px-4 py-2.5 bg-slate-50/70 border-b border-slate-200/70 flex items-center gap-2">
+                <span class="w-1 h-3.5 rounded-full bg-emerald-500"></span>
+                <span class="text-xs font-semibold text-slate-700">{{ platformLabel(platform) }}登录</span>
+                <span
+                  class="text-[11px] px-1.5 py-0.5 rounded"
+                  :class="credLoginBadge.cls"
+                >
+                  {{ credLoginBadge.text }}
+                </span>
+              </div>
+              <div class="px-3 pt-2 pb-3 flex flex-col gap-2">
+                <!-- 账号/密码：登录按钮的输入口，和按钮在同一个操作区，
+                     不再散在字段网格里（否则一处输入、另一处按钮，用户会漏填）。
+                     两者并排一行，省掉一段纵向空间。 -->
+                <div class="grid grid-cols-2 gap-2">
+                  <div class="flex flex-col gap-1">
+                    <span class="text-xs font-medium text-slate-500">账号</span>
+                    <input
+                      class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
+                      type="text"
+                      autocomplete="username"
+                      :value="str(draft.username ?? '')"
+                      placeholder="请输入账号"
+                      @input="setField('username', ($event.target as HTMLInputElement).value)"
+                    />
+                  </div>
+                  <div class="flex flex-col gap-1">
+                    <span class="text-xs font-medium text-slate-500">密码</span>
+                    <div class="relative">
+                      <input
+                        class="w-full px-3 py-2 pr-9 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
+                        :type="revealed.has('password') ? 'text' : 'password'"
+                        autocomplete="current-password"
+                        :value="passwordValue('password')"
+                        :placeholder="isMasked(draft.password) ? '已设置' : '请输入密码'"
+                        @input="
+                          onPasswordInput('password', ($event.target as HTMLInputElement).value)
+                        "
+                      />
+                      <button
+                        type="button"
+                        class="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                        :disabled="peekBusy === 'password'"
+                        :title="revealed.has('password') ? '隐藏' : '显示'"
+                        @click="toggleReveal('password')"
+                      >
+                        <svg
+                          viewBox="0 0 24 24"
+                          class="w-4 h-4"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.7"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z" />
+                          <circle cx="12" cy="12" r="2.6" />
+                          <path v-if="revealed.has('password')" d="M4 20 20 4" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="mt-0.5 self-start px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 disabled:opacity-50"
+                  :disabled="credLoginBusy"
+                  @click="credentialLogin"
+                >
+                  {{ credLoginBusy ? '登录中…' : '账号登录' }}
                 </button>
               </div>
             </section>

@@ -11,8 +11,8 @@ use super::super::*;
 use super::staging_container_for;
 
 use vigilrec_sources::{
-    Container, DashPlan, DirectPlan, FlvPlan, HlsKeys, HlsPlan, NativePlan, ProxyLeg, RtmpPlan,
-    StreamPlan, VariantPolicy, WebRtcPlan,
+    Container, DashPlan, DirectPlan, FlvPlan, GuestKind, HlsKeys, HlsPlan, NativeGuestPlan,
+    NativePlan, ProxyLeg, RtmpPlan, StreamPlan, VariantPolicy, WebRtcPlan,
 };
 
 fn hls() -> StreamPlan {
@@ -80,6 +80,15 @@ fn staging_container_covers_every_plan_variant() {
             StreamPlan::Native(NativePlan {
                 channel: vigilrec_bigo::PJoinChannelRes::default(),
                 owner_uid: 0,
+                proxy: ProxyLeg::Api,
+            }),
+            "ts",
+        ),
+        (
+            StreamPlan::NativeGuest(NativeGuestPlan {
+                channel: vigilrec_bigo::PJoinChannelRes::default(),
+                owner_uid: 0,
+                kind: GuestKind::Audio,
                 proxy: ProxyLeg::Api,
             }),
             "ts",

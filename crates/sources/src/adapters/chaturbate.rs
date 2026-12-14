@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::adapter::{AdapterCtx, SourceAdapter};
-use crate::adapters::room_list::RoomSummary;
+use crate::adapters::room_list::{region_matches, region_of_country_code, RoomSummary};
 use crate::error::SourceError;
 use crate::types::{
     HlsKeys, HlsPlan, LiveStatus, Probe, ProbeData, ProbeFlags, ProxyLeg, RoomRef, StreamPlan,
@@ -191,11 +191,24 @@ struct CbRoom {
     gender: String,
     is_new: bool,
     is_hd: bool,
+    /// 2 字母国家码（大写）；上游列表没给时为空。
+    country: String,
 }
 
-type ListCache = tokio::sync::Mutex<Option<(std::time::Instant, Vec<CbRoom>)>>;
-static LIST_CACHE: std::sync::OnceLock<ListCache> = std::sync::OnceLock::new();
+/// v1 全量列表缓存（统一 [`crate::adapters::list_cache::ListCache`]）：
+/// 60s 内直读；过期必回源；回源失败才退回 30 分钟内的旧快照。
+static LIST_CACHE: std::sync::OnceLock<crate::adapters::list_cache::ListCache<Vec<CbRoom>>> =
+    std::sync::OnceLock::new();
 const LIST_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn list_cache() -> &'static crate::adapters::list_cache::ListCache<Vec<CbRoom>> {
+    LIST_CACHE.get_or_init(|| {
+        crate::adapters::list_cache::ListCache::new(
+            LIST_TTL,
+            crate::adapters::list_cache::MAX_STALE,
+        )
+    })
+}
 
 fn affiliate(ctx: &AdapterCtx) -> String {
     ctx.platform_cfg()
@@ -207,15 +220,13 @@ fn affiliate(ctx: &AdapterCtx) -> String {
 }
 
 async fn fetch_all_rooms(ctx: &AdapterCtx) -> Result<Vec<CbRoom>, SourceError> {
-    let cache = LIST_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
-    {
-        let guard = cache.lock().await;
-        if let Some((at, rooms)) = guard.as_ref() {
-            if at.elapsed() < LIST_TTL {
-                return Ok(rooms.clone());
-            }
-        }
-    }
+    list_cache()
+        .get_or_load("v1:all", || fetch_all_rooms_uncached(ctx))
+        .await
+}
+
+/// 不带缓存的全量拉取（统一缓存的回源实现）。
+async fn fetch_all_rooms_uncached(ctx: &AdapterCtx) -> Result<Vec<CbRoom>, SourceError> {
     let url = format!(
         "{}/affiliates/api/onlinerooms/?format=json&wm={}",
         host(ctx),
@@ -264,6 +275,12 @@ async fn fetch_all_rooms(ctx: &AdapterCtx) -> Result<Vec<CbRoom>, SourceError> {
                 .to_ascii_lowercase(),
             is_new: v.get("is_new").and_then(|x| x.as_bool()).unwrap_or(false),
             is_hd: v.get("is_hd").and_then(|x| x.as_bool()).unwrap_or(false),
+            country: v
+                .get("country")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase(),
             room: RoomSummary {
                 id: username.to_string(),
                 name: v
@@ -287,21 +304,179 @@ async fn fetch_all_rooms(ctx: &AdapterCtx) -> Result<Vec<CbRoom>, SourceError> {
                     .unwrap_or("public")
                     .to_string(),
                 online: true,
+                // 联盟列表没有分级字段，不按站点性质猜。
+                adult: false,
+                promoted: false,
             },
         });
     }
-    *cache.lock().await = Some((vigilrec_config::clock::mono(), rooms.clone()));
     Ok(rooms)
 }
 
+/// v2 公共联盟接口的一页结果。
+#[derive(Clone)]
+struct CbV2Page {
+    rooms: Vec<RoomSummary>,
+    /// 上游匹配总数（响应 `count`）。
+    total: u64,
+}
+
+/// 分类 → v2 `gender` 参数（v2 的跨性别是 `t`，v1 是 `s`）。
+fn v2_gender(tab: &str) -> Option<&'static str> {
+    match tab {
+        "f" => Some("f"),
+        "m" => Some("m"),
+        "c" => Some("c"),
+        "s" => Some("t"),
+        _ => None,
+    }
+}
+
+/// v2 页缓存（统一 [`crate::adapters::list_cache::ListCache`]）：按
+/// `tab:region:limit:offset` 分键，60s 内直读；过期必回源。
+static V2_CACHE: std::sync::OnceLock<crate::adapters::list_cache::ListCache<CbV2Page>> =
+    std::sync::OnceLock::new();
+
+fn v2_cache() -> &'static crate::adapters::list_cache::ListCache<CbV2Page> {
+    V2_CACHE.get_or_init(|| {
+        crate::adapters::list_cache::ListCache::new(
+            LIST_TTL,
+            crate::adapters::list_cache::MAX_STALE,
+        )
+    })
+}
+
+/// 拉一页 v2 列表（带统一缓存）。
+async fn fetch_v2_page_cached(
+    ctx: &AdapterCtx,
+    tab: &str,
+    region: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<CbV2Page, SourceError> {
+    let key = format!("{tab}:{region}:{limit}:{offset}");
+    v2_cache()
+        .get_or_load(&key, || fetch_v2_page(ctx, tab, region, limit, offset))
+        .await
+}
+
+/// 拉一页 v2 列表（`/api/public/affiliates/onlinerooms/`）。
+///
+/// 与 v1 全量接口相比：`limit/offset` 服务端分页、`gender/region/hd/tag` 服务端
+/// 过滤，响应只有一页（几十 KB），不再一次传几 MB；地区也由服务端筛选。
+/// 参数与响应形状对齐 `chaturbate-mcp` 的 `buildQuery`（`count` + `results[]`）。
+async fn fetch_v2_page(
+    ctx: &AdapterCtx,
+    tab: &str,
+    region: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<CbV2Page, SourceError> {
+    let mut url = format!(
+        "{}/api/public/affiliates/onlinerooms/?wm={}&client_ip=request_ip&format=json&limit={limit}&offset={offset}",
+        host(ctx),
+        affiliate(ctx)
+    );
+    if let Some(g) = v2_gender(tab) {
+        url.push_str("&gender=");
+        url.push_str(g);
+    }
+    if !region.is_empty() && region != "all" {
+        url.push_str("&region=");
+        url.push_str(region);
+    }
+    if tab == "hd" {
+        url.push_str("&hd=true");
+    }
+    // `new` 新人：v2 用标签过滤（与站点 /tags/new/ 同口径）。
+    if tab == "new" {
+        url.push_str("&tag=new");
+    }
+    let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let resp = http.get(&url, &cb_headers(ctx)).await?;
+    if matches!(resp.status, 429 | 403) {
+        return Err(SourceError::RateLimited {
+            message: format!("chaturbate 列表 {}", resp.status),
+            retry_after: None,
+        });
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(SourceError::Upstream(format!(
+            "chaturbate v2 列表 HTTP {}",
+            resp.status
+        )));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| SourceError::Upstream(format!("chaturbate v2 列表解析失败: {e}")))?;
+    let results = json
+        .get("results")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| SourceError::Upstream("chaturbate v2 列表缺少 results".into()))?;
+    let total = json
+        .get("count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(results.len() as u64);
+    let base = host(ctx);
+    let mut rooms = Vec::with_capacity(results.len());
+    for v in results {
+        let username = v
+            .get("username")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .trim();
+        if username.is_empty() {
+            continue;
+        }
+        let cover = v
+            .get("image_url_360x270")
+            .or_else(|| v.get("image_url"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        // 房间 URL **必须用 canonical 地址**：v2 的 `chat_room_url` 是
+        // `chaturbate.com/in/?tour=...&room=<name>` 联盟跳转，`room_slug` 会把
+        // 路径首段 `in` 当主播名，探测必错。统一按用户名拼。
+        rooms.push(RoomSummary {
+            id: username.to_string(),
+            name: v
+                .get("display_name")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(username)
+                .to_string(),
+            title: v
+                .get("room_subject")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            cover,
+            url: format!("{base}/{username}/"),
+            viewers: crate::jsonx::as_i64(v.get("num_users")).unwrap_or(0).max(0) as u64,
+            // 列表只返回在线房间；`current_show` 缺失时按公开处理。
+            status: v
+                .get("current_show")
+                .and_then(|x| x.as_str())
+                .unwrap_or("public")
+                .to_string(),
+            online: true,
+            adult: false,
+            promoted: false,
+        });
+    }
+    Ok(CbV2Page { rooms, total })
+}
+
 impl Chaturbate {
-    /// 在线房间列表（上游 `gender` / `is_new` / `is_hd` 本地筛选后分页）。
+    /// 在线房间列表（v2 服务端分页/过滤优先，v1 全量接口仅作兜底）。
     ///
-    /// 上游一次返回全量，分类筛选不会破坏分页；`tab` 取值：
-    /// `all` / `f` 女 / `m` 男 / `c` 情侣 / `s` 跨性别 / `new` 新人 / `hd` 高清。
+    /// `tab`：`all` / `f` 女 / `m` 男 / `c` 情侣 / `s` 跨性别 / `new` 新人 / `hd` 高清；
+    /// `region` 是正交的地区筛选（空 / `all` = 全部）。
     pub async fn list_rooms(
         ctx: &AdapterCtx,
         tab: &str,
+        region: &str,
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<RoomSummary>, u64), SourceError> {
@@ -310,6 +485,26 @@ impl Chaturbate {
             return Err(SourceError::Unsupported(format!(
                 "未知 chaturbate 分类: {tab}（可用: all/f/m/c/s/new/hd）"
             )));
+        }
+        let region = region.trim().to_ascii_lowercase();
+        if !matches!(
+            region.as_str(),
+            "" | "all" | "asia" | "europe_russia" | "northamerica" | "southamerica" | "other"
+        ) {
+            return Err(SourceError::Unsupported(format!(
+                "未知 chaturbate 地区: {region}（可用: asia/europe_russia/northamerica/southamerica/other）"
+            )));
+        }
+        // v2 优先：服务端分页 + 分类/地区过滤，响应只有一页，避免 v1 全量
+        // 列表（数 MB）在代理下超时。限流/风控直接上抛；网络失败也不回退
+        // （同域 v1 会走同一条网络，回退只会把超时翻倍）；只有 v2 端点本身
+        // 4xx/5xx 或结构异常时才回退 v1。
+        match fetch_v2_page_cached(ctx, &tab, &region, limit, offset).await {
+            Ok(page) => return Ok((page.rooms, page.total)),
+            Err(e @ (SourceError::RateLimited { .. } | SourceError::Network(_))) => return Err(e),
+            Err(e) => {
+                tracing::debug!(error = %e, "chaturbate v2 列表失败，回退联盟全量接口");
+            }
         }
         let all = fetch_all_rooms(ctx).await?;
         let all: Vec<RoomSummary> = all
@@ -321,6 +516,7 @@ impl Chaturbate {
                 "hd" => r.is_hd,
                 _ => false,
             })
+            .filter(|r| region_matches(&region, region_of_country_code(&r.country)))
             .map(|r| r.room)
             .collect();
         let total = all.len() as u64;
@@ -451,5 +647,40 @@ mod tests {
             rewrite_cmaf(url),
             "https://x/live-c-fhls/amlst/playlist_sfm4s.m3u8"
         );
+    }
+
+    /// v2 的 gender 词表与 v1 不同：跨性别 v1=`s`、v2=`t`。
+    #[test]
+    fn v2_gender_maps_tabs() {
+        assert_eq!(v2_gender("f"), Some("f"));
+        assert_eq!(v2_gender("m"), Some("m"));
+        assert_eq!(v2_gender("c"), Some("c"));
+        assert_eq!(v2_gender("s"), Some("t"));
+        assert_eq!(v2_gender("all"), None);
+        assert_eq!(v2_gender("new"), None);
+        assert_eq!(v2_gender("hd"), None);
+    }
+
+    /// 地区筛选：国家码 → 大区，空码不归任何具体地区，未知归 other。
+    #[test]
+    fn maps_country_to_region() {
+        assert_eq!(region_of_country_code("US"), "northamerica");
+        assert_eq!(region_of_country_code("ca"), "northamerica");
+        assert_eq!(region_of_country_code("BR"), "southamerica");
+        assert_eq!(region_of_country_code("DE"), "europe_russia");
+        assert_eq!(region_of_country_code("RU"), "europe_russia");
+        assert_eq!(region_of_country_code("TH"), "asia");
+        assert_eq!(region_of_country_code("NG"), "africa");
+        assert_eq!(region_of_country_code("AU"), "oceania");
+        assert_eq!(region_of_country_code(""), "");
+        assert!(region_matches("", "northamerica"));
+        assert!(region_matches("all", "northamerica"));
+        assert!(region_matches("northamerica", "northamerica"));
+        assert!(!region_matches("northamerica", "asia"));
+        // Chaturbate 上游只有 5 个 region 值：非洲/大洋洲归 other。
+        assert!(region_matches("other", "africa"));
+        assert!(region_matches("other", "oceania"));
+        // 没有国家码的房间只在「全部地区」出现。
+        assert!(!region_matches("other", ""));
     }
 }

@@ -6,7 +6,7 @@
 //! Chaturbate 走联盟 `onlinerooms` 全量接口、Cam4 走 `directoryCams` 分页接口。
 //! 其它平台返回 400 而不是空列表——空列表会被前端误读成「当前没有人在播」。
 //!
-//! `q` 为空时整页结果走 20s 微缓存（`crate::rooms_cache`）；`refresh=1` 强制回源。
+//! `q` 为空时整页结果走 3s 瞬时防抖（`crate::rooms_cache`）；语义缓存由 `ListCache` 负责，`refresh=1` 强制回源。
 
 use std::sync::Arc;
 
@@ -28,11 +28,13 @@ pub struct RoomsQuery {
     pub q: Option<String>,
     /// 分类标签（能力矩阵 `room_tabs` 下发；缺省 `all`）。
     pub tab: Option<String>,
+    /// 地区筛选（能力矩阵 `room_regions` 下发；空 = 全部地区）。
+    pub region: Option<String>,
     /// 单页条数，缺省 60，上限 120。
     pub limit: Option<u32>,
     /// 翻页偏移。
     pub offset: Option<u32>,
-    /// `1` / `true` → 绕过 20s 微缓存强制回源（默认刷新用）。
+    /// `1` / `true` → 绕过 3s 防抖并强制回源（默认刷新用）。
     pub refresh: Option<String>,
 }
 
@@ -68,15 +70,18 @@ async fn list_rooms(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "all".into());
+    // 地区码保留原大小写：Cam4 的 `regional` 只认大写（小写会被上游忽略）。
+    let region = q.region.map(|s| s.trim().to_string()).unwrap_or_default();
     let keyword = q.q.unwrap_or_default().trim().to_lowercase();
     if keyword.is_empty() {
-        // 无关键字整页结果带 20s 微缓存：重复打开/切回标签页不再打上游，
+        // 无关键字整页结果带 3s 瞬时防抖：重复打开/切回标签页不再打上游，
         // 上游报错不缓存（见 `rooms_cache`）。
-        let key = crate::rooms_cache::Key::new(&platform, &tab, limit, offset);
+        let key = crate::rooms_cache::Key::new(&platform, &tab, limit, offset)
+            .with_variant(&format!("region={region}"));
         let refresh = crate::rooms_cache::wants_refresh(q.refresh.as_deref());
         let (rooms, total) =
             crate::rooms_cache::cached(&st.nsfw_rooms_cache, key, refresh, || async {
-                st.nsfw_rooms(&platform, &tab, limit, offset).await
+                st.nsfw_rooms(&platform, &tab, &region, limit, offset).await
             })
             .await?;
         return Ok(Json(RoomsReply {
@@ -102,9 +107,10 @@ async fn list_rooms(
             let st = st.clone();
             let platform = platform.clone();
             let tab = tab.clone();
+            let region = region.clone();
             async move {
                 let off = p.saturating_mul(page);
-                st.nsfw_rooms(&platform, &tab, page, off).await
+                st.nsfw_rooms(&platform, &tab, &region, page, off).await
             }
         },
     )

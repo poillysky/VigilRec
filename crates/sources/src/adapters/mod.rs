@@ -14,8 +14,10 @@ pub mod duocai_agora;
 pub mod fc2;
 pub mod fc2_ws_keepalive;
 pub mod generic;
+pub mod list_cache;
 pub mod pandatv;
 pub mod room_list;
+pub mod soop;
 pub mod stripchat;
 
 pub use room_list::{supports_room_list, RoomSummary};

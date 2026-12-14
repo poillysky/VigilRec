@@ -3,6 +3,7 @@
 import { computed } from 'vue'
 import type { Room } from '../../api/types'
 import { useAppStore } from '../../stores/app'
+import { roomDisplayName } from '../../composables/useRoomRuntime'
 import { useConfigForm } from '../../views/settings/useConfigForm'
 import type { CrackStep, DecryptGroup, GraphNode } from './types'
 
@@ -66,7 +67,7 @@ export function useTopologyChain(props: TopologySource) {
     return p.length > 22 ? `…${p.slice(-21)}` : p
   }
   function roomLabel(r: Room): string {
-    return r.name || r.runtime.host_name || r.runtime.room_name || r.platform
+    return roomDisplayName(r) || r.platform
   }
 
   const uptime = computed(() => {

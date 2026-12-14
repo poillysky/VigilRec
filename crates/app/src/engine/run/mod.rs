@@ -75,6 +75,8 @@ fn staging_container_for(plan: &StreamPlan) -> &'static str {
         StreamPlan::Rtmp(_) => "ts",
         // BIGO 原生直接封装 MPEG-TS，天然就是 `.ts`。
         StreamPlan::Native(_) => "ts",
+        // 分轨同样每路一个 MPEG-TS 文件。
+        StreamPlan::NativeGuest(_) => "ts",
     }
 }
 
@@ -640,6 +642,11 @@ impl Engine {
             StreamPlan::Flv(flv) => self.record_flv(&run_ctx, flv).await,
             StreamPlan::Rtmp(rtmp) => self.record_rtmp(&run_ctx, rtmp, &profile).await,
             StreamPlan::Native(native) => self.record_native(&run_ctx, native, &profile).await,
+            // 分轨驱动按 uid 分多路落盘（docs/04 §4）；绝不能拿网页混流顶替，
+            // 混流会毁掉「只留某个人」这个唯一用途。
+            StreamPlan::NativeGuest(guest) => {
+                self.record_native_guest(&run_ctx, guest, &profile).await
+            }
             StreamPlan::WebRtc(rtc_plan) => {
                 self.record_webrtc(&run_ctx, rtc_plan, &adapter, &ctx, &probe)
                     .await
@@ -654,26 +661,33 @@ impl Engine {
                 // 直接跳过 finalize——否则 0 字节空文件进 finalize 会被判
                 // `unplayable` 并弹一条红色「不可恢复错误」（finalize.rs 的空容器
                 // 兜底），把一次本可自愈的退避刷成用户可见的硬错误红条。
-                let had_any_media = paths.media.exists()
-                    && std::fs::metadata(&paths.media)
-                        .map(|m| m.len() > 0)
-                        .unwrap_or(false);
+                let had_any_media = if plan.protocol() == "native_guest" {
+                    // 分轨的入口 `paths.media` 从不落盘，素材在各 `_u<uid>` 文件里。
+                    !crate::engine::finalize::collect_guest_files(&paths.dir).is_empty()
+                } else {
+                    paths.media.exists()
+                        && std::fs::metadata(&paths.media)
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false)
+                };
                 if had_any_media {
                     // 已落盘的部分仍然要归档：中途断流的素材不能因为最后一段失败就丢掉。
-                    let _ = self
-                        .finalize_and_post(
-                            &SessionRef {
-                                cfg: &cfg,
-                                room: &room,
-                                host: &host,
-                                room_id,
-                                started_ms,
-                                protocol: plan.protocol(),
-                            },
-                            &paths,
-                            &layout,
-                        )
-                        .await;
+                    let session_ref = SessionRef {
+                        cfg: &cfg,
+                        room: &room,
+                        host: &host,
+                        room_id,
+                        started_ms,
+                        protocol: plan.protocol(),
+                    };
+                    if plan.protocol() == "native_guest" {
+                        let files = crate::engine::finalize::collect_guest_files(&paths.dir);
+                        let _ = self
+                            .finalize_guest_tracks(&session_ref, &paths.dir, &files, &layout)
+                            .await;
+                    } else {
+                        let _ = self.finalize_and_post(&session_ref, &paths, &layout).await;
+                    }
                 } else {
                     tracing::debug!(room_id, context = %end.message, "0 字节会话，跳过 finalize 直接退避");
                 }
@@ -783,22 +797,26 @@ impl Engine {
             media: recorded.final_media.clone(),
             index: recorded.final_media.with_extension("idx"),
         };
-        self.finalize_and_post(
-            &SessionRef {
-                cfg: &cfg,
-                room: &room,
-                host: &host,
-                room_id,
-                started_ms,
-                protocol: plan.protocol(),
-            },
-            &final_paths,
-            &layout,
-        )
-        .await
-        // 收尾/归档错误的层、可重试标记与恢复策略都由 finalize 侧（产生点）
-        // 随 `StreamEnd` 给出，这里只负责继续上抛。
-        ?;
+        let session_ref = SessionRef {
+            cfg: &cfg,
+            room: &room,
+            host: &host,
+            room_id,
+            started_ms,
+            protocol: plan.protocol(),
+        };
+        if recorded.guest_files.is_empty() {
+            self.finalize_and_post(&session_ref, &final_paths, &layout)
+                .await
+                // 收尾/归档错误的层、可重试标记与恢复策略都由 finalize 侧（产生点）
+                // 随 `StreamEnd` 给出，这里只负责继续上抛。
+                ?;
+        } else {
+            // 分轨逐文件归档：不合并、不换容器（docs/03 §6）。
+            let files = recorded.guest_files.clone();
+            self.finalize_guest_tracks(&session_ref, &paths.dir, &files, &layout)
+                .await?;
+        }
         // 正常结束（主播下播/用户停止）：清零连续异常，并立刻刷新在线状态，
         // 面板不用等下一轮 30 秒探测就能从「在播」翻到「离线」。
         self.rooms.reset_no_media(room_id);

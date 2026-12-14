@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::SinkExt;
-use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS};
+use rtc::peer_connection::configuration::media_engine::{
+    MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_RTX,
+};
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
 use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
@@ -22,8 +24,8 @@ use vigilrec_contract::{MediaEnd, StreamEnd};
 use crate::ortc::{attributes_json, local_ortc};
 use crate::rtp::{contains_idr, RtpPacket};
 use crate::sdp::{
-    build_remote_answer, local_dtls_fingerprint, local_ice_credentials, media_mids, IceParameters,
-    RemoteMedia,
+    build_remote_answer, declares_fu_a, declares_rtx, local_dtls_fingerprint,
+    local_ice_credentials, media_mids, IceParameters, RemoteMedia, PT_H264, PT_RTX,
 };
 use crate::signal::{
     ap_request_json, ap_response_shape, ap_ticket_json, build_ap_response,
@@ -651,6 +653,35 @@ pub(super) async fn build_offerer(
         )
     })?;
 
+    // RTX 重传轨（`103 rtx/90000`，`apt=102`）。
+    //
+    // 参考实现 `refs/girlcams/app/internal/agora/pionsdp.go:77-92` 在 m=video 里
+    // 同时声明 `102 103` 并写 `apt=102`：没有它，SFU 不会按 NACK 发重传，协商了
+    // nack/nack pli 也等于空转。实测多彩弱网房间会因此把每个 FU-A 帧都丢成残缺，
+    // 解包器进入修复态后只能写零星 IDR——表现为「文件只有几帧」。
+    //
+    // 注册放在 `register_default_interceptors` 之后：那个函数会给所有视频 codec
+    // 追加 `a=rtcp-fb`，RTX 轨按标准不该带反馈行。
+    let video_rtx = RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_RTX.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: format!("apt={PT_H264}"),
+            rtcp_feedback: Vec::new(),
+        },
+        payload_type: u8::try_from(PT_RTX).unwrap_or(103),
+    };
+    engine
+        .register_codec(video_rtx, RtpCodecKind::Video)
+        .map_err(|e| {
+            StreamEnd::infra(
+                MediaEnd::Fatal,
+                "agora.codec",
+                format!("注册 RTX 失败：{e}"),
+            )
+        })?;
+
     let config = RTCConfigurationBuilder::new()
         .with_ice_servers(vec![RTCIceServer {
             urls: vec!["stun:stun.l.google.com:19302".to_string()],
@@ -930,6 +961,13 @@ pub(super) async fn establish_session(
         connected: Arc::clone(&connected),
     });
     let (pc, offer_sdp) = build_offerer(hub).await?;
+    // 只打能力布尔值（不打 SDP 本体）：RTX/FU-A 是弱网帧完整性的前提，
+    // 缺了会表现为「包在到、帧全丢、文件只有几帧」，必须能从日志一眼确认。
+    tracing::info!(
+        rtx = declares_rtx(&offer_sdp),
+        fu_a = declares_fu_a(&offer_sdp),
+        "本地 offer 媒体能力"
+    );
     let (ufrag, pwd) = local_ice_credentials(&offer_sdp).ok_or_else(|| {
         StreamEnd::infra(
             MediaEnd::Fatal,

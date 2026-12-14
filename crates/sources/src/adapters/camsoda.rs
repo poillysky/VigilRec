@@ -12,7 +12,7 @@
 use async_trait::async_trait;
 
 use crate::adapter::{AdapterCtx, SourceAdapter};
-use crate::adapters::room_list::RoomSummary;
+use crate::adapters::room_list::{region_matches, region_of_country_code, RoomSummary};
 use crate::error::SourceError;
 use crate::types::{
     HlsKeys, HlsPlan, LiveStatus, Probe, ProbeData, ProbeFlags, ProxyLeg, RoomRef, StreamPlan,
@@ -89,17 +89,54 @@ fn variant_policy(ctx: &AdapterCtx) -> VariantPolicy {
         .unwrap_or(VariantPolicy::HighestBitrate)
 }
 
-/// 在线列表每页条数（上游首包会回 `perPageCount`，此前用 60 兜底）。
-static LIST_PER_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(60);
+/// 在线列表每页条数：显式传给上游 `perPage`，让 `offset → page` 的换算稳定。
+///
+/// 不传时上游默认页大小可能变化（实测参考实现用 98），而分页起点在首包
+/// 返回前就要算出来；写死请求值比「先猜后改」可靠。
+const LIST_PER_PAGE_SIZE: usize = 60;
+
+/// 在线列表每页条数（上游首包会回 `perPageCount`，正常应等于请求值）。
+static LIST_PER_PAGE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(LIST_PER_PAGE_SIZE);
+
+/// 原始 JSON 页缓存（统一 [`crate::adapters::list_cache::ListCache`]）：
+/// 地区筛选要回扫多页，60s 内复用；过期必回源；失败才退旧快照。
+static RAW_CACHE: std::sync::OnceLock<crate::adapters::list_cache::ListCache<serde_json::Value>> =
+    std::sync::OnceLock::new();
+const RAW_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn raw_cache() -> &'static crate::adapters::list_cache::ListCache<serde_json::Value> {
+    RAW_CACHE.get_or_init(|| {
+        crate::adapters::list_cache::ListCache::new(RAW_TTL, crate::adapters::list_cache::MAX_STALE)
+    })
+}
 
 async fn fetch_browse_page(
     ctx: &AdapterCtx,
     page: u32,
     hide: Option<&str>,
 ) -> Result<serde_json::Value, SourceError> {
+    let cache_key = format!("{}:{page}", hide.unwrap_or(""));
+    raw_cache()
+        .get_or_load(&cache_key, || fetch_browse_page_uncached(ctx, page, hide))
+        .await
+}
+
+/// 不带缓存的原始页拉取（统一缓存的回源实现）。
+async fn fetch_browse_page_uncached(
+    ctx: &AdapterCtx,
+    page: u32,
+    hide: Option<&str>,
+) -> Result<serde_json::Value, SourceError> {
     let url = match hide {
-        Some(h) => format!("{}/api/v1/browse/react?p={page}&gender-hide={h}", host(ctx)),
-        None => format!("{}/api/v1/browse/react?p={page}", host(ctx)),
+        Some(h) => format!(
+            "{}/api/v1/browse/react?p={page}&perPage={LIST_PER_PAGE_SIZE}&gender-hide={h}",
+            host(ctx)
+        ),
+        None => format!(
+            "{}/api/v1/browse/react?p={page}&perPage={LIST_PER_PAGE_SIZE}",
+            host(ctx)
+        ),
     };
     let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
     let resp = http.get(&url, &cs_headers(ctx)).await?;
@@ -115,24 +152,39 @@ async fn fetch_browse_page(
             resp.status
         )));
     }
-    serde_json::from_slice(&resp.body)
-        .map_err(|e| SourceError::Upstream(format!("camsoda 列表解析失败: {e}")))
+    let j: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| SourceError::Upstream(format!("camsoda 列表解析失败: {e}")))?;
+    Ok(j)
 }
 
-/// 解析 `browse/react` 一页：返回 `(房间, totalCount, perPageCount)`。
+/// 解析 `browse/react` 一页：返回 `(房间, totalCount, perPageCount, 原始条数)`。
 ///
 /// 字段对齐 Cumination `plugin.video.cumination/.../sites/camsoda.py::List`：
 /// `userList[]` 的 `username`/`displayName`/`subjectText`/`thumbUrl`/`connectionCount`/`status`。
-fn parse_browse_page(j: &serde_json::Value, base: &str) -> (Vec<RoomSummary>, u64, usize) {
+/// 地区筛选按每项 `countryCode` 本地过滤；`region` 为空表示全部。
+fn parse_browse_page(
+    j: &serde_json::Value,
+    base: &str,
+    region: &str,
+) -> (Vec<RoomSummary>, u64, usize, usize) {
     let total = crate::jsonx::as_i64(j.get("totalCount"))
         .unwrap_or(0)
         .max(0) as u64;
     let per_page = crate::jsonx::as_i64(j.get("perPageCount"))
         .filter(|n| *n > 0)
-        .unwrap_or(60) as usize;
+        .unwrap_or(LIST_PER_PAGE_SIZE as i64) as usize;
     let mut out = Vec::new();
+    let mut raw_len = 0usize;
     if let Some(list) = j.get("userList").and_then(|v| v.as_array()) {
+        raw_len = list.len();
         for cam in list {
+            let country = cam
+                .get("countryCode")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if !region_matches(region, region_of_country_code(country)) {
+                continue;
+            }
             let username = cam
                 .get("username")
                 .and_then(|v| v.as_str())
@@ -180,10 +232,12 @@ fn parse_browse_page(j: &serde_json::Value, base: &str) -> (Vec<RoomSummary>, u6
                     .max(0) as u64,
                 status: status.to_string(),
                 online: true,
+                adult: false,
+                promoted: false,
             });
         }
     }
-    (out, total, per_page)
+    (out, total, per_page, raw_len)
 }
 
 impl CamSoda {
@@ -191,14 +245,32 @@ impl CamSoda {
     ///
     /// `tab` 通过上游 `gender-hide` 过滤：female 隐藏 `c,t,m`；couple 隐藏
     /// `f,t,m`；male 隐藏 `c,t,f`；trans 隐藏 `c,f,m`（对齐 Cumination
-    /// `sites/camsoda.py::Categories`）。
+    /// `sites/camsoda.py::Categories`）。`region` 按每项 `countryCode` 本地过滤
+    /// （上游没有地区参数）：非空时从第 1 页回扫，直到凑够 `offset+limit`。
     pub async fn list_rooms(
         ctx: &AdapterCtx,
         tab: &str,
+        region: &str,
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<RoomSummary>, u64), SourceError> {
         let tab = tab.trim().to_ascii_lowercase();
+        let region = region.trim().to_ascii_lowercase();
+        if !matches!(
+            region.as_str(),
+            "" | "all"
+                | "asia"
+                | "europe_russia"
+                | "northamerica"
+                | "southamerica"
+                | "africa"
+                | "oceania"
+                | "other"
+        ) {
+            return Err(SourceError::Unsupported(format!(
+                "未知 camsoda 地区: {region}（可用: asia/europe_russia/northamerica/southamerica/africa/oceania/other）"
+            )));
+        }
         let hide = match tab.as_str() {
             "all" => None,
             "female" => Some("c,t,m"),
@@ -215,30 +287,59 @@ impl CamSoda {
         let per = LIST_PER_PAGE
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(1);
-        let start_page = offset as usize / per + 1;
-        let mut skip = offset as usize % per;
-        let mut out = Vec::with_capacity(limit as usize);
-        let mut total = 0;
-        for page in start_page..start_page.saturating_add(20) {
-            let j = fetch_browse_page(ctx, page as u32, hide).await?;
-            let (page_rooms, page_total, page_size) = parse_browse_page(&j, &base);
-            total = page_total;
-            LIST_PER_PAGE.store(page_size.max(1), std::sync::atomic::Ordering::Relaxed);
-            if page_rooms.is_empty() {
-                break;
-            }
-            for r in page_rooms.into_iter().skip(skip) {
-                if out.len() >= limit as usize {
+        // 无地区筛选：直接按 offset 算起始页。
+        if region.is_empty() || region == "all" {
+            let start_page = offset as usize / per + 1;
+            let mut skip = offset as usize % per;
+            let mut out = Vec::with_capacity(limit as usize);
+            let mut total = 0;
+            for page in start_page..start_page.saturating_add(20) {
+                let j = fetch_browse_page(ctx, page as u32, hide).await?;
+                let (page_rooms, page_total, page_size, _raw) = parse_browse_page(&j, &base, "");
+                total = page_total;
+                LIST_PER_PAGE.store(page_size.max(1), std::sync::atomic::Ordering::Relaxed);
+                if page_rooms.is_empty() {
                     break;
                 }
-                out.push(r);
+                for r in page_rooms.into_iter().skip(skip) {
+                    if out.len() >= limit as usize {
+                        break;
+                    }
+                    out.push(r);
+                }
+                skip = 0;
+                if out.len() >= limit as usize || page.saturating_mul(page_size) >= total as usize {
+                    break;
+                }
             }
-            skip = 0;
-            if out.len() >= limit as usize || page.saturating_mul(page_size) >= total as usize {
+            return Ok((out, total));
+        }
+        // 有地区筛选：本地过滤后 offset 语义按匹配条数算，必须从第 1 页回扫。
+        let target = offset.saturating_add(limit) as usize;
+        let mut matched = Vec::new();
+        let mut exhausted = false;
+        for page in 1u32..=20 {
+            let j = fetch_browse_page(ctx, page, hide).await?;
+            let (rooms, _total, size, raw) = parse_browse_page(&j, &base, &region);
+            LIST_PER_PAGE.store(size.max(1), std::sync::atomic::Ordering::Relaxed);
+            matched.extend(rooms);
+            if raw == 0 {
+                exhausted = true;
+                break;
+            }
+            if matched.len() >= target {
                 break;
             }
         }
-        Ok((out, total))
+        let known = offset as u64 + matched.len() as u64;
+        let total = if exhausted {
+            known
+        } else {
+            known.saturating_add(1)
+        };
+        let start = (offset as usize).min(matched.len());
+        let end = start.saturating_add(limit as usize).min(matched.len());
+        Ok((matched[start..end].to_vec(), total))
     }
 }
 
@@ -396,7 +497,7 @@ mod tests {
                 { "username": "bob" }
             ]
         });
-        let (rooms, total, per) = parse_browse_page(&j, "https://www.camsoda.com");
+        let (rooms, total, per, _raw) = parse_browse_page(&j, "https://www.camsoda.com", "");
         assert_eq!(total, 2);
         assert_eq!(per, 60);
         assert_eq!(rooms.len(), 2);
@@ -417,9 +518,43 @@ mod tests {
                 { "username": "c" }
             ]
         });
-        let (rooms, _, _) = parse_browse_page(&j, "https://x");
+        let (rooms, _, _, _) = parse_browse_page(&j, "https://x", "");
         assert_eq!(rooms[0].status, "public");
         assert_eq!(rooms[1].status, "private");
         assert_eq!(rooms[2].status, "public");
+    }
+
+    /// 地区筛选按 `countryCode` 本地过滤；空国家码不归任何具体地区。
+    #[test]
+    fn filters_by_country_region() {
+        let j = serde_json::json!({
+            "userList": [
+                { "username": "us1", "countryCode": "us" },
+                { "username": "de1", "countryCode": "de" },
+                { "username": "au1", "countryCode": "au" },
+                { "username": "unknown" }
+            ]
+        });
+        let (na, _, _, _) = parse_browse_page(&j, "https://x", "northamerica");
+        assert_eq!(
+            na.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["us1"]
+        );
+        let (eu, _, _, _) = parse_browse_page(&j, "https://x", "europe_russia");
+        assert_eq!(
+            eu.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["de1"]
+        );
+        let (oc, _, _, _) = parse_browse_page(&j, "https://x", "oceania");
+        assert_eq!(
+            oc.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["au1"]
+        );
+        // 「其他」兜住非洲/大洋洲；没有 countryCode 的房间只在「全部地区」出现。
+        let (other, _, _, _) = parse_browse_page(&j, "https://x", "other");
+        assert_eq!(
+            other.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["au1"]
+        );
     }
 }

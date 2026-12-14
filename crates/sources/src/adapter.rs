@@ -202,6 +202,17 @@ pub trait SourceAdapter: Send + Sync {
 
     /// 解析：把 Probe 变成可消费的取流计划。
     async fn resolve(&self, ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError>;
+
+    /// 断流/播放列表失效时的**轻量地址刷新**。
+    ///
+    /// 默认 `None` = 不支持，调用方回退「probe → resolve」慢路径。
+    /// 能凭已缓存的媒体凭据（如 pandatv 的 `mediaCode + chatServer.token`）
+    /// 直接换播放地址的适配器实现它：断流重连只打一次换址接口，而不是重新
+    /// 探测整个房间。实现方拿不到凭据时必须返回 `None`，不能猜。
+    async fn refresh_stream(&self, ctx: &AdapterCtx, room: &RoomRef<'_>) -> Option<StreamPlan> {
+        let _ = (ctx, room);
+        None
+    }
 }
 
 #[cfg(test)]

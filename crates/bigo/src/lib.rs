@@ -15,10 +15,12 @@
 //! - [`native`]：Native TCP 媒体协议（登录/订阅/解包/分片重组）。
 //! - [`ts`]：Native 媒体 → MPEG-TS 封装（P1-4a）。
 //! - [`native_driver`]：Native 录制驱动（分片/重连/写线程），B3 从 `capture` 下沉。
+//! - [`guest_room`]：多嘉宾房分轨（按 uid 分发 + 每路独立文件）。
 //! - [`error`]：协议错误。
 
 pub mod crypto;
 pub mod error;
+pub mod guest_room;
 pub mod hub;
 pub mod linkd;
 pub mod native;
@@ -33,6 +35,10 @@ pub use crypto::{
     decode_exchange_frame, legacy_exchange_request, read_exchange_response, Rc4State, RsaKey,
 };
 pub use error::BigoError;
+pub use guest_room::{
+    record_native_guest, GuestAudioDemux, GuestJob, GuestNamer, GuestResult, GuestTrackHook,
+    GuestTrackResult, MAX_GUEST_TRACKS,
+};
 pub use hub::{
     Hub, HubState, HubStatus, LinkdConnection, LinkdDialer, ProxyDialer, SessionSource, TcpDialer,
 };

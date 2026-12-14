@@ -1209,61 +1209,86 @@ impl Fc2 {
         } else {
             limit.min(FC2_ROOM_LIMIT_MAX)
         };
-        let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
-        let resp = http.get(api, &fc2_headers(ctx)).await?;
-        if !resp.is_success() {
-            return Err(match resp.status {
-                429 | 503 => SourceError::RateLimited {
-                    message: format!("fc2 列表 HTTP {}", resp.status),
-                    retry_after: Some(Duration::from_secs(60)),
-                },
-                status => SourceError::Upstream(format!("fc2 列表 HTTP {status}")),
-            });
-        }
-        let parsed: ChannelListResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| SourceError::Upstream(format!("fc2 列表解析失败: {e}")))?;
-        let adult = adult || loose_i64(&parsed.is_adult) > 0;
-        let mut rooms: Vec<Fc2Room> = parsed
-            .channel
-            .into_iter()
-            .filter(|c| !c.id.trim().is_empty())
-            .map(|c| {
-                let path = if adult {
-                    format!("/adult/{}/", c.id)
-                } else {
-                    format!("/{}/", c.id)
-                };
-                Fc2Room {
-                    url: format!("{HOST}{path}"),
-                    title: crate::htmlx::unescape(&c.title),
-                    name: crate::htmlx::unescape(&c.name),
-                    cover: c.image.trim().to_string(),
-                    online: true,
-                    viewers: loose_i64(&c.count).max(0) as u64,
-                    start: c.start,
-                    paid: loose_i64(&c.pay) > 0,
-                    login_required: loose_i64(&c.login) > 0,
-                    adult,
-                    gender: c.sex,
-                    language: c.lang,
-                    id: c.id,
-                }
-            })
-            .collect();
-        // 上游按开播顺序返回，挂机房（`count=1`）全挤在前面。官方列表按人气
-        // 排序，这里同样按观看人数降序（同人数再按开播时间新的在前）。
-        rooms.sort_by(|a, b| {
-            b.viewers
-                .cmp(&a.viewers)
-                .then_with(|| b.start.cmp(&a.start))
-        });
-        let total = rooms.len() as u64;
-        let start = (offset as usize).min(rooms.len());
-        let end = (start + limit as usize).min(rooms.len());
-        rooms = rooms.split_off(start);
-        rooms.truncate(end - start);
-        Ok((rooms, total))
+        // 统一缓存：整份列表按分区缓存 60s；过期必回源（准），失败才退旧快照（快）。
+        let all = list_cache()
+            .get_or_load(&tab, || fetch_all_rooms(ctx, api, adult))
+            .await?;
+        let total = all.len() as u64;
+        let start = (offset as usize).min(all.len());
+        let end = (start + limit as usize).min(all.len());
+        Ok((all[start..end].to_vec(), total))
     }
+}
+
+/// 在线列表缓存（统一 [`crate::adapters::list_cache::ListCache`]）：整份列表按
+/// 分区（`adult`/`all`）缓存 60s。
+static LIST_CACHE: OnceLock<crate::adapters::list_cache::ListCache<Vec<Fc2Room>>> = OnceLock::new();
+const LIST_TTL: Duration = Duration::from_secs(60);
+
+fn list_cache() -> &'static crate::adapters::list_cache::ListCache<Vec<Fc2Room>> {
+    LIST_CACHE.get_or_init(|| {
+        crate::adapters::list_cache::ListCache::new(
+            LIST_TTL,
+            crate::adapters::list_cache::MAX_STALE,
+        )
+    })
+}
+
+/// 不带缓存的全量拉取（统一缓存的回源实现）。
+async fn fetch_all_rooms(
+    ctx: &AdapterCtx,
+    api: &str,
+    adult: bool,
+) -> Result<Vec<Fc2Room>, SourceError> {
+    let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let resp = http.get(api, &fc2_headers(ctx)).await?;
+    if !resp.is_success() {
+        return Err(match resp.status {
+            429 | 503 => SourceError::RateLimited {
+                message: format!("fc2 列表 HTTP {}", resp.status),
+                retry_after: Some(Duration::from_secs(60)),
+            },
+            status => SourceError::Upstream(format!("fc2 列表 HTTP {status}")),
+        });
+    }
+    let parsed: ChannelListResponse = serde_json::from_slice(&resp.body)
+        .map_err(|e| SourceError::Upstream(format!("fc2 列表解析失败: {e}")))?;
+    let adult = adult || loose_i64(&parsed.is_adult) > 0;
+    let mut rooms: Vec<Fc2Room> = parsed
+        .channel
+        .into_iter()
+        .filter(|c| !c.id.trim().is_empty())
+        .map(|c| {
+            let path = if adult {
+                format!("/adult/{}/", c.id)
+            } else {
+                format!("/{}/", c.id)
+            };
+            Fc2Room {
+                url: format!("{HOST}{path}"),
+                title: crate::htmlx::unescape(&c.title),
+                name: crate::htmlx::unescape(&c.name),
+                cover: c.image.trim().to_string(),
+                online: true,
+                viewers: loose_i64(&c.count).max(0) as u64,
+                start: c.start,
+                paid: loose_i64(&c.pay) > 0,
+                login_required: loose_i64(&c.login) > 0,
+                adult,
+                gender: c.sex,
+                language: c.lang,
+                id: c.id,
+            }
+        })
+        .collect();
+    // 上游按开播顺序返回，挂机房（`count=1`）全挤在前面。官方列表按人气
+    // 排序，这里同样按观看人数降序（同人数再按开播时间新的在前）。
+    rooms.sort_by(|a, b| {
+        b.viewers
+            .cmp(&a.viewers)
+            .then_with(|| b.start.cmp(&a.start))
+    });
+    Ok(rooms)
 }
 
 #[cfg(test)]

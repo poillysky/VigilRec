@@ -194,10 +194,10 @@ fn ctx_of_baoyu(ctx: &AdapterCtx) -> AdapterCtx {
 ///
 /// 用 `stale_menu`：下拉里的数量跟着最近的快照走，过期也先显示旧值，
 /// 避免每 2 分钟窗口一过就掉成 0。
-fn merged_cached_count() -> i64 {
+async fn merged_cached_count() -> i64 {
     let mut seen = HashSet::new();
     for (menu, _) in LIVE_CHANNELS {
-        if let Some(rooms) = duocai_room::stale_menu(*menu) {
+        if let Some(rooms) = duocai_room::stale_menu(*menu).await {
             for r in rooms {
                 seen.insert(r.real_room_id);
             }
@@ -285,7 +285,7 @@ fn spawn_refresh(menus: Vec<i64>) {
         // 必须走带「身份失效重登一次」的 fetch_menus：裸 fetch_menus 在
         // `403 LoginInit required` 时会一路失败，旧快照永远刷不进来。
         match fetch_menus(&menus).await {
-            Ok(fetched) => duocai_room::store_menus(fetched),
+            Ok(fetched) => duocai_room::store_menus(fetched).await,
             Err(e) => tracing::warn!(error = %e, "多彩后台刷新失败"),
         }
         INFLIGHT.store(false, Ordering::Release);
@@ -319,7 +319,7 @@ fn collect_menus(
 impl DuoCai {
     /// 取一个房间的多彩房信息（主播名/封面/room_type），逐级缓存、尽量不空打上游。
     async fn room_info(menu_id: i64, room_id: i64) -> Result<Option<RoomInfo>, SourceError> {
-        if let Some(rooms) = duocai_room::cached_menu(menu_id) {
+        if let Some(rooms) = duocai_room::cached_menu(menu_id).await {
             if let Some(r) = rooms.iter().find(|r| r.real_room_id == room_id) {
                 return Ok(Some(r.clone()));
             }
@@ -349,19 +349,19 @@ impl DuoCai {
             name: "全部".to_string(),
             channel: "tui1".to_string(),
             cover: String::new(),
-            room_count: merged_cached_count(),
+            room_count: merged_cached_count().await,
         });
-        out.extend(LIVE_CHANNELS.iter().map(|(id, name)| {
-            BaoyuSubPlatform {
+        for (id, name) in LIVE_CHANNELS {
+            out.push(BaoyuSubPlatform {
                 id: *id,
                 name: (*name).to_string(),
                 channel: "tui1".to_string(),
                 cover: String::new(),
                 room_count: duocai_room::stale_menu(*id)
-                    .map(|v| v.len() as i64)
-                    .unwrap_or(0),
-            }
-        }));
+                    .await
+                    .map_or(0, |v| v.len() as i64),
+            });
+        }
         Ok(out)
     }
 
@@ -385,24 +385,32 @@ impl DuoCai {
             return Self::merged_rooms().await;
         }
 
-        if let Some(mut rooms) = duocai_room::cached_menu(plat_id) {
+        if let Some(mut rooms) = duocai_room::cached_menu(plat_id).await {
             sort_by_heat(&mut rooms);
             return Ok(rooms.iter().map(room_to_baoyu).collect());
         }
 
-        // 过期快照先返回（秒开），后台刷新；完全没有才阻塞拉。
-        if let Some(mut rooms) = duocai_room::stale_menu(plat_id) {
-            spawn_refresh(vec![plat_id]);
-            sort_by_heat(&mut rooms);
-            return Ok(rooms.iter().map(room_to_baoyu).collect());
+        // 过期快照（含进程启动时从磁盘灌入的）**不能直接返回**：那会让用户打开
+        // 弹窗看到重启前的旧列表。先阻塞刷新一次，拿到新数据再返回；只有上游
+        // 失败才退回旧快照（面板至少有内容）并后台重试。
+        let stale = duocai_room::stale_menu(plat_id).await;
+        match with_identity_retry(move |id| duocai_room::fetch_menu(id, plat_id, NET_TIMEOUT)).await
+        {
+            Ok(mut rooms) => {
+                sort_by_heat(&mut rooms);
+                duocai_room::store_menu(plat_id, rooms.clone()).await;
+                Ok(rooms.iter().map(room_to_baoyu).collect())
+            }
+            Err(e) => {
+                let Some(mut rooms) = stale else {
+                    return Err(e);
+                };
+                tracing::warn!(error = %e, menu = plat_id, "多彩频道列表刷新失败，退回旧快照");
+                spawn_refresh(vec![plat_id]);
+                sort_by_heat(&mut rooms);
+                Ok(rooms.iter().map(room_to_baoyu).collect())
+            }
         }
-
-        let mut rooms =
-            with_identity_retry(move |id| duocai_room::fetch_menu(id, plat_id, NET_TIMEOUT))
-                .await?;
-        sort_by_heat(&mut rooms);
-        duocai_room::store_menu(plat_id, rooms.clone());
-        Ok(rooms.iter().map(room_to_baoyu).collect())
     }
 
     /// 批量刷新在线真值（卡片定时轮询用）：返回 `{real_room_id: f12==2}`。
@@ -417,27 +425,55 @@ impl DuoCai {
 
     /// 六频道合并去重视图：按 `real_room_id` 去重，`channels` 记归属，按热度降序。
     async fn merged_rooms() -> Result<Vec<BaoyuRoom>, SourceError> {
-        // 1) 新鲜快照直接用；过期快照先展示、后台刷新；完全没有才阻塞拉。
+        // 新鲜快照直接用；过期/磁盘快照先阻塞刷新（与单频道同口径，避免打开
+        // 弹窗看到重启前的旧列表）；刷新失败才退回旧快照 + 后台重试。
         let mut per_menu: Vec<(i64, Vec<RoomInfo>)> = Vec::new();
         let mut missing: Vec<i64> = Vec::new();
         for (menu, _) in LIVE_CHANNELS {
-            if let Some(v) = duocai_room::cached_menu(*menu) {
+            if let Some(v) = duocai_room::cached_menu(*menu).await {
                 per_menu.push((*menu, v));
-            } else if let Some(v) = duocai_room::stale_menu(*menu) {
-                per_menu.push((*menu, v));
-                missing.push(*menu);
             } else {
+                if let Some(v) = duocai_room::stale_menu(*menu).await {
+                    per_menu.push((*menu, v));
+                }
                 missing.push(*menu);
             }
         }
         if !missing.is_empty() {
-            if per_menu.is_empty() {
-                // 内存和磁盘都没有：只能阻塞拉一次，否则弹窗无内容可展示。
-                let fetched = fetch_menus(&missing).await?;
-                duocai_room::store_menus(fetched.clone());
-                per_menu.extend(fetched);
-            } else {
-                spawn_refresh(missing);
+            match fetch_menus(&missing).await {
+                Ok(fetched) => {
+                    duocai_room::store_menus(fetched.clone()).await;
+                    let fresh: HashMap<i64, Vec<RoomInfo>> = fetched.into_iter().collect();
+                    for (menu, rooms) in per_menu.iter_mut() {
+                        if let Some(new) = fresh.get(menu) {
+                            *rooms = new.clone();
+                        }
+                    }
+                    for (menu, rooms) in fresh {
+                        if !per_menu.iter().any(|(m, _)| *m == menu) {
+                            per_menu.push((menu, rooms));
+                        }
+                    }
+                    // 部分频道刷新失败（`fetch_menus` 只在全失败时报错）：失败频道
+                    // 的 `cached_menu` 仍是 None，交给后台再刷。
+                    let mut retry: Vec<i64> = Vec::new();
+                    for m in &missing {
+                        if duocai_room::cached_menu(*m).await.is_none() {
+                            retry.push(*m);
+                        }
+                    }
+                    if !retry.is_empty() {
+                        spawn_refresh(retry);
+                    }
+                }
+                Err(e) => {
+                    if per_menu.is_empty() {
+                        // 内存和磁盘都没有、刷新又失败：只能报错。
+                        return Err(e);
+                    }
+                    tracing::warn!(error = %e, "多彩合并列表刷新失败，退回旧快照");
+                    spawn_refresh(missing);
+                }
             }
         }
 

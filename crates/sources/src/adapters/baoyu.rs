@@ -18,14 +18,15 @@
 //! 统一走 `vigilrec_net::TokenManager`（单属主 + 单飞 + 磁盘 `data/secrets/tokens/` 0600），
 //! 进程重启先读盘，未过期直接复用；服务端报 1035 时 `invalidate` 后强制重登。
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::adapter::{AdapterCtx, SourceAdapter};
+use crate::adapters::list_cache::ListCache;
 use crate::error::SourceError;
 use crate::types::{
     HlsKeys, HlsPlan, LiveStatus, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan, VariantPolicy,
@@ -157,13 +158,48 @@ fn tokens() -> &'static vigilrec_net::TokenManager {
     M.get_or_init(|| vigilrec_net::TokenManager::new("data/secrets/tokens"))
 }
 
-/// 槽位键：会员按用户名分槽，未配凭据走 `guest` 槽（游客 token 与会员 token
-/// 寿命差 12 倍，混用会让游客 token 把会员 token 顶掉）。
+/// 槽位键：会员按用户名分槽，未配凭据 / 显式选了游客走 `guest` 槽（游客 token
+/// 与会员 token 寿命差 12 倍，混用会让游客 token 把会员 token 顶掉）。
+///
+/// **显式选择优先**：用户点过「游客登录」后，业务请求改用游客 token——否则
+/// 按钮只是写了一份没人用的 token，界面与身份都不变（点击像没反应）。
 fn account_key(ctx: &AdapterCtx) -> String {
-    match ctx.platform_cfg() {
-        Some(c) if !c.username.trim().is_empty() => format!("baoyu-{}", c.username.trim()),
-        _ => GUEST_SLOT.to_string(),
+    account_key_with(ctx, selected_guest())
+}
+
+/// 纯函数形态（便于单测显式选择，不依赖全局状态）。
+fn account_key_with(ctx: &AdapterCtx, guest: bool) -> String {
+    if guest {
+        return GUEST_SLOT.to_string();
     }
+    member_key(ctx).unwrap_or_else(|| GUEST_SLOT.to_string())
+}
+
+/// 会员槽键：只在配了用户名时存在（未配账号没有会员身份）。
+fn member_key(ctx: &AdapterCtx) -> Option<String> {
+    ctx.platform_cfg()
+        .map(|c| c.username.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("baoyu-{u}"))
+}
+
+/// 用户显式选择的身份（点「账号登录」/「游客登录」决定）。
+///
+/// `None` = 未选择，按默认（配了账号走会员槽，否则游客槽）。只放内存：
+/// 进程重启回默认，token 本身仍在 `data/secrets/tokens/` 持久化。
+static ACTIVE_SLOT: std::sync::OnceLock<std::sync::Mutex<Option<&'static str>>> =
+    std::sync::OnceLock::new();
+
+fn active_slot() -> &'static std::sync::Mutex<Option<&'static str>> {
+    ACTIVE_SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn select_slot(slot: &'static str) {
+    *active_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
+}
+
+fn selected_guest() -> bool {
+    *active_slot().lock().unwrap_or_else(|e| e.into_inner()) == Some("guest")
 }
 
 fn now_ms() -> i64 {
@@ -195,6 +231,9 @@ async fn baoyu_token(
         .platform_cfg()
         .map(|c| (c.username.trim().to_string(), c.password.clone()))
         .unwrap_or_default();
+    // 游客模式（显式选择或压根没配账号）下刷新只走游客登录，避免把会员
+    // token 写进 `baoyu-guest` 槽。
+    let guest_mode = selected_guest() || member_key(ctx).is_none();
     // 登录/游客态是平台接口，走 api 腿（不是 cdn 腿）。
     let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
     // 接口域名在闭包外算好：`AdapterCtx` 不能跨 await 移进 'static 闭包。
@@ -208,7 +247,7 @@ async fn baoyu_token(
             // TokenManager 只在缺 token / 过期 / 1035 失效后才会调这个闭包，
             // 所以这里就是「真的发生了一次刷新」的语义点，不是每次业务请求。
             vigilrec_config::metrics::global().record_token_refresh();
-            if !user.is_empty() && !pass.is_empty() {
+            if !guest_mode && !user.is_empty() && !pass.is_empty() {
                 match login(&http, &host, &user, &pass).await {
                     Ok(rec) => return Ok(rec),
                     // 会员登录失败仍走游客兜底：能看多少算多少，好过整条断
@@ -827,33 +866,18 @@ impl Baoyu {
         let want = name.trim();
         if want.is_empty() {
             return None;
-        } // 用 449 的完整列表快照（复用 plat 缓存槽）。
-        let slot = plat_slot(PLAT_BANTANG);
-        let mut guard = slot.lock().await;
-        let fresh = guard
-            .as_ref()
-            .is_some_and(|c| c.at.elapsed() < PLAT_LIST_TTL);
-        if !fresh {
-            match fetch_plat_rooms(ctx, PLAT_BANTANG).await {
-                Ok((items, complete)) => {
-                    *guard = Some(PlatListCache {
-                        at: vigilrec_config::clock::mono(),
-                        items,
-                        complete,
-                    });
-                }
-                Err(e) => {
-                    tracing::debug!(error = %e, "半糖 449 列表获取失败，在线判据回退");
-                    return None;
-                }
-            }
         }
-        let cache = guard.as_ref()?;
-        let verdict = bantang_name_verdict(&cache.items, cache.complete, want);
+        // 用 449 的完整列表快照（与监控探测共用同一个统一缓存）。
+        let key = PLAT_BANTANG.to_string();
+        let (items, complete) = plat_cache()
+            .get_or_load(&key, || fetch_plat_rooms(ctx, PLAT_BANTANG))
+            .await
+            .ok()?;
+        let verdict = bantang_name_verdict(&items, complete, want);
         tracing::debug!(
             want,
-            total = cache.items.len(),
-            complete = cache.complete,
+            total = items.len(),
+            complete,
             verdict = ?verdict,
             "半糖 449 在线判据"
         );
@@ -865,9 +889,11 @@ impl Baoyu {
         plat_id: i64,
         keyword: &str,
     ) -> Result<Vec<BaoyuRoom>, SourceError> {
-        let (items, complete) = fetch_plat_rooms(ctx, plat_id).await?;
-        // 弹窗刚拿到的整份列表直接进缓存：紧接的监控探测（30s 内）复用这一份。
-        store_plat_cache(plat_id, items.clone(), complete).await;
+        // 统一缓存：弹窗拿到后 30s 内的监控探测直接复用这一份。
+        let key = plat_id.to_string();
+        let (items, _complete) = plat_cache()
+            .get_or_load(&key, || fetch_plat_rooms(ctx, plat_id))
+            .await?;
         let kw = keyword.trim().to_lowercase();
         let mut out = Vec::with_capacity(items.len());
         for it in items {
@@ -904,8 +930,9 @@ impl Baoyu {
     /// 用当前保存的账号密码立即强制登录一次（供「账号登录」按钮）。
     ///
     /// 强制而不复用：用户点这个按钮的意图就是「验证我刚填的账号密码对不对」，
-    /// 复用缓存 token 等于什么都没验证。`force=true` 会被 `TokenManager` 的
-    /// 最小刷新间隔节流（防连点顶号），所以这里先 `invalidate` 再 force。
+    /// 直接调 `login` 拿新 token 覆盖会员槽，不走 `TokenManager` 缓存。
+    /// **不能先 `invalidate`**：当前身份可能是游客，`invalidate` 会按活跃槽
+    /// 把游客 token 作废（切回游客还要重登）。
     pub async fn login_now(ctx: &AdapterCtx) -> Result<bool, SourceError> {
         let (user, pass) = ctx
             .platform_cfg()
@@ -914,22 +941,24 @@ impl Baoyu {
         if user.is_empty() || pass.is_empty() {
             return Err(SourceError::Auth("未填写账号或密码".into()));
         }
-        invalidate_baoyu_token(ctx).await;
         let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
         let host = by_host(ctx);
         let rec = login(&http, &host, &user, &pass).await?;
-        // 写回 TokenManager 槽位，让后续 detail 直接复用这份刚验证过的 token。
-        let account = account_key(ctx);
-        tokens().store(&account, rec).await;
+        // 写回会员槽位，让后续请求直接复用这份刚验证过的 token；
+        // 同时把「当前身份」切到会员，界面与业务请求一起生效。
+        let slot = member_key(ctx).ok_or_else(|| SourceError::Auth("未填写用户名".into()))?;
+        tokens().store(&slot, rec).await;
+        select_slot("member");
+        // 身份变了，列表口径也变（游客看不到会员房），丢掉旧的整份列表快照。
+        plat_cache().clear().await;
         Ok(true)
     }
 
     /// 强制走游客登录一次（供「游客登录」按钮）。
     ///
-    /// 与 [`Self::login_now`] 的差别不只是「换了个接口」：游客 token 写进
-    /// `baoyu-guest` 槽，会员 token 在 `baoyu-<用户名>` 槽，两者互不覆盖
-    /// （见 [`account_key`]）。所以点游客登录**不会**把已登录的会员态顶掉，
-    /// 用户想切回会员直接点「账号登录」即可。
+    /// 游客 token 写进 `baoyu-guest` 槽，会员 token 在 `baoyu-<用户名>` 槽，两者
+    /// 互不覆盖；点完**当前身份切到游客**（后续业务请求用游客 token），想切回
+    /// 会员点「账号登录」即可。
     ///
     /// 游客态的价值是「不填账号也能先看看有哪些子站」：`/api/tourist_login`
     /// 不需要凭据，但能看到的子平台通常不全、房间 detail 可能要求会员。
@@ -938,6 +967,9 @@ impl Baoyu {
         let host = by_host(ctx);
         let rec = guest_login(&http, &host).await?;
         tokens().store(GUEST_SLOT, rec).await;
+        select_slot("guest");
+        // 身份变了，列表口径也变，丢掉旧的整份列表快照。
+        plat_cache().clear().await;
         Ok(true)
     }
 
@@ -946,9 +978,14 @@ impl Baoyu {
     /// 只看缓存不触发登录：这个方法是页面打开时调用的，自动登录会让「打开
     /// 弹窗」这个动作产生网络请求与顶号风险。`member` 判据是 token 里存的
     /// `extra.member`，而不是「配了账号密码」——填了错密码也是配了。
+    ///
+    /// `active` 尊重显式选择：点过「游客登录」就显示游客模式（会员 token 仍
+    /// 保留在会员槽，随时可切回），否则会员优先。
     pub async fn token_state(ctx: &AdapterCtx) -> Result<TokenState, SourceError> {
-        let member_slot = account_key(ctx);
-        let member = tokens().peek(&member_slot).await;
+        let member = match member_key(ctx) {
+            Some(slot) => tokens().peek(&slot).await,
+            None => None,
+        };
         let guest = tokens().peek(GUEST_SLOT).await;
         let now = now_ms();
         let member_ok = member.as_ref().is_some_and(|r| r.is_usable(now));
@@ -956,20 +993,31 @@ impl Baoyu {
         Ok(TokenState {
             member: member_ok,
             guest: guest_ok,
-            // 会员态优先：两个都有效时页面上该显示「会员已登录」
-            active: if member_ok {
+            active: if selected_guest() {
+                if guest_ok {
+                    "guest"
+                } else if member_ok {
+                    "member"
+                } else {
+                    "none"
+                }
+            } else if member_ok {
                 "member"
             } else if guest_ok {
                 "guest"
             } else {
                 "none"
             },
-            expires_at_ms: if member_ok {
-                member.map(|r| r.expires_at_ms)
-            } else {
-                guest.map(|r| r.expires_at_ms)
-            }
-            .unwrap_or(0),
+            expires_at_ms: {
+                let active_guest =
+                    (selected_guest() && guest_ok) || (!selected_guest() && !member_ok && guest_ok);
+                if active_guest {
+                    guest.map(|r| r.expires_at_ms)
+                } else {
+                    member.map(|r| r.expires_at_ms)
+                }
+                .unwrap_or(0)
+            },
         })
     }
 }
@@ -1033,25 +1081,15 @@ impl PlatRoomItem {
     }
 }
 
-struct PlatListCache {
-    at: Instant,
-    items: Vec<PlatRoomItem>,
-    /// 列表是否完整（已覆盖子平台全部在播房间）。
-    ///
-    /// 完整时「查不到该房间」等价于离线，可直接返回离线，不必再逐个
-    /// `room/detail`（那是一次慢请求，会让同平台的房间状态分批到达）。
-    complete: bool,
-}
-
-/// 单个子平台的列表缓存槽（`tokio` 锁保证同一平台只刷新一次）。
-type PlatSlot = Arc<tokio::sync::Mutex<Option<PlatListCache>>>;
-
-/// plat_id → 该子平台的房间列表缓存槽。
+/// 子平台房间列表缓存（统一 [`crate::adapters::list_cache::ListCache`]）。
 ///
-/// 槽内用 `tokio::sync::Mutex`：刷新网络请求期间别的房间探测会等待，
-/// 天然做到 single-flight，不会出现「同一平台 20 个房间并发打 20 次列表」。
-static PLAT_LISTS: LazyLock<std::sync::Mutex<HashMap<i64, PlatSlot>>> =
-    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// 值 `(items, complete)`；key 是 `plat_id`。30s 内直读，过期必回源（准第一），
+/// 回源失败才退回 30 分钟内的旧快照（监控探测至少有状态），同平台并发单飞。
+static PLAT_LISTS: OnceLock<ListCache<(Vec<PlatRoomItem>, bool)>> = OnceLock::new();
+
+fn plat_cache() -> &'static ListCache<(Vec<PlatRoomItem>, bool)> {
+    PLAT_LISTS.get_or_init(|| ListCache::new(PLAT_LIST_TTL, crate::adapters::list_cache::MAX_STALE))
+}
 
 /// 拉某子平台的完整房间列表（`room_list`，page_size=1000）。
 ///
@@ -1130,27 +1168,6 @@ async fn fetch_plat_rooms(
     Ok((items, complete))
 }
 
-/// 取某平台的缓存槽（没有就建一个空槽）。
-fn plat_slot(plat: i64) -> PlatSlot {
-    let mut m = PLAT_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-    m.entry(plat)
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
-        .clone()
-}
-
-/// 把一份完整 `room_list` 写入缓存。
-///
-/// 添加弹窗刚拉过整份列表，这里顺手写入，接下来 30 秒内的探测直接复用，
-/// 不会出现「刚打开弹窗拉一次、马上监控又拉一次」的重复请求。
-async fn store_plat_cache(plat: i64, items: Vec<PlatRoomItem>, complete: bool) {
-    let slot = plat_slot(plat);
-    *slot.lock().await = Some(PlatListCache {
-        at: vigilrec_config::clock::mono(),
-        items,
-        complete,
-    });
-}
-
 /// 列表缓存查询结果。
 enum CachedRoom {
     /// 列表里有这个房间（在线）。
@@ -1166,37 +1183,18 @@ async fn plat_room_cached(ctx: &AdapterCtx, plat: i64, rid: &str) -> CachedRoom 
     let Ok(want) = rid.trim().parse::<i64>() else {
         return CachedRoom::Unknown;
     };
-    let slot = plat_slot(plat);
-    let mut guard = slot.lock().await;
-    let fresh = guard
-        .as_ref()
-        .is_some_and(|c| c.at.elapsed() < PLAT_LIST_TTL);
-    if !fresh {
-        match fetch_plat_rooms(ctx, plat).await {
-            Ok((items, complete)) => {
-                *guard = Some(PlatListCache {
-                    at: vigilrec_config::clock::mono(),
-                    items,
-                    complete,
-                });
-            }
-            Err(e) => {
-                // 失败不写缓存：下一轮探测会重试，期间逐房间 detail 兜底。
-                tracing::debug!(plat, error = %e, "子平台房间列表获取失败，回退逐房间探测");
-                return CachedRoom::Unknown;
-            }
-        }
-    }
-    let Some(cache) = guard.as_ref() else {
+    let key = plat.to_string();
+    let Ok((items, complete)) = plat_cache()
+        .get_or_load(&key, || fetch_plat_rooms(ctx, plat))
+        .await
+    else {
+        // 失败不写缓存：下一轮探测会重试，期间逐房间 detail 兜底。
+        tracing::debug!(plat, "子平台房间列表获取失败，回退逐房间探测");
         return CachedRoom::Unknown;
     };
-    match cache
-        .items
-        .iter()
-        .find(|it| it.room_id == want || it.id == want)
-    {
+    match items.iter().find(|it| it.room_id == want || it.id == want) {
         Some(it) => CachedRoom::Hit(it.clone()),
-        None if cache.complete => CachedRoom::Absent,
+        None if complete => CachedRoom::Absent,
         None => CachedRoom::Unknown,
     }
 }
@@ -1694,6 +1692,9 @@ mod tests {
         assert_eq!(account_key(&member), "baoyu-alice");
         assert_eq!(account_key(&guest), "baoyu-guest");
         assert_ne!(account_key(&member), account_key(&guest));
+        // 显式选择游客后，即便配了账号也走游客槽（身份与界面一起切换）。
+        assert_eq!(account_key_with(&member, true), "baoyu-guest");
+        assert_eq!(account_key_with(&guest, false), "baoyu-guest");
     }
 
     #[test]

@@ -24,6 +24,25 @@ import type { Room, RoomRuntime } from '../api/types'
 /** 本地乐观态种类。 */
 export type Override = 'starting' | 'stopping' | 'checking'
 
+/**
+ * 房间展示名：配置名 > 有效主播名 > 历史主播名 > 频道 ID。
+ *
+ * 离线时平台常只回频道号（SOOP 页面 `szBjNick` 回 `golaniyule0`），直接显示
+ * `host_name` 就成了英文 ID。把「主播名 == 频道号/房间 id」判成无效，回退到
+ * `host_aliases` 记住的上一个主播名（历史脏值同样跳过）。
+ */
+export function roomDisplayName(room: Room): string {
+  if (room.name) return room.name
+  const tail = room.live_url.trim().replace(/\/+$/, '').split(/[/?]/).filter(Boolean).pop() ?? ''
+  const isId = (s: string) => !s || s === room.id || s === tail
+  const host = (room.runtime.host_name || '').trim()
+  if (!isId(host)) return host
+  const alias = [...(room.host_aliases ?? [])]
+    .reverse()
+    .map((a) => (a || '').trim())
+    .find((a) => !isId(a))
+  return alias || host || room.id.slice(0, 8)
+}
 /** 乐观态超时（ms）：超时后无论后端状态如何都交还后端口径。 */
 export const OVERRIDE_TIMEOUT_MS = 20000
 
@@ -110,9 +129,9 @@ export function useRoomRuntime() {
     }
   }
 
-  /** 展示名：优先房间名，其次后端识别的主播名，最后空串。 */
+  /** 展示名：优先房间名，其次有效主播名，最后历史主播名（见 [`roomDisplayName`]）。 */
   function displayNameOf(room: Room): string {
-    return room.name || runtimeOf(room.id).host_name || ''
+    return roomDisplayName(room)
   }
 
   return {

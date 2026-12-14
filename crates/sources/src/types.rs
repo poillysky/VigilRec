@@ -194,6 +194,32 @@ pub struct NativePlan {
     pub proxy: ProxyLeg,
 }
 
+/// 多嘉宾房每一路轨的形态（原生分轨用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestKind {
+    /// 语音多嘉宾（`flags` 同时带 `1<<2|1<<4`）：只有音频连接，每个发言人一路纯音频。
+    Audio,
+    /// 混合多嘉宾（`flags` 带 `1<<2`）：额外开一条视频连接，有摄像头的参与者出
+    /// 「音+视频」，纯语音的出纯音频。
+    Hybrid,
+}
+
+/// BIGO 原生多嘉宾分轨取流计划。
+///
+/// 与 [`NativePlan`] 的唯一区别是**帧不合并**：同一房间的媒体按包内 `owner`
+/// （发言人 uid）分成多路，每路独立封装、独立切文件，不混音、不转码
+/// （docs/04 §4）。网页混流不可信，所以多嘉宾房不允许回退 HLS。
+#[derive(Debug, Clone)]
+pub struct NativeGuestPlan {
+    /// 与单流共用同一份 pJoin 票据（分轨不额外登录账号）。
+    pub channel: vigilrec_bigo::PJoinChannelRes,
+    /// 主播 uid（票据归属校验用）。分轨按包内 `owner` 分流，不是按它。
+    pub owner_uid: u32,
+    pub kind: GuestKind,
+    /// 原生媒体 TCP 拨号出口腿（与 [`NativePlan::proxy`] 同因：按源 IP 限地域）。
+    pub proxy: ProxyLeg,
+}
+
 /// 原生 WebRTC（Agora）取流计划。取流细节由 agora crate 消费。
 #[derive(Debug, Clone)]
 pub struct WebRtcPlan {
@@ -223,6 +249,8 @@ pub enum StreamPlan {
     WebRtc(WebRtcPlan),
     Rtmp(RtmpPlan),
     Native(NativePlan),
+    /// 原生多嘉宾分轨（BIGO 语音/混合多嘉宾房）。
+    NativeGuest(NativeGuestPlan),
 }
 
 impl StreamPlan {
@@ -236,6 +264,7 @@ impl StreamPlan {
             StreamPlan::WebRtc(_) => "webrtc",
             StreamPlan::Rtmp(_) => "rtmp",
             StreamPlan::Native(_) => "native",
+            StreamPlan::NativeGuest(_) => "native_guest",
         }
     }
 }

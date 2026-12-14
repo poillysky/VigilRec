@@ -63,6 +63,8 @@ export interface Room {
   enabled: boolean
   important: boolean
   name: string
+  /** 历史主播名（不含当前名，最近使用的在末尾）。离线时行内展示靠它兜底。 */
+  host_aliases: string[]
   runtime: RoomRuntime
 }
 
@@ -146,6 +148,11 @@ export interface Platform {
     label: string
     tabs: Array<{ value: string; label: string }>
   }>
+  /**
+   * 地区筛选项（与 `room_tabs` 正交，可同时生效；空/缺省表示该平台不支持
+   * 按地区筛选）。值为上游地区码，空串表示「全部地区」。
+   */
+  room_regions?: Array<{ value: string; label: string }>
   protocols: string[]
   needs_credential: boolean
   priority: string
@@ -776,6 +783,10 @@ export interface NsfwRoom {
   status: string
   /** 主播是否在线。列表接口只返回在线房间，故恒为 `true`。 */
   online: boolean
+  /** 分级（成人）房间，前端在封面右上角打 19+ 角标。 */
+  adult: boolean
+  /** 服务端置顶推广位（pandatv `promotionYN=Y`），前端打「推广」标签。 */
+  promoted?: boolean
 }
 
 export interface NsfwRoomsReply {
@@ -796,4 +807,46 @@ export interface BaoyuTokenState {
   guest: boolean
   active: 'member' | 'guest' | 'none'
   expires_at_ms: number
+}
+
+/** Pandatv 登录态三态：`net_fail` 是网络/风控失败，≠未登录（不据此清登录缓存）。 */
+export interface PandatvStateReply {
+  is_login: boolean
+  is_adult: boolean
+  idx: number | null
+  net_fail: boolean
+}
+
+/** SOOP 登录态两态+网络位（get_private_info.php，判据 LOGIN_ID 非空）。 */
+export interface SoopStateReply {
+  is_login: boolean
+  login_id: string
+  nick: string
+  net_fail: boolean
+}
+
+/** SOOP 叶子分类（`category_no` 用于拉房间列表）。 */
+export interface SoopCategoryNode {
+  id: string
+  name: string
+  /** 在线观众数（`categoryList` 的 `view_cnt`）。 */
+  view_cnt?: number
+}
+
+/** SOOP 大类下的小类分组（App 分类页的卡片组，如 IRL 的 Talk/Cam、Music）。 */
+export interface SoopCategorySection {
+  id: string
+  name: string
+  /** 分组在线观众数（组内叶子之和）。 */
+  view_cnt?: number
+  categories?: SoopCategoryNode[]
+}
+
+/** SOOP 分类大类（App 首页 Games/IRL/Sports），接口动态下发，不硬编码。 */
+export interface SoopCategoryTheme {
+  id: string
+  name: string
+  /** 大类在线观众数（对应 App 的「所有游戏/观看全部」卡片）。 */
+  view_cnt?: number
+  groups?: SoopCategorySection[]
 }

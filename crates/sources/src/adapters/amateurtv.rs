@@ -14,7 +14,7 @@
 use async_trait::async_trait;
 
 use crate::adapter::{AdapterCtx, SourceAdapter};
-use crate::adapters::room_list::RoomSummary;
+use crate::adapters::room_list::{region_matches, region_of_country_name, RoomSummary};
 use crate::error::SourceError;
 use crate::types::{
     HlsKeys, HlsPlan, LiveStatus, Probe, ProbeData, ProbeFlags, ProxyLeg, RoomRef, StreamPlan,
@@ -108,20 +108,35 @@ fn pick_height(qualities: &serde_json::Value, target: Option<u32>) -> Option<u32
     }
 }
 
-/// 在线列表缓存：按分类键缓存 60s（`all` 为四类聚合）。
-type ListCache =
-    tokio::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<RoomSummary>)>>;
-static LIST_CACHE: std::sync::OnceLock<ListCache> = std::sync::OnceLock::new();
+/// 一页结果：`(房间及大区, 上游总数, 原始节点数)`。
+type PageData = (Vec<(RoomSummary, &'static str)>, Option<u64>, usize);
+
+/// 页缓存（统一 [`crate::adapters::list_cache::ListCache`]）：按 `genre:page`
+/// 分键，60s 内直读；过期必回源；回源失败才退回旧快照。
+static LIST_CACHE: std::sync::OnceLock<crate::adapters::list_cache::ListCache<PageData>> =
+    std::sync::OnceLock::new();
 const LIST_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn list_cache() -> &'static crate::adapters::list_cache::ListCache<PageData> {
+    LIST_CACHE.get_or_init(|| {
+        crate::adapters::list_cache::ListCache::new(
+            LIST_TTL,
+            crate::adapters::list_cache::MAX_STALE,
+        )
+    })
+}
 /// Cumination 的分类缩写：women / couples / men / trans。
 const GENRES: [&str; 4] = ["w", "c", "m", "t"];
+/// 单次列表最多回溯的页数（防上游异常导致死循环）。
+const MAX_PAGES: u32 = 10;
 
 async fn fetch_filtered_cams(
     ctx: &AdapterCtx,
     genre: &str,
+    page: u32,
 ) -> Result<serde_json::Value, SourceError> {
     let url = format!(
-        "{}/v3/readmodel/cache/filteredcams?genre=%5B%22{genre}%22%5D&page=1",
+        "{}/v3/readmodel/cache/filteredcams?genre=%5B%22{genre}%22%5D&page={page}",
         host(ctx)
     );
     let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
@@ -142,14 +157,62 @@ async fn fetch_filtered_cams(
         .map_err(|e| SourceError::Upstream(format!("amateurtv 列表解析失败: {e}")))
 }
 
+/// 从响应里取上游总数（不同地区/版本字段名不统一，逐个尝试）。
+fn page_total(j: &serde_json::Value) -> Option<u64> {
+    let cams = j.get("cams");
+    [
+        j.get("totalCount"),
+        j.get("total"),
+        cams.and_then(|c| c.get("totalCount")),
+        cams.and_then(|c| c.get("total")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|v| v.as_u64())
+}
+
+/// 取一页（带统一缓存）：`(房间及大区, 上游总数, 原始节点数)`。
+///
+/// 缓存存**未按地区过滤**的结果（附每项所属大区），地区筛选在合并时做，
+/// 否则同一页要为每个地区各缓存一份。
+async fn fetch_page(ctx: &AdapterCtx, genre: &str, page: u32) -> Result<PageData, SourceError> {
+    let cache_key = format!("{genre}:{page}");
+    list_cache()
+        .get_or_load(&cache_key, || fetch_page_uncached(ctx, genre, page))
+        .await
+}
+
+/// 不带缓存的回源实现。
+async fn fetch_page_uncached(
+    ctx: &AdapterCtx,
+    genre: &str,
+    page: u32,
+) -> Result<PageData, SourceError> {
+    let j = fetch_filtered_cams(ctx, genre, page).await?;
+    let size = j
+        .get("cams")
+        .and_then(|c| c.get("nodes"))
+        .and_then(|v| v.as_array())
+        .map_or(0, |a| a.len());
+    let base = host(ctx);
+    let mut rooms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    parse_filtered_page(&j, &base, &mut rooms, &mut seen);
+    let total = page_total(&j);
+    Ok((rooms, total, size))
+}
+
 /// 把一页 `filteredcams` 的 `cams.nodes` 追加到 `out`（跨分类按用户名去重）。
 ///
 /// 字段对齐 Cumination `.../sites/amateurtv.py::List`：`online`、`user.username`、
 /// `imageURL`、`viewers.totalNumber`、`quality`、`topic.text`、`isInPrivateExclusive`。
+///
+/// `country` 是完整国家名（实测 `Spain`），映射成大区后随房间一起返回；
+/// 上游没给国家名时大区为空串（不命中任何具体地区）。
 fn parse_filtered_page(
     j: &serde_json::Value,
     base: &str,
-    out: &mut Vec<RoomSummary>,
+    out: &mut Vec<(RoomSummary, &'static str)>,
     seen: &mut std::collections::HashSet<String>,
 ) {
     let Some(cams) = j.get("cams") else { return };
@@ -169,94 +232,168 @@ fn parse_filtered_page(
         if username.is_empty() || !seen.insert(username.to_string()) {
             continue;
         }
+        let country = cam
+            .get("country")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                cam.get("user")
+                    .and_then(|u| u.get("country"))
+                    .and_then(|v| v.as_str())
+            })
+            .or_else(|| cam.get("countryCode").and_then(|v| v.as_str()))
+            .unwrap_or_default();
         let cover = cam
             .get("imageURL")
             .and_then(|v| v.as_str())
             .map(|s| s.split('?').next().unwrap_or(s).replace("/en.", "/www."))
             .filter(|s| !s.is_empty());
-        out.push(RoomSummary {
-            id: username.to_string(),
-            name: username.to_string(),
-            title: cam
-                .get("topic")
-                .and_then(|t| t.get("text"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
+        out.push((
+            RoomSummary {
+                id: username.to_string(),
+                name: username.to_string(),
+                title: cam
+                    .get("topic")
+                    .and_then(|t| t.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                cover,
+                url: format!("{base}/videos/{username}"),
+                viewers: cam
+                    .get("viewers")
+                    .and_then(|v| v.get("totalNumber"))
+                    .and_then(|v| crate::jsonx::as_i64(Some(v)))
+                    .unwrap_or(0)
+                    .max(0) as u64,
+                status: if cam
+                    .get("isInPrivateExclusive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    "private"
+                } else {
+                    "public"
+                }
                 .to_string(),
-            cover,
-            url: format!("{base}/videos/{username}"),
-            viewers: cam
-                .get("viewers")
-                .and_then(|v| v.get("totalNumber"))
-                .and_then(|v| crate::jsonx::as_i64(Some(v)))
-                .unwrap_or(0)
-                .max(0) as u64,
-            status: if cam
-                .get("isInPrivateExclusive")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                "private"
-            } else {
-                "public"
-            }
-            .to_string(),
-            online: true,
-        });
+                online: true,
+                adult: false,
+                promoted: false,
+            },
+            region_of_country_name(country),
+        ));
     }
 }
 
-async fn fetch_rooms(ctx: &AdapterCtx, tab: &str) -> Result<Vec<RoomSummary>, SourceError> {
-    let cache =
-        LIST_CACHE.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    {
-        let guard = cache.lock().await;
-        if let Some((at, rooms)) = guard.get(tab) {
-            if at.elapsed() < LIST_TTL {
-                return Ok(rooms.clone());
+/// 顺序拉取到能覆盖 `offset..offset+limit` 为止（每页 60s 缓存）。
+///
+/// `all` 是四个 genre 的并集：每页把四类都取一遍再按用户名去重；分类视图只取
+/// 单个 genre。上游不给总数时用「还有下一页」的保守总数（`offset+len+1`），
+/// 下一次请求拿到空页再把总数收敛到真实条数，前端「加载更多」不会提前消失。
+async fn fetch_rooms_upto(
+    ctx: &AdapterCtx,
+    tab: &str,
+    region: &str,
+    offset: u32,
+    limit: u32,
+) -> Result<(Vec<RoomSummary>, u64), SourceError> {
+    let target = offset.saturating_add(limit) as usize;
+    let single = tab;
+    let genres: &[&str] = if tab == "all" {
+        &GENRES
+    } else {
+        std::slice::from_ref(&single)
+    };
+    let mut out: Vec<RoomSummary> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_hint: Option<u64> = None;
+    let mut exhausted = false;
+    let mut page = 1u32;
+    while page <= MAX_PAGES {
+        let mut raw_count = 0usize;
+        for g in genres {
+            let (rooms, total, size) = fetch_page(ctx, g, page).await?;
+            raw_count += size;
+            // 总数是「该 genre 的绝对总数」，只在第一页累加一次。
+            if page == 1 {
+                if let Some(t) = total {
+                    total_hint = Some(total_hint.unwrap_or(0).saturating_add(t));
+                }
+            }
+            for (r, r_region) in rooms {
+                // 地区筛选在合并时做（页缓存是跨地区的）。
+                if !region_matches(region, r_region) {
+                    continue;
+                }
+                if seen.insert(r.id.clone()) {
+                    out.push(r);
+                }
             }
         }
-    }
-    let base = host(ctx);
-    let mut rooms = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    if tab == "all" {
-        for genre in GENRES {
-            let j = fetch_filtered_cams(ctx, genre).await?;
-            parse_filtered_page(&j, &base, &mut rooms, &mut seen);
+        // 整页都没有节点 = 已到末页。
+        if raw_count == 0 {
+            exhausted = true;
+            break;
         }
-    } else {
-        let j = fetch_filtered_cams(ctx, tab).await?;
-        parse_filtered_page(&j, &base, &mut rooms, &mut seen);
+        if out.len() >= target {
+            break;
+        }
+        page += 1;
+    }
+    // 页数上限也视为「本次能取到的都取完了」，避免前端无限点「加载更多」。
+    if page > MAX_PAGES {
+        exhausted = true;
     }
     // 人气降序，和参考列表的默认观感一致。
-    rooms.sort_by_key(|r| std::cmp::Reverse(r.viewers));
-    cache.lock().await.insert(
-        tab.to_string(),
-        (vigilrec_config::clock::mono(), rooms.clone()),
-    );
-    Ok(rooms)
+    out.sort_by_key(|r| std::cmp::Reverse(r.viewers));
+    let known = offset as u64 + out.len() as u64;
+    // 地区筛选时上游总数是全站口径，不能当成本地区总数；直接用「已匹配条数」
+    // 的保守值（没扫完 +1 保留「加载更多」，扫完收敛）。
+    let filtered = !(region.is_empty() || region == "all");
+    let total = match (total_hint, filtered) {
+        (Some(t), false) => t.max(known),
+        _ if exhausted => known,
+        _ => known.saturating_add(1),
+    };
+    let start = (offset as usize).min(out.len());
+    let end = start.saturating_add(limit as usize).min(out.len());
+    Ok((out[start..end].to_vec(), total))
 }
 
 impl AmateurTv {
     /// 在线房间列表（`tab` 为上游 genre：`all` / `w` 女 / `c` 情侣 / `m` 男 / `t` 跨性别）。
+    ///
+    /// `region` 按每项 `country`（完整国家名 → 大区）本地过滤；上游没有地区参数，
+    /// 所以非空时从第 1 页回扫，最多 [`MAX_PAGES`] 页。
     pub async fn list_rooms(
         ctx: &AdapterCtx,
         tab: &str,
+        region: &str,
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<RoomSummary>, u64), SourceError> {
         let tab = tab.trim().to_ascii_lowercase();
+        let region = region.trim().to_ascii_lowercase();
         if !matches!(tab.as_str(), "all" | "w" | "c" | "m" | "t") {
             return Err(SourceError::Unsupported(format!(
                 "未知 amateurtv 分类: {tab}（可用: all/w/c/m/t）"
             )));
         }
-        let all = fetch_rooms(ctx, &tab).await?;
-        let total = all.len() as u64;
-        let start = (offset as usize).min(all.len());
-        let end = start.saturating_add(limit as usize).min(all.len());
-        Ok((all[start..end].to_vec(), total))
+        if !matches!(
+            region.as_str(),
+            "" | "all"
+                | "asia"
+                | "europe_russia"
+                | "northamerica"
+                | "southamerica"
+                | "africa"
+                | "oceania"
+                | "other"
+        ) {
+            return Err(SourceError::Unsupported(format!(
+                "未知 amateurtv 地区: {region}（可用: asia/europe_russia/northamerica/southamerica/africa/oceania/other）"
+            )));
+        }
+        fetch_rooms_upto(ctx, &tab, &region, offset, limit).await
     }
 }
 
@@ -412,7 +549,8 @@ mod tests {
                         "imageURL": "https://cdn/en.jpg?token=1",
                         "viewers": { "totalNumber": 5 },
                         "topic": { "text": "hello" },
-                        "isInPrivateExclusive": false
+                        "isInPrivateExclusive": false,
+                        "country": "Spain"
                     },
                     { "online": false, "user": { "username": "offline" } },
                     {
@@ -428,10 +566,47 @@ mod tests {
         parse_filtered_page(&j, "https://www.amateur.tv", &mut out, &mut seen);
         // 离线与重复用户名都要过滤掉。
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].id, "ana");
-        assert_eq!(out[0].url, "https://www.amateur.tv/videos/ana");
-        assert_eq!(out[0].cover.as_deref(), Some("https://cdn/www.jpg"));
-        assert_eq!(out[0].viewers, 5);
-        assert_eq!(out[0].status, "public");
+        let (room, region) = &out[0];
+        assert_eq!(room.id, "ana");
+        assert_eq!(room.url, "https://www.amateur.tv/videos/ana");
+        assert_eq!(room.cover.as_deref(), Some("https://cdn/www.jpg"));
+        assert_eq!(room.viewers, 5);
+        assert_eq!(room.status, "public");
+        assert_eq!(*region, "europe_russia");
+    }
+
+    /// 国家名/国家码都能映射到大区；未知非空名字归 `other`，空串不归任何区。
+    #[test]
+    fn maps_country_name_to_region() {
+        use crate::adapters::room_list::{region_matches, region_of_country_name};
+        assert_eq!(region_of_country_name("Spain"), "europe_russia");
+        assert_eq!(region_of_country_name("united states"), "northamerica");
+        assert_eq!(region_of_country_name("Brazil"), "southamerica");
+        assert_eq!(region_of_country_name("Japan"), "asia");
+        assert_eq!(region_of_country_name("Nigeria"), "africa");
+        assert_eq!(region_of_country_name("Australia"), "oceania");
+        assert_eq!(region_of_country_name("us"), "northamerica");
+        assert_eq!(region_of_country_name("Atlantis"), "other");
+        assert_eq!(region_of_country_name("  "), "");
+        assert!(!region_matches("asia", region_of_country_name("")));
+        assert!(region_matches("other", region_of_country_name("Atlantis")));
+    }
+
+    /// 上游总数放在不同层级时都要能取到（缺失则返回 None，交给「保守总数」）。
+    #[test]
+    fn reads_page_total_variants() {
+        assert_eq!(
+            page_total(&serde_json::json!({"cams": {"totalCount": 321}})),
+            Some(321)
+        );
+        assert_eq!(
+            page_total(&serde_json::json!({"cams": {"total": 654}})),
+            Some(654)
+        );
+        assert_eq!(page_total(&serde_json::json!({"totalCount": 7})), Some(7));
+        assert_eq!(
+            page_total(&serde_json::json!({"cams": {"nodes": []}})),
+            None
+        );
     }
 }

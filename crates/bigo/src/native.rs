@@ -1088,6 +1088,43 @@ impl<T: AsyncRead + AsyncWrite + Unpin> NativeMediaConn<T> {
         self.send(uri, &body).await
     }
 
+    /// 多嘉宾语音登录（`0x32302`，body 对齐参考 `guestAudioLoginBody`）。
+    pub async fn login_guest_audio(&self, channel: &PJoinChannelRes) -> Result<(), BigoError> {
+        let body = guest_audio_login_body(channel, now_millis());
+        self.send(URI_NATIVE_AUDIO_LOGIN, &body).await
+    }
+
+    /// 多嘉宾语音订阅（`0x5902`，body 对齐参考 `subscribeGuestAudio`）。
+    ///
+    /// 与流清单驱动的订阅不同：这里不发 `fetch`，直接把订阅序号登记进状态，
+    /// 让后续 `0x5a02` 确认包能匹配（否则 `confirmed()` 永远为假、媒体包被丢弃）。
+    pub async fn subscribe_guest_audio(&self) -> Result<(), BigoError> {
+        let subscription = now_millis().max(1);
+        {
+            let mut state = lock_sync(&self.subscriptions);
+            state.subscription = subscription;
+            state.subscribed = true;
+        }
+        let mut body = Vec::with_capacity(40);
+        body.extend_from_slice(&self.viewer.to_le_bytes());
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&subscription.to_le_bytes());
+        append_native_bytes(&mut body, &[]);
+        append_native_bytes(&mut body, &[]);
+        append_native_bytes(&mut body, &[2]);
+        body.extend_from_slice(&self.sid.to_le_bytes());
+        body.extend_from_slice(&u64::from(self.viewer).to_le_bytes());
+        body.extend_from_slice(&u64::from(self.sid).to_le_bytes());
+        // 扩展标识位：关闭服务端混音。
+        body.push(4);
+        self.send(URI_NATIVE_SUBSCRIBE, &body).await
+    }
+
+    /// 取出读半边（分轨读循环自管；同一连接只能取一次）。
+    pub async fn take_reader(&self) -> Option<tokio::io::ReadHalf<T>> {
+        self.read.lock().await.take()
+    }
+
     /// 处理一个控制包（对齐 `native_stream.go:151-229`）。
     pub async fn control(&self, packet: NativePacket) -> Result<(), BigoError> {
         if packet.status != 200 {
@@ -1393,7 +1430,7 @@ fn append_native_bytes(body: &mut Vec<u8>, data: &[u8]) {
 /// 媒体登录 body（对齐 `nativeLoginBody`）。
 ///
 /// `now_ms` 显式传入，便于单测做逐字节黄金对比。
-fn native_login_body_at(
+pub(crate) fn native_login_body_at(
     channel: &PJoinChannelRes,
     owner: u32,
     video: bool,
@@ -1456,6 +1493,47 @@ pub fn keepalive_body(channel: &PJoinChannelRes, now_ms: u64) -> Vec<u8> {
     body.extend_from_slice(&channel.timestamp.to_le_bytes());
     body.extend_from_slice(&0u32.to_le_bytes());
     append_native_blob(&mut body, &[]);
+    body
+}
+
+/// 多嘉宾语音登录 body（对齐参考 `guestAudioLoginBody`）。
+///
+/// 与单流音频登录（[`native_login_body_at`] 的 `video=false` 分支）不是同一
+/// 形状：多嘉宾语音带 `0x60db7` 子版本、毫秒时间戳与 `client_version/tos`
+/// 键值对，末尾还要一个 `4`（扩展标识）。
+pub(crate) fn guest_audio_login_body(channel: &PJoinChannelRes, now_ms: u64) -> Vec<u8> {
+    let mut body = Vec::with_capacity(96);
+    body.extend_from_slice(&channel.source.to_le_bytes());
+    body.extend_from_slice(&channel.sid.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    append_native_blob(&mut body, &channel.cookie);
+    body.extend_from_slice(&channel.timestamp.to_le_bytes());
+    body.extend_from_slice(&0x60db7u32.to_le_bytes());
+    body.push(1);
+    body.extend_from_slice(&now_ms.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes());
+    append_native_bytes(&mut body, &[]);
+    append_native_bytes(&mut body, &[0]);
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.push(0);
+    append_native_blob(&mut body, &[]);
+    body.extend_from_slice(&0u32.to_le_bytes());
+    append_native_blob(&mut body, &[]);
+    append_native_blob(&mut body, &[]);
+    for value in [10u32, 0, 0] {
+        body.extend_from_slice(&value.to_le_bytes());
+    }
+    body.extend_from_slice(&2u32.to_le_bytes());
+    for value in [
+        b"client_version".as_slice(),
+        NATIVE_CLIENT_VERSION.as_bytes(),
+        b"tos",
+        b"0",
+    ] {
+        append_native_blob(&mut body, value);
+    }
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.push(4);
     body
 }
 

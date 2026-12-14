@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtc::rtcp::transport_feedbacks::transport_layer_nack::{
+    nack_pairs_from_sequence_numbers, TransportLayerNack,
+};
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use webrtc::media_stream::track_remote::TrackRemote;
 
@@ -25,6 +28,7 @@ use super::signal::{
     TicketReq, WarmSession, HOT_STANDBY_SECS,
 };
 use super::split::{concat_muxed, emit_ready_parts, mux_all_parts, place_segments};
+use super::{NACK_INTERVAL_MS, NACK_MAX_PAIRS};
 
 /// 一轮连接的结束方式（`record` 的外层重进房循环用它区分）。
 #[derive(Debug, Clone, Copy)]
@@ -137,8 +141,17 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
 
             let mut ping_at = tokio::time::Instant::now() + Duration::from_secs(PING_INTERVAL_SECS);
             let mut pli_at = tokio::time::Instant::now() + Duration::from_secs(PLI_INTERVAL_SECS);
+            // 丢洞后的紧急关键帧请求时刻。`None` = 当前没有未处理的洞。
+            let mut gap_pli_at: Option<tokio::time::Instant> = None;
+            let mut nack_at = tokio::time::Instant::now() + Duration::from_millis(NACK_INTERVAL_MS);
             let mut check_at = tokio::time::Instant::now();
             let mut resub_count = 0u32;
+            // 静默判定用「已落盘帧数」而不是「最后收包时刻」：丢包后解包器进入
+            // 修复态，RTP 包还在到、但除 IDR 外全被丢弃——按收包时间判永远
+            // 不静默，文件不再增长却一直显示「正在录制」（多彩实测 6 分钟只写
+            // 7 帧且无任何恢复动作）。
+            let mut last_frame_count = 0u64;
+            let mut last_frame_at = tokio::time::Instant::now();
             let mut first_frame_deadline =
                 tokio::time::Instant::now() + Duration::from_secs(FIRST_FRAME_TIMEOUT_SECS);
             let mut publisher_deadline =
@@ -236,6 +249,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     () = tokio::time::sleep_until(next_wake(
                         ping_at,
                         pli_at,
+                        nack_at,
                         check_at,
                         read_deadline_at,
                     )) => Ev::Tick,
@@ -269,6 +283,14 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                         let now = tokio::time::Instant::now();
                         last_signal_at = now;
                         read_deadline_at = signal_read_deadline(now);
+                        // 网关会在主播换编码/换档时下发 RTP 能力变化。它决定了后续
+                        // RTP 的 pt/编码是否还与我们声明的 102 一致，必须能溯源。
+                        if text.contains("on_rtp_capability_change") {
+                            tracing::info!(
+                                raw = %text.chars().take(800).collect::<String>(),
+                                "RTP 能力变化报文"
+                            );
+                        }
                         match parse_signal(&text) {
                             SignalEvent::AddVideo {
                                 uid: uid_v,
@@ -641,6 +663,10 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 pli_at = now + Duration::from_secs(PLI_INTERVAL_SECS);
                                 check_at = now;
                                 resub_count = 0;
+                                // 热备切换后帧计数沿用旧连接的进度，静默计时重起，
+                                // 否则切换瞬间会把「上一连接最后落盘的帧」当成刚有画面。
+                                last_frame_count = video.frames;
+                                last_frame_at = now;
                                 video_ended = false;
                                 audio_ended = false;
                                 video_change_at = None;
@@ -708,11 +734,22 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 continue;
                             }
                             let split = video.push(pkt);
+                            // 检测到洞即武装：NACK 已由下方周期请求重传，这里给
+                            // 300ms 宽限（RTX 大概率秒到）；到期洞仍在就发紧急 PLI
+                            // 催 IDR，让关键帧赶在 512 包缓冲 flush 之前排队——
+                            // 等 flush（约 3.5s）才发 PLI 的话 IDR 只能在修复态里
+                            // 白等，1 包丢失照样陪葬 4s GOP（实测 fps 13.85）。
+                            if video.reorder.has_holes() && gap_pli_at.is_none() {
+                                gap_pli_at = Some(tokio::time::Instant::now());
+                            }
                             if !started && video.is_started() {
                                 started = true;
                                 // 恢复出画面 = 上一轮断线/换轨已经恢复，连续重连计数清零。
                                 rejoin_count = 0;
                                 resub_count = 0;
+                                // 静默计时从真开录这一刻起算（此前只有零星 P 帧被丢）。
+                                last_frame_count = video.frames;
+                                last_frame_at = tokio::time::Instant::now();
                                 tracing::info!(bytes = video.bytes, "收到首个关键帧，开始录制");
                             }
                             if split.is_some() {
@@ -808,6 +845,56 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             }
                             pli_at = now + Duration::from_secs(PLI_INTERVAL_SECS);
                         }
+                        // 丢洞后的紧急 PLI：见洞武装，300ms 宽限（给 NACK/RTX
+                        // 一次机会）后仍缺就发。洞在缓冲挂着（未 flush、未进
+                        // 修复态）也发：提前催 IDR 让它赶在 flush 前排队，flush
+                        // 一出洞 IDR 紧随其后，修复态只吞洞前残帧而非整个 GOP。
+                        if let Some(at) = gap_pli_at {
+                            if now >= at {
+                                let holes = video.reorder.has_holes();
+                                if holes || video.depack.is_damaged() {
+                                    if let (Some(track), true) =
+                                        (video_track.as_ref(), media_ssrc != 0)
+                                    {
+                                        let pli = PictureLossIndication {
+                                            sender_ssrc: 0,
+                                            media_ssrc,
+                                        };
+                                        if let Err(e) = track.write_rtcp(vec![Box::new(pli)]).await
+                                        {
+                                            tracing::debug!(error = %e, "紧急 PLI 发送失败");
+                                        }
+                                        tracing::info!("检测到丢包洞，已加发 PLI 请求关键帧");
+                                    }
+                                    gap_pli_at = Some(now + Duration::from_millis(300));
+                                } else {
+                                    gap_pli_at = None;
+                                }
+                            }
+                        }
+                        if now >= nack_at {
+                            nack_at = now + Duration::from_millis(NACK_INTERVAL_MS);
+                            // 主动 NACK（等价 pion ConfigureNack interceptor）：
+                            // 把重排窗口里还挂着的洞按 100ms 节流报给网关，网关
+                            // 从缓存里用 RTX（103）补包。没有它，`rtcp-fb nack`
+                            // 协商了也空转——SFU 收不到请求就永不重传，一个 FU-A
+                            // 帧丢一包就进修复态扔掉整段（多彩实测 dropped 8935
+                            // vs nalus 3362、rtx=0）。
+                            if let (Some(track), true) = (video_track.as_ref(), media_ssrc != 0) {
+                                let missing = video.reorder.missing_seqs();
+                                if !missing.is_empty() {
+                                    let pairs = nack_pairs_from_sequence_numbers(&missing);
+                                    let nack = TransportLayerNack {
+                                        sender_ssrc: 0,
+                                        media_ssrc,
+                                        nacks: pairs.into_iter().take(NACK_MAX_PAIRS).collect(),
+                                    };
+                                    if let Err(e) = track.write_rtcp(vec![Box::new(nack)]).await {
+                                        tracing::debug!(error = %e, "发送 NACK 失败");
+                                    }
+                                }
+                            }
+                        }
                         if now >= check_at {
                             check_at = now + Duration::from_millis(SEGMENT_CHECK_MS);
                             if !started && now >= publisher_deadline {
@@ -867,34 +954,65 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     format!("进房成功但 {FIRST_FRAME_TIMEOUT_SECS} 秒内没有视频帧"),
                                 ));
                             }
-                            if let Some(at) = video.last_seen() {
-                                let idle = vigilrec_config::clock::mono()
-                                    .duration_since(at)
-                                    .as_secs_f64();
-                                if idle >= VIDEO_STALL_SEC {
-                                    if resub_count >= MAX_STALL_RESUB {
-                                        // 重订阅救不回来：换一整条连接。与换轨同一条
-                                        // 恢复路径，避免把「主播上下麦」误判成整场失败。
-                                        break Ok(RoundEnd::Rejoin);
-                                    }
-                                    resub_count = resub_count.saturating_add(1);
-                                    tracing::warn!(
-                                        idle,
-                                        resub_count,
-                                        "视频静默，重新请求关键帧并重订阅"
-                                    );
-                                    // 只置订阅标志不重发报文没用：网关不会因为我们「忘了」
-                                    // 就重发 `on_add_video_stream`。必须显式再要一次。
-                                    if let Some(stream_id) = &last_video_stream {
-                                        outbox.extend(video_high_stream_json(stream_id));
-                                    }
-                                    if media_ssrc != 0 {
-                                        if let Some(track) = video_track.as_ref() {
-                                            let pli = PictureLossIndication {
-                                                sender_ssrc: 0,
-                                                media_ssrc,
-                                            };
-                                            let _ = track.write_rtcp(vec![Box::new(pli)]).await;
+                            if started {
+                                // 以「真正落盘的帧数」推进静默计时：包到了但全被
+                                // 解包器丢弃时，文件不涨却永远不会被判静默。
+                                if video.frames != last_frame_count {
+                                    last_frame_count = video.frames;
+                                    last_frame_at = now;
+                                    resub_count = 0;
+                                } else {
+                                    let idle = now.duration_since(last_frame_at).as_secs_f64();
+                                    if idle >= VIDEO_STALL_SEC {
+                                        if resub_count >= MAX_STALL_RESUB {
+                                            // 重订阅救不回来：换一整条连接。与换轨同一条
+                                            // 恢复路径，避免把「主播上下麦」误判成整场失败。
+                                            break Ok(RoundEnd::Rejoin);
+                                        }
+                                        resub_count = resub_count.saturating_add(1);
+                                        // 区分「没有包」与「包在到但全被丢弃」：
+                                        // pkt_idle 小 → 解包器/PT/修复态问题；
+                                        // pkt_idle 与 idle 接近 → 网关/连接层面不再推流。
+                                        let pkt_idle = video
+                                            .last_seen()
+                                            .map(|t| {
+                                                vigilrec_config::clock::mono()
+                                                    .duration_since(t)
+                                                    .as_secs_f64()
+                                            })
+                                            .unwrap_or(-1.0);
+                                        let (nalus, dropped, losses, recoveries) =
+                                            video.depack.stats();
+                                        tracing::warn!(
+                                            idle,
+                                            resub_count,
+                                            frames = video.frames,
+                                            bytes = video.bytes,
+                                            pkt_idle,
+                                            nalus,
+                                            dropped,
+                                            losses,
+                                            recoveries,
+                                            gaps = video.reorder.gaps(),
+                                            late = video.reorder.late(),
+                                            buffered = video.reorder.buffered(),
+                                            rtx = super::recv::rtx_seen(),
+                                            ssrc = ?current_video_ssrc,
+                                            "视频静默（无新帧落盘），重新请求关键帧并重订阅"
+                                        );
+                                        // 只置订阅标志不重发报文没用：网关不会因为我们「忘了」
+                                        // 就重发 `on_add_video_stream`。必须显式再要一次。
+                                        if let Some(stream_id) = &last_video_stream {
+                                            outbox.extend(video_high_stream_json(stream_id));
+                                        }
+                                        if media_ssrc != 0 {
+                                            if let Some(track) = video_track.as_ref() {
+                                                let pli = PictureLossIndication {
+                                                    sender_ssrc: 0,
+                                                    media_ssrc,
+                                                };
+                                                let _ = track.write_rtcp(vec![Box::new(pli)]).await;
+                                            }
                                         }
                                     }
                                 }
@@ -980,6 +1098,16 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
         t.abort();
     }
 
+    // 每场一条 INFO 帧账目：写入帧率、源头 RTP 时间跨度、丢包与恢复计数。
+    // 「成品帧率低于平台标准（如 Agora 15fps）」的报告靠它一锤定音——
+    // dropped/losses 高是链路丢包（接收端还有得修），全零则是源头编码率
+    // 本身就低（接收端无帧可捞，如实呈现）。
+    let (nalus, dropped, losses, recoveries) = video.depack.stats();
+    let gaps = video.reorder.gaps();
+    let late = video.reorder.late();
+    let buffered = video.reorder.buffered();
+    let rtx = super::recv::rtx_seen();
+    let vbytes = video.bytes;
     let finished = video.finish();
     let FinishedVideo {
         parts,
@@ -991,6 +1119,22 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     let frames = session.frames;
     let rtp_first = session.rtp_first;
     let rtp_last = session.rtp_last;
+    tracing::info!(
+        frames,
+        nalus,
+        dropped,
+        losses,
+        recoveries,
+        gaps,
+        late,
+        buffered,
+        rtx,
+        bytes = vbytes,
+        wall_span = format!("{:.2}", session.wall_span),
+        rtp_first = ?rtp_first,
+        rtp_last = ?rtp_last,
+        "会话帧账目（写入帧数 / 源头RTP跨度 / 丢包恢复计数）"
+    );
     // 末片也要当场交给 engine（尾组不足 N 片时由合并收尾逻辑处理）。
     if job.on_part.is_some() {
         // 必须先把当前 Ogg 封口：末片没有下一次 rotate 去触发 `follow`，
@@ -1053,10 +1197,15 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
 pub(super) fn next_wake(
     ping_at: tokio::time::Instant,
     pli_at: tokio::time::Instant,
+    nack_at: tokio::time::Instant,
     check_at: tokio::time::Instant,
     read_deadline_at: tokio::time::Instant,
 ) -> tokio::time::Instant {
-    ping_at.min(pli_at).min(check_at).min(read_deadline_at)
+    ping_at
+        .min(pli_at)
+        .min(nack_at)
+        .min(check_at)
+        .min(read_deadline_at)
 }
 
 /// 信令读超时截止点。

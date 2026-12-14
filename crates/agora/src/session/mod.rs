@@ -104,6 +104,10 @@ pub const MAX_STALL_RESUB: u32 = 12;
 pub const MAX_REJOIN: u32 = 12;
 /// 每个视频轨每 3 秒发一次 PLI（`pionrec.go:706`）。
 pub const PLI_INTERVAL_SECS: u64 = 3;
+/// 主动 NACK 的发送间隔（毫秒）。
+pub const NACK_INTERVAL_MS: u64 = crate::params::NACK_INTERVAL_MS;
+/// 单个 RTCP NACK 报文最多携带的序号对数。
+pub const NACK_MAX_PAIRS: usize = crate::params::NACK_MAX_PAIRS;
 /// 平台新 token 在 AP 侧生效前的换 ticket 重试窗口（秒）。
 ///
 /// Swag 实测新 token 约 14~36s 后才被 AP 接受（提前换 ticket 回 `2010009`），

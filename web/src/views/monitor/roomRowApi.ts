@@ -7,8 +7,14 @@ import type { Room } from '../../api/types'
 
 /** 行内读取函数集合。 */
 export interface RoomRowApi {
+  /** 行内展示名：配置名 > 有效主播名 > 历史主播名 > 频道 ID。 */
+  nameOf(room: Room): string
+  /** 行内标题（退化成频道 ID 的脏值按空处理，显示「检测中…」）。 */
+  roomTitleOf(room: Room): string
   coverOf(room: Room): string | null
   onRoomCoverError(room: Room): void
+  /** 封面 `<img>` 载入后识别 1x1 占位并延迟补拉一次。 */
+  onRoomCoverLoaded(room: Room, ev: Event): void
   errLabel(room: Room): string
   roomPlatformLabel(room: Room): string
   statusClass(room: Room): string

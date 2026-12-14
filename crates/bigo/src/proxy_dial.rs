@@ -12,7 +12,7 @@
 //! [`crate::linkd::connect`] 做 RSA 交换 + RC4 登录。
 
 use base64::Engine as _;
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use url::Url;
 
 use crate::error::BigoError;
@@ -147,50 +147,7 @@ async fn socks5_connect(proxy: Url, host: &str, port: u16) -> Result<TunnelStrea
     let mut stream = TcpStream::connect((phost.as_str(), pport))
         .await
         .map_err(|e| BigoError::Io(format!("连接 SOCKS5 代理 {phost}:{pport} 失败: {e}")))?;
-
-    let has_auth = !proxy.username().is_empty();
-    // 问候：客户端支持的认证方式。
-    let methods: &[u8] = if has_auth { &[0x00, 0x02] } else { &[0x00] };
-    let mut greet = vec![0x05u8, methods.len() as u8];
-    greet.extend_from_slice(methods);
-    stream
-        .write_all(&greet)
-        .await
-        .map_err(|e| BigoError::Io(format!("SOCKS5 问候失败: {e}")))?;
-
-    let mut resp = [0u8; 2];
-    stream
-        .read_exact(&mut resp)
-        .await
-        .map_err(|e| BigoError::Io(format!("SOCKS5 问候响应失败: {e}")))?;
-    if resp[0] != 0x05 {
-        return Err(BigoError::Io("SOCKS5 代理版本不符".into()));
-    }
-    match resp[1] {
-        0x00 => {}
-        0x02 => {
-            let user = proxy.username().as_bytes();
-            let pass = proxy.password().unwrap_or("").as_bytes();
-            let mut auth = vec![0x01u8, user.len() as u8];
-            auth.extend_from_slice(user);
-            auth.push(pass.len() as u8);
-            auth.extend_from_slice(pass);
-            stream
-                .write_all(&auth)
-                .await
-                .map_err(|e| BigoError::Io(format!("SOCKS5 认证发送失败: {e}")))?;
-            let mut ar = [0u8; 2];
-            stream
-                .read_exact(&mut ar)
-                .await
-                .map_err(|e| BigoError::Io(format!("SOCKS5 认证响应失败: {e}")))?;
-            if ar[1] != 0x00 {
-                return Err(BigoError::Io("SOCKS5 认证被拒绝".into()));
-            }
-        }
-        0xFF => return Err(BigoError::Io("SOCKS5 代理不接受任何认证方式".into())),
-        m => return Err(BigoError::Io(format!("SOCKS5 代理选择未知认证方式 {m}"))),
-    }
+    socks5_greet_and_auth(&mut stream, &proxy).await?;
 
     // CONNECT 请求：优先域名远端解析（socks5h / 通用更稳）。
     let host_bytes = host.as_bytes();
@@ -256,6 +213,340 @@ async fn socks5_connect(proxy: Url, host: &str, port: u16) -> Result<TunnelStrea
         .await
         .map_err(|e| BigoError::Io(format!("SOCKS5 丢弃 BND.PORT 失败: {e}")))?;
     Ok(stream)
+}
+
+/// 多嘉宾语音房的 UDP 隧道。
+///
+/// 参考 `network.DialContext(..., "udp", ...)`
+/// （`refs/bigo-live-recorder/internal/network/socks.go:15-96`）：
+/// 直连可直发；SOCKS5 走 RFC 1928 UDP ASSOCIATE；HTTP 代理无法承载 UDP，
+/// 必须明确报错而不是悄悄直连——悄悄直连会被媒体服务器按源 IP 拒绝，
+/// 表现为「连上了但永远没有音频」。
+pub enum UdpTunnel {
+    /// 直连：UDP 套接字已 `connect` 到媒体服务器。
+    Direct(UdpSocket),
+    /// SOCKS5 UDP ASSOCIATE。
+    Socks(SocksUdp),
+}
+
+/// SOCKS5 的 UDP 关联：控制 TCP 一旦关闭，代理就撤销关联，必须一直持有。
+pub struct SocksUdp {
+    udp: UdpSocket,
+    /// RFC 1928：UDP 关联绑定在这条 TCP 上。
+    _control: TcpStream,
+    /// 目标地址（ATYP + addr + BE port），每个数据报前缀都带它。
+    target: Vec<u8>,
+    /// 接收中继缓冲（RSV + FRAG + 源地址 + 负载）。
+    scratch: Vec<u8>,
+}
+
+impl UdpTunnel {
+    /// 建立到 `host:port` 的 UDP 隧道。
+    pub async fn dial(proxy_url: Option<&str>, host: &str, port: u16) -> Result<Self, BigoError> {
+        match proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "direct")
+        {
+            None => {
+                let socket = UdpSocket::bind("0.0.0.0:0")
+                    .await
+                    .map_err(|e| BigoError::Io(format!("绑定 UDP 套接字失败: {e}")))?;
+                socket
+                    .connect((host, port))
+                    .await
+                    .map_err(|e| BigoError::Io(format!("UDP 连接 {host}:{port} 失败: {e}")))?;
+                Ok(Self::Direct(socket))
+            }
+            Some(url) => {
+                let parsed = Url::parse(url)
+                    .map_err(|e| BigoError::Io(format!("代理地址无效 {url}: {e}")))?;
+                if !matches!(parsed.scheme(), "socks5" | "socks5h") {
+                    return Err(BigoError::Io(
+                        "HTTP 代理无法转发多嘉宾 UDP 音频；请改用支持 UDP 的 SOCKS5 或 TUN 模式"
+                            .into(),
+                    ));
+                }
+                let target = encode_socks_address(host, port)?;
+                let (control, relay) = socks5_udp_associate(&parsed).await?;
+                let udp = UdpSocket::bind("0.0.0.0:0")
+                    .await
+                    .map_err(|e| BigoError::Io(format!("绑定 SOCKS5 UDP 套接字失败: {e}")))?;
+                udp.connect(relay).await.map_err(|e| {
+                    BigoError::Io(format!("连接 SOCKS5 UDP 中继 {relay} 失败: {e}"))
+                })?;
+                Ok(Self::Socks(SocksUdp {
+                    udp,
+                    _control: control,
+                    target,
+                    scratch: vec![0u8; 65536],
+                }))
+            }
+        }
+    }
+
+    /// 发送一个数据报（SOCKS5 模式下自动加中继头）。
+    pub fn poll_send(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self {
+            Self::Direct(socket) => socket.poll_send(cx, data),
+            Self::Socks(socks) => socks.poll_send(cx, data),
+        }
+    }
+
+    /// 接收一个数据报（SOCKS5 模式下自动剥离中继头）。
+    pub fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self {
+            Self::Direct(socket) => socket.poll_recv(cx, buf),
+            Self::Socks(socks) => socks.poll_recv(cx, buf),
+        }
+    }
+}
+
+impl SocksUdp {
+    fn poll_send(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if data.len() + 3 + self.target.len() > 65507 {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "SOCKS5 UDP 数据报超过 65507 字节",
+            )));
+        }
+        let mut packet = Vec::with_capacity(3 + self.target.len() + data.len());
+        packet.extend_from_slice(&[0, 0, 0]);
+        packet.extend_from_slice(&self.target);
+        packet.extend_from_slice(data);
+        match self.udp.poll_send(cx, &packet) {
+            std::task::Poll::Ready(Ok(n)) if n == packet.len() => {
+                std::task::Poll::Ready(Ok(data.len()))
+            }
+            std::task::Poll::Ready(Ok(_)) => {
+                std::task::Poll::Ready(Err(std::io::Error::other("SOCKS5 UDP 中继短写")))
+            }
+            std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut datagram = tokio::io::ReadBuf::new(&mut self.scratch);
+        match self.udp.poll_recv(cx, &mut datagram) {
+            std::task::Poll::Ready(Ok(())) => {}
+            std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+        }
+        let filled = datagram.filled().len();
+        // RSV(3) + 源地址（ATYP + addr + port）。源地址必须消费掉，
+        // 不能把音频字节当成 SOCKS 框架去解析。
+        let body = match strip_socks_header(&self.scratch[..filled]) {
+            Ok(body) => body,
+            Err(err) => return std::task::Poll::Ready(Err(err)),
+        };
+        let n = body.len().min(buf.remaining());
+        buf.put_slice(&body[..n]);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// 剥掉 SOCKS5 UDP 响应的 `RSV(3) + 源地址`，返回负载切片。
+fn strip_socks_header(packet: &[u8]) -> std::io::Result<&[u8]> {
+    if packet.len() < 4 || packet[0] != 0 || packet[1] != 0 || packet[2] != 0 {
+        return Err(std::io::Error::other("非法或分片的 SOCKS5 UDP 数据报"));
+    }
+    let (length, header) = match packet[3] {
+        0x01 => (4usize, 4),
+        0x04 => (16usize, 4),
+        0x03 => {
+            let Some(first) = packet.get(4) else {
+                return Err(std::io::Error::other("SOCKS5 UDP 源地址截断"));
+            };
+            (usize::from(*first), 5)
+        }
+        _ => return Err(std::io::Error::other("未知的 SOCKS5 地址类型")),
+    };
+    let end = header + length + 2;
+    if packet.len() < end {
+        return Err(std::io::Error::other("SOCKS5 UDP 源地址截断"));
+    }
+    Ok(&packet[end..])
+}
+
+/// 目标地址编码（ATYP + addr + BE port）。
+fn encode_socks_address(host: &str, port: u16) -> Result<Vec<u8>, BigoError> {
+    let mut packet = Vec::new();
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            packet.push(0x01);
+            packet.extend_from_slice(&ip.octets());
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            packet.push(0x04);
+            packet.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            if host.len() > 255 {
+                return Err(BigoError::Io("SOCKS5 目标主机名过长".into()));
+            }
+            packet.push(0x03);
+            packet.push(host.len() as u8);
+            packet.extend_from_slice(host.as_bytes());
+        }
+    }
+    packet.extend_from_slice(&port.to_be_bytes());
+    Ok(packet)
+}
+
+/// SOCKS5 UDP ASSOCIATE，返回 `(控制连接, 中继地址)`。
+async fn socks5_udp_associate(proxy: &Url) -> Result<(TcpStream, std::net::SocketAddr), BigoError> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (phost, pport) = proxy_endpoint(proxy)?;
+    let mut stream = TcpStream::connect((phost.as_str(), pport))
+        .await
+        .map_err(|e| BigoError::Io(format!("连接 SOCKS5 代理 {phost}:{pport} 失败: {e}")))?;
+    socks5_greet_and_auth(&mut stream, proxy).await?;
+
+    // UDP ASSOCIATE：目标留空（0.0.0.0:0），真实目标写在每个数据报头里。
+    let req = [0x05u8, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| BigoError::Io(format!("SOCKS5 UDP ASSOCIATE 发送失败: {e}")))?;
+
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .await
+        .map_err(|e| BigoError::Io(format!("SOCKS5 UDP ASSOCIATE 响应失败: {e}")))?;
+    if head[0] != 0x05 {
+        return Err(BigoError::Io("SOCKS5 UDP ASSOCIATE 版本不符".into()));
+    }
+    if head[1] != 0x00 {
+        return Err(BigoError::Io(format!(
+            "SOCKS5 UDP ASSOCIATE 被拒绝（REP={}）",
+            head[1]
+        )));
+    }
+    let (mut host, port) = read_socks_address(&mut stream, head[3]).await?;
+    if host.is_empty() || port == 0 {
+        return Err(BigoError::Io("SOCKS5 代理给出的 UDP 中继地址非法".into()));
+    }
+    // 中继地址为 0.0.0.0（代理没填）时回落到代理自身的 IP。
+    if host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified())
+    {
+        host = phost.clone();
+    }
+    let relay = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| BigoError::Io(format!("解析 SOCKS5 UDP 中继地址失败: {e}")))?
+        .next()
+        .ok_or_else(|| BigoError::Io("SOCKS5 UDP 中继地址无解析结果".into()))?;
+    Ok((stream, relay))
+}
+
+/// SOCKS5 问候 + 认证（RFC 1928 / RFC 1929）。
+async fn socks5_greet_and_auth(stream: &mut TcpStream, proxy: &Url) -> Result<(), BigoError> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let has_auth = !proxy.username().is_empty();
+    let methods: &[u8] = if has_auth { &[0x00, 0x02] } else { &[0x00] };
+    let mut greet = vec![0x05u8, methods.len() as u8];
+    greet.extend_from_slice(methods);
+    stream
+        .write_all(&greet)
+        .await
+        .map_err(|e| BigoError::Io(format!("SOCKS5 问候失败: {e}")))?;
+
+    let mut resp = [0u8; 2];
+    stream
+        .read_exact(&mut resp)
+        .await
+        .map_err(|e| BigoError::Io(format!("SOCKS5 问候响应失败: {e}")))?;
+    if resp[0] != 0x05 {
+        return Err(BigoError::Io("SOCKS5 代理版本不符".into()));
+    }
+    match resp[1] {
+        0x00 => Ok(()),
+        0x02 => {
+            let user = proxy.username().as_bytes();
+            let pass = proxy.password().unwrap_or("").as_bytes();
+            let mut auth = vec![0x01u8, user.len() as u8];
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            stream
+                .write_all(&auth)
+                .await
+                .map_err(|e| BigoError::Io(format!("SOCKS5 认证发送失败: {e}")))?;
+            let mut ar = [0u8; 2];
+            stream
+                .read_exact(&mut ar)
+                .await
+                .map_err(|e| BigoError::Io(format!("SOCKS5 认证响应失败: {e}")))?;
+            if ar[1] != 0x00 {
+                return Err(BigoError::Io("SOCKS5 认证被拒绝".into()));
+            }
+            Ok(())
+        }
+        0xFF => Err(BigoError::Io("SOCKS5 代理不接受任何认证方式".into())),
+        m => Err(BigoError::Io(format!("SOCKS5 代理选择未知认证方式 {m}"))),
+    }
+}
+
+/// 读取 SOCKS5 地址（`ATYP` 已由调用方读出），返回 `(host, port)`。
+async fn read_socks_address(stream: &mut TcpStream, atyp: u8) -> Result<(String, u16), BigoError> {
+    use tokio::io::AsyncReadExt as _;
+    let mut tail = [0u8; 2];
+    let host = match atyp {
+        0x01 => {
+            let mut addr = [0u8; 4];
+            stream
+                .read_exact(&mut addr)
+                .await
+                .map_err(|e| BigoError::Io(format!("SOCKS5 读 BND.ADDR(v4) 失败: {e}")))?;
+            std::net::Ipv4Addr::from(addr).to_string()
+        }
+        0x04 => {
+            let mut addr = [0u8; 16];
+            stream
+                .read_exact(&mut addr)
+                .await
+                .map_err(|e| BigoError::Io(format!("SOCKS5 读 BND.ADDR(v6) 失败: {e}")))?;
+            std::net::Ipv6Addr::from(addr).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .await
+                .map_err(|e| BigoError::Io(format!("SOCKS5 读域名长度失败: {e}")))?;
+            let mut host = vec![0u8; usize::from(len[0])];
+            stream
+                .read_exact(&mut host)
+                .await
+                .map_err(|e| BigoError::Io(format!("SOCKS5 读域名失败: {e}")))?;
+            String::from_utf8_lossy(&host).to_string()
+        }
+        other => return Err(BigoError::Io(format!("SOCKS5 未知地址类型 {other}"))),
+    };
+    stream
+        .read_exact(&mut tail)
+        .await
+        .map_err(|e| BigoError::Io(format!("SOCKS5 读 BND.PORT 失败: {e}")))?;
+    Ok((host, u16::from_be_bytes(tail)))
 }
 
 #[cfg(test)]

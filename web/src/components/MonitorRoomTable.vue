@@ -50,22 +50,23 @@ const emit = defineEmits<{
                   alt=""
                   class="w-7 h-7 rounded-md object-cover bg-slate-100 shrink-0"
                   referrerpolicy="no-referrer"
+                  @load="api.onRoomCoverLoaded(room, $event)"
                   @error="api.onRoomCoverError(room)"
                 />
                 <span
                   v-else
                   class="w-7 h-7 rounded-md bg-slate-100 text-slate-400 text-[11px] font-semibold flex items-center justify-center shrink-0"
                 >
-                  {{ (room.name || room.runtime.host_name || '?').slice(0, 1) }}
+                  {{ api.nameOf(room).slice(0, 1) }}
                 </span>
                 <a
                   :href="room.live_url"
                   target="_blank"
                   rel="noreferrer"
                   class="font-medium text-slate-800 hover:text-blue-600 truncate max-w-[160px] block"
-                  :title="room.name || room.runtime.host_name || room.live_url"
+                  :title="api.nameOf(room) || room.live_url"
                 >
-                  {{ room.name || room.runtime.host_name || room.id.slice(0, 8) }}
+                  {{ api.nameOf(room) }}
                 </a>
                 <!-- 最近一次探测失败的易懂提示（原始 code 放 title，便于排查） -->
                 <span
@@ -81,9 +82,9 @@ const emit = defineEmits<{
                  空态显示「检测中…」，完整 URL 留在悬浮提示里便于核对。 -->
             <td
               class="px-4 py-2.5 text-slate-600 max-w-[280px] truncate"
-              :title="room.runtime.room_name || room.live_url"
+              :title="api.roomTitleOf(room) || room.live_url"
             >
-              <span v-if="room.runtime.room_name">{{ room.runtime.room_name }}</span>
+              <span v-if="api.roomTitleOf(room)">{{ api.roomTitleOf(room) }}</span>
               <span v-else class="text-slate-400">检测中…</span>
             </td>
             <!-- 平台 -->

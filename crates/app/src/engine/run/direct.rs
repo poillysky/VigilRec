@@ -142,6 +142,7 @@ impl Engine {
             bytes,
             fragments: 1,
             final_media: c.paths.media.clone(),
+            guest_files: Vec::new(),
         })
     }
 }

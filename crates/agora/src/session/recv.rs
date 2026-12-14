@@ -26,6 +26,14 @@ use super::signal::NextText;
 ///
 /// 每条轨一个任务：`poll()` 是**串行消费**的，两条轨共用一个任务会让音频被视频
 /// 的 NAL 重组拖住（音频一卡就是几百毫秒的空洞，合出来的成品音画不同步）。
+/// 累计收到的 RTX 重传包数（诊断：SFU 是否真的按 NACK 重传）。
+static RTX_PKTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 读 RTX 累计数（诊断用）。
+pub(super) fn rtx_seen() -> u64 {
+    RTX_PKTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(super) fn spawn_poller(
     track: Arc<dyn TrackRemote>,
     is_video: bool,
@@ -34,16 +42,71 @@ pub(super) fn spawn_poller(
 ) {
     vigilrec_task::TaskSet::process_global().spawn("agora-track-pump", async move {
         let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
+        let mut logged_first = false;
+        let mut seq_trace: Vec<(u16, u32)> = Vec::new();
+        let mut unusual_pt: Option<u8> = None;
+        let mut unusual = 0u64;
         while let Some(evt) = track.poll().await {
             let TrackRemoteEvent::OnRtpPacket(packet) = evt else {
                 continue;
             };
+            let pt = packet.header.payload_type;
+            if !logged_first {
+                logged_first = true;
+                tracing::info!(is_video, ssrc, pt, "首个 RTP 包（PT 诊断）");
+            }
+            if seq_trace.len() < 32 {
+                seq_trace.push((packet.header.sequence_number, packet.header.ssrc));
+                if seq_trace.len() == 32 {
+                    tracing::info!(is_video, sample = ?seq_trace, "RTP 序号样本");
+                }
+            }
+            // 只把「主媒体」PT 喂给 H264/Opus 管线：
+            //
+            // - RTX（`103 rtx/90000 apt=102`）是重传包：载荷前 2 字节是**原始
+            //   序号**。不解 RTX 直接喂进去，序号会被当成「迟到/重复」，载荷
+            //   头 2 字节也会被当成 NAL 头——实测表现为 gaps/late 暴涨、除零星
+            //   IDR 外整帧全丢（「文件只有几帧」）。这里还原原始序号后再入队，
+            //   让重排窗口能把洞补上。
+            // - VP8/VP9/AV1/FEC 等非协商 PT 一律丢弃，避免污染 H264 裸流。
+            let (sequence, payload): (u16, Vec<u8>) = if is_video {
+                let pt_video = u8::try_from(crate::sdp::PT_H264).unwrap_or(102);
+                let pt_rtx = u8::try_from(crate::sdp::PT_RTX).unwrap_or(103);
+                if pt == pt_video {
+                    (packet.header.sequence_number, packet.payload.to_vec())
+                } else if pt == pt_rtx {
+                    let raw = packet.payload;
+                    if raw.len() < 2 {
+                        continue;
+                    }
+                    RTX_PKTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let osn = u16::from_be_bytes([raw[0], raw[1]]);
+                    (osn, raw[2..].to_vec())
+                } else {
+                    unusual += 1;
+                    if unusual_pt != Some(pt) {
+                        unusual_pt = Some(pt);
+                        tracing::warn!(pt, count = unusual, "丢弃非协商视频 PT");
+                    }
+                    continue;
+                }
+            } else {
+                if pt != u8::try_from(crate::sdp::PT_OPUS).unwrap_or(111) {
+                    unusual += 1;
+                    if unusual_pt != Some(pt) {
+                        unusual_pt = Some(pt);
+                        tracing::warn!(pt, count = unusual, "丢弃非协商音频 PT");
+                    }
+                    continue;
+                }
+                (packet.header.sequence_number, packet.payload.to_vec())
+            };
             let converted = RtpPacket {
-                sequence: packet.header.sequence_number,
+                sequence,
                 timestamp: packet.header.timestamp,
                 ssrc: packet.header.ssrc,
                 marker: packet.header.marker,
-                payload: packet.payload.to_vec(),
+                payload,
             };
             // 队列满时让收包侧等：RTP 是实时流，堆内存比短暂背压更危险。
             if tx.send((is_video, converted)).await.is_err() {
@@ -348,9 +411,9 @@ impl VideoSink {
                 self.rtp_first = Some(p.timestamp);
             }
             self.rtp_last = Some(p.timestamp);
-            if p.marker {
-                self.frames = self.frames.saturating_add(1);
-            }
+            // 帧计数只统计**真正落盘**的帧（在下面的 `wrote_vcl` 分支里加）。
+            // 在收包处按 marker 计数会把「丢包修复态里被丢弃的帧」也算进去：
+            // 包在到、文件不涨，静默看门狗和收尾 fps 都被这个虚高的计数骗过。
             let is_idr = contains_idr(&p.payload);
             // 先解包：切分时片头要带上「本包刚缓存的」最新 SPS/PPS
             // （Go 在切分判断之前调 `scanParamSets`，`pionrec.go:979`）。
@@ -396,6 +459,8 @@ impl VideoSink {
                 self.cur_frames = self.cur_frames.saturating_add(u64::from(p.marker));
                 self.cur_rtp_first.get_or_insert(p.timestamp);
                 self.cur_rtp_last = Some(p.timestamp);
+                // 会话级帧数同样只算落盘帧（收尾 fps 与静默看门狗都依赖它）。
+                self.frames = self.frames.saturating_add(u64::from(p.marker));
             }
             if is_idr {
                 // 参数变化**不切分片、不重进房**：源头已锁高流（switch+fallback），
@@ -903,6 +968,12 @@ where
             .or_else(|| num(v.get("_message").and_then(|m| m.get("uid"))).map(StreamId::Num))
             .unwrap_or(StreamId::Num(0));
         let ty = v.get("_type").and_then(|t| t.as_str());
+        if ty == Some("on_rtp_capability_change") {
+            tracing::info!(
+                raw = %text.chars().take(800).collect::<String>(),
+                "RTP 能力变化报文（首轮）"
+            );
+        }
         // 不再要求 ssrc != 0：Go 在 on_add 不带 ssrcId 时照样订阅（ssrcId 写 null），
         // SFU 会按 stream_id 绑定；丢掉这类 on_add 正是「有直播流却一直没视频」。
         if ty == Some("on_add_video_stream") {
@@ -912,9 +983,8 @@ where
                 ssrc,
                 raw = %text.chars().take(300).collect::<String>(),
                 "首轮视频 on_add"
-            );
-            // 只认第一路（Go 的 videoOwned，`pionrec.go:672-710`）：
-            // 大小流会连发多个 on_add，后到的是重复轨，不能覆盖首路。
+            ); // 只认第一路（Go 的 videoOwned，`pionrec.go:672-710`）：
+               // 大小流会连发多个 on_add，后到的是重复轨，不能覆盖首路。
             if is_host {
                 adds.video.get_or_insert((stream_id, ssrc));
                 grace = Some(tokio::time::Instant::now() + Duration::from_millis(300));

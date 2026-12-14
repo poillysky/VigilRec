@@ -761,6 +761,146 @@ impl Engine {
         Ok(())
     }
 
+    /// 分轨归档：每个发言人文件各自搬进归档目录，**不合并、不换容器**。
+    ///
+    /// 分轨（BIGO 多嘉宾）每路是一个独立的 MPEG-TS 序列，文件名带 `_u<uid>`
+    /// （docs/03 §6）。把多路混成一个成品既不能播（不同发言人的时间轴互相穿插）
+    /// 也违背「只留某个人」的初衷，所以这里逐文件归档、逐文件出产物记录。
+    pub(super) async fn finalize_guest_tracks(
+        self: &Arc<Self>,
+        sess: &SessionRef<'_>,
+        dir: &Path,
+        files: &[PathBuf],
+        layout: &vigilrec_state::Layout,
+    ) -> Result<(), StreamEnd> {
+        let SessionRef {
+            cfg,
+            room,
+            host,
+            room_id,
+            started_ms,
+            ..
+        } = *sess;
+        let vars = vigilrec_state::TemplateVars {
+            platform: &room.platform,
+            host,
+            started_ms,
+        };
+        // 归档目录由模板决定；文件名保留 `_u<uid>-P<nn>`，同名不同人不能互相覆盖。
+        let template_dest = layout.archive_path_as(&vars, "ts");
+        let archive_dir = template_dest
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| template_dest.clone());
+        let mut archived = 0usize;
+        // 台账行是钩子在开录时建的，先按 staging 路径索引，归档后再按目标路径回写。
+        let sessions = self.repo.sessions_of_room(room_id).unwrap_or_default();
+        for file in files {
+            if !file.exists() {
+                continue;
+            }
+            let bytes = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+            if bytes == 0 {
+                // 空片不落盘、不占号（docs/03 §6）。
+                let _ = std::fs::remove_file(file);
+                continue;
+            }
+            let duration = probe_duration(&cfg.recorder.ffprobe_path, file);
+            if matches!(
+                vigilrec_media::sniff_file(file),
+                vigilrec_media::ContainerKind::Unknown
+            ) && duration.is_none()
+            {
+                // 认不出容器又探不出时长：留在 staging 等人工处理，绝不搬进归档。
+                tracing::warn!(path = %file.display(), bytes, "分轨文件不可播放，保留在 staging");
+                self.push_event(
+                    EventLevel::Warn,
+                    NotifyCategory::Storage,
+                    "artifact.suspect_unplayable",
+                    room_id,
+                );
+                continue;
+            }
+            let Some(name) = file.file_name() else {
+                continue;
+            };
+            let dest = archive_dir.join(name);
+            let placed = place(file, &dest).map_err(|e| {
+                StreamEnd::infra(
+                    MediaEnd::Fatal,
+                    "archive_failed",
+                    format!("分轨归档失败 {}: {e}", dest.display()),
+                )
+                .with_recovery(Recovery::PausePermanent)
+            })?;
+            if file.with_extension("idx").exists() {
+                let _ = std::fs::rename(
+                    file.with_extension("idx"),
+                    placed.dest.with_extension("idx"),
+                );
+            }
+            let staging = file.to_string_lossy().to_string();
+            let row = sessions.iter().find(|s| s.media_path == staging);
+            if let Some(row) = row {
+                let _ = self.repo.update_session(row.id, |s| {
+                    s.media_path = placed.dest.to_string_lossy().to_string();
+                    s.index_path = placed
+                        .dest
+                        .with_extension("idx")
+                        .to_string_lossy()
+                        .to_string();
+                });
+            }
+            let created_at = Self::ts_ms();
+            let duration_ms = duration.map(|d| (d * 1000.0) as u64).unwrap_or(0);
+            let ready = ArtifactReady {
+                artifact_id: artifact_id(created_at),
+                room_id: room_id.to_string(),
+                path: placed.dest.clone(),
+                container: "ts".to_string(),
+                duration_sec: duration.unwrap_or(0.0),
+                bytes: placed.bytes,
+                started_at: created_at.saturating_sub(i64::try_from(duration_ms).unwrap_or(0)),
+                ended_at: created_at,
+                parts: row.map(session_part_ref).into_iter().collect(),
+                meta: std::collections::BTreeMap::from([("host".to_string(), host.to_string())]),
+            };
+            let session_id = row.map_or(0, |s| s.id);
+            let artifact = artifact_record_from_ready(&ready, session_id, vec![session_id], false);
+            self.repo
+                .commit_artifact(&artifact, &[session_id])
+                .map_err(|e| {
+                    StreamEnd::storage(
+                        MediaEnd::Fatal,
+                        "store_failed",
+                        format!("写分轨产物记录失败：{e}"),
+                    )
+                    .with_recovery(Recovery::PausePermanent)
+                })?;
+            self.push_event(
+                EventLevel::Info,
+                NotifyCategory::Storage,
+                "artifact.created",
+                room_id,
+            );
+            self.hooks.on_artifact_ready(room_id, &ready);
+            if let Some(engine) = self.arc() {
+                let post_ready = ready;
+                vigilrec_task::TaskSet::process_global().spawn("post-run", async move {
+                    let _ = engine.run_post(&post_ready, false).await;
+                });
+            }
+            archived = archived.saturating_add(1);
+        }
+        if archived > 0 {
+            // staging 里可能还有未归位的空目录；非空目录不会被删。
+            if let Err(e) = prune_empty_dirs(dir, layout.staging_root_of(dir)) {
+                tracing::warn!(error = %e, "收分轨 staging 空目录失败（产物已落盘）");
+            }
+        }
+        Ok(())
+    }
+
     /// 分裂合并失败后的有限重试：产物已落盘前不放弃，避免 staging 越积越多。
     ///
     /// 只重试「有待合并分片但一个成品都没产出」的情况；失败通常来自 ffmpeg
@@ -1219,4 +1359,27 @@ impl Engine {
         }
         result
     }
+}
+
+/// 分轨文件的收集：staging 目录里 `*_u<uid>-P<nn>.ts` 形态的产物。
+///
+/// 分轨的入口 `paths.media` 从不落盘，失败收尾时只能靠目录扫描找素材；
+/// 只认带 `_u<数字>` 段且带 `-P<数字>` 的名字，避免把其它协议的残留误当分轨。
+pub(super) fn collect_guest_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().and_then(|e| e.to_str()) == Some("ts")
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.contains("_u") && stem.contains("-P"))
+        })
+        .collect();
+    files.sort();
+    files
 }

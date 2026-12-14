@@ -198,6 +198,7 @@ impl Engine {
                                 bytes: r.video_bytes + r.audio_bytes,
                                 fragments: u64::from(r.part_count),
                                 final_media: c.paths.media.clone(),
+                                guest_files: Vec::new(),
                             })
                         } else if !r.segments.is_empty() {
                             // 收尾已按 `max_duration` 切成多个 mp4，且 part0
@@ -246,6 +247,7 @@ impl Engine {
                                 bytes: r.video_bytes + r.audio_bytes,
                                 fragments: u64::try_from(r.segments.len()).unwrap_or(u64::MAX),
                                 final_media: c.paths.media.clone(),
+                                guest_files: Vec::new(),
                             })
                         } else if let Some(out) = &r.output {
                             if let Err(e) = std::fs::rename(out, &c.paths.media) {
@@ -261,6 +263,7 @@ impl Engine {
                                     bytes: r.video_bytes + r.audio_bytes,
                                     fragments: u64::from(u32::try_from(r.parts.len()).unwrap_or(0)),
                                     final_media: c.paths.media.clone(),
+                                    guest_files: Vec::new(),
                                 })
                             }
                         } else {

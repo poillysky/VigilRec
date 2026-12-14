@@ -37,8 +37,11 @@ import cam4Icon from '../assets/cam4.png'
 import camsodaIcon from '../assets/camsoda.png'
 import amateurtvIcon from '../assets/amateurtv.png'
 import pandatvIcon from '../assets/pandatv.png'
+import soopIcon from '../assets/soop.png'
 import type {
   BaoyuTokenState,
+  PandatvStateReply,
+  SoopStateReply,
   Platform,
 } from '../api/types'
 
@@ -98,9 +101,10 @@ const PLATFORM_ICONS: Record<string, string> = {
   camsoda: camsodaIcon,
   amateurtv: amateurtvIcon,
   pandatv: pandatvIcon,
+  soop: soopIcon,
 }
 /** 自带底色的整图图标（App 图标），铺满容器而不是白底留白。 */
-const FULL_BLEED_ICONS = new Set(['baoyu', 'duocai'])
+const FULL_BLEED_ICONS = new Set(['baoyu', 'duocai', 'soop'])
 /** 横幅型品牌图（宽高比 > 2）：方形容器里会被压成一条，需要放宽容器。 */
 const WIDE_ICONS = new Set(['fc2'])
 function isFullBleed(id: string): boolean {
@@ -117,23 +121,41 @@ function platformIcon(id: string): string {
  * 会员登录型平台的实时登录态（member / guest / none）。
  * 卡片凭据徽章据此区分「会员登录 / 游客登录 / 未登录」三态，
  * 而不是只看「有没有填账号密码」。
+ *
+ * Pandatv 例外：三态口径不同（is_login/is_adult/net_fail，见 docs/04），
+ * 折算成 map 的三态——已登录=member，其余=none；net_fail 保持原值不误报。
  */
 const loginStateMap = ref<Record<string, 'member' | 'guest' | 'none'>>({})
 
-/** 拉取所有会员登录平台的实时登录态（鲍鱼 / 多彩各自有 /state 端点）。 */
+/** 拉取所有会员登录平台的实时登录态（鲍鱼 / 多彩 / Pandatv 各有 /state 端点）。 */
 async function loadLoginStates(): Promise<void> {
-  const loaders: Record<string, () => Promise<BaoyuTokenState>> = {
+  const loaders: Record<
+    string,
+    () => Promise<BaoyuTokenState | PandatvStateReply | SoopStateReply>
+  > = {
     baoyu: api.baoyuState,
     duocai: api.duocaiState,
+    pandatv: api.pandatvState,
+    soop: api.soopState,
   }
   const ids = (store.platforms || [])
-    .filter((p) => p.capabilities?.login && loaders[p.id])
+    // pandatv/soop 的账号登录是固定能力，不依赖能力位是否下发成功。
+    .filter(
+      (p) =>
+        (p.capabilities?.login || p.id === 'pandatv' || p.id === 'soop') && loaders[p.id],
+    )
     .map((p) => p.id)
   await Promise.all(
     ids.map(async (id) => {
       try {
         const st = await loaders[id]()
-        loginStateMap.value = { ...loginStateMap.value, [id]: st.active }
+        const active =
+          'active' in st
+            ? st.active
+            : st.net_fail || !st.is_login
+              ? ('none' as const)
+              : ('member' as const)
+        loginStateMap.value = { ...loginStateMap.value, [id]: active }
       } catch {
         // 读不到就保持原值（不把「读失败」误显示成未登录）。
       }
@@ -176,7 +198,7 @@ function credBadge(p: Platform): { text: string; cls: string } {
 /** 真正的直播平台（有房间号）。`kind: 'transport'` 的是收流通道，见「取流协议」。 */
 const platformList = computed(() => store.platforms.filter((p) => (p.kind ?? 'platform') === 'platform'))
 /** 平台卡片自定义顺序：命中列表的按此先后，未命中的排后面（保持后端原序）。 */
-const PLATFORM_ORDER = ['stripchat', 'fc2', 'pandatv', 'bigo']
+const PLATFORM_ORDER = ['stripchat', 'fc2', 'pandatv', 'soop', 'bigo']
 function orderRank(id: string): number {
   const i = PLATFORM_ORDER.indexOf(id)
   return i === -1 ? PLATFORM_ORDER.length : i

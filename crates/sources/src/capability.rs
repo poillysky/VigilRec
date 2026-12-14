@@ -175,6 +175,12 @@ pub struct PlatformCapability {
     /// 两级分类（大洲 → 地区）。非空时前端渲染两个联动下拉，`room_tabs` 留空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub room_tab_groups: Vec<RoomTabGroup>,
+    /// 地区筛选（与 `room_tabs` 正交，可同时生效）。空 = 该平台不支持按地区筛选。
+    ///
+    /// 只有上游列表接口能按地区过滤、或列表项真的带国家字段的平台才声明：
+    /// Chaturbate（列表项 `country`）、Cam4（`regional` 参数）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_regions: Vec<RoomTab>,
 }
 
 /// 平台专属能力开关。默认全关，只有确实实现的平台才置 true。
@@ -188,6 +194,8 @@ pub struct PlatformCapabilities {
     pub extra_modal: bool,
     /// 支持后端代登录 / 游客态查询。
     pub login: bool,
+    /// 支持多嘉宾房按发言人分轨（目前只有 BIGO 原生语音/混合多嘉宾）。
+    pub multi_guest: bool,
 }
 
 impl PlatformCapability {
@@ -257,6 +265,18 @@ impl PlatformCapability {
             .collect();
         self
     }
+
+    /// 声明地区筛选项（与分类正交，空值表示「全部地区」）。
+    pub fn with_room_regions(mut self, regions: &[(&str, &str)]) -> Self {
+        self.room_regions = regions
+            .iter()
+            .map(|(value, label)| RoomTab {
+                value: (*value).into(),
+                label: (*label).into(),
+            })
+            .collect();
+        self
+    }
 }
 
 /// 构造辅助（矩阵表用它把 6 个字段压成一行，避免 5 个平台各写 20 行）。
@@ -283,6 +303,7 @@ fn cap(
         capabilities: PlatformCapabilities::default(),
         room_tabs: Vec::new(),
         room_tab_groups: Vec::new(),
+        room_regions: Vec::new(),
     }
 }
 
@@ -358,6 +379,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             candidate_search: true,
             extra_modal: true,
             login: true,
+            multi_guest: false,
         }),
         // 多彩：登录走 9875，房间列表/详情/token 走 9648 自有协议
         // （对齐参考项目 `go_ws_client.py`）。不再借鲍鱼聚合网关。
@@ -378,6 +400,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             candidate_search: true,
             extra_modal: true,
             login: true,
+            multi_guest: false,
         }),
         // Stripchat：多 TLD + ECH + MOUFLON 私有加密，`23§2` 明列为私有加密代表。
         cap(
@@ -432,6 +455,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             candidate_search: true,
             extra_modal: false,
             login: false,
+            multi_guest: false,
         }),
         // Chaturbate：标准 HLS（get_edge_hls_url_ajax 直接给 master），
         // 私密/隐藏房拿不到流，`public` 但无地址判 restricted。
@@ -462,6 +486,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             candidate_search: true,
             extra_modal: false,
             login: false,
+            multi_guest: false,
         })
         // 上游 `gender`：f 女 / m 男 / c 情侣 / s 跨性别；`is_new`/`is_hd`
         // 本地细分（联盟接口一次返回全量，筛选不影响分页）。
@@ -473,6 +498,16 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             ("s", "跨性别"),
             ("new", "新人"),
             ("hd", "HD"),
+        ])
+        // 联盟列表每项自带 `country`（2 字母国家码），按大区本地过滤；
+        // 取值与上游 v2 的 `region` 词表一致（asia / europe_russia / ...）。
+        .with_room_regions(&[
+            ("", "全部地区"),
+            ("asia", "亚洲"),
+            ("europe_russia", "欧洲/俄罗斯"),
+            ("northamerica", "北美"),
+            ("southamerica", "南美"),
+            ("other", "其他"),
         ]),
         // Cam4：标准 HLS（streamInfo 的 cdnURL），私密状态走 requestAccess。
         cap(
@@ -501,6 +536,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             candidate_search: true,
             extra_modal: false,
             login: false,
+            multi_guest: false,
         })
         // `directoryCams` 支持 `gender=female|male|shemale` 与
         // `newPerformer=true`（服务端过滤）。
@@ -510,6 +546,18 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             ("male", "男"),
             ("shemale", "跨性别"),
             ("new", "新人"),
+        ])
+        // `directoryCams` 支持 `regional=` 服务端过滤，取值必须大写（实测
+        // 小写会被忽略、返回全量）。码表来自上游页面地区筛选。
+        .with_room_regions(&[
+            ("", "全部地区"),
+            ("WEU", "西欧"),
+            ("EEU", "东欧"),
+            ("NA", "北美"),
+            ("SA", "南美"),
+            ("AS", "亚洲"),
+            ("AF", "非洲"),
+            ("OC", "大洋洲"),
         ]),
         // CamSoda：标准 HLS（edge_servers + stream_name + token 拼地址）。
         cap(
@@ -537,6 +585,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             candidate_search: true,
             extra_modal: false,
             login: false,
+            multi_guest: false,
         })
         // 上游 `gender-hide`：female 隐藏 c,t,m；couple 隐藏 f,t,m；male 隐藏 c,t,f；
         // trans 隐藏 c,f,m。
@@ -546,6 +595,17 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             ("couple", "情侣"),
             ("male", "男"),
             ("trans", "跨性别"),
+        ])
+        // `browse/react` 每项自带 `countryCode`（2 字母），按大区本地过滤。
+        .with_room_regions(&[
+            ("", "全部地区"),
+            ("asia", "亚洲"),
+            ("europe_russia", "欧洲/俄罗斯"),
+            ("northamerica", "北美"),
+            ("southamerica", "南美"),
+            ("africa", "非洲"),
+            ("oceania", "大洋洲"),
+            ("other", "其他"),
         ]),
         // Amateur.tv：标准 HLS（fmp4 按 variant 取档）。
         cap(
@@ -573,6 +633,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             candidate_search: true,
             extra_modal: false,
             login: false,
+            multi_guest: false,
         })
         // 上游 `genre` 缩写：w 女 / c 情侣 / m 男 / t 跨性别。
         .with_room_tabs(&[
@@ -581,6 +642,18 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             ("c", "情侣"),
             ("m", "男"),
             ("t", "跨性别"),
+        ])
+        // `filteredcams` 每项 `country` 是完整国家名（实测 `Spain`），
+        // 按「国家名 → 大区」本地过滤（上游没有地区参数）。
+        .with_room_regions(&[
+            ("", "全部地区"),
+            ("asia", "亚洲"),
+            ("europe_russia", "欧洲/俄罗斯"),
+            ("northamerica", "北美"),
+            ("southamerica", "南美"),
+            ("africa", "非洲"),
+            ("oceania", "大洋洲"),
+            ("other", "其他"),
         ]),
         // Pandatv（原 WinkTV，2025-06-02 合并）：标准 HLS
         // （live/play 的 PlayList.hls[0].url），成人房需登录 Cookie。
@@ -602,28 +675,71 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                 ),
                 // needAdult / needLogin 需要登录态；公开房不填也能取流。
                 PlatformField::textarea("cookie"),
+                // 账号登录（/v1/member/login）：登录后可浏览 19+ 房间。
+                PlatformField::text("username"),
+                PlatformField::password("password"),
             ],
         )
-        // 有 `/v1/live` 在线列表（offset/limit 分页，含 adt 成人分类）。
+        // 有 `/v1/live/index` 在线列表（offset/limit 分页，服务端排序轴）。
         .with_capabilities(PlatformCapabilities {
             room_list: true,
             candidate_search: true,
             extra_modal: false,
-            login: false,
+            login: true,
+            multi_guest: false,
         })
-        // 列表项自带 `category`（all/ind/music/talk/game/shop/sports/adt/etc），
-        // 上游不接受 category 查询参数，按全量本地筛选；new = newBjYN=Y。
+        // 分类逐项对齐官方 APK 顶部导航（反编译 `LiveOrderType` 枚举取得）。
+        // 实测（匿名 `adultShowYN=N`）分两种语义：`all` 是全集（119 条），
+        // `realtime`（24 条）/ `newbj`（5 条）是**筛选子集**；`order:` 前缀项
+        // 是**纯排序**（同一全集只换序），前端会拆成两个下拉并拼成
+        // `筛选:排序` 复合 tab（如 `realtime:viewcount`），服务端支持自由组合。
         .with_room_tabs(&[
             ("all", "全部"),
-            ("adt", "成人"),
-            ("ind", "个人"),
-            ("music", "音乐"),
-            ("talk", "聊天"),
-            ("game", "游戏"),
-            ("shop", "购物"),
-            ("sports", "体育"),
-            ("etc", "其他"),
-            ("new", "新人"),
+            ("realtime", "无时差 LIVE+"),
+            ("newbj", "新主播"),
+            ("order:new", "最新"),
+            ("order:viewcount", "观看量"),
+        ]),
+        // SOOP（ex-AfreecaTV）：标准 HLS（web 五步链），但**无 master 清单**，
+        // 每清晰度一发 aid + 调度，档位在适配器层按 `preferred_resolution` 选定。
+        // 公开房匿名可看；19+/限区/密码房需要登录态（账密登录 LoginAction.php
+        // 已接入，见 docs/04 SOOP 账号侧）。
+        cap(
+            "soop",
+            "SOOP",
+            PlatformForm::StandardHls,
+            &["hls"],
+            false,
+            Priority::P2,
+            vec![
+                PlatformField::text_with_default("host", "https://play.sooplive.com"),
+                PlatformField::select(
+                    "preferred_resolution",
+                    &[
+                        "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
+                    ],
+                    "0",
+                ),
+                // 19+/限区/密码房需要；公开房不填也能取流。
+                PlatformField::textarea("cookie"),
+                // 账号登录（LoginAction.php）：登录后可看 19+/限区房。
+                PlatformField::text("username"),
+                PlatformField::password("password"),
+            ],
+        )
+        .with_capabilities(PlatformCapabilities {
+            room_list: true,
+            candidate_search: true,
+            extra_modal: false,
+            login: true,
+            multi_guest: false,
+        })
+        // 分类**全部来自接口**（`application/live/a/category`），前端动态注入「分类」
+        // 下拉，这里不放分类值。`room_tabs` 只放纯排序项（`order:` 前缀），
+        // 弹窗里拆成「排序」下拉：view_cnt=观看量 / broad_start=最新开播。
+        .with_room_tabs(&[
+            ("order:view_cnt", "观看量"),
+            ("order:broad_start", "最新开播"),
         ]),
         // BIGO LIVE：播放地址来自 `getInternalStudioInfo` 的
         // `hls_src`。部分分片带 `#EXT-X-BIGO-WEB-PROTECTION`（前两个 TS 包
@@ -652,6 +768,8 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             candidate_search: true,
             extra_modal: false,
             login: false,
+            // 多嘉宾房按发言人分轨（`StreamPlan::NativeGuest`，docs/04 §4）。
+            multi_guest: true,
         }),
         // FC2 Live：WebSocket 取清单（`get_hls_information`），清单本身是标准
         // HLS（每个 mode 一条媒体清单），归 `StandardHls`。成人页与普通页
@@ -685,6 +803,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             candidate_search: true,
             extra_modal: false,
             login: false,
+            multi_guest: false,
         }),
         // Agora：**收流通道，不是直播平台**。
         //
@@ -746,6 +865,7 @@ pub fn platform_home(id: &str) -> Option<&'static str> {
         "camsoda" => Some(crate::adapters::camsoda::HOST_DEFAULT),
         "amateurtv" => Some(crate::adapters::amateurtv::HOST_DEFAULT),
         "pandatv" => Some(crate::adapters::pandatv::HOST_DEFAULT),
+        "soop" => Some(crate::adapters::soop::HOST_DEFAULT),
         _ => None,
     }
 }
@@ -826,7 +946,7 @@ mod tests {
     #[test]
     fn matrix_covers_all_platforms() {
         let m = builtin_matrix();
-        assert_eq!(m.len(), 13);
+        assert_eq!(m.len(), 14);
         let ids: Vec<_> = m.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -840,6 +960,7 @@ mod tests {
                 "camsoda",
                 "amateurtv",
                 "pandatv",
+                "soop",
                 "bigo",
                 "fc2",
                 "agora",
@@ -861,6 +982,7 @@ mod tests {
             "camsoda",
             "amateurtv",
             "pandatv",
+            "soop",
         ] {
             let cap = find(id).unwrap();
             let host = cap
@@ -942,6 +1064,26 @@ mod tests {
         assert_eq!(
             bg.room_tab_groups.first().map(|g| g.value.as_str()),
             Some("ALL")
+        );
+    }
+
+    /// SOOP：分类来自接口（动态），矩阵只声明排序项；room_list 打开、支持搜索。
+    #[test]
+    fn soop_declares_sort_tabs_not_categories() {
+        let s = find("soop").unwrap();
+        assert!(s.capabilities.room_list, "soop 应声明 room_list");
+        assert!(s.capabilities.candidate_search, "soop 应支持搜索");
+        // 分类不硬编码：room_tabs 里只能有排序项，绝无固定分类值。
+        assert!(
+            s.room_tabs.iter().all(|t| t.value.starts_with("order:")),
+            "soop 的 room_tabs 只能是 order: 排序项"
+        );
+        assert_eq!(
+            s.room_tabs
+                .iter()
+                .map(|t| t.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["order:view_cnt", "order:broad_start"]
         );
     }
 
@@ -1048,6 +1190,7 @@ mod tests {
                 "camsoda",
                 "amateurtv",
                 "pandatv",
+                "soop",
                 "bigo",
                 "fc2"
             ]
@@ -1093,6 +1236,7 @@ mod tests {
                 "camsoda",
                 "amateurtv",
                 "pandatv",
+                "soop",
                 "bigo",
                 "fc2",
                 "generic"

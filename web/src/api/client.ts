@@ -14,6 +14,9 @@ import type {
   BigoRoomsReply,
   Fc2RoomsReply,
   NsfwRoomsReply,
+  PandatvStateReply,
+  SoopStateReply,
+  SoopCategoryTheme,
   StripchatRoomsReply,
   MouflonKey,
   MouflonSyncReply,
@@ -90,6 +93,12 @@ function authHeaders(): Record<string, string> {
   return t ? { Authorization: `Bearer ${t}` } : {}
 }
 
+/**
+ * 单次请求超时：后端重启、代理挂死或连接被丢弃时，`fetch` 可能长时间
+ * pending——不设上限会让按钮永远停在「登录中…」、页面永远 loading。
+ */
+const REQUEST_TIMEOUT_MS = 60_000
+
 async function request<T>(
   method: string,
   path: string,
@@ -101,7 +110,23 @@ async function request<T>(
     headers['Content-Type'] = 'application/json'
     payload = JSON.stringify(body)
   }
-  const resp = await fetch(path, { method, headers, body: payload })
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS)
+  let resp: Response
+  try {
+    resp = await fetch(path, { method, headers, body: payload, signal: ctrl.signal })
+  } catch (e) {
+    if ((e as Error)?.name === 'AbortError') {
+      throw new ApiError(
+        0,
+        'net.timeout',
+        `请求超时（${REQUEST_TIMEOUT_MS / 1000}s）：${method} ${path}`,
+      )
+    }
+    throw e
+  } finally {
+    clearTimeout(timer)
+  }
   const text = await resp.text()
   // 401 且本地有 token：说明 token 过期/失效，清掉并跳登录页（带当前 hash 作回跳）。
   // 例外：登录页自身、以及 `/api/auth/status` 这类公开接口不触发跳转，避免死循环。
@@ -194,6 +219,17 @@ export const api = {
   duocaiLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/duocai/login'),
   duocaiGuestLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/duocai/guest'),
 
+  // ---- Pandatv：账密登录 + 登录态三态（19+ 可见性 = is_adult）
+  pandatvState: () => request<PandatvStateReply>('GET', '/api/platforms/pandatv/state'),
+  pandatvLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/pandatv/login'),
+
+  // ---- SOOP：账密登录（LoginAction.php）+ 登录态两态（get_private_info）
+  soopState: () => request<SoopStateReply>('GET', '/api/platforms/soop/state'),
+  soopLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/soop/login'),
+  // ---- SOOP：动态分类树（一级 + 二级，接口下发，不硬编码）
+  soopCategories: () =>
+    request<SoopCategoryTheme[]>('GET', '/api/platforms/soop/categories'),
+
   // ---- BIGO：官网在线房间列表（tab 为地区分类，q 为本地关键字过滤）
   bigoRooms: (tab: string, q?: string) =>
     request<BigoRoomsReply>(
@@ -216,13 +252,20 @@ export const api = {
         q ? '&q=' + encodeURIComponent(q) : ''
       }`,
     ),
-  /** 通用在线房间列表（Chaturbate / Cam4 等）；tab 为后端下发的分类。 */
-  nsfwRooms: (platform: string, tab = 'all', q?: string, limit = 60, offset = 0) =>
+  /** 通用在线房间列表（Chaturbate / Cam4 等）；tab 为分类，region 为地区码。 */
+  nsfwRooms: (
+    platform: string,
+    tab = 'all',
+    q?: string,
+    limit = 60,
+    offset = 0,
+    region = '',
+  ) =>
     request<NsfwRoomsReply>(
       'GET',
       `/api/platforms/nsfw/rooms?platform=${encodeURIComponent(platform)}&tab=${encodeURIComponent(tab)}&limit=${limit}&offset=${offset}${
-        q ? '&q=' + encodeURIComponent(q) : ''
-      }`,
+        region ? '&region=' + encodeURIComponent(region) : ''
+      }${q ? '&q=' + encodeURIComponent(q) : ''}`,
     ),
   mouflon: () => request<MouflonView>('GET', '/api/mouflon'),
   mouflonKeys: () => request<MouflonKey[]>('GET', '/api/mouflon/keys'),

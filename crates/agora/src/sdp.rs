@@ -244,7 +244,12 @@ pub fn build_remote_answer(
     }
 
     // ---- video ----
-    s.push_str(&format!("m=video 9 UDP/TLS/RTP/SAVPF {PT_H264}\r\n"));
+    // 必须同时声明 H264 与 RTX：只给 102 时网关认为我们不接受重传，协商过的
+    // nack/nack pli 等于空转，弱网下一个 FU-A 帧丢一个包就整帧作废（对齐
+    // `refs/girlcams/app/internal/agora/pionsdp.go:77-92`）。
+    s.push_str(&format!(
+        "m=video 9 UDP/TLS/RTP/SAVPF {PT_H264} {PT_RTX}\r\n"
+    ));
     s.push_str("c=IN IP4 0.0.0.0\r\n");
     s.push_str("a=rtcp:9 IN IP4 0.0.0.0\r\n");
     s.push_str("a=sendonly\r\n");
@@ -257,6 +262,8 @@ pub fn build_remote_answer(
     for fb in ["nack", "nack pli", "ccm fir", "goog-remb"] {
         s.push_str(&format!("a=rtcp-fb:{PT_H264} {fb}\r\n"));
     }
+    s.push_str(&format!("a=rtpmap:{PT_RTX} rtx/90000\r\n"));
+    s.push_str(&format!("a=fmtp:{PT_RTX} apt={PT_H264}\r\n"));
     s.push_str("a=rtcp-mux\r\n");
     if let Some(ssrc) = media.video_ssrc {
         push_ssrc(&mut s, ssrc, &media.cname, "video");
@@ -391,6 +398,24 @@ mod tests {
         assert!(sdp.contains("a=rtpmap:103 rtx/90000\r\n"));
         assert!(sdp.contains("a=fmtp:103 apt=102\r\n"));
         assert!(declares_rtx(&sdp));
+    }
+
+    /// answer 也必须带 RTX：只回 102 时网关认为我们不接受重传，
+    /// 弱网下每个 FU-A 帧丢一个包就整帧作废（「文件只有几帧」）。
+    #[test]
+    fn remote_answer_declares_rtx() {
+        let media = RemoteMedia {
+            audio_ssrc: Some(20000),
+            video_ssrc: Some(40000),
+            cname: "abc".to_string(),
+        };
+        let sdp = build_remote_answer(&ice(), "AA", None, "0", "1", &media).unwrap();
+        assert!(sdp.contains("m=video 9 UDP/TLS/RTP/SAVPF 102 103\r\n"));
+        assert!(sdp.contains("a=rtpmap:103 rtx/90000\r\n"));
+        assert!(sdp.contains("a=fmtp:103 apt=102\r\n"));
+        assert!(declares_rtx(&sdp));
+        // RTX 轨按标准不带 rtcp-fb。
+        assert!(!sdp.contains("a=rtcp-fb:103"));
     }
 
     #[test]

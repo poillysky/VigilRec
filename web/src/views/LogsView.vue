@@ -6,6 +6,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
 import SelDropdown from '../components/SelDropdown.vue'
 import { describeError, ui } from '../stores/ui'
+import { roomDisplayName } from '../composables/useRoomRuntime'
 import { notifyMessageKey } from '../i18n/notify'
 import type { BusEvent, Notification, Room } from '../api/types'
 
@@ -176,7 +177,7 @@ function roomIdentity(e: BusEvent): string | null {
 function roomName(e: BusEvent): string {
   if (!e.room) return ''
   const r = findRoom(e)
-  if (r) return r.name || r.runtime?.host_name || r.live_url || '未知房间'
+  if (r) return roomDisplayName(r) || r.live_url || '未知房间'
   const short = e.room.length > 18 ? `${e.room.slice(0, 10)}…` : e.room
   return `未知房间（${short}）`
 }
@@ -278,7 +279,7 @@ const roomOptions = computed(() => [
   { value: '', label: '全部直播间' },
   ...store.rooms.map((r) => ({
     value: r.id,
-    label: r.name || r.runtime?.host_name || r.live_url,
+    label: roomDisplayName(r) || r.live_url,
   })),
 ])
 watch(roomOptions, (opts) => {
@@ -490,7 +491,7 @@ async function markAll(): Promise<void> {
 async function clearAll(): Promise<void> {
   const ok = await ui.confirmModal({
     title: '清空日志与通知',
-    message: '将清空事件流水与通知（服务端 `data/events.jsonl`、`data/notifications.json` 一并清空，不可恢复）。',
+    message: '将清空事件流水与通知，不可恢复。',
     confirmText: '清空',
     danger: true,
   })

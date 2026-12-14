@@ -200,6 +200,49 @@ impl RoomControl for Engine {
             .map_err(|e| ApiError::bad_request("baoyu.state_failed", format!("读登录态失败：{e}")))
     }
 
+    /// Pandatv 强制账密登录（清进程内缓存重打 `/v1/member/login`）。
+    async fn pandatv_login(&self) -> Result<(), ApiError> {
+        let ctx = self.platform_ctx("pandatv")?;
+        vigilrec_sources::adapters::pandatv::force_login(&ctx)
+            .await
+            .map(|_| ())
+            .map_err(|e| ApiError::bad_request("pandatv.login_failed", format!("登录失败：{e}")))
+    }
+
+    /// Pandatv 登录态三态（`/v1/member/login_info`）。
+    async fn pandatv_state(
+        &self,
+    ) -> Result<vigilrec_sources::adapters::pandatv::LoginState, ApiError> {
+        let ctx = self.platform_ctx("pandatv")?;
+        Ok(vigilrec_sources::adapters::pandatv::login_state(&ctx).await)
+    }
+
+    /// SOOP 强制账密登录（`LoginAction.php`，含官方复检）。
+    async fn soop_login(&self) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
+        let ctx = self.platform_ctx("soop")?;
+        vigilrec_sources::adapters::soop::force_login(&ctx)
+            .await
+            .map_err(|e| ApiError::bad_request("soop.login_failed", format!("登录失败：{e}")))
+    }
+
+    /// SOOP 登录态两态+网络位（`get_private_info.php`）。
+    async fn soop_state(&self) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
+        let ctx = self.platform_ctx("soop")?;
+        Ok(vigilrec_sources::adapters::soop::login_state(&ctx).await)
+    }
+
+    /// SOOP 动态分类树（一级+二级，接口下发，不硬编码）。
+    async fn soop_categories(
+        &self,
+    ) -> Result<Vec<vigilrec_sources::adapters::soop::SoopCategoryTheme>, ApiError> {
+        let ctx = self.platform_ctx("soop")?;
+        vigilrec_sources::adapters::soop::Soop::categories(&ctx)
+            .await
+            .map_err(|e| {
+                ApiError::bad_request("soop.categories_failed", format!("拉取分类失败：{e}"))
+            })
+    }
+
     async fn duocai_platforms(
         &self,
     ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuSubPlatform>, ApiError> {
@@ -295,6 +338,7 @@ impl RoomControl for Engine {
         &self,
         platform: &str,
         tab: &str,
+        region: &str,
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<vigilrec_sources::adapters::RoomSummary>, u64), ApiError> {
@@ -302,26 +346,32 @@ impl RoomControl for Engine {
         let result = match platform {
             "chaturbate" => {
                 vigilrec_sources::adapters::chaturbate::Chaturbate::list_rooms(
-                    &ctx, tab, limit, offset,
+                    &ctx, tab, region, limit, offset,
                 )
                 .await
             }
             "cam4" => {
-                vigilrec_sources::adapters::cam4::Cam4::list_rooms(&ctx, tab, limit, offset).await
+                vigilrec_sources::adapters::cam4::Cam4::list_rooms(&ctx, tab, region, limit, offset)
+                    .await
             }
             "camsoda" => {
-                vigilrec_sources::adapters::camsoda::CamSoda::list_rooms(&ctx, tab, limit, offset)
-                    .await
+                vigilrec_sources::adapters::camsoda::CamSoda::list_rooms(
+                    &ctx, tab, region, limit, offset,
+                )
+                .await
             }
             "amateurtv" => {
                 vigilrec_sources::adapters::amateurtv::AmateurTv::list_rooms(
-                    &ctx, tab, limit, offset,
+                    &ctx, tab, region, limit, offset,
                 )
                 .await
             }
             "pandatv" => {
                 vigilrec_sources::adapters::pandatv::PandaTv::list_rooms(&ctx, tab, limit, offset)
                     .await
+            }
+            "soop" => {
+                vigilrec_sources::adapters::soop::Soop::list_rooms(&ctx, tab, limit, offset).await
             }
             _ => {
                 return Err(ApiError::bad_request(

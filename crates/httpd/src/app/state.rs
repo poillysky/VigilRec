@@ -162,7 +162,7 @@ pub struct AppState {
     /// `AppState` 而不是某个 `Engine` 字段里，是因为它**与录制无关**：任何
     /// 页面渲染封面都走它，而 `Engine` 在只读路由单测里根本不存在。
     pub covers: Arc<crate::cover_cache::CoverCache>,
-    /// 通用房间列表微缓存（`/api/platforms/nsfw/rooms`，20s TTL）。
+    /// 通用房间列表瞬时防抖（`/api/platforms/nsfw/rooms`，3s；语义缓存见 `ListCache`）。
     ///
     /// 放 `AppState` 的理由与 `covers` 相同：列表端点只拿到 `AppState`，
     /// 而且要跨请求共享——放 handler 里的 `static` 会让单测之间互相污染。
@@ -171,7 +171,7 @@ pub struct AppState {
             crate::rooms_cache::Page<vigilrec_sources::adapters::RoomSummary>,
         >,
     >,
-    /// Stripchat 房间列表微缓存（`/api/platforms/stripchat/rooms`，20s TTL）。
+    /// Stripchat 房间列表瞬时防抖（`/api/platforms/stripchat/rooms`，3s；语义缓存见 `ListCache`）。
     pub stripchat_rooms_cache: Arc<
         crate::rooms_cache::RoomsCache<
             crate::rooms_cache::Page<vigilrec_sources::adapters::stripchat::StripchatRoom>,
@@ -366,6 +366,39 @@ impl AppState {
         self.control.baoyu_token_state().await
     }
 
+    /// Pandatv 强制账密登录。
+    pub async fn pandatv_login(&self) -> Result<(), ApiError> {
+        self.control.pandatv_login().await
+    }
+
+    /// Pandatv 登录态三态。
+    pub async fn pandatv_state(
+        &self,
+    ) -> Result<vigilrec_sources::adapters::pandatv::LoginState, ApiError> {
+        self.control.pandatv_state().await
+    }
+
+    /// SOOP 强制账密登录（含官方复检）。
+    pub async fn soop_login(
+        &self,
+    ) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
+        self.control.soop_login().await
+    }
+
+    /// SOOP 登录态两态+网络位。
+    pub async fn soop_state(
+        &self,
+    ) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
+        self.control.soop_state().await
+    }
+
+    /// SOOP 动态分类树（一级+二级，接口下发）。
+    pub async fn soop_categories(
+        &self,
+    ) -> Result<Vec<vigilrec_sources::adapters::soop::SoopCategoryTheme>, ApiError> {
+        self.control.soop_categories().await
+    }
+
     /// 多彩子平台列表（委托录制引擎，见 `RoomControl::duocai_platforms`）。
     pub async fn duocai_platforms(
         &self,
@@ -451,10 +484,13 @@ impl AppState {
         &self,
         platform: &str,
         tab: &str,
+        region: &str,
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<vigilrec_sources::adapters::RoomSummary>, u64), ApiError> {
-        self.control.nsfw_rooms(platform, tab, limit, offset).await
+        self.control
+            .nsfw_rooms(platform, tab, region, limit, offset)
+            .await
     }
 
     /// 换录制引擎。

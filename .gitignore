@@ -38,3 +38,6 @@ web/*.tsbuildinfo
 *.bak
 .idea/
 .vscode/
+
+# 前端 dev 日志
+/web/*.log

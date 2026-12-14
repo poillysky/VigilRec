@@ -936,6 +936,11 @@ pub(super) struct Recorded {
     /// part0 的**最终**媒体路径。开启合并时入口即 `-P01`；关闭合并且未切分时
     /// 就是入口 `paths.media`。`finalize_and_post` 必须用它而不是入口的旧名。
     final_media: std::path::PathBuf,
+    /// 分轨产出的全部文件（`native_guest` 专用；其它协议为空）。
+    ///
+    /// 分轨每路一个独立文件序列，且**不做自动合并**（docs/03 §6），所以归档
+    /// 必须逐文件处理，不能只拿 part0。
+    guest_files: Vec<std::path::PathBuf>,
 }
 
 // 对外兼容转发：这些状态方法原先在 `Engine` 上，迁到 `RoomState` 后

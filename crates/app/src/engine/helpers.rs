@@ -369,6 +369,8 @@ pub(super) fn plan_leg(plan: &StreamPlan) -> Option<vigilrec_config::ProfileLeg>
         StreamPlan::Rtmp(p) => p.proxy,
         // 原生媒体 BIGO 同样按源 IP 限地域，实际走 api 腿代理（见 NativePlan.proxy）。
         StreamPlan::Native(p) => p.proxy,
+        // 分轨与单流共用同一份票据、同一条 api 腿（见 NativeGuestPlan.proxy）。
+        StreamPlan::NativeGuest(p) => p.proxy,
     };
     profile_leg_of(leg)
 }
@@ -451,6 +453,11 @@ pub(super) fn plan_tag(plan: &StreamPlan) -> StreamPlanTag {
             protocol: "native".to_string(),
             format: "ts".to_string(),
             quality: "原画".to_string(),
+        },
+        StreamPlan::NativeGuest(_) => StreamPlanTag {
+            protocol: "native_guest".to_string(),
+            format: "ts".to_string(),
+            quality: "分轨原画".to_string(),
         },
         StreamPlan::Direct(d) => StreamPlanTag {
             protocol: "direct".to_string(),

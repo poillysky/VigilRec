@@ -25,6 +25,7 @@ const REGISTERED: &[&str] = &[
     "crates/app/src/relay.rs",            // 中继广播 + 停止信号
     "crates/app/src/lifecycle.rs",        // 关闭阶段结果（单发）
     "crates/bigo/src/native.rs",          // 启动帧 / 失败上报 / 取消信号
+    "crates/bigo/src/guest_room.rs",      // 多嘉宾分轨帧分发（按 uid 入轨）
     "crates/net/src/ech/clients.rs",      // ECH 单飞解析广播占位
     "crates/config/src/watch.rs",         // 配置变更通知（无界，仅 ()）
 ];

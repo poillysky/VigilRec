@@ -160,6 +160,7 @@ impl Engine {
                     bytes: r.bytes,
                     fragments: r.fragments,
                     final_media: part0_final,
+                    guest_files: Vec::new(),
                 })
             }
         }
@@ -330,6 +331,7 @@ impl Engine {
                     bytes: r.bytes,
                     fragments: r.fragments,
                     final_media: part0_final,
+                    guest_files: Vec::new(),
                 })
             }
         }
@@ -534,8 +536,234 @@ impl Engine {
                     bytes: r.bytes,
                     fragments: r.fragments,
                     final_media: part0_final,
+                    guest_files: Vec::new(),
                 })
             }
         }
+    }
+
+    /// BIGO 多嘉宾房分轨：每个发言人一路独立 MPEG-TS，不混音、不合并
+    /// （docs/04 §4、docs/03 §6）。
+    ///
+    /// 与单流的差别只有落盘组织：票据、代理腿、断线重解析完全复用；
+    /// 台账每路一个 run（`part_no=0` 会重复，共用 run 会互相覆盖）。
+    pub(super) async fn record_native_guest(
+        self: &Arc<Self>,
+        c: &RunCtx<'_>,
+        guest: &vigilrec_sources::NativeGuestPlan,
+        profile: &ResolvedProfile,
+    ) -> Result<Recorded, StreamEnd> {
+        // 命名：同 run 共用 `<host>_<时间>` 前缀，`_u<uid>` 标识发言人。
+        let stem = c
+            .paths
+            .media
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("live")
+            .to_string();
+        let stem = vigilrec_state::layout::strip_part_suffix(&stem).to_string();
+        let dir = c
+            .paths
+            .media
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        let namer: vigilrec_bigo::GuestNamer = {
+            let dir = dir.clone();
+            let stem = stem.clone();
+            Arc::new(move |uid: u32, part_no: u32, started_ms: i64| {
+                let base = format!("{stem}_u{uid}");
+                let base = vigilrec_state::layout::restamp_stem(&base, started_ms).unwrap_or(base);
+                dir.join(format!("{base}-P{:02}.ts", part_no.saturating_add(1)))
+            })
+        };
+        self.set_state(c.room_id, RoomPhase::Recording);
+
+        // 每路开一条台账会话行，并作为该路的 `run_id`。
+        let first_session = Arc::new(std::sync::Mutex::new(0u64));
+        let on_track: vigilrec_bigo::GuestTrackHook = {
+            let engine = Arc::clone(self);
+            let room = c.room.clone();
+            let host = c.host.to_string();
+            let room_id = c.room_id.to_string();
+            let first = Arc::clone(&first_session);
+            Box::new(
+                move |uid: u32, media: std::path::PathBuf, started_ms: i64| match engine
+                    .repo
+                    .open_session(
+                        &room_id,
+                        &room.platform,
+                        &host,
+                        room.profile.as_deref(),
+                        "native_guest",
+                        &media.to_string_lossy(),
+                        &media.with_extension("idx").to_string_lossy(),
+                        started_ms,
+                        0,
+                        None,
+                        None,
+                    ) {
+                    Ok(session) => {
+                        if let Ok(mut guard) = first.lock() {
+                            if *guard == 0 {
+                                *guard = session.id;
+                            }
+                        }
+                        engine.runtime.update(&room_id, |v: &mut RoomRuntimeView| {
+                            v.current_session = Some(session.id);
+                        });
+                        session.id
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, uid, "分轨会话登记失败（文件仍会写盘）");
+                        0
+                    }
+                },
+            )
+        };
+
+        let hook_engine = Arc::clone(self);
+        let hook_cfg = c.cfg.clone();
+        let hook_room = c.room.clone();
+        let hook_host = c.host.to_string();
+        let hook_room_id = c.room_id.to_string();
+        let hook_layout = c.layout.clone();
+        let hook_part0 = c.paths.media.clone();
+        let finished_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let hook_finished = Arc::clone(&finished_bytes);
+        let on_part: Option<vigilrec_bigo::native_driver::PartHook> =
+            Some(Box::new(move |b: &PartBoundary| {
+                if let Some(sealed) = &b.sealed {
+                    hook_finished.fetch_add(sealed.bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                // 分轨每路一个 run：run_id 只能从边界里取（调用方事先不知道 uid）。
+                let run_id = b
+                    .opened
+                    .as_ref()
+                    .map(|opened| opened.run_id)
+                    .or_else(|| b.sealed.as_ref().map(|sealed| sealed.run_id))
+                    .unwrap_or(0);
+                hook_engine.record_part_boundary(
+                    &hook_cfg,
+                    &hook_room,
+                    &hook_host,
+                    &hook_room_id,
+                    &hook_layout,
+                    "native_guest",
+                    run_id,
+                    b,
+                    &hook_part0,
+                );
+            }));
+
+        let refresh_sid = guest.channel.sid;
+        let refresh_uid = guest.owner_uid;
+        let refresh_kind = guest.kind;
+        let refresh: Option<vigilrec_bigo::native_driver::NativeRefresh> = {
+            let refresh_engine = Arc::clone(self);
+            let refresh_room_id = c.room_id.to_string();
+            Some(std::sync::Arc::new(move || {
+                let engine = Arc::clone(&refresh_engine);
+                let rid = refresh_room_id.clone();
+                let fut: std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = vigilrec_bigo::native_driver::NativeRefreshOutcome,
+                            > + Send,
+                    >,
+                > = Box::pin(async move {
+                    let lite =
+                        tokio::time::timeout(Duration::from_secs(3), engine.probe_room_lite(&rid))
+                            .await;
+                    if let Ok(Ok(p)) = lite {
+                        if !p.live {
+                            return vigilrec_bigo::native_driver::NativeRefreshOutcome::Ended;
+                        }
+                    }
+                    match engine.plan_for(&rid).await {
+                        Ok(StreamPlan::NativeGuest(plan))
+                            if plan.channel.sid == refresh_sid
+                                && plan.owner_uid == refresh_uid
+                                && plan.kind == refresh_kind =>
+                        {
+                            vigilrec_bigo::native_driver::NativeRefreshOutcome::Channel(
+                                plan.channel,
+                            )
+                        }
+                        // 换房、下播、房型变化（语音↔混合）都收尾，交给下一轮重新决策。
+                        Ok(_) => vigilrec_bigo::native_driver::NativeRefreshOutcome::Ended,
+                        Err((code, _))
+                            if code == "room_offline"
+                                || code == "offline"
+                                || code == "room_not_found" =>
+                        {
+                            vigilrec_bigo::native_driver::NativeRefreshOutcome::Ended
+                        }
+                        Err((code, msg)) => {
+                            vigilrec_bigo::native_driver::NativeRefreshOutcome::Failed(format!(
+                                "{code}: {msg}"
+                            ))
+                        }
+                    }
+                });
+                fut
+            }))
+        };
+
+        let job = vigilrec_bigo::GuestJob {
+            channel: guest.channel.clone(),
+            owner_uid: guest.owner_uid,
+            hybrid: matches!(guest.kind, vigilrec_sources::GuestKind::Hybrid),
+            namer,
+            max_duration_sec: c.cfg.recorder.max_duration,
+            max_size_mb: c.cfg.recorder.max_size_mb,
+            on_part,
+            on_track: Some(on_track),
+            refresh,
+            media_proxy: plan_leg(&StreamPlan::NativeGuest(guest.clone()))
+                .map(|leg| profile.proxy_for(&c.room.platform, leg))
+                .filter(|p| !p.is_empty()),
+            cancel: c.cancel.clone(),
+        };
+        let result = vigilrec_bigo::record_native_guest(job).await?;
+        if result.tracks.is_empty() {
+            // 一路都没收到媒体：按「媒体流结束」上抛，交给引擎重探平台。
+            return Err(StreamEnd::protocol(
+                MediaEnd::StreamEnded,
+                "native_guest_empty",
+                "BIGO 多嘉宾房没有收到任何发言人的媒体",
+            ));
+        }
+        let mut files = Vec::new();
+        let mut bytes = 0u64;
+        let mut frames = 0u64;
+        for track in &result.tracks {
+            bytes = bytes.saturating_add(track.bytes);
+            frames = frames.saturating_add(track.frames);
+            for part in &track.parts {
+                files.push(part.media_path.clone());
+            }
+        }
+        files.sort();
+        files.dedup();
+        let session_id = first_session.lock().map(|guard| *guard).unwrap_or(0);
+        tracing::info!(
+            room = %c.room_id,
+            tracks = result.tracks.len(),
+            files = files.len(),
+            bytes,
+            frames,
+            "BIGO 多嘉宾分轨结束"
+        );
+        Ok(Recorded {
+            session_id,
+            bytes,
+            fragments: u64::try_from(files.len()).unwrap_or(u64::MAX),
+            final_media: files
+                .first()
+                .cloned()
+                .unwrap_or_else(|| c.paths.media.clone()),
+            guest_files: files,
+        })
     }
 }

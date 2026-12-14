@@ -116,7 +116,22 @@ fn variant_policy(ctx: &AdapterCtx) -> VariantPolicy {
 /// 上游目录接口每页固定 60 条。
 const CAM4_PAGE_SIZE: usize = 60;
 
-#[derive(Debug, Default, Deserialize)]
+/// 目录页缓存（统一 [`crate::adapters::list_cache::ListCache`]）：按
+/// `tab:region:page` 分键，60s 内直读；过期必回源；失败才退旧快照。
+static PAGE_CACHE: std::sync::OnceLock<crate::adapters::list_cache::ListCache<DirectoryPage>> =
+    std::sync::OnceLock::new();
+const PAGE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn page_cache() -> &'static crate::adapters::list_cache::ListCache<DirectoryPage> {
+    PAGE_CACHE.get_or_init(|| {
+        crate::adapters::list_cache::ListCache::new(
+            PAGE_TTL,
+            crate::adapters::list_cache::MAX_STALE,
+        )
+    })
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
 struct DirectoryPage {
     #[serde(default, rename = "totalCount")]
     total_count: u64,
@@ -124,7 +139,7 @@ struct DirectoryPage {
     users: Vec<DirectoryUser>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 struct DirectoryUser {
     #[serde(default)]
     username: String,
@@ -144,6 +159,22 @@ async fn fetch_directory_page(
     ctx: &AdapterCtx,
     page: u32,
     tab: &str,
+    region: &str,
+) -> Result<DirectoryPage, SourceError> {
+    let key = format!("{tab}:{region}:{page}");
+    page_cache()
+        .get_or_load(&key, || {
+            fetch_directory_page_uncached(ctx, page, tab, region)
+        })
+        .await
+}
+
+/// 不带缓存的目录页拉取（统一缓存的回源实现）。
+async fn fetch_directory_page_uncached(
+    ctx: &AdapterCtx,
+    page: u32,
+    tab: &str,
+    region: &str,
 ) -> Result<DirectoryPage, SourceError> {
     let mut url = format!(
         "{}/api/directoryCams?directoryJson=true&online=true&url=true&page={page}",
@@ -156,6 +187,11 @@ async fn fetch_directory_page(
         }
         "new" => url.push_str("&newPerformer=true"),
         _ => {}
+    }
+    // 服务端地区过滤：值必须大写（实测小写会被忽略、退化成全量）。
+    if !region.is_empty() {
+        url.push_str("&regional=");
+        url.push_str(region);
     }
     let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
     let resp = http.get(&url, &cam4_headers(ctx)).await?;
@@ -178,9 +214,11 @@ async fn fetch_directory_page(
 impl Cam4 {
     /// 在线房间列表（按上游 60 条/页翻页，本地裁剪到 `offset..offset+limit`）。
     /// `tab` 取值：`all` / `female` 女 / `male` 男 / `shemale` 跨性别 / `new` 新人。
+    /// `region` 走上游 `regional` 服务端过滤（大写地区码，空 = 全部）。
     pub async fn list_rooms(
         ctx: &AdapterCtx,
         tab: &str,
+        region: &str,
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<RoomSummary>, u64), SourceError> {
@@ -190,6 +228,15 @@ impl Cam4 {
                 "未知 cam4 分类: {tab}（可用: all/female/male/shemale/new）"
             )));
         }
+        let region = region.trim().to_ascii_uppercase();
+        if !matches!(
+            region.as_str(),
+            "" | "WEU" | "EEU" | "NA" | "SA" | "AS" | "AF" | "OC"
+        ) {
+            return Err(SourceError::Unsupported(format!(
+                "未知 cam4 地区: {region}（可用: WEU/EEU/NA/SA/AS/AF/OC）"
+            )));
+        }
         let base = host(ctx);
         let mut out = Vec::with_capacity(limit as usize);
         let mut page = offset / CAM4_PAGE_SIZE as u32 + 1;
@@ -197,7 +244,7 @@ impl Cam4 {
         let mut total = 0;
         // 上限 20 页（1200 条）足够前端候选弹窗，避免异常上游导致死循环。
         for _ in 0..20 {
-            let dir = fetch_directory_page(ctx, page, &tab).await?;
+            let dir = fetch_directory_page(ctx, page, &tab, &region).await?;
             total = dir.total_count;
             if dir.users.is_empty() {
                 break;
@@ -223,6 +270,8 @@ impl Cam4 {
                     viewers: u.viewers.max(0) as u64,
                     status: if u.private_room { "private" } else { "public" }.to_string(),
                     online: true,
+                    adult: false,
+                    promoted: false,
                 });
             }
             skip = 0;

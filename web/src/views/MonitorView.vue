@@ -6,9 +6,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
-import { useRoomRuntime } from '../composables/useRoomRuntime'
+import { roomDisplayName, useRoomRuntime } from '../composables/useRoomRuntime'
 import { api } from '../api/client'
 import { coverNameUrl, coverUrl } from '../api/cover'
+import { useCoverPlaceholderRetry } from '../composables/useCoverPlaceholderRetry'
 import SelDropdown from '../components/SelDropdown.vue'
 import MonitorFilterBar from '../components/MonitorFilterBar.vue'
 import MonitorRoomTable from '../components/MonitorRoomTable.vue'
@@ -20,7 +21,7 @@ import {
   platformCategoryOf,
   type PlatformCategoryKey,
 } from '../platformCategory'
-import type { LiveStatusMeta, NsfwRoom, Room } from '../api/types'
+import type { LiveStatusMeta, NsfwRoom, Room, SoopCategoryTheme } from '../api/types'
 
 const store = useAppStore()
 // 运行态读取与乐观态对账统一走组合式函数（E-03）：视图不再直接碰 `runtimeOf`。
@@ -44,7 +45,7 @@ const filterPlatform = ref('')
 
 /**
  * 添加房间时可选平台：只列真正的直播平台，顺序固定为
- * 抖音 → 鲍鱼盒子 → 多彩 → Stripchat → FC2 → Pandatv → BIGO → 其他 → 通用直链（通用永远最后）。
+ * 抖音 → 鲍鱼盒子 → 多彩 → Stripchat → FC2 → Pandatv → SOOP → BIGO → 其他 → 通用直链（通用永远最后）。
  * 收流通道（`kind: 'transport'`，目前是 Agora）没有房间号，选它没意义——
  * 贴一条 `agora://` 链接，`detect_platform` 会自动识别。
  */
@@ -55,6 +56,7 @@ const PLATFORM_ORDER = [
   'stripchat',
   'fc2',
   'pandatv',
+  'soop',
   'bigo',
   'chaturbate',
   'cam4',
@@ -268,6 +270,8 @@ async function loadByPlats(): Promise<void> {
 watch(newPlatform, (v) => {
   // 切平台先清空子平台/频道，避免上一平台的值带过去；多彩会在加载后落到热门。
   byPlat.value = ''
+  // 地区码按平台定义，切平台必须回到「全部地区」。
+  newRegion.value = ''
   if (v === 'baoyu' || v === 'duocai') void loadByPlats()
   // 分类下拉（放在添加栏）：切平台时回到该平台第一项；
   // 两级分类（BIGO）先落第一组，再取该组第一个地区。
@@ -305,6 +309,10 @@ interface CandRoom {
   pay_unit?: string
   in_pk?: boolean
   channels?: string[]
+  /** 分级房间（pandatv `isAdult` / `category=adt`，fc2 成人区），封面右侧「人气」下方打 19+。 */
+  adult?: boolean
+  /** 服务端置顶推广位（pandatv `promotionYN=Y`），封面左上「在线」下方打「推广」。 */
+  promoted?: boolean
 }
 
 const showByRooms = ref(false)
@@ -497,6 +505,7 @@ function fc2ToCand(r: {
     online: r.online,
     viewers: r.viewers,
     raw: r.url,
+    adult: r.adult,
   }
 }
 
@@ -569,8 +578,159 @@ const nsfwTab = ref('all')
 const nsfwTabs = computed(
   () => store.platforms.find((p) => p.id === nsfwPlatform.value)?.room_tabs ?? [],
 )
+/** 地区筛选项（能力矩阵 `room_regions`；与分类正交，空 = 该平台不支持）。 */
+const nsfwRegions = computed(
+  () => store.platforms.find((p) => p.id === nsfwPlatform.value)?.room_regions ?? [],
+)
+/** 当前地区筛选（空串 = 全部地区）。 */
+const nsfwRegion = ref('')
+/** 排序维度：`order:` 前缀项，value 取前缀后的排序 key（默认空 = 服务端默认序）。 */
+const nsfwOrderTabs = computed(() =>
+  nsfwTabs.value
+    .filter((t) => t.value.startsWith('order:'))
+    .map((t) => ({ value: t.value.slice(6), label: t.label })),
+)
+const nsfwOrder = ref('')
+const nsfwOrderOptions = computed(() => [{ value: '', label: '默认排序' }, ...nsfwOrderTabs.value])
 const nsfwTotal = ref(0)
-/** 已向上游请求到的位置（后端按关键字本地过滤，不能用展示条数）。 */
+/** 分级筛选（仅 pandatv）：全部 / 普通 / 19+，按 `adult` 前端本地过滤。 */
+const nsfwAdultFilter = ref('all')
+const nsfwAdultOptions = [
+  { value: 'all', label: '全部' },
+  { value: 'normal', label: '普通' },
+  { value: 'adult', label: '19+' },
+]
+/** 当前平台的房间是否带 `adult` 分级字段（pandatv / soop 下发）。 */
+const nsfwHasAdultFilter = computed(
+  () => nsfwPlatform.value === 'pandatv' || nsfwPlatform.value === 'soop',
+)
+/** 添加栏当前平台是否支持分级筛选（与候选弹窗共用同一个值）。 */
+const newPlatformHasAdultFilter = computed(
+  () => newPlatform.value === 'pandatv' || newPlatform.value === 'soop',
+)
+
+// ------------------------------------------------- SOOP 动态分类（接口下发，不硬编码）
+/** SOOP 分类大类（Games/IRL/Sports）；小类由所选大类下发（`all` 推荐流无列表树，后端已剔除）。 */
+const soopCategories = ref<SoopCategoryTheme[]>([])
+/** 当前选中的大类（sub_theme_id）；空串表示还没拉到分类。 */
+const newSoopTheme = ref('')
+let soopCategoriesLoaded = false
+/** 分类接口请求中（下拉先出「加载中」壳，避免整栏空白像没渲染）。 */
+const soopCategoriesLoading = ref(false)
+/** 无观众数时的补拉只做一次，避免慢接口变成轮询。 */
+let soopCategoriesRetried = false
+async function ensureSoopCategories(): Promise<void> {
+  if (soopCategoriesLoaded || soopCategoriesLoading.value) return
+  soopCategoriesLoading.value = true
+  try {
+    soopCategories.value = (await api.soopCategories()) ?? []
+    soopCategoriesLoaded = true
+    // 观众数是装饰数字：上游慢时后端会先下发无数字的树，这里补一次拉取。
+    if (!soopCategoriesRetried && soopCategories.value.every((t) => !t.view_cnt)) {
+      soopCategoriesRetried = true
+      setTimeout(() => {
+        soopCategoriesLoaded = false
+        void ensureSoopCategories()
+      }, 8000)
+    }
+    if (!soopThemeExists()) {
+      newSoopTheme.value = soopCategories.value[0]?.id ?? ''
+    }
+  } catch (e) {
+    ui.err(describeError(e))
+  } finally {
+    soopCategoriesLoading.value = false
+  }
+}
+/** 当前大类选择是否仍有效（服务端 subTheme，或成人独立项）。 */
+function soopThemeExists(): boolean {
+  if (newSoopTheme.value === SOOP_ADULT_THEME) return !!soopAdultLabel.value
+  return soopCategories.value.some((t) => t.id === newSoopTheme.value)
+}
+/** 分级下拉是否把「分类」交由 SOOP 动态树接管（pandatv 不区分）。 */
+const isSoop = computed(() => newPlatform.value === 'soop')
+/** 大类下拉选项（优先服务端中文名；接口新增大类无中名时回落本地映射/原值）。 */
+const SOOP_THEME_CN: Record<string, string> = {
+  game: '游戏',
+  bora: 'IRL',
+  sports: '体育',
+}
+/** 成人叶子分类号：服务端是独立分类 `00300000`（三棵大类树各引用一次）。 */
+const SOOP_ADULT_CATE = '00300000'
+/** 成人独立项（不是服务端 subTheme）：单独作为大类的一项，值仍请求 `00300000`。 */
+const SOOP_ADULT_THEME = '__adult__'
+/** 成人分类展示名（取自服务端，如「成人（19+）」；括号里的分级标记去掉，只留「成人」）。 */
+const soopAdultLabel = computed(() => {
+  for (const t of soopCategories.value) {
+    for (const sec of t.groups ?? []) {
+      for (const c of sec.categories ?? []) {
+        if (c.id === SOOP_ADULT_CATE) {
+          const name = c.name || SOOP_CATEGORY_CN[c.id] || c.id
+          return name.replace(/[（(][^（()）]*[)）]/g, '').trim() || name
+        }
+      }
+    }
+  }
+  return ''
+})
+const soopThemeOptions = computed(() => {
+  const opts = soopCategories.value.map((t) => ({
+    value: t.id,
+    label: t.name || SOOP_THEME_CN[t.id] || t.id,
+  }))
+  // 成人是独立分类（不属于任何 subTheme），在大类里单列一项。
+  if (soopAdultLabel.value) opts.push({ value: SOOP_ADULT_THEME, label: soopAdultLabel.value })
+  // 还没拉到分类时占位显示，下拉壳立刻可见（后端并发+缓存后一般 <1s）。
+  if (!opts.length) {
+    return [{ value: '', label: soopCategoriesLoading.value ? '加载中…' : '暂无分类' }]
+  }
+  return opts
+})
+// SOOP 一级分类韩→中展示映射（仅 UI 展示，请求仍用接口下发的 category_no；接口新增的
+// 分类没有映射时回落原名，绝不隐藏）。key 为 category_no。
+const SOOP_CATEGORY_CN: Record<string, string> = {
+  '00040000': '游戏',
+  '00130000': '聊天/摄像',
+  '00740000': '旅行',
+  '00330000': '吃播/烹饪',
+  '00810000': '虚拟主播',
+  '00360000': '手游',
+  '00390000': '电视台',
+  '00880000': 'SOOP 电竞联赛',
+  '00670000': '钓鱼/户外',
+  '01050000': '韩职棒(KBO)',
+  '00140000': '国内职业棒球',
+  '00180000': '海外职业棒球',
+  '00170000': '国内职业足球',
+  '00370000': '海外足球',
+  '00060000': '国内职业篮球',
+  '00690000': '海外职业篮球',
+  '00100000': '职业排球',
+  '00800000': 'WWE 摔角',
+  '00190000': '格斗',
+  '00980000': '赛车运动',
+  '00840000': '业余/青少年体育',
+  '00570000': '综合体育',
+  '00970000': '残疾人体育',
+  '00300000': '19+',
+  '00030000': '音乐',
+  '00020000': '生活/资讯',
+  '00580000': '宠物',
+  '00960000': '电影',
+  '00290000': '人文/教育',
+  '00590000': '配音/广播',
+  '00270000': '金融',
+  '00350000': '动画',
+  '00940000': '电视剧',
+  '00720000': 'LCK',
+}
+/** 网格实际展示的候选：pandatv 按分级过滤，其它平台原样。 */
+const byRoomsShown = computed(() => {
+  if (candidateMode.value !== 'nsfw' || !nsfwHasAdultFilter.value) return byRooms.value
+  if (nsfwAdultFilter.value === 'all') return byRooms.value
+  const want = nsfwAdultFilter.value === 'adult'
+  return byRooms.value.filter((r) => !!r.adult === want)
+})/** 已向上游请求到的位置（后端按关键字本地过滤，不能用展示条数）。 */
 const nsfwOffset = ref(0)
 const nsfwPlatformName = computed(
   () => store.platforms.find((p) => p.id === nsfwPlatform.value)?.name || nsfwPlatform.value,
@@ -589,19 +749,66 @@ const newTabGroupOptions = computed(() =>
   newPlatformTabGroups.value.map((g) => ({ value: g.value, label: g.label })),
 )
 /** 添加栏里当前平台的分类标签：单级取 `room_tabs`，两级取当前分组下的地区。 */
-const newPlatformTabs = computed(() => {
+const newPlatformTabs = computed<{ value: string; label: string }[]>(() => {
+  // SOOP 分类走接口动态树：大类 → 小类（叶子 `category_no` 作请求 tab 值）。
+  // 展示名**优先用服务端下发**（请求带 `Accept-Language: zh-CN`，服务端直接返中文）；
+  // 服务端名为空时才回落本地映射/分类号。`19+`(`00300000`) 提到最上面。
+  if (isSoop.value) {
+    // 成人独立项：只有一个分类，直接请求 `00300000`（小类下拉因只有 1 项而隐藏）。
+    if (newSoopTheme.value === SOOP_ADULT_THEME) {
+      const label = soopAdultLabel.value || SOOP_CATEGORY_CN[SOOP_ADULT_CATE] || SOOP_ADULT_CATE
+      return [{ value: SOOP_ADULT_CATE, label }]
+    }
+    const theme =
+      soopCategories.value.find((t) => t.id === newSoopTheme.value) ?? soopCategories.value[0]
+    const list: { value: string; label: string }[] = []
+    for (const sec of theme?.groups ?? []) {
+      for (const c of sec.categories ?? []) {
+        // 成人已在大类里单列，任何大类树下的成人组都不重复展示。
+        if (c.id === SOOP_ADULT_CATE) continue
+        const base = c.name || SOOP_CATEGORY_CN[c.id] || c.id
+        // 数字=在线观众数（服务端 `categoryList`），对齐 App 分类卡片。
+        const label = c.view_cnt ? `${base} ${c.view_cnt.toLocaleString('zh-CN')}` : base
+        list.push({ value: c.id, label })
+      }
+    }
+    return list
+  }
   const groups = newPlatformTabGroups.value
   if (groups.length) {
     const g = groups.find((x) => x.value === newTabGroup.value) ?? groups[0]
     return g?.tabs ?? []
   }
-  return store.platforms.find((p) => p.id === newPlatform.value)?.room_tabs ?? []
+  // 添加栏只放「筛选」维度；`order:` 前缀的纯排序项留给候选弹窗。
+  return (store.platforms.find((p) => p.id === newPlatform.value)?.room_tabs ?? []).filter(
+    (t) => !t.value.startsWith('order:'),
+  )
 })
 const newTab = ref('all')
+/** 添加栏地区筛选（与分类正交；空 = 该平台不支持地区）。 */
+const newPlatformRegions = computed(
+  () => store.platforms.find((p) => p.id === newPlatform.value)?.room_regions ?? [],
+)
+const newRegion = ref('')
 // 两级分类：切第一级（大洲）后落到该组第一个地区。
 watch(newTabGroup, () => {
   const first = newPlatformTabs.value[0]?.value
   if (first) newTab.value = first
+})
+// SOOP 切大类：小类集合整体换掉，落到该大类第一个叶子分类。
+watch(newSoopTheme, () => {
+  newTab.value = newPlatformTabs.value[0]?.value ?? 'all'
+})
+// SOOP 分类树是异步拉取的：切到 soop 时拉一次，拉到后落第一个大类 → 第一个小类。
+watch(isSoop, async (v) => {
+  if (!v) return
+  await ensureSoopCategories()
+  if (!soopThemeExists()) {
+    newSoopTheme.value = soopCategories.value[0]?.id ?? ''
+  }
+  if (!newPlatformTabs.value.some((t) => t.value === newTab.value)) {
+    newTab.value = newPlatformTabs.value[0]?.value ?? 'all'
+  }
 })
 // 弹窗打开时切分类立即重拉：不同分类的房间集合完全不同。
 watch(newTab, () => {
@@ -623,6 +830,8 @@ function nsfwToCand(r: NsfwRoom): CandRoom {
     online: r.online,
     viewers: r.viewers,
     raw: r.url,
+    adult: r.adult,
+    promoted: r.promoted,
   }
 }
 
@@ -633,7 +842,17 @@ async function loadNsfwRooms(append = false): Promise<void> {
     const limit = 60
     // 同 Stripchat / FC2：有关键字时 offset 按「已展示匹配条数」推进。
     const offset = append ? nsfwOffset.value : 0
-    const d = await api.nsfwRooms(nsfwPlatform.value, nsfwTab.value, bySearch.value, limit, offset)
+    // 筛选与排序是两个正交维度：服务端接受 `筛选:排序` 复合 tab
+    // （如 `realtime:viewcount`），未选排序时只传筛选值。
+    const tab = nsfwOrder.value ? `${nsfwTab.value}:${nsfwOrder.value}` : nsfwTab.value
+    const d = await api.nsfwRooms(
+      nsfwPlatform.value,
+      tab,
+      bySearch.value,
+      limit,
+      offset,
+      nsfwRegion.value,
+    )
     nsfwTotal.value = d.total ?? 0
     const mapped = (d.rooms ?? []).map(nsfwToCand)
     const next = append ? [...byRooms.value, ...mapped] : mapped
@@ -646,19 +865,48 @@ async function loadNsfwRooms(append = false): Promise<void> {
   }
 }
 
+/** 弹窗内切地区：清空当前页并重拉（地区与分类正交，不动分类选择）。 */
+function onNsfwRegionChange(): void {
+  if (!showByRooms.value || candidateMode.value !== 'nsfw') return
+  bySearch.value = ''
+  bySelected.value = new Set()
+  byRooms.value = []
+  nsfwOffset.value = 0
+  void loadNsfwRooms()
+}
+
 async function openNsfwRooms(platform: string): Promise<void> {
   candidateMode.value = 'nsfw'
   nsfwPlatform.value = platform
-  // 分类在添加栏里选（BIGO 地区下拉同款），打开列表时带过去。
-  nsfwTab.value = newTab.value || nsfwTabs.value[0]?.value || 'all'
+  if (platform === 'soop') {
+    // SOOP 分类是接口动态三棵树：确保已拉取，大类缺省落第一个，再取该大类下的小类。
+    await ensureSoopCategories()
+    if (!soopThemeExists()) {
+      newSoopTheme.value = soopCategories.value[0]?.id ?? ''
+    }
+    const cats = newPlatformTabs.value
+    nsfwTab.value =
+      (cats.some((t) => t.value === newTab.value) ? newTab.value : cats[0]?.value) ?? ''
+  } else {
+    // 分类在添加栏里选（BIGO 地区下拉同款），打开列表时带过去。
+    nsfwTab.value = newTab.value || nsfwTabs.value[0]?.value || 'all'
+  }
   bySearch.value = ''
   bySelected.value = new Set()
   byRooms.value = []
   nsfwTotal.value = 0
   nsfwOffset.value = 0
+  nsfwOrder.value = ''
+  nsfwAdultFilter.value = 'all'
+  // 地区只在弹窗内选；打开时继承添加栏的地区（平台不支持则回到全部地区）。
+  const regions = store.platforms.find((p) => p.id === platform)?.room_regions ?? []
+  nsfwRegion.value = regions.some((r) => r.value === newRegion.value) ? newRegion.value : ''
   showByRooms.value = true
   await loadNsfwRooms()
 }
+
+// 弹窗内切地区：由下拉的 `update:model-value` 显式触发，避免「打开弹窗时继承
+// 添加栏地区」和 watcher 同时跑导致重复请求。
 
 // 弹窗打开时切换平台要重拉：不同平台的房间集合完全不同。
 watch(nsfwPlatform, () => {
@@ -666,6 +914,9 @@ watch(nsfwPlatform, () => {
   bySearch.value = ''
   bySelected.value = new Set()
   byRooms.value = []
+  nsfwOrder.value = ''
+  // 切平台后地区码可能不属于新平台，回到「全部地区」。
+  nsfwRegion.value = ''
   void loadNsfwRooms()
 })
 
@@ -706,8 +957,9 @@ function toggleBySel(id: string | number): void {  const s = new Set(bySelected.
   bySelected.value = s
 }
 function toggleBySelAll(): void {
-  if (bySelected.value.size === byRooms.value.length) bySelected.value = new Set()
-  else bySelected.value = new Set(byRooms.value.map((r) => r.room_id))
+  const shown = byRoomsShown.value
+  if (shown.length && shown.every((r) => bySelected.value.has(r.room_id))) bySelected.value = new Set()
+  else bySelected.value = new Set(shown.map((r) => r.room_id))
 }
 
 /** 点「添加」统一先弹候选确认：鲍鱼拉子平台房间，其它平台并发探测输入行。 */
@@ -959,6 +1211,13 @@ function markCoverBroken(id: string | number, raw: string | null | undefined): v
  */
 const nameCoverFallback = ref<Set<string>>(new Set())
 
+const {
+  withRetry: withCoverRetry,
+  bump: bumpCoverRetry,
+  reset: resetCoverRetry,
+  noteLoaded: noteCoverLoaded,
+} = useCoverPlaceholderRetry()
+
 /** 该房间可展示的封面地址（无封面或冷却中为 `null`）。 */
 function coverOf(room: Room): string | null {
   const raw = room.runtime.cover
@@ -973,7 +1232,8 @@ function coverOf(room: Room): string | null {
   if (!url) return null
   const until = brokenCovers.value.get(key)
   if (until && Date.now() < until) return null
-  return url
+  // 占位补拉靠 `_r=N` 换 URL 绕过浏览器缓存，否则 `src` 不变不会重新请求。
+  return withCoverRetry(url, key)
 }
 
 /** 房间封面加载失败：先换同名兜底试一次，再失败才进 60s 冷却。 */
@@ -985,17 +1245,18 @@ function onRoomCoverError(room: Room): void {
     const next = new Set(nameCoverFallback.value)
     next.add(key)
     nameCoverFallback.value = next
+    // 换图了：占位补拉计数从头算。
+    resetCoverRetry(key)
     return
   }
   markCoverBroken(room.id, raw)
+  resetCoverRetry(key)
 }
 
-/// 浏览候选封面的失败重试次数（`coverKey → 次数`）。
-///
-/// 候选栅格的 `<img>` 原先没有 `@error`：一次半截图/解码失败就会永久停留在
-/// 碎图状态。这里最多重试 3 次，每次给 URL 加 `_r=N` 绕过浏览器缓存（封面响应
-/// 是长效缓存，坏响应不换 URL 永远拿不回来），仍失败则冷却 60s 后再试。
-const browseCoverRetry = ref<Map<string, number>>(new Map())
+/** 表格行封面载入：识别后端 1x1 占位并延迟补拉（同候选栅格口径）。 */
+function onRoomCoverLoaded(room: Room, ev: Event): void {
+  noteCoverLoaded(coverKey(room.id, room.runtime.cover), ev)
+}
 
 function browseCover(
   id: string | number,
@@ -1013,8 +1274,7 @@ function browseCover(
   if (!base) return null
   const until = brokenCovers.value.get(key)
   if (until && Date.now() < until) return null
-  const n = browseCoverRetry.value.get(key) ?? 0
-  return n ? `${base}${base.includes('?') ? '&' : '?'}_r=${n}` : base
+  return withCoverRetry(base, key)
 }
 
 function onBrowseCoverError(
@@ -1028,17 +1288,24 @@ function onBrowseCoverError(
     const fb = new Set(nameCoverFallback.value)
     fb.add(key)
     nameCoverFallback.value = fb
+    resetCoverRetry(key)
     return
   }
-  const n = (browseCoverRetry.value.get(key) ?? 0) + 1
-  const next = new Map(browseCoverRetry.value)
-  if (n >= 3) {
-    next.delete(key)
+  // 候选栅格的 `<img>` 没有 `@error` 冷却之外的恢复手段：最多换 3 次 URL，
+  // 仍失败才进 60s 冷却（下次刷新再来）。
+  if (bumpCoverRetry(key) >= 3) {
+    resetCoverRetry(key)
     markCoverBroken(id, raw)
-  } else {
-    next.set(key, n)
   }
-  browseCoverRetry.value = next
+}
+
+/** 候选封面 `<img>@load`：识别 1x1 占位并按阶梯补拉一次。 */
+function onCoverLoaded(
+  id: string | number,
+  raw: string | null | undefined,
+  ev: Event,
+): void {
+  noteCoverLoaded(coverKey(id, raw), ev)
 }
 
 const filteredRooms = computed(() => {
@@ -1101,8 +1368,11 @@ function gapsOf(room: Room): number {
 
 /// 表格组件要用的行内读函数（E-02）：一次性传入，表格不反向依赖页面状态。
 const rowApi: RoomRowApi = {
+  nameOf,
+  roomTitleOf,
   coverOf,
   onRoomCoverError,
+  onRoomCoverLoaded,
   errLabel,
   roomPlatformLabel,
   statusClass,
@@ -1445,6 +1715,31 @@ function errLabel(room: Room): string {
   if (String(e.message ?? '').includes('needLogin')) return '需要登录'
   return '探测异常'
 }
+/**
+ * 行内展示名：配置名 > 有效主播名 > 历史主播名 > 频道 ID（见 `roomDisplayName`）。
+ *
+ * 离线时平台常只回频道号（SOOP 页面 `szBjNick` 回 `golaniyule0`），直接把
+ * `host_name` 显示出来就成了英文 ID。
+ */
+function channelOf(room: Room): string {
+  return room.live_url.trim().replace(/\/+$/, '').split(/[/?]/).filter(Boolean).pop() ?? ''
+}
+function nameOf(room: Room): string {
+  return roomDisplayName(room)
+}
+/**
+ * 行内标题：脏值（退化成频道 ID / 离线占位文案）按空处理，再**兜底显示主播名**
+ * （对齐 `Probe::display_title`：平台没给标题时回落主播名，而不是一直「检测中…」）。
+ */
+function roomTitleOf(room: Room): string {
+  const t = (runtimeOf(room.id).room_name || '').trim()
+  const tail = channelOf(room)
+  const isJunk = !t || t === room.id || t === tail || t === '主播当前离线。'
+  if (!isJunk) return t
+  const fallback = nameOf(room)
+  // 兜底只剩房间 id 前缀时宁可显示「检测中…」（首屏还没探测到的空态）。
+  return fallback === room.id.slice(0, 8) ? '' : fallback
+}
 /** 操作列按钮 = 监控开关：开着就立即停录，关着就立即尝试开录（离线则等开播自动录）。 */
 async function toggleMonitor(room: Room): Promise<void> {
   if (isMonitored(room)) {
@@ -1488,6 +1783,8 @@ onMounted(async () => {
     const first = platformOptions.value[0]
     if (first) newPlatform.value = first.value
   }
+  // SOOP 分类树的上游接口偏慢：进页面就预热（后端有缓存），切到 SOOP 时下拉基本即时。
+  void ensureSoopCategories()
   // 实时进度靠后端每秒采样 + SSE `rooms` 帧（store 收到帧会 refreshRooms）。
   // 这里只做断线时的兜底，不参与「正在录制/已录制」的正常刷新。
   refreshTimer = setInterval(() => {
@@ -1547,10 +1844,33 @@ onBeforeUnmount(() => {
             class="w-28 shrink-0"
           />
           <SelDropdown
+            v-if="newPlatformHasAdultFilter && !isSoop"
+            v-model="nsfwAdultFilter"
+            :options="nsfwAdultOptions"
+            class="w-24 shrink-0"
+            title="分级"
+          />
+          <!-- SOOP：大类（Games/IRL/Sports）→ 小类（叶子分类）两级下拉，对齐 App。 -->
+          <SelDropdown
+            v-if="isSoop"
+            v-model="newSoopTheme"
+            :options="soopThemeOptions"
+            class="w-24 shrink-0"
+            title="大类"
+          />
+          <SelDropdown
             v-if="newPlatformTabs.length > 1"
             v-model="newTab"
             :options="newPlatformTabs"
             class="w-28 shrink-0"
+            title="分类"
+          />
+          <SelDropdown
+            v-if="newPlatformRegions.length"
+            v-model="newRegion"
+            :options="newPlatformRegions"
+            class="w-28 shrink-0"
+            title="地区"
           />
           <input
             v-model="newUrl"
@@ -1648,8 +1968,31 @@ onBeforeUnmount(() => {
               class="flex-1 px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
               @input="onBySearch"
             />
+            <SelDropdown
+              v-if="candidateMode === 'nsfw' && nsfwHasAdultFilter && nsfwPlatform !== 'soop'"
+              v-model="nsfwAdultFilter"
+              :options="nsfwAdultOptions"
+              class="w-24 shrink-0"
+              title="分级"
+            />
+            <SelDropdown
+              v-if="candidateMode === 'nsfw' && nsfwRegions.length"
+              v-model="nsfwRegion"
+              :options="nsfwRegions"
+              class="w-28 shrink-0"
+              title="地区"
+              @update:model-value="onNsfwRegionChange"
+            />
+            <SelDropdown
+              v-if="candidateMode === 'nsfw' && nsfwOrderTabs.length"
+              v-model="nsfwOrder"
+              :options="nsfwOrderOptions"
+              class="w-28 shrink-0"
+              title="排序"
+              @update:model-value="() => loadNsfwRooms()"
+            />
             <button class="text-sm text-blue-600 hover:underline shrink-0" @click="toggleBySelAll">
-              {{ bySelected.size === byRooms.length && byRooms.length ? '取消全选' : '全选' }}
+              {{ byRoomsShown.length && byRoomsShown.every((r) => bySelected.has(r.room_id)) ? '取消全选' : '全选' }}
             </button>
           </div>
           <!-- 列表 -->
@@ -1671,6 +2014,7 @@ onBeforeUnmount(() => {
                       :src="browseCover(r.room_id, r.cover, candidatePlatform, r.name) ?? ''"
                       class="w-full h-full object-cover"
                       loading="lazy"
+                      @load="onCoverLoaded(r.room_id, r.cover, $event)"
                       @error="onBrowseCoverError(r.room_id, r.cover, r.name)"
                     />
                     <div v-else class="w-full h-full flex items-center justify-center text-slate-300 text-xs">👤</div>
@@ -1690,11 +2034,15 @@ onBeforeUnmount(() => {
             </div>
             <!-- 鲍鱼：房间卡片网格 -->
             <div v-else>
-              <div v-if="byRoomsLoading" class="py-12 text-center text-slate-400 text-sm">加载中…</div>
-              <div v-else-if="!byRooms.length" class="py-12 text-center text-slate-400 text-sm">没有找到主播</div>
+              <!-- 只有首屏（还没有任何卡片）才显示占位；「加载更多」时保留已有网格，
+                   新卡片直接追加到下方，不闪屏、不清空。 -->
+              <div v-if="byRoomsLoading && !byRooms.length" class="py-12 text-center text-slate-400 text-sm">加载中…</div>
+              <div v-else-if="!byRoomsShown.length" class="py-12 text-center text-slate-400 text-sm">
+                {{ byRooms.length ? '当前分级下没有主播' : '没有找到主播' }}
+              </div>
               <div v-else class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2">
                 <div
-                  v-for="r in byRooms"
+                  v-for="r in byRoomsShown"
                   :key="r.room_id"
                   class="relative rounded-lg border overflow-hidden cursor-pointer transition-all group"
                   :class="bySelected.has(r.room_id) ? 'border-blue-500 ring-2 ring-blue-200' : 'border-slate-200 hover:border-slate-300'"
@@ -1707,12 +2055,15 @@ onBeforeUnmount(() => {
                       class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                       :class="candidatePlatform === 'duocai' && r.live === false ? 'grayscale opacity-60' : ''"
                       loading="lazy"
+                      @load="onCoverLoaded(r.room_id, r.cover, $event)"
                       @error="onBrowseCoverError(r.room_id, r.cover, r.name)"
                     />
                     <div v-else class="w-full h-full flex items-center justify-center text-slate-300 text-xl">👤</div>
                     <!-- 信息叠加在封面底部：黑色渐变保证白字可读 -->
                     <div class="absolute inset-x-0 bottom-0 px-1.5 pb-1.5 pt-8 bg-gradient-to-t from-black/80 via-black/40 to-transparent">
                       <div class="text-[11px] font-medium text-white truncate drop-shadow-sm">{{ r.name }}</div>
+                      <!-- 房间标题：SOOP 取服务端中文译文（`broad_title_translate`），其它平台为原生标题 -->
+                      <div v-if="r.title" class="mt-0.5 text-[10px] text-white/80 truncate drop-shadow-sm" :title="r.title">{{ r.title }}</div>
                       <div class="mt-0.5 text-[10px] text-white/75 flex items-center gap-1 min-w-0">
                         <span v-if="r.city" class="truncate max-w-[72px]" :title="r.city">{{ r.city }}</span>
                         <span v-if="r.channels && r.channels.length > 1" class="shrink-0" :title="r.channels.join(' / ')">
@@ -1723,6 +2074,14 @@ onBeforeUnmount(() => {
                   </div>
                   <div class="absolute top-1 left-1 flex flex-col items-start gap-1">
                     <span v-if="r.online" class="px-1 py-0.5 rounded bg-green-500/95 text-white text-[9px] font-medium shadow-sm">在线</span>
+                    <!-- 置顶推广位：服务端强制排头部，人数可能偏低，明确标出来 -->
+                    <span
+                      v-if="r.promoted"
+                      class="px-1 py-0.5 rounded bg-orange-500/95 text-white text-[9px] font-medium shadow-sm"
+                      title="服务端置顶推广位"
+                    >
+                      推广
+                    </span>
                     <span
                       v-if="r.paid"
                       class="px-1 py-0.5 rounded bg-amber-500/95 text-white text-[9px] font-medium tabular-nums shadow-sm"
@@ -1743,6 +2102,14 @@ onBeforeUnmount(() => {
                         人气 {{ r.viewers }}
                       </span>
                     </div>
+                    <!-- 19+ 角标：放在「人气」下方 -->
+                    <span
+                      v-if="r.adult"
+                      class="px-1 py-0.5 rounded bg-rose-600/95 text-white text-[9px] font-bold leading-none shadow-sm"
+                      title="19+ 分级房间"
+                    >
+                      19+
+                    </span>
                     <span
                       v-if="r.in_pk"
                       class="px-1 py-0.5 rounded bg-rose-500/95 text-white text-[9px] font-bold shadow-sm"

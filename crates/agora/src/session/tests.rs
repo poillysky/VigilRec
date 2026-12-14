@@ -206,16 +206,36 @@ fn next_wake_picks_earliest_deadline() {
     let base = tokio::time::Instant::now();
     let ping_at = base + Duration::from_secs(5);
     let pli_at = base + Duration::from_secs(2);
+    let nack_at = base + Duration::from_secs(4);
     let check_at = base + Duration::from_secs(9);
     assert_eq!(
-        next_wake(ping_at, pli_at, check_at, base + Duration::from_secs(30)),
+        next_wake(
+            ping_at,
+            pli_at,
+            nack_at,
+            check_at,
+            base + Duration::from_secs(30)
+        ),
         pli_at,
         "读超时较晚时不能改变 ping/PLI 节奏"
     );
     let read_deadline_at = base + Duration::from_secs(1);
     assert_eq!(
-        next_wake(ping_at, pli_at, check_at, read_deadline_at),
+        next_wake(ping_at, pli_at, nack_at, check_at, read_deadline_at),
         read_deadline_at
+    );
+    // NACK 的 100ms 节拍也要能成为最早截止时间，否则丢包请求会被饿死。
+    let nack_soon = base + Duration::from_millis(100);
+    assert_eq!(
+        next_wake(
+            ping_at,
+            pli_at,
+            nack_soon,
+            check_at,
+            base + Duration::from_secs(30)
+        ),
+        nack_soon,
+        "NACK 截止时间最早时必须先触发"
     );
 }
 

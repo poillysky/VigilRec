@@ -75,15 +75,21 @@ impl Engine {
         let prev = self.runtime.get(room_id);
         // 平台没给标题（stripchat）时回落主播名，否则标题列会一直「检测中…」。
         let display_title = probe.display_title();
-        let title_changed = !probe.title.is_empty() && probe.title != prev.room_name;
-        let host_changed = !probe.streamer.is_empty() && probe.streamer != prev.host_name;
+        let live = probe.live();
+        let title_changed = live && !probe.title.is_empty() && probe.title != prev.room_name;
+        let host_changed = live && !probe.streamer.is_empty() && probe.streamer != prev.host_name;
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
-            v.host_name = host;
-            if !display_title.is_empty() {
-                v.room_name = display_title;
-            }
-            if probe.cover.is_some() {
-                v.cover = probe.cover.clone();
+            // 离线不动主播名/标题/封面：离线时平台多半只回频道 ID（SOOP 页面
+            // `szBjNick` 回频道号、标题回「主播当前离线。」），覆盖会把记住的主播
+            // 名顶成英文 ID。
+            if live {
+                v.host_name = host;
+                if !display_title.is_empty() {
+                    v.room_name = display_title;
+                }
+                if probe.cover.is_some() {
+                    v.cover = probe.cover.clone();
+                }
             }
         });
         if title_changed {
@@ -232,20 +238,26 @@ impl Engine {
         } else {
             None
         };
+        let live = probe.live();
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
-            if !probe.streamer.is_empty() {
-                v.host_name = probe.streamer.clone();
-            }
-            // 平台无标题时回落主播名（见 Probe::display_title）。
-            let name = probe.display_title();
-            if !name.is_empty() {
-                v.room_name = name;
-            }
-            // 封面只在成功拿到非空 URL 时覆盖：平台偶尔一次返回空封面不该
-            // 抹掉上一次的好图。进程重启后运行态为空，必须靠这里回填，否则
-            // 离线房间会一直停在首字母占位（旧实现只在开录路径写 cover）。
-            if let Some(c) = probe.cover.as_deref().filter(|s| !s.trim().is_empty()) {
-                v.cover = Some(c.to_string());
+            // 离线只更新在线状态与协议标签，不碰主播名/标题/封面：离线态平台
+            // 通常只回频道 ID 与「主播当前离线。」这类占位文案（SOOP 实测），
+            // 写进去等于把记住的主播名清成英文 ID。
+            if live {
+                if !probe.streamer.is_empty() {
+                    v.host_name = probe.streamer.clone();
+                }
+                // 平台无标题时回落主播名（见 Probe::display_title）。
+                let name = probe.display_title();
+                if !name.is_empty() {
+                    v.room_name = name;
+                }
+                // 封面只在成功拿到非空 URL 时覆盖：平台偶尔一次返回空封面不该
+                // 抹掉上一次的好图。进程重启后运行态为空，必须靠这里回填，否则
+                // 离线房间会一直停在首字母占位（旧实现只在开录路径写 cover）。
+                if let Some(c) = probe.cover.as_deref().filter(|s| !s.trim().is_empty()) {
+                    v.cover = Some(c.to_string());
+                }
             }
             // lite 模式没有 resolve 结果：不能拿 None 覆盖上一次的有效协议标签。
             if resolve {
@@ -431,16 +443,23 @@ impl Engine {
         // 一直挂在房间上，即使主播已经恢复。
         self.clear_error(room_id);
         self.remember_source_id(room_id, &probe);
+        let live = probe.live();
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
-            if !probe.streamer.is_empty() {
-                v.host_name = probe.streamer.clone();
+            // 离线只更新封面：离线态平台通常只回频道 ID（SOOP 页面 `szBjNick`
+            // 回频道号、标题回「主播当前离线。」），写进去会把记住的主播名和
+            // 标题顶成英文 ID / 占位文案。
+            if live {
+                if !probe.streamer.is_empty() {
+                    v.host_name = probe.streamer.clone();
+                }
+                // 平台无标题时回落主播名（见 Probe::display_title）。
+                let name = probe.display_title();
+                if !name.is_empty() {
+                    v.room_name = name;
+                }
             }
-            // 平台无标题时回落主播名（见 Probe::display_title）。
-            let name = probe.display_title();
-            if !name.is_empty() {
-                v.room_name = name;
-            }
-            // 同上：周期探测是重启后封面回填的唯一入口（离线房间也一样）。
+            // 封面照旧只在拿到非空 URL 时覆盖：周期探测是重启后封面回填的
+            // 唯一入口（离线房间也一样）。
             if let Some(c) = probe.cover.as_deref().filter(|s| !s.trim().is_empty()) {
                 v.cover = Some(c.to_string());
             }

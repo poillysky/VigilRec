@@ -37,8 +37,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -64,15 +65,24 @@ const MAX_BYTES: usize = 5 * 1024 * 1024;
 
 /// 取图超时。
 ///
-/// 比平台探测（5s）略短：封面是**可选装饰**，列表不该为一张图等 5 秒。
-/// 超时就当失败走占位块，用户看到首字母渐变，功能不受影响。
-const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+/// 比平台探测（5s）宽：封面要走代理链，Stripchat/doppiocdn 的缩略图在代理
+/// 绕行时 4s 经常不够（实测大量 4s 超时 → 整屏 1x1 占位），放宽到 8s。
+/// 封面是异步 `img`，慢一点不影响页面渲染，取不到才影响观感。
+const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// 正缓存有效期。
+/// 静态封面/头像的正缓存有效期。
 ///
-/// 封面 URL 里带时间戳（`?t=1760087754`），同一 URL 的内容不会变，所以正缓存
-/// 命中后可以长期用。7 天只是给「CDN 换图但没换 URL」这种不规范情况留个出口。
+/// 头像、子平台 logo、主播资料图这类 URL 基本不变（变也是换新 URL），命中后可以
+/// 长期复用。7 天只是给「CDN 换图但没换 URL」这种不规范情况留个出口。
 const POSITIVE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// 实时快照类封面的正缓存有效期（30 分钟）。
+///
+/// Stripchat 的 doppiocdn `/thumbs/<ts>/`、`/previews/` 与 FC2 的
+/// `live-storage.fc2.com/thumb/` 都是**直播帧快照**，内容分钟级就变。键已经按
+/// 600s 分桶，这里再把复用时长压到 30 分钟：既保证列表秒开（同一桶内有缓存），
+/// 又不会长期展示旧画面，也避免历史快照把磁盘撑大。
+const SNAPSHOT_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// 负缓存有效期。
 ///
@@ -80,15 +90,31 @@ const POSITIVE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// 挡住「反复打开弹窗」的重复请求，又不会让一次抖动把图钉死一整天。
 const NEGATIVE_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// 网络类失败的负缓存有效期（60 秒）。
+/// 网络类失败的负缓存有效期（15 秒）。
 ///
 /// 超时/连不上与「上游 404」性质不同：前者往往是代理抖动或出口瞬断，
-/// 用 10 分钟会把一张本来能取到的图钉死成空白。60 秒足够挡住同一屏
-/// 几十个 `<img>` 的并发重试，又不会让恢复后的下一次刷新继续看到占位。
-const NETWORK_FAIL_TTL: Duration = Duration::from_secs(60);
+/// 用 10 分钟会把一张本来能取到的图钉死成空白。15 秒足够挡住同一屏
+/// 几十个 `<img>` 的并发重试，又让前端 `_r` 重试/下次刷新能很快看到真图。
+const NETWORK_FAIL_TTL: Duration = Duration::from_secs(15);
 
 /// 缓存目录名（相对 `data/state/`）。
 const CACHE_SUBDIR: &str = "covers";
+
+/// 封面缓存磁盘上限（1 GiB）。
+///
+/// 封面是消耗品：Stripchat 的快照 URL 每 10 分钟一个新桶（见 [`bucket_thumbs`]），
+/// 长期运行会持续积累（实测 7k 张 / 458MB），不设上限迟早把数据盘吃满。
+const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 淘汰目标水位：超限后删到上限的 80%，避免「写一张触发一次清理」的抖动。
+const EVICT_TARGET_BYTES: u64 = MAX_CACHE_BYTES / 5 * 4;
+
+/// 已知磁盘占用（首次写入时扫描一次，之后按写入累加）。
+static COVER_DISK_BYTES: AtomicU64 = AtomicU64::new(0);
+/// 是否已扫描过目录（懒执行：启动路径不扫几千个文件）。
+static COVER_DIR_SCANNED: AtomicBool = AtomicBool::new(false);
+/// 淘汰任务是否在飞（防并发重复清理）。
+static COVER_EVICTING: AtomicBool = AtomicBool::new(false);
 
 /// 多彩私有封面伪 URL 前缀：`duocai-img://<size><f20>`。
 ///
@@ -410,13 +436,13 @@ impl CoverCache {
         }
     }
 
-    fn put_hit(&self, key: &str, mime: String, bytes: u64) {
+    fn put_hit(&self, key: &str, mime: String, bytes: u64, ttl: Duration) {
         self.entries.lock().insert(
             key.to_string(),
             Entry::Hit {
                 mime,
                 bytes,
-                expires: vigilrec_config::clock::mono() + POSITIVE_TTL,
+                expires: vigilrec_config::clock::mono() + ttl,
             },
         );
     }
@@ -444,15 +470,72 @@ impl Entry {
 
 /// 缓存键使用的规范化 URL。
 ///
-/// 两步归一化，其余 URL 原样：
+/// 三步归一化，其余 URL 原样：
 ///
 /// 1. **剔除易变签名参数**（[`strip_preview_signature`]）。Stripchat 列表卡片
 ///    的封面是 `https://static-proxy.strpst.com/previews/...?token=<签名>&p=stripchat`，
 ///    `token` 每次下发都会变（`p` 只是来源标记）。URL 一变 `sha256` 键就变，
 ///    7 天正缓存实际一条都命中不了，每次打开列表都要回源 40+ 张图。
 /// 2. **doppiocdn 缩略图时间戳分桶**（[`bucket_thumbs`]）。
+/// 3. **FC2 缩略图快照秒分桶**（[`bucket_fc2_thumb`]）。
 fn key_url(url: &str) -> String {
-    bucket_thumbs(&strip_preview_signature(url))
+    bucket_fc2_thumb(&bucket_thumbs(&strip_preview_signature(url)))
+}
+
+/// 是否是「实时快照」类封面（内容分钟级变化）。
+///
+/// 只认三类已知形态，其余（头像、资料图、子平台 logo、多彩私有封面）一律按
+/// 静态封面长期缓存：
+/// - Stripchat doppiocdn `.../thumbs/<ts>/<id>`；
+/// - Stripchat `static-proxy.strpst.com` / doppiocdn `.../previews/...`；
+/// - FC2 `live-storage.fc2.com/thumb/<id>/...`。
+fn is_live_snapshot(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    let path = url_path(url);
+    let strip_cdn = host.ends_with("strpst.com")
+        || host.ends_with("doppiocdn.net")
+        || host.ends_with("doppiocdn.com");
+    (strip_cdn && (path.starts_with("/thumbs/") || path.contains("/previews/")))
+        || (host == "live-storage.fc2.com" && path.starts_with("/thumb/"))
+}
+
+/// 按图片类型选正缓存时长：实时快照 30 分钟，静态封面/头像 7 天。
+fn positive_ttl(url: &str) -> Duration {
+    if is_live_snapshot(url) {
+        SNAPSHOT_TTL
+    } else {
+        POSITIVE_TTL
+    }
+}
+
+/// 把 FC2 缩略图 `live-storage.fc2.com/thumb/<id>/thumb.jpg?<unix秒>` 的快照秒
+/// 按 10 分钟分桶。
+///
+/// 与 doppiocdn 同病：`?<unix秒>` 是抓取时刻的直播帧时间戳，每次刷新都变；
+/// 直接做键等于永不命中，FC2 又必须走代理（直连被墙），整屏封面会反复回源、
+/// 代理一抖就整排空白。分桶后同一房间 10 分钟内复用一张图。
+fn bucket_fc2_thumb(url: &str) -> String {
+    const BUCKET_SECS: u64 = 600;
+    let Some(host) = url_host(url) else {
+        return url.to_string();
+    };
+    if host != "live-storage.fc2.com" || !url_path(url).starts_with("/thumb/") {
+        return url.to_string();
+    }
+    let Some((head, tail)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let q = tail.split('#').next().unwrap_or("");
+    // FC2 的快照参数是裸的 10 位 unix 秒（无 `key=`）；其它形态原样保留。
+    if q.len() != 10 || !q.bytes().all(|b| b.is_ascii_digit()) {
+        return url.to_string();
+    }
+    let Ok(ts) = q.parse::<u64>() else {
+        return url.to_string();
+    };
+    format!("{head}?{}", ts - ts % BUCKET_SECS)
 }
 
 /// 是否是「签名参数每次下发都变」的预览图 URL。
@@ -630,8 +713,8 @@ pub struct CoverQuery {
     /// 主播名：按归一化名查名字索引（本地零外站），多彩借此复用鲍鱼半糖封面。
     #[serde(default)]
     n: Option<String>,
-    /// 封面所属平台（可选）。用于按 `platforms.<p>.use_proxy` 决定是否走代理；
-    /// 缺省时按「走代理」处理（外站 CDN 直连失败概率更高）。
+    /// 封面所属平台（可选）。仅用于同名封面池的**优先平台**（`?n=` 时先取
+    /// 本平台的图再取对方平台的）；取图本身一律代理优先、直连兜底。
     #[serde(default)]
     p: Option<String>,
 }
@@ -681,8 +764,63 @@ pub(crate) enum CoverOutcome {
     },
 }
 
+/// 取图失败：`(最后使用的代理, 每条腿的失败明细)`。
+type FetchFailure = (
+    Option<vigilrec_net::ProxyConfig>,
+    Vec<(Option<String>, vigilrec_net::AttemptError)>,
+);
+
+/// 一次「代理优先 → 直连兜底」取图（不含重试）。
+async fn fetch_cover_once(
+    st: &AppState,
+    chain: &vigilrec_net::FallbackChain,
+    cover_leg: vigilrec_net::ProxyLeg,
+    url: &str,
+    headers: &vigilrec_net::Headers,
+) -> Result<vigilrec_net::HttpResponse, FetchFailure> {
+    let via_proxy = vigilrec_net::run_chain(chain, None, 0, |proxy| {
+        let url = url.to_string();
+        let headers = headers.clone();
+        async move {
+            let client = st.legs.build_for(proxy.as_ref(), cover_leg).map_err(|e| {
+                vigilrec_net::AttemptError::new(vigilrec_net::AttemptFailure::Config, e.to_string())
+            })?;
+            fetch_image(&client, &url, &headers).await
+        }
+    })
+    .await
+    .map(|out| out.value);
+    match via_proxy {
+        Ok(r) => Ok(r),
+        Err((_used, failures)) => {
+            tracing::debug!(
+                error = failures
+                    .last()
+                    .map(|(_, e)| e.detail.as_str())
+                    .unwrap_or(""),
+                "封面代理取图失败，改走直连兜底"
+            );
+            match st.legs.build_for(None, cover_leg) {
+                Ok(client) => fetch_image(&client, url, headers)
+                    .await
+                    .map_err(|e| (None, vec![(None, e)])),
+                Err(e) => Err((
+                    None,
+                    vec![(
+                        None,
+                        vigilrec_net::AttemptError::new(
+                            vigilrec_net::AttemptFailure::Config,
+                            e.to_string(),
+                        ),
+                    )],
+                )),
+            }
+        }
+    }
+}
+
 /// 取一张封面并保证落盘：HTTP 展示与「添加房间预热」共用同一条路径。
-pub(crate) async fn obtain_cover(st: &AppState, url: &str, platform: Option<&str>) -> CoverOutcome {
+pub(crate) async fn obtain_cover(st: &AppState, url: &str) -> CoverOutcome {
     let key = cache_key(&key_url(url));
     let cache = st.covers.clone();
 
@@ -700,10 +838,12 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str, platform: Option<&str
     // 2) 索引里没有但**盘上有**：重启后索引是空的，而 `data/state/covers/` 里的图
     //    还在。不在这里补一刀，每次重启都会把已经缓存好的封面重新打一遍外站
     //    ——鲍鱼 7/9 的子平台封面本来就是 404，用户会看到「上次好好的图，重启
-    //    后又变回首字母」。读盘成功就顺手回填索引。
-    if let Some((mime, bytes)) = load_blob(&cache_dir(st), &key).await {
+    //    后又变回首字母」。读盘成功就顺手回填索引；但超过该类型的正缓存时长
+    //    （快照 30 分钟 / 头像 7 天）就不再复用，回源取新图。
+    let ttl = positive_ttl(url);
+    if let Some((mime, bytes)) = load_blob(&cache_dir(st), &key, ttl).await {
         let len = bytes.len() as u64;
-        cache.put_hit(&key, mime.clone(), len);
+        cache.put_hit(&key, mime.clone(), len, ttl);
         return CoverOutcome::Ready {
             mime,
             bytes,
@@ -750,7 +890,7 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str, platform: Option<&str
                 if let Err(e) = write_blob(st, &key, &mime, &body).await {
                     tracing::warn!(key = %key, error = %e, "多彩封面落盘失败，本次仍返回图片");
                 } else {
-                    cache.put_hit(&key, mime.clone(), bytes);
+                    cache.put_hit(&key, mime.clone(), bytes, ttl);
                 }
                 CoverOutcome::Ready {
                     mime,
@@ -774,26 +914,19 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str, platform: Option<&str
     //    就回退 cdn 腿，借用已配置的代理。
     //
     //    走**降级链**而不是单例客户端：代理挂掉时 `LegRegistry` 会按
-    //    `net.proxy_fallback` 退到直连。每腿单独计时 4s：正常直连只打一次，
+    //    `net.proxy_fallback` 退到直连。每腿单独计时 8s：正常直连只打一次，
     //    不会把首屏拖到十几秒。
     let cover_leg = if st.legs.is_direct(vigilrec_net::ProxyLeg::Upload) {
         vigilrec_net::ProxyLeg::Cdn
     } else {
         vigilrec_net::ProxyLeg::Upload
     };
-    // `use_proxy=true` 的平台直接走代理链；`use_proxy=false` 的平台封面仍
-    // **代理优先、直连兜底**（见下方 else 分支），因为个别封面 CDN 直连会被 RST。
-    let want_proxy = match platform.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => st
-            .config
-            .store()
-            .load_full()
-            .platforms_cfg
-            .get(p)
-            .map(|c| c.use_proxy)
-            .unwrap_or(true),
-        None => true,
-    };
+    // 封面一律**代理优先、直连兜底**（不再按平台 `use_proxy` 分叉）。
+    //
+    // 实测 Stripchat 的 doppiocdn 缩略图直连 0.5s 可取，而走代理时 4s 超时很
+    // 常见——只走代理会造成整屏 1x1 占位（「好多空白图」）。直连作为失败后的
+    // 补充尝试没有副作用：直连也被墙/被 RST 时仍退化成占位。鲍鱼的
+    // `jrbanquan.com` 头像只有代理能取到，所以顺序仍是「代理 → 直连」。
     let chain = st.legs.chain(cover_leg);
     let headers: vigilrec_net::Headers = vec![
         // 部分 CDN 对空 UA 直接 403。
@@ -808,70 +941,31 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str, platform: Option<&str
             "image/avif,image/webp,image/*,*/*;q=0.8".to_string(),
         ),
     ];
-    let fetch_url = url.to_string();
-    type FetchErr = (
-        Option<vigilrec_net::ProxyConfig>,
-        Vec<(Option<String>, vigilrec_net::AttemptError)>,
-    );
-    let fetched: Result<vigilrec_net::HttpResponse, FetchErr> = if want_proxy {
-        vigilrec_net::run_chain(&chain, None, 0, |proxy| {
-            let url = fetch_url.clone();
-            let headers = headers.clone();
-            async move {
-                let client = st.legs.build_for(proxy.as_ref(), cover_leg).map_err(|e| {
-                    vigilrec_net::AttemptError::new(
-                        vigilrec_net::AttemptFailure::Config,
-                        e.to_string(),
-                    )
-                })?;
-                fetch_image(&client, &url, &headers).await
-            }
-        })
-        .await
-        .map(|out| out.value)
-    } else {
-        // **代理优先、直连兜底**：部分平台的封面 CDN 直连会被 RST（如鲍鱼的
-        // `jrbanquan.com` 头像只有代理能取到），故先走代理链取图；代理链整体
-        // 失败再退回直连重试一次，避免代理不可用时整批封面全丢。
-        let via_proxy = vigilrec_net::run_chain(&chain, None, 0, |proxy| {
-            let url = fetch_url.clone();
-            let headers = headers.clone();
-            async move {
-                let client = st.legs.build_for(proxy.as_ref(), cover_leg).map_err(|e| {
-                    vigilrec_net::AttemptError::new(
-                        vigilrec_net::AttemptFailure::Config,
-                        e.to_string(),
-                    )
-                })?;
-                fetch_image(&client, &url, &headers).await
-            }
-        })
-        .await
-        .map(|out| out.value);
-        match via_proxy {
-            Ok(r) => Ok(r),
-            Err((_used, failures)) => {
-                tracing::debug!(
-                    error = failures
-                        .last()
-                        .map(|(_, e)| e.detail.as_str())
-                        .unwrap_or(""),
-                    "封面代理取图失败，改走直连兜底"
-                );
-                match st.legs.build_for(None, cover_leg) {
-                    Ok(client) => fetch_image(&client, &fetch_url, &headers)
-                        .await
-                        .map_err(|e| (None, vec![(None, e)])),
-                    Err(e) => Err((
-                        None,
-                        vec![(
-                            None,
-                            vigilrec_net::AttemptError::new(
-                                vigilrec_net::AttemptFailure::Config,
-                                e.to_string(),
-                            ),
-                        )],
-                    )),
+    // 一次短退避重试覆盖瞬时连接失败：FC2 常见「代理到上游被 RST」、本地代理
+    // 刚重启时的 connection refused，第二次往往就成功。只对 `Connect` 重试
+    // （超时/配置错/解析失败重试只会把延迟翻倍），重试整体限 8s；仍失败才写
+    // 15s 负缓存，交给前端 `_r` 补拉。
+    let fetched = match fetch_cover_once(st, &chain, cover_leg, url, &headers).await {
+        Ok(resp) => Ok(resp),
+        Err(first) => {
+            let retryable = first
+                .1
+                .last()
+                .map(|(_, e)| e.failure == vigilrec_net::AttemptFailure::Connect)
+                .unwrap_or(false);
+            if !retryable {
+                Err(first)
+            } else {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                match tokio::time::timeout(
+                    FETCH_TIMEOUT,
+                    fetch_cover_once(st, &chain, cover_leg, url, &headers),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) => Ok(resp),
+                    Ok(Err(_second)) => Err(first),
+                    Err(_) => Err(first),
                 }
             }
         }
@@ -897,7 +991,14 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str, platform: Option<&str
 
     if !(200..300).contains(&resp.status) {
         let reason = format!("上游返回 {}", resp.status);
-        cache.put_miss(&key, reason.clone(), NEGATIVE_TTL);
+        // 5xx / 429 是上游临时故障（限流、回源失败），跟网络抖动一样只短缓存；
+        // 4xx 通常是永久性 URL 失效，才用 10 分钟负缓存。
+        let ttl = if resp.status >= 500 || resp.status == 429 {
+            NETWORK_FAIL_TTL
+        } else {
+            NEGATIVE_TTL
+        };
+        cache.put_miss(&key, reason.clone(), ttl);
         return CoverOutcome::Failed {
             reason,
             source: "miss",
@@ -930,7 +1031,7 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str, platform: Option<&str
     if let Err(e) = write_blob(st, &key, &mime, &resp.body).await {
         tracing::warn!(key = %key, error = %e, "封面落盘失败，本次仍返回图片");
     } else {
-        cache.put_hit(&key, mime.clone(), bytes);
+        cache.put_hit(&key, mime.clone(), bytes, ttl);
     }
     CoverOutcome::Ready {
         mime,
@@ -939,7 +1040,7 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str, platform: Option<&str
     }
 }
 
-/// 单次取图（4s 预算），供代理链与直连两条路径共用。
+/// 单次取图（8s 预算），供代理链与直连两条路径共用。
 async fn fetch_image(
     client: &vigilrec_net::NetClient,
     url: &str,
@@ -959,10 +1060,10 @@ async fn fetch_image(
 ///
 /// 失败只记 debug，不影响添加房间：列表展示时 `GET /api/cover` 还会再按
 /// 正常路径取一次。日志**不打 URL**（doppiocdn 的缩略图 URL 带 token）。
-pub(crate) fn warm_cover(st: Arc<AppState>, url: String, platform: Option<String>) {
+pub(crate) fn warm_cover(st: Arc<AppState>, url: String) {
     vigilrec_task::TaskSet::process_global().spawn("cover-warm", async move {
         let key = cache_key(&key_url(&url));
-        match obtain_cover(&st, &url, platform.as_deref()).await {
+        match obtain_cover(&st, &url).await {
             CoverOutcome::Ready {
                 bytes, from_cache, ..
             } => {
@@ -990,16 +1091,16 @@ async fn fetch_cover(State(st): State<Arc<AppState>>, Query(q): Query<CoverQuery
         let Some(u) = url_arg else {
             return placeholder_response("未找到该主播的封面", "miss");
         };
-        return cover_by_url(&st, u, q.p.as_deref()).await;
+        return cover_by_url(&st, u).await;
     }
     let Some(u) = url_arg else {
         return placeholder_response("缺少 u 或 n 参数", "miss");
     };
-    cover_by_url(&st, u, q.p.as_deref()).await
+    cover_by_url(&st, u).await
 }
 
 /// 按 URL 取图（本地缓存优先，未命中回源一次）。
-async fn cover_by_url(st: &AppState, raw_url: &str, platform: Option<&str>) -> Response {
+async fn cover_by_url(st: &AppState, raw_url: &str) -> Response {
     // 多彩私有封面是内部伪 URL，不走外站合法性校验（取图由 kiwi::cover 直连）。
     if parse_duocai_img(raw_url).is_none()
         && vigilrec_config::security::validate_outbound_url(raw_url).is_err()
@@ -1007,7 +1108,7 @@ async fn cover_by_url(st: &AppState, raw_url: &str, platform: Option<&str>) -> R
         return ApiError::bad_request(codes::COVER_BAD_URL, "封面地址不是合法的 http/https URL")
             .into_response();
     }
-    outcome_response(obtain_cover(st, raw_url, platform).await)
+    outcome_response(obtain_cover(st, raw_url).await)
 }
 
 /// 按同名主播取图：两个平台的封面池互相补充，**本地有就直接返回**。
@@ -1024,20 +1125,22 @@ async fn cover_by_name(st: &AppState, name: &str, prefer: Option<&str>) -> Optio
     //    不为另一侧再打一次网络。
     for e in &entries {
         let key = cache_key(&key_url(&e.cover));
+        let ttl = positive_ttl(&e.cover);
         if let Some(Entry::Hit { mime, .. }) = st.covers.get(&key) {
             if let Ok(bytes) = tokio::fs::read(blob_path(st, &key)).await {
                 return Some(image_response(mime, bytes, true));
             }
         }
-        if let Some((mime, bytes)) = load_blob(&cache_dir(st), &key).await {
-            st.covers.put_hit(&key, mime.clone(), bytes.len() as u64);
+        if let Some((mime, bytes)) = load_blob(&cache_dir(st), &key, ttl).await {
+            st.covers
+                .put_hit(&key, mime.clone(), bytes.len() as u64, ttl);
             return Some(image_response(mime, bytes, true));
         }
     }
     // 2) 本地都没有：按偏好顺序回源（多彩走自有 7955，鲍鱼走自己的网关）。
     let mut last: Option<CoverOutcome> = None;
     for e in entries {
-        match obtain_cover(st, &e.cover, Some(&e.platform)).await {
+        match obtain_cover(st, &e.cover).await {
             ready @ CoverOutcome::Ready { .. } => return Some(outcome_response(ready)),
             failed => last = Some(failed),
         }
@@ -1106,8 +1209,23 @@ async fn rebuild_covers(State(st): State<Arc<AppState>>) -> ApiResult<Json<Cover
 /// 返回 `(mime, bytes)`。`.mime` 缺失或读不到时按魔数兜底——`.mime` 是后写的，
 /// 进程正好在 `rename` 与写 `.mime` 之间被杀就会缺它，这时图本身是完好的，
 /// 不该因为少了元数据就当成未缓存。
-async fn load_blob(dir: &Path, key: &str) -> Option<(String, Vec<u8>)> {
-    let bytes = tokio::fs::read(dir.join(key)).await.ok()?;
+///
+/// `max_age` 按图片类型区分（快照 30 分钟 / 头像 7 天）：文件 mtime 超过它就
+/// 视为过期、当未命中处理，避免重启后把几天前的直播快照又当成新鲜缓存。
+async fn load_blob(dir: &Path, key: &str, max_age: Duration) -> Option<(String, Vec<u8>)> {
+    let path = dir.join(key);
+    let meta = tokio::fs::metadata(&path).await.ok()?;
+    if let Some(age_ms) = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map(|d| now_ms() - d.as_millis() as i64)
+    {
+        if age_ms > max_age.as_millis() as i64 {
+            return None;
+        }
+    }
+    let bytes = tokio::fs::read(&path).await.ok()?;
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return None;
     }
@@ -1127,7 +1245,99 @@ async fn write_blob(st: &AppState, key: &str, mime: &str, body: &[u8]) -> std::i
     tokio::fs::write(&tmp, body).await?;
     tokio::fs::rename(&tmp, blob_path(st, key)).await?;
     tokio::fs::write(meta_path(st, key), mime.as_bytes()).await?;
+    note_blob_written(&dir, body.len() as u64);
     Ok(())
+}
+
+/// 记一次落盘并（异步、单飞）确保缓存目录不超 [`MAX_CACHE_BYTES`]。
+///
+/// 首次调用会先扫一遍目录建立基线（懒执行：启动路径不扫几千个文件），
+/// 之后按写入字节累加；超上限时后台线程按「最后落盘时间」从旧到新淘汰。
+fn note_blob_written(dir: &Path, bytes: u64) {
+    COVER_DISK_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    let scanned = COVER_DIR_SCANNED.load(Ordering::Relaxed);
+    let over = COVER_DISK_BYTES.load(Ordering::Relaxed) > MAX_CACHE_BYTES;
+    if scanned && !over {
+        return;
+    }
+    if COVER_EVICTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let total = evict_covers(&dir);
+        COVER_DISK_BYTES.store(total, Ordering::Relaxed);
+        COVER_DIR_SCANNED.store(true, Ordering::Relaxed);
+        COVER_EVICTING.store(false, Ordering::Release);
+    });
+}
+
+/// 扫描封面目录并（必要时）删最旧的文件，返回剩余总字节。
+///
+/// 只删图片本体与它的 `.mime`；按 `mtime` 升序（最后落盘时间）淘汰最旧的，删到
+/// [`EVICT_TARGET_BYTES`] 为止。内存索引不清：`obtain_cover` 命中索引后读盘失败
+/// 会回源重建，天然自愈。
+fn evict_covers(dir: &Path) -> u64 {
+    evict_covers_with(dir, MAX_CACHE_BYTES, EVICT_TARGET_BYTES)
+}
+
+/// [`evict_covers`] 的可注入阈值版本（单测用）。
+fn evict_covers_with(dir: &Path, max: u64, target: u64) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for e in entries.flatten() {
+        let path = e.path();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if name.ends_with(".mime") || name.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
+        total += size;
+        files.push((meta.modified().unwrap_or(UNIX_EPOCH), size, path));
+    }
+    if total <= max {
+        return total;
+    }
+    files.sort_by_key(|(t, _, _)| *t);
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for (_, size, path) in files {
+        if total <= target {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            let key = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let _ = std::fs::remove_file(path.with_file_name(format!("{key}.mime")));
+            total = total.saturating_sub(size);
+            freed += size;
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            freed_mb = freed / (1024 * 1024),
+            remain_mb = total / (1024 * 1024),
+            "封面缓存超上限，已淘汰最旧的文件"
+        );
+    }
+    total
 }
 
 fn image_response(mime: String, body: Vec<u8>, from_cache: bool) -> Response {
@@ -1250,6 +1460,9 @@ async fn clear_covers(State(st): State<Arc<AppState>>) -> ApiResult<Json<CoverSt
     // 名字索引与图片一起清：图片没了，索引还留着会指向不存在的图。
     st.covers.name_clear();
     let _ = tokio::fs::remove_file(st.state_dir.join(NAME_INDEX_FILE)).await;
+    // 容量基线一并归零（目录已空），下次写入不必再扫一遍。
+    COVER_DISK_BYTES.store(0, Ordering::Relaxed);
+    COVER_DIR_SCANNED.store(true, Ordering::Relaxed);
     tracing::info!(removed, "封面缓存（含名字索引）已清空");
     Ok(Json(CoverStat {
         entries: 0,
@@ -1347,6 +1560,74 @@ mod tests {
         assert_eq!(key_url(other), other);
     }
 
+    /// FC2 缩略图 `?<unix秒>` 同样按 10 分钟分桶：同桶复用、跨桶换新。
+    #[test]
+    fn key_url_buckets_fc2_thumb_timestamp() {
+        let a = "https://live-storage.fc2.com/thumb/81081472/thumb.jpg?1791516444";
+        let b = "https://live-storage.fc2.com/thumb/81081472/thumb.jpg?1791516500";
+        assert_eq!(key_url(a), key_url(b), "同桶必须复用同一键");
+        assert_ne!(
+            key_url(a),
+            key_url("https://live-storage.fc2.com/thumb/81081472/thumb.jpg?1791517100"),
+            "跨桶要换新键"
+        );
+        // 别的域名带同样的裸时间戳不能误伤。
+        let other = "https://x.example/thumb/a.jpg?1791516444";
+        assert_eq!(key_url(other), other);
+    }
+
+    /// 实时快照（Stripchat 缩略图/预览、FC2 缩略图）用短 TTL；头像/logo 用长 TTL。
+    #[test]
+    fn snapshot_urls_get_short_ttl() {
+        assert!(is_live_snapshot(
+            "https://img.doppiocdn.net/thumbs/1797162180/83306615"
+        ));
+        assert!(is_live_snapshot(
+            "https://static-proxy.strpst.com/previews/abc.jpg?token=x&p=stripchat"
+        ));
+        assert!(is_live_snapshot(
+            "https://live-storage.fc2.com/thumb/81081472/thumb.jpg?1791516444"
+        ));
+        // 头像、子平台 logo、多彩私有封面都不是快照。
+        assert!(!is_live_snapshot(
+            "https://static-proxy.strpst.com/avatars/6/b/6/x-full"
+        ));
+        assert!(!is_live_snapshot(
+            "https://jrbanquan.com/upload/avatar/1.jpg"
+        ));
+        assert!(!is_live_snapshot("duocai-img://240/u/abc.jpg"));
+        assert_eq!(
+            positive_ttl("https://img.doppiocdn.net/thumbs/1/2"),
+            SNAPSHOT_TTL
+        );
+        assert_eq!(
+            positive_ttl("https://static-proxy.strpst.com/avatars/6/b/6/x-full"),
+            POSITIVE_TTL
+        );
+        assert!(SNAPSHOT_TTL < POSITIVE_TTL, "快照必须比头像短");
+    }
+
+    /// 盘上的快照超过快照 TTL 就当未命中（回源取新帧），头像档仍可复用。
+    #[tokio::test]
+    async fn load_blob_rejects_stale_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = cache_key("https://img.doppiocdn.net/thumbs/1797162180/83306615");
+        let p = dir.path().join(&key);
+        std::fs::write(&p, b"\xff\xd8\xffold-frame").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        let now = UNIX_EPOCH + Duration::from_millis(now_ms().max(0) as u64);
+        f.set_modified(now - Duration::from_secs(3600)).unwrap();
+
+        assert!(
+            load_blob(dir.path(), &key, SNAPSHOT_TTL).await.is_none(),
+            "1 小时前的快照超过 30 分钟 TTL，必须当未命中"
+        );
+        assert!(
+            load_blob(dir.path(), &key, POSITIVE_TTL).await.is_some(),
+            "同一张图按头像档（7 天）仍可复用"
+        );
+    }
+
     #[test]
     fn sniff_recognises_common_formats() {
         assert_eq!(sniff_mime(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
@@ -1386,7 +1667,7 @@ mod tests {
     #[test]
     fn hit_entry_keeps_mime_and_size() {
         let c = CoverCache::new();
-        c.put_hit("k", "image/png".to_string(), 1234);
+        c.put_hit("k", "image/png".to_string(), 1234, POSITIVE_TTL);
         match c.get("k") {
             Some(Entry::Hit { mime, bytes, .. }) => {
                 assert_eq!(mime, "image/png");
@@ -1402,6 +1683,35 @@ mod tests {
         assert!(u.starts_with("/api/cover?u="));
         assert!(!u.contains(' '), "空格必须编码，否则请求行非法");
         assert!(u.contains("%26") || u.contains("&y=2") || u.contains("%3D"));
+    }
+
+    /// 容量超限时按「最后落盘时间」淘汰最旧的图，删到目标水位为止。
+    #[test]
+    fn evict_drops_oldest_until_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 4 张 40B 的图，mtime 依次变新：k0 最旧、k3 最新。
+        for i in 0..4u64 {
+            let p = dir.path().join(format!("k{i}"));
+            std::fs::write(&p, vec![0u8; 40]).expect("写图");
+            std::fs::write(dir.path().join(format!("k{i}.mime")), b"image/jpeg").expect("写 mime");
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .expect("打开");
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i))
+                .expect("设 mtime");
+        }
+        // 总 160B，上限 100B、目标 80B：删掉最旧两张后正好 80B。
+        let remain = evict_covers_with(dir.path(), 100, 80);
+        assert_eq!(remain, 80);
+        assert!(!dir.path().join("k0").exists(), "最旧的必须被删");
+        assert!(!dir.path().join("k0.mime").exists(), ".mime 要一起删");
+        assert!(dir.path().join("k3").exists(), "最新的必须保留");
+
+        // 未超上限时一张都不动。
+        let remain2 = evict_covers_with(dir.path(), 1000, 800);
+        assert_eq!(remain2, 80);
+        assert!(dir.path().join("k2").exists());
     }
 
     /// 重启后索引是空的，但盘上的图还在 —— `load_blob` 必须能把它们读回来。
@@ -1420,7 +1730,9 @@ mod tests {
         let cache = CoverCache::new();
         assert!(cache.is_empty(), "新进程的索引必须是空的");
 
-        let (mime, bytes) = load_blob(dir.path(), &key).await.expect("必须能从盘读回");
+        let (mime, bytes) = load_blob(dir.path(), &key, POSITIVE_TTL)
+            .await
+            .expect("必须能从盘读回");
         assert_eq!(mime, "image/png");
         assert_eq!(bytes, png);
     }
@@ -1432,7 +1744,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let key = cache_key("https://x/no-meta.png");
         std::fs::write(dir.path().join(&key), b"\xff\xd8\xffjpeg-bytes").unwrap();
-        let (mime, _) = load_blob(dir.path(), &key).await.expect("魔数兜底");
+        let (mime, _) = load_blob(dir.path(), &key, POSITIVE_TTL)
+            .await
+            .expect("魔数兜底");
         assert_eq!(mime, "image/jpeg");
     }
 
@@ -1442,14 +1756,14 @@ mod tests {
         let key = cache_key("https://x/not-image");
         std::fs::write(dir.path().join(&key), b"<html>404</html>").unwrap();
         assert!(
-            load_blob(dir.path(), &key).await.is_none(),
+            load_blob(dir.path(), &key, POSITIVE_TTL).await.is_none(),
             "HTML 不能被当图"
         );
 
         let key2 = cache_key("https://x/empty");
         std::fs::write(dir.path().join(&key2), b"").unwrap();
         assert!(
-            load_blob(dir.path(), &key2).await.is_none(),
+            load_blob(dir.path(), &key2, POSITIVE_TTL).await.is_none(),
             "空文件不能被当图"
         );
     }

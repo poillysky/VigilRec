@@ -48,7 +48,13 @@ const TS_SINK_BUFFER: usize = 64 * 1024;
 
 /// part 边界回调：驱动所在线程同步调用，**不能阻塞**。
 pub type PartHook = Box<dyn Fn(&PartBoundary) + Send + Sync>;
-type SharedPartHook = Arc<dyn Fn(&PartBoundary) + Send + Sync>;
+pub(crate) type SharedPartHook = Arc<dyn Fn(&PartBoundary) + Send + Sync>;
+
+/// 分片路径命名回调：`(part_no, started_ms) -> path`。
+///
+/// 单流沿用 `next_part_media_path`；分轨需要带 `_u<uid>` 的命名（docs/03 §6），
+/// 由调用方注入，录制器不认识房间/发言人语义。
+pub(crate) type PartNamer = Arc<dyn Fn(u32, i64) -> PathBuf + Send + Sync>;
 
 /// 当前分片写线程的进度账本槽。
 pub type ProgressSlot = Arc<std::sync::Mutex<Option<Arc<ProgressCounters>>>>;
@@ -203,7 +209,7 @@ impl IoWrite for TsSink {
 }
 
 /// 当前分片的封装状态。
-struct NativeRecorder {
+pub(crate) struct NativeRecorder {
     /// 本次 run 的入口路径（用作后续 part 命名的基准）。
     run_media: PathBuf,
     /// 全部分片（part0 在前）。
@@ -212,23 +218,54 @@ struct NativeRecorder {
     part_started_ms: i64,
     mux: Option<NativeTsMux<TsSink>>,
     on_part: Option<SharedPartHook>,
+    /// 后续分片的命名回调；`None` 时沿用 [`next_part_media_path`]。
+    namer: Option<PartNamer>,
+    /// 纯音频输出（分轨的语音轨）。
+    audio_only: bool,
     progress: Option<ProgressSlot>,
     total_bytes: u64,
     total_fragments: u64,
     finished: bool,
 }
 
+/// 单轨录制器的构造参数（单流与分轨共用）。
+pub(crate) struct RecorderSpec {
+    /// part0 的落盘路径。
+    pub part0: PathBuf,
+    pub started_ms: i64,
+    /// 台账 run id（分轨每路一个，单流是本次会话 id）。
+    pub run_id: u64,
+    /// 后续分片命名；`None` 表示 `next_part_media_path`。
+    pub namer: Option<PartNamer>,
+    pub on_part: Option<SharedPartHook>,
+    pub progress: Option<ProgressSlot>,
+    /// 是否纯音频文件（PMT 不写视频流）。
+    pub audio_only: bool,
+}
+
 impl NativeRecorder {
     fn new(job: &mut NativeJob) -> Result<Self, StreamEnd> {
-        let writer = SessionWriter::spawn(writer_cfg(&job.media)).map_err(|e| {
+        Self::new_with(RecorderSpec {
+            part0: job.media.clone(),
+            started_ms: job.started_ms,
+            run_id: 0,
+            namer: None,
+            on_part: job.on_part.take().map(|f| Arc::from(f) as SharedPartHook),
+            progress: job.progress.clone(),
+            audio_only: false,
+        })
+    }
+
+    pub(crate) fn new_with(spec: RecorderSpec) -> Result<Self, StreamEnd> {
+        let writer = SessionWriter::spawn(writer_cfg(&spec.part0)).map_err(|e| {
             StreamEnd::storage(
                 MediaEnd::Fatal,
                 "io_failed",
-                format!("打开写线程失败 {}: {e}", job.media.display()),
+                format!("打开写线程失败 {}: {e}", spec.part0.display()),
             )
             .with_recovery(Recovery::PausePermanent)
         })?;
-        if let Some(slot) = &job.progress {
+        if let Some(slot) = &spec.progress {
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(writer.progress_handle());
             }
@@ -239,40 +276,70 @@ impl NativeRecorder {
         // BIGO 不同房间的音视频 PTS 基线可能相差十秒以上，开启判定会把正常
         // 直播误判成「时钟分叉」并反复重连（对齐参考 ordered 语义）。
         mux.set_ordered(true);
+        // 分轨里同一 uid 可能先只有语音、随后才开摄像头：文件允许以音频起头。
+        mux.set_start_with_audio(true);
+        mux.set_audio_only(spec.audio_only);
         Ok(Self {
-            run_media: job.media.clone(),
+            run_media: spec.part0.clone(),
             part_list: vec![PartRef {
-                run_id: 0,
+                run_id: spec.run_id,
                 part_no: 0,
-                media_path: job.media.clone(),
-                index_path: job.media.with_extension("idx"),
-                started_ms: job.started_ms,
+                media_path: spec.part0.clone(),
+                index_path: spec.part0.with_extension("idx"),
+                started_ms: spec.started_ms,
                 container: "ts".to_string(),
             }],
-            part_started_ms: job.started_ms,
+            part_started_ms: spec.started_ms,
             mux: Some(mux),
-            on_part: job.on_part.take().map(|f| Arc::from(f) as SharedPartHook),
-            progress: job.progress.clone(),
+            on_part: spec.on_part,
+            namer: spec.namer,
+            audio_only: spec.audio_only,
+            progress: spec.progress,
             total_bytes: 0,
             total_fragments: 0,
             finished: false,
         })
     }
 
-    fn write(&mut self, frame: &NativeMediaFrame) -> Result<(), NativeTsError> {
+    pub(crate) fn write(&mut self, frame: &NativeMediaFrame) -> Result<(), NativeTsError> {
         self.mux
             .as_mut()
             .ok_or_else(|| NativeTsError::Io("BIGO 原生封装器已关闭".into()))?
             .write_frame(frame)
     }
 
-    fn split_due(&self, frame: &NativeMediaFrame, interval: Duration) -> bool {
+    /// 当前分片是否已经写过可播内容。
+    pub(crate) fn started(&self) -> bool {
+        self.mux.as_ref().is_some_and(|mux| mux.started())
+    }
+
+    /// 已落盘的全部分片（part0 在前）。
+    pub(crate) fn parts(&self) -> &[PartRef] {
+        &self.part_list
+    }
+
+    /// 切换当前分片的纯音频属性（分轨里某 uid 中途开摄像头时用）。
+    pub(crate) fn set_audio_only(&mut self, value: bool) {
+        self.audio_only = value;
+        if let Some(mux) = self.mux.as_mut() {
+            mux.set_audio_only(value);
+        }
+    }
+
+    /// 切换音频 codec（Opus / AAC）。
+    pub(crate) fn set_opus(&mut self, value: bool) {
+        if let Some(mux) = self.mux.as_mut() {
+            mux.set_opus(value);
+        }
+    }
+
+    pub(crate) fn split_due(&self, frame: &NativeMediaFrame, interval: Duration) -> bool {
         self.mux
             .as_ref()
             .is_some_and(|mux| mux.split_due(frame, interval))
     }
 
-    fn current_bytes(&self) -> u64 {
+    pub(crate) fn current_bytes(&self) -> u64 {
         self.mux
             .as_ref()
             .map_or(0, |mux| mux.inner().pending_bytes())
@@ -307,7 +374,7 @@ impl NativeRecorder {
     ///   codec 或分辨率）。此时该片的 `rollover` 必须为真，`group_parts` 会在此
     ///   切断合并组——否则把 h264 片和 hevc 片塞进同一组，合并器比 codec 直接判
     ///   「格式与首片不一致」硬失败，整组永远留在 staging。
-    fn rotate(&mut self, started_ms: i64, reason: SplitReason) -> Result<(), StreamEnd> {
+    pub(crate) fn rotate(&mut self, started_ms: i64, reason: SplitReason) -> Result<(), StreamEnd> {
         let media_ms = self.mux.as_ref().map_or(0, |mux| mux.media_duration_ms());
         let Some(mux) = self.mux.take() else {
             return Err(
@@ -328,17 +395,22 @@ impl NativeRecorder {
             .saturating_add(summary.as_ref().map_or(fragments, |s| s.fragments));
 
         let next_part_no = u32::try_from(self.part_list.len()).unwrap_or(u32::MAX);
-        let next = next_part_media_path(&self.run_media, started_ms, next_part_no);
-        let next = if next == self.run_media {
-            let dir = self.run_media.parent().unwrap_or_else(|| Path::new(""));
-            let stem = self
-                .run_media
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("native");
-            dir.join(format!("{stem}-{started_ms}.ts"))
-        } else {
-            next
+        let next = match &self.namer {
+            Some(namer) => namer(next_part_no, started_ms),
+            None => {
+                let next = next_part_media_path(&self.run_media, started_ms, next_part_no);
+                if next == self.run_media {
+                    let dir = self.run_media.parent().unwrap_or_else(|| Path::new(""));
+                    let stem = self
+                        .run_media
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("native");
+                    dir.join(format!("{stem}-{started_ms}.ts"))
+                } else {
+                    next
+                }
+            }
         };
         let writer = SessionWriter::spawn(writer_cfg(&next)).map_err(|e| {
             StreamEnd::storage(
@@ -354,8 +426,9 @@ impl NativeRecorder {
             }
         }
         self.part_started_ms = started_ms;
+        let run_id = self.part_list.first().map_or(0, |part| part.run_id);
         let info = PartRef {
-            run_id: 0,
+            run_id,
             part_no: next_part_no,
             media_path: next.clone(),
             index_path: next.with_extension("idx"),
@@ -385,6 +458,8 @@ impl NativeRecorder {
         let clock = Arc::new(NativeTsClock::new());
         let mut mux = NativeTsMux::with_clock(TsSink::new(writer), clock);
         mux.set_ordered(true);
+        mux.set_start_with_audio(true);
+        mux.set_audio_only(self.audio_only);
         self.mux = Some(mux);
         // 切分基准由新分片自己的首帧重新锚定（新时钟从零开始）。
         self.part_started_ms = started_ms;
@@ -392,7 +467,7 @@ impl NativeRecorder {
     }
 
     /// 收尾，返回 `(总字节, 总片数)`。
-    fn close(&mut self) -> (u64, u64) {
+    pub(crate) fn close(&mut self) -> (u64, u64) {
         let media_ms = self.mux.as_ref().map_or(0, |mux| mux.media_duration_ms());
         if let Some(mux) = self.mux.take() {
             let mut sink = mux.into_inner();

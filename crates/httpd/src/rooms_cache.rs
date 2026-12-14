@@ -1,13 +1,16 @@
 //! 房间列表微缓存：同参数短时间内重复打开，不再打上游。
 //!
-//! 房间列表是「打开弹窗 / 切回标签页」就会重发的请求，而 Stripchat 走代理
-//! 一次 200–800ms，上游本身也没变得那么快。这里做 20 秒服务端微缓存：只缓存
-//! **无关键字**的整页结果，键是 `(platform, tab, limit, offset)`。
+//! 房间列表是「打开弹窗 / 切回标签页」就会重发的请求。这里只做 **3 秒**的
+//! 瞬时防抖：吸收同一弹窗内的重复渲染/双击，语义缓存（TTL + 单飞 + 失败退旧）
+//! 统一由平台适配器的 `adapters::list_cache::ListCache` 负责。两层都做长 TTL
+//! 会让「手动刷新后仍看到上一份」的延迟叠加，违背「准第一」。
+//!
+//! 只缓存**无关键字**的整页结果，键是 `(platform, tab, limit, offset)`。
 //!
 //! 有意不做的两件事：
 //!
-//! - **single-flight**：并发两次未命中最多重复打一次上游，20s 窗口下不构成
-//!   压力，引入占位/等待只会让代码更难读。
+//! - **single-flight**：并发两次未命中最多重复打一次上游，底层 ListCache 已
+//!   单飞，这里不重复实现。
 //! - **缓存关键字搜索**：搜索要跨页回溯（[`crate::room_search`]），结果与
 //!   扫描页数强相关，缓存它只会让「刷新后搜不到刚开播的人」。
 //!
@@ -19,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-/// 微缓存有效期。
-pub const TTL: Duration = Duration::from_secs(20);
+/// 瞬时防抖窗口（语义缓存交给平台适配器的 `ListCache`）。
+pub const TTL: Duration = Duration::from_secs(3);
 
 /// 条目上限（到顶整表清空，不做逐条 LRU）。
 pub const MAX_ENTRIES: usize = 64;
@@ -136,7 +139,7 @@ impl<T: Clone> RoomsCache<T> {
 
 /// 命中直接返回缓存；未命中调 `fetch` 回源并回填；`refresh` 为真时强制回源。
 ///
-/// **只回填成功结果**：上游报错不缓存，避免一次抖动被钉住 20 秒。
+/// **只回填成功结果**：上游报错不缓存，避免一次抖动被钉住几秒。
 pub async fn cached<T, E, F, Fut>(
     cache: &RoomsCache<T>,
     key: Key,

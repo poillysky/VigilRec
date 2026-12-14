@@ -43,7 +43,10 @@ pub const NAL_MTAP24: u8 = 27;
 pub const NAL_FU_A: u8 = 28;
 
 /// 重排窗口默认值（`11§6.5.9` `RTP_REORDER_WINDOW`）。
-pub const DEFAULT_REORDER_WINDOW: usize = 60;
+///
+/// 与 [`crate::params::RTP_REORDER_WINDOW`] 保持一致：窗口要覆盖 NACK→RTX
+/// 的往返，60 包太小会让重传总是晚于窗口 flush，丢包被误判成永久空洞。
+pub const DEFAULT_REORDER_WINDOW: usize = 512;
 /// FU-A 拼接缓冲上限。没有它，一个伪造的 `start` 包能让我们无限追加内存
 /// （真实故障：某平台推流异常时 `fuActive` 一直不复位，进程内存涨到 OOM）。
 pub const MAX_FU_BYTES: usize = 8 * 1024 * 1024;
@@ -241,6 +244,46 @@ impl RtpReorder {
     #[must_use]
     pub fn limit(&self) -> usize {
         self.limit
+    }
+
+    /// 重排缓冲里是否挂着洞（首个乱序包落进缓冲即为真，愈合即假）。
+    ///
+    /// 与 [`Self::gaps`] 的区别：`gaps` 是**确认**丢包的累计计数，要等缓冲
+    /// 填满 flush 才递增（512 包窗口约 3.5s）；本方法是**疑似**丢包的即时
+    /// 状态，供紧急 PLI 抢在 flush 之前催关键帧。
+    #[must_use]
+    pub fn has_holes(&self) -> bool {
+        match (self.next, self.buf.keys().next()) {
+            (Some(next), Some(&min)) => (1..0x8000).contains(&min.wrapping_sub(next)),
+            _ => false,
+        }
+    }
+
+    /// 重排窗口内当前缺失的序号（升序，供 RTCP NACK 请求重传）。
+    ///
+    /// NACK 的关键不是「记住丢过什么」而是「现在还缺什么」：重传没到之前洞
+    /// 一直在 `buf` 里挂着，每次现算 `next..max` 中没有缓存命中的序号即可。
+    /// 无状态实现避免了 pion Generator 的到期/上限簿记，重复请求由调用方
+    /// 的节流间隔兜底（网关对重复 NACK 幂等）。
+    #[must_use]
+    pub fn missing_seqs(&self) -> Vec<u16> {
+        let Some(next) = self.next else {
+            return Vec::new();
+        };
+        // 窗口内缓存为空（连续收包被即时取走）时没有洞可报。
+        let Some(&max) = self.buf.keys().next_back() else {
+            return Vec::new();
+        };
+        let mut missing = Vec::new();
+        // 从 next 到窗口内最大序号：中间没进 `buf` 的都是洞。
+        let mut seq = next;
+        while seq != max.wrapping_add(1) {
+            if !self.buf.contains_key(&seq) {
+                missing.push(seq);
+            }
+            seq = seq.wrapping_add(1);
+        }
+        missing
     }
 
     /// 送入一个刚收到的包。
@@ -842,6 +885,54 @@ mod tests {
         let o = r.push(pkt(0));
         assert_eq!(o.ready[0].sequence, 0);
         assert!(!o.gap);
+    }
+
+    #[test]
+    fn missing_seqs_reports_holes_inside_window() {
+        let mut r = RtpReorder::new(60);
+        assert!(r.missing_seqs().is_empty(), "尚未开始时无缺失");
+        r.push(pkt(10));
+        assert!(r.missing_seqs().is_empty(), "无跳变时无缺失");
+        // 窗口 = next..=最大已收序号：10 之后 11/12 缺失（13 已缓存）。
+        r.push(pkt(13));
+        assert_eq!(r.missing_seqs(), vec![11, 12]);
+        // 11 到了只补 next，13 仍在缓存里挂着洞（重传到达的常见形态）。
+        r.push(pkt(11));
+        r.push(pkt(12));
+        // 12 到齐后 next 连续推进并连带取走 13：窗口内不再有洞。
+        assert!(r.missing_seqs().is_empty());
+        // 尾洞也能报：14/15 缺失、16 已缓存。
+        r.push(pkt(16));
+        assert_eq!(r.missing_seqs(), vec![14, 15]);
+        r.push(pkt(14));
+        assert_eq!(r.missing_seqs(), vec![15]);
+        // 补齐后输出 14..=16，窗口清空。
+        r.push(pkt(15));
+        assert_eq!(r.buffered(), 0);
+        assert!(r.missing_seqs().is_empty());
+    }
+
+    #[test]
+    fn missing_seqs_survives_sequence_wrap() {
+        let mut r = RtpReorder::new(60);
+        r.push(pkt(65534));
+        r.push(pkt(0));
+        assert_eq!(r.missing_seqs(), vec![65535]);
+    }
+
+    #[test]
+    fn has_holes_tracks_pending_gap_lifecycle() {
+        let mut r = RtpReorder::new(60);
+        assert!(!r.has_holes(), "尚未开始无洞");
+        r.push(pkt(10));
+        assert!(!r.has_holes(), "连续收包无洞");
+        // 首个乱序包落进缓冲即视为洞（不等 flush 确认）。
+        r.push(pkt(13));
+        assert!(r.has_holes());
+        // 补齐后缓冲排空，洞愈合。
+        r.push(pkt(11));
+        r.push(pkt(12));
+        assert!(!r.has_holes());
     }
 
     fn idr_nal() -> Vec<u8> {

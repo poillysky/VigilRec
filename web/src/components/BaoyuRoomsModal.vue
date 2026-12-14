@@ -9,6 +9,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { BaoyuRoom, BaoyuSubPlatform, BaoyuTokenState } from '../api/types'
 import { api } from '../api/client'
 import { coverNameUrl, coverUrl } from '../api/cover'
+import { useCoverPlaceholderRetry } from '../composables/useCoverPlaceholderRetry'
 import { describeError, ui } from '../stores/ui'
 import CheckBox from './CheckBox.vue'
 
@@ -68,9 +69,17 @@ function markRoomCoverBroken(id: number): void {
 /** 本房封面取不到时改用「同名跨站封面」的房间 id（多彩/鲍鱼共用一个封面池）。 */
 const nameFallbackRooms = ref<Set<number>>(new Set())
 
+const {
+  withRetry: withCoverRetry,
+  bump: bumpCoverRetry,
+  reset: resetCoverRetry,
+  noteLoaded: noteCoverLoaded,
+} = useCoverPlaceholderRetry()
+
 function roomCover(r: BaoyuRoom): string | null {
   if (brokenRoomCovers.value.has(r.room_id)) return null
   const plat = props.platformId ?? 'baoyu'
+  const key = `room:${r.room_id}`
   // 自己那张优先（多彩是 `duocai-img://` 真封面，f31 作为次选）。
   if (!nameFallbackRooms.value.has(r.room_id)) {
     const own = r.cover
@@ -78,21 +87,48 @@ function roomCover(r: BaoyuRoom): string | null {
       : r.cover2
         ? coverUrl(r.cover2, plat)
         : null
-    if (own) return own
+    if (own) return withCoverRetry(own, key)
   }
   // 同名兜底：另一个站缓存的同名主播封面（本地命中即读盘，未命中才回源）。
-  return coverNameUrl(r.name, plat)
+  const fallback = coverNameUrl(r.name, plat)
+  return fallback ? withCoverRetry(fallback, key) : null
+}
+
+/** 房间封面载入：识别后端 1x1 占位并按阶梯补拉。 */
+function onRoomCoverLoaded(r: BaoyuRoom, ev: Event): void {
+  noteCoverLoaded(`room:${r.room_id}`, ev)
 }
 
 /** 封面失败：先换同名兜底试一次，再失败才标记碎图。 */
 function onRoomCoverError(r: BaoyuRoom): void {
+  const key = `room:${r.room_id}`
   if (!nameFallbackRooms.value.has(r.room_id) && r.name) {
     const next = new Set(nameFallbackRooms.value)
     next.add(r.room_id)
     nameFallbackRooms.value = next
+    resetCoverRetry(key)
     return
   }
   markRoomCoverBroken(r.room_id)
+  resetCoverRetry(key)
+}
+
+/** 子平台封面地址（带占位补拉计数）。 */
+function subCover(p: BaoyuSubPlatform): string {
+  return withCoverRetry(coverUrl(p.cover, 'baoyu') ?? '', `plat:${p.id}`)
+}
+
+function onSubCoverLoaded(p: BaoyuSubPlatform, ev: Event): void {
+  noteCoverLoaded(`plat:${p.id}`, ev)
+}
+
+/** 子平台封面失败：最多换 3 次 URL（上游目录已整体 404 时尽快退回色块）。 */
+function onSubCoverError(p: BaoyuSubPlatform): void {
+  const key = `plat:${p.id}`
+  if (bumpCoverRetry(key) >= 3) {
+    resetCoverRetry(key)
+    markCoverBroken(p.id)
+  }
 }
 
 function markCoverBroken(id: number): void {
@@ -391,11 +427,12 @@ onMounted(() => {
             >
               <img
                 v-if="hasCover(p)"
-                :src="coverUrl(p.cover, 'baoyu') ?? ''"
+                :src="subCover(p)"
                 alt=""
                 class="w-9 h-9 rounded-lg object-cover bg-slate-100 shrink-0"
                 referrerpolicy="no-referrer"
-                @error="markCoverBroken(p.id)"
+                @load="onSubCoverLoaded(p, $event)"
+                @error="onSubCoverError(p)"
               />
               <span
                 v-else
@@ -480,6 +517,7 @@ onMounted(() => {
                   class="w-6 h-6 rounded object-cover bg-slate-100 shrink-0"
                   :class="props.platformId === 'duocai' && r.live === false ? 'grayscale opacity-60' : ''"
                   referrerpolicy="no-referrer"
+                  @load="onRoomCoverLoaded(r, $event)"
                   @error="onRoomCoverError(r)"
                 />
                 <span

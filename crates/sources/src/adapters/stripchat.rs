@@ -23,11 +23,15 @@
 //!
 //! 本 crate 只产出 StreamPlan；MOUFLON 解密器在 `vigilrec_media::m3u8`，psch/pkey 挂 HlsPlan.mouflon。
 
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{AdapterCtx, SourceAdapter};
+use crate::adapters::list_cache::ListCache;
 use crate::error::SourceError;
 use crate::types::{
     HlsKeys, HlsPlan, LiveStatus, MouflonSpec, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan,
@@ -1067,6 +1071,9 @@ impl Stripchat {
     /// - `limit=0` 表示取上限。
     ///
     /// 只保留 `isOnline && username` 的房间，返回（房间, 上游总数）。
+    ///
+    /// 走统一 [`ListCache`]：同参数 60s 内直读；过期必回源（准第一）；
+    /// 回源失败才退回 30 分钟内的旧快照。
     pub async fn list_rooms(
         ctx: &AdapterCtx,
         tab: &str,
@@ -1075,60 +1082,86 @@ impl Stripchat {
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<StripchatRoom>, u64), SourceError> {
-        let limit = if limit == 0 {
-            STRIPCHAT_ROOM_LIMIT_MAX
-        } else {
-            limit.min(STRIPCHAT_ROOM_LIMIT_MAX)
-        };
-        let path = models_path(tab, sort, tag, limit, offset)?;
-        let url = format!("{}{path}", sc_host(ctx));
-        let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
-        let resp = api
-            .get(&url, &sc_headers(ctx))
-            .await
-            .map_err(SourceError::Network)?;
-        if !resp.is_success() {
-            return match resp.status {
-                429 => Err(SourceError::RateLimited {
-                    message: "stripchat 列表限流".into(),
-                    retry_after: None,
-                }),
-                status => Err(SourceError::Upstream(format!("models {status}"))),
-            };
-        }
-        let parsed: ModelsResp = serde_json::from_slice(&resp.body)
-            .map_err(|e| SourceError::Upstream(format!("models 解析: {e}")))?;
-        let total = parsed.filtered_count;
-        let rooms = parsed
-            .models
-            .into_iter()
-            .filter(|m| m.is_online && !m.username.trim().is_empty())
-            .map(|m| {
-                let cover = m.cover_url();
-                let has_toy = m.has_toy();
-                StripchatRoom {
-                    url: format!("{}/{}", sc_ref_host(ctx), m.username),
-                    username: m.username,
-                    model_id: m.id,
-                    online: m.is_live,
-                    status: m.status,
-                    viewers: m.viewers_count,
-                    cover,
-                    avatar: m.avatar_url,
-                    country: m.country,
-                    gender: m.broadcast_gender,
-                    gender_group: m.gender_group,
-                    is_new: m.is_new,
-                    is_hd: m.is_hd,
-                    is_vr: m.is_vr,
-                    is_mobile: m.is_mobile,
-                    is_non_nude: m.is_non_nude,
-                    has_toy,
-                }
+        let key = format!("{tab}:{sort}:{tag}:{limit}:{offset}");
+        list_cache()
+            .get_or_load(&key, || {
+                list_rooms_uncached(ctx, tab, sort, tag, limit, offset)
             })
-            .collect();
-        Ok((rooms, total))
+            .await
     }
+}
+
+/// 列表页缓存（统一 [`crate::adapters::list_cache::ListCache`]）：按
+/// `tab:sort:tag:limit:offset` 分键。
+static LIST_CACHE: OnceLock<ListCache<(Vec<StripchatRoom>, u64)>> = OnceLock::new();
+const LIST_TTL: Duration = Duration::from_secs(60);
+
+fn list_cache() -> &'static ListCache<(Vec<StripchatRoom>, u64)> {
+    LIST_CACHE.get_or_init(|| ListCache::new(LIST_TTL, crate::adapters::list_cache::MAX_STALE))
+}
+
+/// 不带缓存的拉取（统一缓存的回源实现）。
+async fn list_rooms_uncached(
+    ctx: &AdapterCtx,
+    tab: &str,
+    sort: &str,
+    tag: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<(Vec<StripchatRoom>, u64), SourceError> {
+    let limit = if limit == 0 {
+        STRIPCHAT_ROOM_LIMIT_MAX
+    } else {
+        limit.min(STRIPCHAT_ROOM_LIMIT_MAX)
+    };
+    let path = models_path(tab, sort, tag, limit, offset)?;
+    let url = format!("{}{path}", sc_host(ctx));
+    let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let resp = api
+        .get(&url, &sc_headers(ctx))
+        .await
+        .map_err(SourceError::Network)?;
+    if !resp.is_success() {
+        return match resp.status {
+            429 => Err(SourceError::RateLimited {
+                message: "stripchat 列表限流".into(),
+                retry_after: None,
+            }),
+            status => Err(SourceError::Upstream(format!("models {status}"))),
+        };
+    }
+    let parsed: ModelsResp = serde_json::from_slice(&resp.body)
+        .map_err(|e| SourceError::Upstream(format!("models 解析: {e}")))?;
+    let total = parsed.filtered_count;
+    let rooms = parsed
+        .models
+        .into_iter()
+        .filter(|m| m.is_online && !m.username.trim().is_empty())
+        .map(|m| {
+            let cover = m.cover_url();
+            let has_toy = m.has_toy();
+            StripchatRoom {
+                url: format!("{}/{}", sc_ref_host(ctx), m.username),
+                username: m.username,
+                model_id: m.id,
+                online: m.is_live,
+                status: m.status,
+                viewers: m.viewers_count,
+                cover,
+                avatar: m.avatar_url,
+                country: m.country,
+                gender: m.broadcast_gender,
+                gender_group: m.gender_group,
+                is_new: m.is_new,
+                is_hd: m.is_hd,
+                is_vr: m.is_vr,
+                is_mobile: m.is_mobile,
+                is_non_nude: m.is_non_nude,
+                has_toy,
+            }
+        })
+        .collect();
+    Ok((rooms, total))
 }
 
 /// 一次性的 `uniq` 查询参数（纳秒时间戳 + 进程内自增，避免同毫秒撞）。
