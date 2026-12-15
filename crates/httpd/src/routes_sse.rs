@@ -109,6 +109,22 @@ fn parse_rooms(raw: Option<&str>) -> Option<Vec<String>> {
     }
 }
 
+/// 按配置房间清单取运行态快照（带 `get()` 的 meta 兜底）。
+///
+/// 不直接用 `RuntimeRegistry::snapshot()`：它刻意不清理已删房间的残留记录，
+/// 会把僵尸 id 一起推给前端（前端看到未知 id 每帧都会重拉 `/api/rooms`）。
+/// 未过 `get()` 也没有 meta 兜底，离线房间的 host_name/room_name/cover 会被
+/// 空值覆盖，列表退回 id 前 8 位。
+fn rooms_snapshot(st: &AppState) -> std::collections::BTreeMap<String, crate::RoomRuntimeView> {
+    let cfg = st.config.store().load_full();
+    let mut out = std::collections::BTreeMap::new();
+    for r in &cfg.rooms {
+        let id = vigilrec_state::models::room_id_for(&r.url);
+        out.insert(id.clone(), st.runtime.get(&id));
+    }
+    out
+}
+
 /// 拉取三路状态变化，追加成 SSE 帧；返回是否有帧产出。
 ///
 /// - `rooms`：运行态注册表的变化不写 config（开录/停录/观众数变化），单独按
@@ -130,7 +146,7 @@ fn poll_state_frames(
         out.extend_from_slice(platforms_frame(st).as_bytes());
         emitted = true;
     }
-    let runtime = st.runtime.snapshot();
+    let runtime = rooms_snapshot(st);
     let fingerprint = serde_json::to_string(&runtime).unwrap_or_default();
     if fingerprint != *seen_rooms {
         *seen_rooms = fingerprint;
@@ -192,7 +208,7 @@ fn build_stream(
     let update_seq0 = st.update.latest_seq();
     // 状态帧水位：首帧快照已带全量，之后只推真正变化的切片。
     let seen_config_version = st.config.version();
-    let seen_rooms = serde_json::to_string(&st.runtime.snapshot()).unwrap_or_default();
+    let seen_rooms = serde_json::to_string(&rooms_snapshot(&st)).unwrap_or_default();
 
     futures::stream::unfold(
         (
