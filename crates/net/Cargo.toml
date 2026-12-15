@@ -7,7 +7,9 @@ publish = false
 [dependencies]
 vigilrec-config = { path = "../config" }
 vigilrec-task = { path = "../task" }
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream"] }
+# Linux 上 btls(BoringSSL) 的 -L 目录里有 libssl/libcrypto，会顶掉 native-tls 的
+# OpenSSL（链接期 undefined symbol）；改用 rustls + 系统根证书。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream"] }
 # 指纹栈：wreq(BoringSSL) + wreq-util 模拟档（Chrome149 TLS/H2/头序指纹）
 wreq = { version = "0.16", features = ["json", "socks", "gzip", "brotli", "zstd", "cookies", "stream", "ws"] }
 wreq-util = { version = "0.2", features = ["emulation"] }
