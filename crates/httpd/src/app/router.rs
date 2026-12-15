@@ -5,7 +5,9 @@ use std::sync::Arc;
 use axum::routing::{get, post};
 use axum::Router;
 
-use super::handlers::auth::{auth_login, auth_logout, auth_setup, auth_status};
+use super::handlers::auth::{
+    auth_login, auth_logout, auth_setup, auth_status, auth_update_credentials,
+};
 use super::handlers::config::{
     get_config, get_raw_config, put_config, put_raw_config, settings_ia,
 };
@@ -106,6 +108,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(crate::routes_sse::mark_notifications_read),
         )
         .route("/api/auth/logout", post(auth_logout))
+        // 已登录态下修改用户名+密码（清空旧会话，需用新凭据重登）。
+        .route("/api/auth/credentials", post(auth_update_credentials))
         .merge(crate::meta_api::router())
         .merge(crate::proxy_api::router())
         .merge(crate::diagnose_api::router())

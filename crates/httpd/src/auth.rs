@@ -102,6 +102,50 @@ fn verify_password(stored: &str, password: &str) -> bool {
     constant_time_eq(candidate.as_bytes(), hash_hex.as_bytes())
 }
 
+/// 读取 `auth_pass` 旁边的 `auth_user` 作为登录用户名。
+///
+/// 文件缺失/为空视为旧版单口令实例 → 迁移出 [`DEFAULT_USERNAME`]，保证升级后
+/// 仍能用默认用户名登录（前端登录页会从 `/api/auth/status` 预填该用户名）。
+fn load_username_for(auth_pass_path: &std::path::Path) -> String {
+    let user_path = auth_pass_path.with_file_name("auth_user");
+    match std::fs::read_to_string(&user_path) {
+        Ok(raw) => {
+            let name = raw.trim();
+            if name.is_empty() {
+                DEFAULT_USERNAME.to_string()
+            } else {
+                name.to_string()
+            }
+        }
+        Err(_) => DEFAULT_USERNAME.to_string(),
+    }
+}
+
+/// 以 0600 权限写一个密钥文件（父目录不存在先建）。
+fn write_secret_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(content.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+    }
+}
+
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, ()> {
     if !hex.len().is_multiple_of(2) {
         return Err(());
@@ -137,6 +181,13 @@ pub const MAX_SESSIONS: usize = 5;
 
 /// 密码最短长度。
 pub const MIN_PASSWORD_LEN: usize = 6;
+
+/// 默认登录用户名。
+///
+/// 单口令实例没有用户名概念；升级到「用户名+密码」时，旧 `data/secrets/auth_pass`
+/// 会自动迁移出这个默认用户名（`data/secrets/auth_user`），用户可在「用户管理」
+/// 里改成自己的用户名。
+pub const DEFAULT_USERNAME: &str = "admin";
 
 /// 鉴权错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,6 +336,8 @@ impl FailCounter {
 #[derive(Debug, Default)]
 pub struct Authenticator {
     enabled: bool,
+    /// 登录用户名（单账号）。`None` = 尚未设置（`needs_setup` 或旧数据）。
+    username: Option<String>,
     password: Option<String>,
     sessions: BTreeMap<String, Session>,
     /// 会话落盘文件（`data/secrets/auth_sessions`）。`None` = 只在内存（测试/纯 API）。
@@ -309,6 +362,7 @@ impl Authenticator {
         let hash = hash_password(password).ok_or(AuthError::SetupRequired)?;
         Ok(Self {
             enabled: true,
+            username: Some(DEFAULT_USERNAME.to_string()),
             password: Some(hash),
             ..Self::default()
         })
@@ -344,22 +398,55 @@ impl Authenticator {
         self.sessions.len()
     }
 
-    /// 设置密码（首次 setup 或改密）。
+    /// 设置密码（首次 setup 或改密），用户名沿用默认值。
     ///
-    /// 改密会**清空全部会话**：改了密码却留着旧 token 等于没改。
+    /// 内部保留此入口给单测/旧调用；真正的「用户名+密码」维护走
+    /// [`Self::set_credentials`]。
+    pub fn set_password(&mut self, password: &str) -> Result<(), AuthError> {
+        self.set_credentials(DEFAULT_USERNAME, password)
+    }
+
+    /// 设置用户名+密码（首次 setup 或改凭据）。
     ///
-    /// **设密码即启用**：`disabled()` 起步的实例在用户第一次设密码后必须真正
+    /// 改凭据会**清空全部会话**：改了密码却留着旧 token 等于没改。
+    ///
+    /// **设凭据即启用**：`disabled()` 起步的实例在用户第一次设置后必须真正
     /// `enabled=true`。否则 `check_password` 的 `if !self.enabled { return Ok(()) }`
     /// 会继续放行一切，界面 `is_enabled()` 永远 false——用户设了密码却"未启用"。
-    pub fn set_password(&mut self, password: &str) -> Result<(), AuthError> {
+    pub fn set_credentials(&mut self, username: &str, password: &str) -> Result<(), AuthError> {
+        let user = username.trim();
+        if user.is_empty() {
+            return Err(AuthError::WeakPassword {
+                reason: "用户名不能为空".to_string(),
+            });
+        }
+        if user.chars().count() > 64 {
+            return Err(AuthError::WeakPassword {
+                reason: "用户名不能超过 64 个字符".to_string(),
+            });
+        }
         check_password_strength(password)?;
         let hash = hash_password(password).ok_or(AuthError::SetupRequired)?;
         self.enabled = true;
+        self.username = Some(user.to_string());
         self.password = Some(hash);
         self.sessions.clear();
         self.save_sessions();
         self.fails.clear();
         Ok(())
+    }
+
+    /// 当前登录用户名（`None` 表示尚未设置）。
+    pub fn username(&self) -> Option<&str> {
+        self.username.as_deref()
+    }
+
+    /// 校验用户名是否匹配。`None`（旧数据无用户名）时恒为真，交给密码那一关兜底。
+    pub fn username_matches(&self, username: &str) -> bool {
+        match self.username.as_deref() {
+            Some(expected) => constant_time_eq(expected.as_bytes(), username.trim().as_bytes()),
+            None => true,
+        }
     }
 
     /// 从持久化文件加载（启动期调用）。
@@ -395,6 +482,7 @@ impl Authenticator {
                 };
                 Self {
                     enabled: true,
+                    username: Some(load_username_for(path)),
                     password: Some(value),
                     ..Self::default()
                 }
@@ -402,33 +490,16 @@ impl Authenticator {
         }
     }
 
-    /// 把当前密码落盘（`set_password` 成功后由调用方触发；改密后覆盖写）。
+    /// 把当前用户名+密码落盘（`set_credentials` 成功后由调用方触发；改凭据后覆盖写）。
     ///
+    /// 密码写 `path`（`salt$hash`），用户名写同目录下的 `auth_user`（明文，同 0600）。
     /// 父目录不存在会先建。失败返回原 `io::Error` 让调用方决定是否回滚——
     /// 内存已启用但落盘失败时，重启会退回 disabled，属于可接受降级（至少本次运行是安全的）。
     pub fn persist_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        // 权限收窄：落盘的是 `salt$hash`（非明文），仍仅属主可读。
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)?;
-            use std::io::Write;
-            f.write_all(self.password.as_deref().unwrap_or("").as_bytes())
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(path, self.password.as_deref().unwrap_or(""))
-        }
+        write_secret_file(path, self.password.as_deref().unwrap_or(""))?;
+        let user_path = path.with_file_name("auth_user");
+        write_secret_file(&user_path, self.username.as_deref().unwrap_or(""))?;
+        Ok(())
     }
 
     /// 从盘上恢复历史会话（启动期调用，同时绑定后续落盘路径）。
@@ -763,6 +834,8 @@ mod tests {
         std::fs::write(&path, "legacy123").unwrap();
         let mut a = Authenticator::load_from(&path);
         assert!(a.is_enabled());
+        // 旧版无 `auth_user` → 迁移出默认用户名。
+        assert_eq!(a.username(), Some(DEFAULT_USERNAME));
         let stored = a.password.as_ref().unwrap();
         assert!(!stored.contains("legacy123"), "迁移后不应再含明文");
         assert!(stored.contains(HASH_SEP), "迁移后应为 salt$hash");
@@ -961,14 +1034,45 @@ mod tests {
         // 文件不存在 → disabled（开箱即用）
         let none = Authenticator::load_from(&path);
         assert!(!none.is_enabled());
-        // 设密码并落盘 → 重新加载后 enabled + 密码可校验
+        // 设置用户名+密码并落盘 → 重新加载后 enabled + 用户名可校验
         let mut a = Authenticator::disabled();
-        a.set_password("secret9").unwrap();
+        a.set_credentials("alice", "secret9").unwrap();
         a.persist_to(&path).unwrap();
         let mut reloaded = Authenticator::load_from(&path);
         assert!(reloaded.is_enabled());
+        assert_eq!(reloaded.username(), Some("alice"));
+        assert!(reloaded.username_matches("alice"));
+        assert!(!reloaded.username_matches("bob"));
         assert!(reloaded.check_password("secret9", "1.2.3.4", 0).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_credentials_stores_username_and_rejects_empty() {
+        let mut a = Authenticator::disabled();
+        assert!(matches!(
+            a.set_credentials("   ", "secret9"),
+            Err(AuthError::WeakPassword { .. })
+        ));
+        a.set_credentials("  alice  ", "secret9").unwrap();
+        assert_eq!(a.username(), Some("alice"), "用户名应去首尾空格");
+        assert!(a.username_matches("alice"));
+        assert!(a.username_matches("  alice  "));
+        assert!(!a.username_matches("bob"));
+        assert!(a.is_enabled());
+    }
+
+    #[test]
+    fn username_none_accepts_any_username() {
+        // `enabled_with_password` 会附带默认用户名；这里直接构造无用户名的实例，
+        // 模拟旧数据未迁移的兜底：用户名校验放行，交给密码那一关。
+        let a = Authenticator {
+            enabled: true,
+            password: hash_password("abc123"),
+            ..Default::default()
+        };
+        assert_eq!(a.username(), None);
+        assert!(a.username_matches("whatever"));
     }
 
     #[test]
