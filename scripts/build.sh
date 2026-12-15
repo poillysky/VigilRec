@@ -33,12 +33,10 @@ if [[ "$SKIP_WEB" != "1" ]]; then
   if [[ ! -d web/node_modules ]]; then
     (cd web && npm install --registry="$NPM_CONFIG_REGISTRY")
   fi
-  echo "==> 类型检查（vue-tsc）"
-  (cd web && npx vue-tsc --noEmit)
-  echo "==> 构建前端（vite → web/dist）"
+  echo "==> 构建前端（next build → web/out）"
   (cd web && npm run build)
-  if [[ ! -f web/dist/index.html ]]; then
-    echo "!! 前端构建未产出 web/dist/index.html" >&2
+  if [[ ! -f web/out/index.html ]]; then
+    echo "!! 前端构建未产出 web/out/index.html" >&2
     exit 1
   fi
 else

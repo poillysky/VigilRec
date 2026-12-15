@@ -1,0 +1,357 @@
+'use client'
+
+// 房间运行态的唯一读入口（移植自旧 Vue 版 composables/useRoomRuntime.ts）。
+//
+// `stores/app.ts` 的 `rooms` 是可变 merge 结果：后端每秒推 `rooms` 增量帧，store
+// 按 id 就地合并。视图如果各自写 `runtimeOf(id).state === 'Recording'`，会有三个后果：
+// 1. 同一语义散落多处，后端加一个中间态（如 Resolving）就要改 N 处；
+// 2. 乐观态（点了开始/停止但 SSE 还没回来的 1–2 帧）只有监控页处理，复用时会闪回；
+// 3. 派生口径（已录时长 `duration_ms`、丢片 `gaps`）无处收口。
+
+import { useCallback, useMemo, useRef, useState } from 'react'
+import { useAppStore } from '@/lib/stores/app'
+import type { Room, RoomRuntime } from '@/lib/api/types'
+
+/** 本地乐观态种类。 */
+type Override = 'starting' | 'stopping' | 'checking'
+
+/** 乐观态超时（ms）：超时后无论后端状态如何都交还后端口径。 */
+const OVERRIDE_TIMEOUT_MS = 20_000
+
+/** 已进入「后端已接手」的中间/终态：出现这些就可以清 `starting`。 */
+const STARTED_STATES: readonly string[] = [
+  'Starting',
+  'Resolving',
+  'Recording',
+  'Finalizing',
+  'Backoff',
+  'Failed',
+]
+
+const EMPTY_RUNTIME: RoomRuntime = {
+  state: 'Idle',
+  live_status: 'unknown',
+  host_name: '',
+  room_name: '',
+  cover: null,
+  stream_plan: null,
+  current_session: null,
+  last_error: null,
+  notify_enabled: true,
+}
+
+/**
+ * 房间展示名：配置名 > 有效主播名 > 历史主播名 > 频道 ID。
+ *
+ * 离线时平台常只回频道号（SOOP 页面 `szBjNick` 回 `golaniyule0`），直接显示
+ * `host_name` 就成了英文 ID。把「主播名 == 频道号/房间 id」判成无效，回退到
+ * `host_aliases` 记住的上一个主播名（历史脏值同样跳过）。
+ */
+export function roomDisplayName(room: Room): string {
+  if (room.name) return room.name
+  const tail = room.live_url.trim().replace(/\/+$/, '').split(/[/?]/).filter(Boolean).pop() ?? ''
+  const isId = (s: string) => !s || s === room.id || s === tail
+  const host = (room.runtime.host_name || '').trim()
+  if (!isId(host)) return host
+  const alias = [...(room.host_aliases ?? [])]
+    .reverse()
+    .map((a) => (a || '').trim())
+    .find((a) => !isId(a))
+  return alias || host || room.id.slice(0, 8)
+}
+
+type ShowKind = 'lobby' | 'private' | 'ticket' | 'point' | 'p2p' | 'group_show' | ''
+
+/** 房间运行态读取与派生。 */
+export function useRoomRuntime() {
+  const rooms = useAppStore((s) => s.rooms)
+  const byId = useMemo(() => new Map(rooms.map((r) => [r.id, r])), [rooms])
+
+  // 乐观态放 ref，读时按超时自动失效；写入时 bump 一次触发重渲染
+  const overridesRef = useRef<Record<string, { kind: Override; until: number }>>({})
+  const [, force] = useState(0)
+
+  const runtimeOf = useCallback(
+    (id: string): RoomRuntime => byId.get(id)?.runtime ?? EMPTY_RUNTIME,
+    [byId],
+  )
+
+  const stateOf = useCallback((id: string) => runtimeOf(id).state, [runtimeOf])
+  const bytesOf = useCallback((id: string) => runtimeOf(id).recorder?.bytes ?? 0, [runtimeOf])
+  const durationMsOf = useCallback(
+    (id: string) => runtimeOf(id).recorder?.duration_ms ?? 0,
+    [runtimeOf],
+  )
+  const gapsOf = useCallback((id: string) => runtimeOf(id).recorder?.gaps ?? 0, [runtimeOf])
+  const isRecording = useCallback((id: string) => runtimeOf(id).state === 'Recording', [runtimeOf])
+
+  const setOverride = useCallback((id: string, kind: Override) => {
+    overridesRef.current[id] = { kind, until: Date.now() + OVERRIDE_TIMEOUT_MS }
+    force((n) => n + 1)
+  }, [])
+
+  const overrideOf = useCallback((id: string): Override | '' => {
+    const o = overridesRef.current[id]
+    if (!o) return ''
+    if (Date.now() > o.until) {
+      delete overridesRef.current[id]
+      return ''
+    }
+    return o.kind
+  }, [])
+
+  const clearOverride = useCallback((id: string) => {
+    delete overridesRef.current[id]
+  }, [])
+
+  /** 后端状态已切换到目标态 → 清掉对应 override。 */
+  const reconcileOverride = useCallback(
+    (id: string) => {
+      const o = overridesRef.current[id]
+      if (!o) return
+      // checking 不跟后端状态对账（此时后端还没开始跑）
+      if (o.kind === 'checking') return
+      const rt = runtimeOf(id)
+      if (o.kind === 'starting') {
+        // Probing 不能清：手动开录时后端第一帧就是 Probing，清了按钮会闪回。
+        // 武装已生效（`armed`）也交还给 monitorText：离线时它应显示「等待开播」。
+        if (STARTED_STATES.includes(rt.state) || rt.armed) delete overridesRef.current[id]
+        return
+      }
+      if (rt.state === 'Finalizing') delete overridesRef.current[id]
+      else if ((rt.state === 'Idle' || rt.state === 'Paused') && !rt.recorder) {
+        delete overridesRef.current[id]
+      }
+    },
+    [runtimeOf],
+  )
+
+  const displayNameOf = useCallback((room: Room) => roomDisplayName(room), [])
+
+  return {
+    runtimeOf,
+    stateOf,
+    bytesOf,
+    durationMsOf,
+    gapsOf,
+    isRecording,
+    setOverride,
+    overrideOf,
+    clearOverride,
+    reconcileOverride,
+    displayNameOf,
+  }
+}
+
+/* ─────────────────────────────────────────────── 状态文案（纯函数） ── */
+
+/** 在线二级形态；优先读后端 `online_kind`，旧后端回落到 `live_status`。 */
+function showKind(rt: RoomRuntime): ShowKind {
+  const k = String(rt.online_kind ?? '')
+  if (
+    k === 'lobby' ||
+    k === 'private' ||
+    k === 'ticket' ||
+    k === 'point' ||
+    k === 'p2p' ||
+    k === 'group_show'
+  ) {
+    return k
+  }
+  const s = rt.live_status
+  if (s === 'private') return 'private'
+  if (s === 'ticket') return 'ticket'
+  if (s === 'p2p') return 'p2p'
+  if (s === 'group_show') return 'group_show'
+  if (s === 'live') return 'lobby'
+  return ''
+}
+
+function showLabel(rt: RoomRuntime): string {
+  const k = showKind(rt)
+  if (k === 'private') return '私秀'
+  if (k === 'point') return '积分'
+  if (k === 'ticket') return '门票'
+  if (k === 'p2p') return 'P2P'
+  if (k === 'group_show') {
+    const t = rt.room_name || ''
+    if (t.includes('票务') || /ticket/i.test(t)) return '群秀·门票'
+    if (t.includes('计时') || /perminute/i.test(t)) return '群秀·计时'
+    return '群秀'
+  }
+  return ''
+}
+
+/**
+ * 紧凑字节数：`14.6M` / `850K` / `1.2G`。
+ *
+ * 行内实时信息要和封面、两个操作按钮挤在同一行（约 190px），
+ * `14.6 MB · 1:41 · 148.1 KB/s` 这种完整写法在窄屏必被截断，
+ * 所以单位只留量级字母、不带 `B`。
+ */
+export function fmtBytesShort(n: number): string {
+  if (!n) return '0'
+  const units = ['', 'K', 'M', 'G', 'T']
+  let v = n
+  let i = 0
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i += 1
+  }
+  return `${v.toFixed(i === 0 ? 0 : 1)}${units[i]}`
+}
+
+/** 紧凑速率：`148K/s` / `1.2M/s`。 */
+export function fmtSpeedShort(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return '0/s'
+  return `${fmtBytesShort(bps)}/s`
+}
+
+/**
+ * 录制速率（字节/秒）。
+ *
+ * 用「已写字节 ÷ 已录时长」算**本场平均写入码率**：录制是顺序写盘，
+ * 这个值就等于拉流速率。比按相邻帧差值估算稳得多——后端 `bytes` 在
+ * FLV 轮转 / 分片切换时会回退，帧差法会算出 0 或负数。
+ */
+export function recorderBps(rt: RoomRuntime): number {
+  const rec = rt.recorder
+  if (!rec || !rec.duration_ms || !rec.bytes) return 0
+  return (rec.bytes * 1000) / rec.duration_ms
+}
+
+/** `last_error.code` → 易懂中文（原始 code 放 title 便于排查）。 */
+const ERR_LABELS: Record<string, string> = {
+  offline: '当前离线',
+  probe_failed: '探测失败',
+  stage_timeout: '探测超时',
+  network: '网络异常',
+  upstream: '平台接口异常',
+  rate_limited: '被平台限流',
+  auth_expired: '登录已失效',
+  unsupported: '不支持的流格式',
+  decrypt_failed: '解密失败',
+  download_failed: '下载失败',
+  store_failed: '写盘失败',
+  not_found: '房间不存在',
+  unknown: '未知错误',
+}
+
+export function errLabel(rt: RoomRuntime): string {
+  const e = rt.last_error
+  if (!e) return ''
+  const code = String(e.code ?? '').toLowerCase()
+  if (ERR_LABELS[code]) return ERR_LABELS[code]
+  if (code.startsWith('agora')) return '收流服务异常'
+  if (code.startsWith('bigo')) return 'BIGO 接口异常'
+  if (String(e.message ?? '').includes('needLogin')) return '需要登录'
+  return '探测异常'
+}
+
+/**
+ * 房间状态：只描述上游直播事实（在线/私秀/离线/需登录…），不掺录制与监控。
+ *
+ * `liveMeta` 是后端词表（`/api/meta/live-statuses`），拿不到就退回「离线」。
+ */
+export function statusText(
+  rt: RoomRuntime,
+  platform: string,
+  override: Override | '',
+  liveMeta: Record<string, { label: string }>,
+): string {
+  if (override === 'checking') return '检查中…'
+  const err = rt.last_error
+  if (err) {
+    const code = String(err.code ?? '').toUpperCase()
+    if (code === 'AUTH_EXPIRED' || code.includes('AUTH') || String(err.message ?? '').includes('needLogin')) {
+      return '需登录'
+    }
+    if (code === 'PROBE_FAILED') return '不可达'
+  }
+  // 首轮探测还没回来：不能显示「离线」，否则每次重启都会把在播房间短暂标成离线
+  if (!rt.live_status || rt.live_status === 'unknown') {
+    return err ? '检测失败' : '检测中…'
+  }
+  const kind = showKind(rt)
+  if (kind === 'lobby') return platform === 'stripchat' ? '大厅' : '在线'
+  const label = showLabel(rt)
+  if (label) return label
+  const meta = liveMeta[rt.live_status ?? '']
+  if (meta) return meta.label.replace('在线·', '')
+  return '离线'
+}
+
+/** 是否已开启监控（武装）。旧后端没有 `armed` 时按「有录制/连接态」推断。 */
+export function isMonitored(rt: RoomRuntime): boolean {
+  if (typeof rt.armed === 'boolean') return rt.armed
+  const s = rt.state
+  return (
+    s === 'Recording' ||
+    s === 'Starting' ||
+    s === 'Resolving' ||
+    s === 'Backoff' ||
+    s === 'Finalizing'
+  )
+}
+
+/** 监控状态：正在录制 / 重试中 / 等待开播 / 停止监控…（与房间状态分开）。 */
+export function monitorText(
+  room: Room,
+  rt: RoomRuntime,
+  override: Override | '',
+): string {
+  if (!room.enabled) return '未启用'
+  // 乐观态优先：点下按钮立刻换文案，不等后端状态帧
+  if (override === 'stopping') return '封装转移中…'
+  if (override === 'starting') return '连接中…'
+  if (rt.state === 'Recording') return '正在录制'
+  if (rt.state === 'Finalizing') return '封装中…'
+  if (rt.state === 'Starting' || rt.state === 'Resolving') return '连接中…'
+  if (rt.state === 'Backoff') return '重试中…'
+  if (rt.state === 'Paused') return '已暂停'
+  if (rt.state === 'Failed') return '异常'
+  if (isMonitored(rt)) return '等待开播'
+  return '停止监控'
+}
+
+export function fmtDur(ms: number): string {
+  if (!ms || ms < 0) return '0:00'
+  const s = Math.floor(ms / 1000)
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const ss = s % 60
+  const p = (n: number) => String(n).padStart(2, '0')
+  return h > 0 ? `${h}:${p(m)}:${p(ss)}` : `${m}:${p(ss)}`
+}
+
+
+/**
+ * 状态角标配色。
+ *
+ * 这是压在**封面图上**的小角标，所以用实心底 + 白字：封面图颜色不可控，
+ * 浅底彩字（`bg-emerald-50 text-emerald-600`）在亮封面上会看不清。
+ */
+export function statusPillClass(rt: RoomRuntime, override: Override | ''): string {
+  if (override === 'checking') return 'bg-amber-500/90 text-white'
+  if (rt.last_error) {
+    const code = String(rt.last_error.code ?? '').toUpperCase()
+    if (code.includes('AUTH') || String(rt.last_error.message ?? '').includes('needLogin')) {
+      return 'bg-amber-500/90 text-white'
+    }
+    if (code === 'PROBE_FAILED') return 'bg-slate-500/85 text-white'
+  }
+  if (!rt.live_status || rt.live_status === 'unknown') return 'bg-amber-500/90 text-white'
+  const k = showKind(rt)
+  if (k === 'lobby') return 'bg-emerald-500/90 text-white'
+  if (k) return 'bg-fuchsia-500/90 text-white'
+  return 'bg-slate-500/85 text-white'
+}
+
+/** 监控状态胶囊配色。 */
+export function monitorPillClass(text: string, enabled: boolean): string {
+  if (!enabled) return 'bg-slate-100 text-slate-500'
+  if (text === '正在录制') return 'bg-red-50 text-red-600'
+  if (text === '等待开播') return 'bg-blue-50 text-blue-600'
+  if (text.includes('中') || text === '异常') return 'bg-amber-50 text-amber-600'
+  return 'bg-slate-100 text-slate-500'
+}

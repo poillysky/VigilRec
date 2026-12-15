@@ -1,34 +1,32 @@
 {
   "name": "vigilrec-web",
+  "version": "1.0.0",
   "private": true,
-  "version": "0.1.0",
-  "type": "module",
   "scripts": {
-    "dev": "vite",
-    "lint": "eslint . --max-warnings=0",
-    "lint:fix": "eslint . --fix",
-    "typecheck": "vue-tsc --noEmit",
-    "check": "npm run lint && npm run typecheck",
-    "build": "npm run check && vite build",
-    "build:only": "vite build",
-    "preview": "vite preview"
+    "dev": "next dev --hostname 0.0.0.0 --port 5173",
+    "build": "next build",
+    "lint": "eslint --max-warnings=0",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run lint && npm run typecheck"
   },
   "dependencies": {
-    "pinia": "^2.2.6",
-    "vue": "^3.5.13",
-    "vue-router": "^4.4.5"
+    "clsx": "^2.1.1",
+    "lucide-react": "^0.577.0",
+    "next": "16.1.6",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "tailwind-merge": "^3.5.0",
+    "web-haptics": "^0.0.6",
+    "zustand": "^5.0.2"
   },
   "devDependencies": {
-    "@eslint/js": "^9.39.5",
-    "@tailwindcss/vite": "^4.3.5",
-    "@vitejs/plugin-vue": "^5.2.1",
-    "eslint": "^9.39.4",
-    "eslint-plugin-vue": "^9.33.0",
-    "globals": "^17.15.0",
-    "tailwindcss": "^4.3.5",
-    "typescript": "^5.6.3",
-    "typescript-eslint": "^8.75.0",
-    "vite": "^6.4.6",
-    "vue-tsc": "^2.1.10"
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "16.1.6",
+    "tailwindcss": "^4",
+    "typescript": "^5"
   }
 }

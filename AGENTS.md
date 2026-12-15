@@ -16,7 +16,8 @@
 - 汇报简短：结论 + 证据（文件/行号）+ 下一步，不贴大段代码。
 - 启动程序必须脱离会话：`setsid nohup ... > logs/xxx.log 2>&1 &`，拿 PID；禁止前台占命令框、禁止随终端退出。
 - 启动后带日志定时巡检（如每 30s 看日志 + `/healthz`、`/readyz`）；异常立即定位，不假设「没输出就是正常」。
-- **开发阶段前后端都不出 release**：后端固定 `cargo build -p vigilrecd`（debug 增量）后跑 `./target/debug/vigilrecd`；前端固定用 Vite dev（5173）热更新，不跑 `npm run build`、不重编二进制。只有明确要求交付/性能验证时才 `--release`。
+- **开发阶段前后端都不出 release**：后端固定 `cargo build -p vigilrecd`（debug 增量）后跑 `./target/debug/vigilrecd`；前端固定用 Next dev（5173）热更新，不跑 `next build`、不重编二进制。只有明确要求交付/性能验证时才 `--release`。
+- 前端栈固定为 **Next.js（App Router）+ React + Tailwind v4**，`output: 'export'` 静态导出到 `web/out`，由 `crates/httpd` 的 rust-embed 内嵌。iOS PWA 壳层（`--app-height` 定高壳、body 不滚、导航栏为壳内 flex 子元素而非 `position:fixed`）是硬性架构，禁止改回 `fixed bottom-0`。
 
 ## 参考实现（最高优先级）
 1. 每处实现都对照 `refs/` 第三方项目（M3U8Quicker / N_m3u8DL-CLI / StreaMonitor / StripchatRecorder / XhRec / bigo-live-recorder / bililive-go / screc / streamget）与文档，adapter 参数、签名、接口、档位、加密逐字节对齐。

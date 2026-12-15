@@ -1,0 +1,80 @@
+:root {
+  --bg: #f4f6fb;
+}
+
+html.theme-dark {
+  --bg: #05070c;
+}
+
+.app-stage {
+  position: relative;
+  width: 100%;
+  min-height: var(--app-height, 100dvh);
+  height: var(--app-height, 100dvh);
+  background: var(--bg);
+  overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: manipulation;
+}
+
+.app-content {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background-color: var(--app-bg-solid, #f2f2f7);
+  border-radius: inherit;
+}
+
+.app-overlay-root {
+  position: absolute;
+  inset: 0;
+  z-index: 600;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.app-tab-pane__inner {
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--app-bg-solid, #f2f2f7);
+}
+
+.app-push__bar {
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+
+.app-push__bar::after {
+  content: none;
+}
+
+.app-content .h-dvh, .app-content .min-h-dvh, html[data-shell='native'] .h-dvh, html[data-shell='native'] .min-h-dvh, html[data-standalone='1'] .h-dvh, html[data-standalone='1'] .min-h-dvh {
+  height: 100% !important;
+  max-height: 100% !important;
+  min-height: 0 !important;
+}
+
+.app-content .auth-viewport, .app-content .login-screen, .app-content .auth-boot {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: auto;
+  height: auto;
+  max-height: none;
+  min-height: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  border-radius: inherit;
+}
+
+

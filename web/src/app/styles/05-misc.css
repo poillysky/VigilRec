@@ -1,0 +1,40 @@
+::selection {
+  background: var(--selection-bg, color-mix(in srgb, var(--login-blue) 26%, transparent));
+  color: inherit;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-tab-item {
+    transition: none !important;
+  }
+}
+
+.app-push__bar {
+  padding-left: max(var(--page-pad-x), calc((100% - 760px) / 2));
+  padding-right: max(var(--page-pad-x), calc((100% - 760px) / 2));
+}
+
+.app-hub__scroll {
+  width: 100%;
+  max-width: 792px;
+  margin-inline: auto;
+}
+
+.app-push__body.settings-push-body {
+  width: 100%;
+  max-width: 792px;
+  margin-inline: auto;
+}
+
+:where(a, button, [role='button'], [role='tab'], [role='menuitem'], summary):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--login-blue) 72%, transparent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-tabbar__inner, .app-tab-item, .app-tab-item svg {
+    transition: none !important;
+  }
+}
+
+

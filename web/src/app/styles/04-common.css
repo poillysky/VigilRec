@@ -1,0 +1,33 @@
+.app-push__bar {
+  min-height: 40px;
+  padding: calc(2px + var(--nav-safe-top)) 6px 3px;
+}
+
+.app-push__back {
+  color: var(--login-blue);
+  font-size: 16px;
+  font-weight: 450;
+  min-height: 38px;
+  padding: 0 4px 0 0;
+}
+
+.app-push__title {
+  font-weight: 600;
+  letter-spacing: -0.024em;
+}
+
+html.theme-dark .app-push {
+  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.45);
+}
+
+.toast {
+  border-radius: 12px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
+  border: 0;
+}
+
+html.theme-dark .toast {
+  background: rgba(58, 58, 60, 0.92);
+}
+
+

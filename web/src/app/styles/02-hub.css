@@ -1,0 +1,5 @@
+.app-hub__scroll {
+  padding: calc(6px + var(--nav-safe-top)) var(--page-pad-x) 20px;
+}
+
+

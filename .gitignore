@@ -24,10 +24,11 @@ config.yml
 .claude/
 
 # 前端依赖与产物
-# `web/dist` 由 `npm run build` 生成，再被 `crates/httpd` 的 rust-embed 内嵌。
+# `web/out` 由 `npm run build` 生成，再被 `crates/httpd` 的 rust-embed 内嵌。
 # 不入库：release 构建前必须先跑前端构建（见 docs/05-构建测试与运维.md §2.2）。
 /web/node_modules/
-/web/dist/
+/web/out/
+/web/.next/
 web/*.tsbuildinfo
 
 # 系统与编辑器垃圾

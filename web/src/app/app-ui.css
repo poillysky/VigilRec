@@ -1,0 +1,19 @@
+/* 全局样式入口：@import 顺序即级联顺序（勿调换）。
+ *
+ * 01-base     基础 reset / 变量 / 排版
+ * 02-hub      首页 hub 滚动容器
+ * 03-push     Push 子页
+ * 04-common   通用：push 顶栏 / Toast
+ * 05-misc     全局细化（选中 / 动效降级）
+ * 06-auth     登录注册
+ * 07-modal    模态框
+ * 08-shell    外壳与底部导航
+ */
+@import "./styles/01-base.css";
+@import "./styles/02-hub.css";
+@import "./styles/03-push.css";
+@import "./styles/04-common.css";
+@import "./styles/05-misc.css";
+@import "./styles/06-auth.css";
+@import "./styles/07-modal.css";
+@import "./styles/08-shell.css";

@@ -3,7 +3,7 @@
 //! # 为什么内嵌而不是外挂 `dist/`
 //!
 //! 目标是**纯 Rust 单二进制**：用户下载一个 `vigilrecd` 就能跑，不该再要求
-//! 他「把 web 目录放到某个位置」。`rust-embed` 在编译期把 `web/dist` 打进
+//! 他「把 web 目录放到某个位置」。`rust-embed` 在编译期把 `web/out` 打进
 //! 可执行文件，运行时零文件依赖。
 //!
 //! 代价是**改前端必须重新编译**——开发期用 `vite dev`（代理到 `:18080`），
@@ -11,7 +11,7 @@
 //!
 //! # 目录缺失时的行为
 //!
-//! `web/dist` 不存在（没跑过 `npm run build`）时 `rust-embed` 会编译失败。
+//! `web/out` 不存在（没跑过 `npm run build`）时 `rust-embed` 会编译失败。
 //! 这里用 `#[cfg(debug_assertions)]` 区分：debug 构建允许缺失并返回一段提示
 //! HTML，release 构建要求必须存在——发版包里没有前端是不可接受的。
 
@@ -21,9 +21,10 @@ use axum::response::{IntoResponse, Response};
 
 /// 内嵌的前端产物目录。
 ///
-/// `folder = "../web/dist"` 是相对 `crates/httpd/` 的路径。
+/// `folder = "../../web/out"` 是相对 `crates/httpd/` 的路径；`web/out` 由
+/// `next build`（`output: 'export'`）产出。
 #[derive(rust_embed::RustEmbed)]
-#[folder = "../../web/dist"]
+#[folder = "../../web/out"]
 struct Assets;
 
 /// SPA 入口文件名。
@@ -37,7 +38,7 @@ const MISSING_HINT: &str = "<!doctype html><meta charset=\"utf-8\">\
 <h2>前端产物不存在</h2>\
 <p>先构建前端：</p>\
 <pre>cd web &amp;&amp; npm run build</pre>\
-<p>开发期也可以直接跑 <code>npm run dev</code>（Vite 会把 <code>/api</code> 代理到 8080）。</p>\
+<p>开发期也可以直接跑 <code>npm run dev</code>（Next 会把 <code>/api</code> 代理到 18080）。</p>\
 </body>";
 
 /// 把请求路径映射成资源名。
@@ -94,19 +95,36 @@ pub fn resolve(uri: &Uri, spa_fallback: bool) -> Response {
 
 /// 构造一个静态文件响应。
 fn file_response(name: &str, file: rust_embed::EmbeddedFile) -> Response {
-    let mime = mime_guess::from_path(name).first_or_octet_stream();
+    // `.webmanifest` 必须给 `application/manifest+json`（部分 mime_guess 版本会
+    // 落到 `application/octet-stream`，浏览器据此可能拒绝识别 manifest）。
+    let content_type = if name.ends_with(".webmanifest") {
+        "application/manifest+json".to_string()
+    } else {
+        mime_guess::from_path(name)
+            .first_or_octet_stream()
+            .to_string()
+    };
     let mut resp = Body::from(file.data.into_owned()).into_response();
     let headers = resp.headers_mut();
     // `mime_guess` 对 `.js` 给 `text/javascript`，部分老浏览器要求
     // `application/javascript`；现代浏览器都认前者，这里不覆盖。
-    if let Ok(v) = HeaderValue::from_str(mime.as_ref()) {
+    if let Ok(v) = HeaderValue::from_str(&content_type) {
         headers.insert(header::CONTENT_TYPE, v);
     }
     // 带内容哈希的产物可以长缓存；`index.html` 绝不能缓存，否则发版后
-    // 用户拿到旧 HTML 去引用已被清掉的老 chunk，整页白屏。
-    let cache = if name == INDEX_FILE || name.ends_with(".html") {
+    // 用户拿到旧 HTML 去引用已被清掉的老 chunk，整页白屏。PWA 相关文件
+    // （service worker、manifest）也必须 no-cache，否则浏览器缓存旧版本，
+    // 更新要等过期才生效，PWA 安装与升级体验都会被卡住。
+    let cache = if name == INDEX_FILE
+        || name.ends_with(".html")
+        || name == "sw.js"
+        || name.ends_with(".webmanifest")
+    {
         "no-cache"
-    } else if name.starts_with("assets/") || name.contains("/assets/") {
+    } else if name.starts_with("assets/")
+        || name.contains("/assets/")
+        || name.starts_with("_next/static/")
+    {
         "public, max-age=31536000, immutable"
     } else {
         "public, max-age=3600"

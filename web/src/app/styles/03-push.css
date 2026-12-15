@@ -1,0 +1,308 @@
+.app-push {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--app-bg-solid, #f2f2f7);
+  background-image: var(--app-bg);
+  color: var(--ink);
+  animation: app-push-in 0.32s var(--ease-ios) both;
+  box-shadow: -8px 0 24px rgba(var(--shadow-color), 0.06);
+}
+
+.app-push.app-push--back {
+  animation: app-push-back-in 0.26s var(--ease-ios) both;
+  box-shadow: none;
+}
+
+@keyframes app-push-back-in {
+  from {
+    opacity: 0.4;
+    transform: scale(1.015);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.app-push.app-push--settled {
+  animation: none;
+  transform: none;
+}
+
+@keyframes app-push-in {
+  from {
+    transform: translate3d(100%, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-push, .app-push.app-push--back {
+    animation: none;
+    box-shadow: none;
+  }
+}
+
+.app-push__bar {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 40px;
+  padding: calc(2px + var(--nav-safe-top)) 2px 3px;
+}
+
+.app-push__back {
+  position: relative;
+  z-index: 1;
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  min-height: 38px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--login-blue);
+  font-size: 16px;
+  font-weight: 400;
+  font-family: inherit;
+}
+
+.app-push__back:active {
+  background: rgba(0, 122, 255, 0.08);
+}
+
+.app-push__title {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 0;
+  display: block;
+  margin: 0;
+  max-width: min(52%, 220px);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.022em;
+  line-height: 20px;
+  color: var(--ink);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.app-push__right {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 40px;
+  min-height: 38px;
+  margin-left: auto;
+}
+
+.app-push__spacer {
+  width: 52px;
+  min-height: 38px;
+}
+
+.app-push__body {
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 8px var(--page-pad-x) 18px;
+  background: transparent;
+}
+
+.add-room-submit {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 50px;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #2f9bff 0%, #007aff 100%);
+  color: #fff;
+  font-family: inherit;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: 0 12px 26px -12px rgba(0, 122, 255, 0.65);
+  transition: transform 0.15s var(--ease-ios), opacity 0.15s var(--ease-ios);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.add-room-submit:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.add-room-submit:disabled {
+  opacity: 0.5;
+}
+
+.add-room-field {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 0 10px;
+}
+
+.add-room-field__label {
+  flex-shrink: 0;
+  min-width: 4em;
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 0.01em;
+  color: var(--mute);
+}
+
+.ios-group .add-room-field .add-room-select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ios-group .add-room-select {
+  min-height: 26px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font-weight: 500;
+  text-align: center;
+}
+
+.ios-group .add-room-select:active {
+  opacity: 0.5;
+}
+
+.add-room-textarea {
+  display: block;
+  width: 100%;
+  min-height: 96px;
+  padding: 2px 0 0;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: 16px;
+  line-height: 1.55;
+  color: var(--ink);
+  caret-color: var(--login-blue);
+  resize: none;
+}
+
+.add-room-textarea::placeholder {
+  color: var(--mute);
+  font-size: 15px;
+}
+
+.app-push__body.cand-page-body {
+  padding-bottom: 0;
+}
+
+.cand-page__search {
+  position: sticky;
+  top: -8px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 calc(-1 * var(--page-pad-x));
+  padding: 8px var(--page-pad-x);
+  background: color-mix(in srgb, var(--app-bg-solid) 86%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(16px);
+  backdrop-filter: saturate(180%) blur(16px);
+}
+
+.cand-page__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.cand-card {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  border: 1.5px solid transparent;
+  border-radius: 14px;
+  background: var(--ios-cell);
+  box-shadow: var(--shadow-card);
+  text-align: left;
+  transition: border-color 0.16s var(--ease-ios), transform 0.16s var(--ease-ios);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.cand-card:active {
+  transform: scale(0.98);
+}
+
+.cand-card--on {
+  border-color: var(--login-blue);
+}
+
+html.theme-dark .cand-card, .dark .cand-card {
+  box-shadow: none;
+}
+
+.cand-page__foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 12px calc(-1 * var(--page-pad-x)) 0;
+  padding: 10px var(--page-pad-x);
+  border-top: 0.5px solid var(--hairline);
+  background: color-mix(in srgb, var(--app-bg-solid) 86%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+}
+
+.cand-page__count {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
+}
+
+.cand-page__submit {
+  flex-shrink: 0;
+  height: 44px;
+  padding: 0 22px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--login-blue);
+  color: #fff;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  box-shadow: 0 8px 18px -8px rgba(0, 122, 255, 0.6);
+  transition: transform 0.15s var(--ease-ios), opacity 0.15s var(--ease-ios);
+}
+
+.cand-page__submit:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.cand-page__submit:disabled {
+  opacity: 0.45;
+}
+
+

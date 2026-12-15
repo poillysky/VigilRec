@@ -1,0 +1,266 @@
+@import "tailwindcss" source(none);
+@import "./app-ui.css";
+@source "..";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-foreground: var(--foreground);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --color-border: var(--border);
+  --radius-lg: var(--radius);
+}
+
+:root {
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display',
+    'Helvetica Neue', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    sans-serif;
+  --foreground: #000000;
+  --border: rgba(60, 60, 67, 0.18);
+  --radius: 0.75rem;
+}
+
+.dark {
+  --foreground: #f5f5f7;
+  --border: rgba(84, 84, 88, 0.45);
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  html {
+    @apply text-foreground font-sans;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    color-scheme: light;
+    --app-height: 100dvh;
+    --keyboard-inset: 0px;
+    --form-keyboard-inset: 0px;
+    --form-lift: 0px;
+    --vv-height: 100dvh;
+    --vv-offset-top: 0px;
+    height: var(--app-height, 100dvh);
+    overflow: hidden;
+    overscroll-behavior: none;
+    background-color: #f4f6fb;
+  }
+  html.dark {
+    color-scheme: dark;
+    background-color: #05070c;
+  }
+  body {
+    margin: 0;
+    padding: 0;
+    height: var(--app-height, 100dvh);
+    min-height: var(--app-height, 100dvh);
+    max-height: none;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background-color: #f4f6fb;
+    touch-action: manipulation;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  .dark body {
+    background-color: #05070c;
+  }
+  body > * {
+    height: var(--app-height, 100dvh);
+    min-height: 0;
+  }
+}
+
+@supports (height: 100dvh) {
+  html:not([data-standalone='1']) {
+    --app-height: 100dvh;
+  }
+}
+html[data-standalone='1'] {
+  --app-height: 100dvh;
+}
+
+html[data-standalone='1'], html[data-standalone='1'] body, html[data-standalone='1'] body > * {
+  height: var(--app-height, 100dvh);
+  min-height: var(--app-height, 100dvh);
+}
+html[data-standalone='1'], html[data-shell='native'] {
+  --sab: max(env(safe-area-inset-bottom, 0px), 20px);
+  --sat: max(env(safe-area-inset-top, 0px), 0px);
+}
+html[data-keyboard='1'], html[data-page-lock='1'], html[data-scroll-lock='1'] {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+}
+
+html[data-keyboard='1'] body, html[data-page-lock='1'] body, html[data-scroll-lock='1'] body {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+}
+
+html[data-keyboard='1'] .app-shell, html[data-page-lock='1'] .app-shell, html[data-scroll-lock='1'] .app-shell, html[data-keyboard='1'] .auth-viewport, html[data-page-lock='1'] .auth-viewport, html[data-keyboard='1'] .app-content, html[data-page-lock='1'] .app-content {
+  overflow: hidden !important;
+  overflow-x: hidden !important;
+  overscroll-behavior: none !important;
+}
+html[data-keyboard='1'] .app-tabbar {
+  opacity: 0.92;
+}
+@property --form-lift {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 0px;
+}
+
+@property --form-keyboard-inset {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 0px;
+}
+
+html[data-keyboard='1'] .app-push, html[data-page-lock='1'] .app-push {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+  touch-action: none !important;
+}
+
+html[data-keyboard='1'] .app-push__body, html[data-page-lock='1'] .app-push__body {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+  touch-action: none !important;
+  -webkit-overflow-scrolling: auto;
+}
+html[data-page-lock='1'] .login-screen, html[data-keyboard='1'] .login-screen, html[data-scroll-lock='1'] .login-screen, html[data-page-lock='1'] .auth-viewport, html[data-keyboard='1'] .auth-viewport, html[data-scroll-lock='1'] .auth-viewport {
+  overflow: auto !important;
+  overscroll-behavior: auto !important;
+  touch-action: pan-y !important;
+  -webkit-overflow-scrolling: touch;
+}
+.login-screen, .auth-viewport {
+  transform: translate3d(0, calc(-1 * var(--form-lift, 0px)), 0);
+  transition: transform 0.28s cubic-bezier(0.25, 1, 0.5, 1);
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .login-screen, .auth-viewport {
+    transition: none;
+  }
+}
+html[data-form-keyboard='1'] .login-screen, html[data-form-keyboard='1'] .auth-viewport {
+  padding-bottom: calc(var(--form-keyboard-inset, 0px) + 16px) !important;
+  scroll-padding-bottom: calc(var(--form-keyboard-inset, 0px) + 16px);
+  transition: padding-bottom 0.28s cubic-bezier(0.25, 1, 0.5, 1);
+}
+html[data-form-keyboard='1'] .app-tabbar {
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(0, 110%, 0);
+}
+
+.app-tabbar {
+  transition:
+    opacity 0.28s cubic-bezier(0.25, 1, 0.5, 1),
+    transform 0.34s cubic-bezier(0.25, 1, 0.5, 1),
+    max-height 0.28s cubic-bezier(0.25, 1, 0.5, 1),
+    height 0.28s cubic-bezier(0.25, 1, 0.5, 1),
+    padding 0.28s cubic-bezier(0.25, 1, 0.5, 1);
+}
+html, body, * {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+*::-webkit-scrollbar {
+  width: 0 !important;
+  height: 0 !important;
+  display: none !important;
+  background: transparent;
+}
+@keyframes fade-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@layer utilities {
+  .animate-fade-in-up {
+    animation: fade-in-up 0.4s ease-out both;
+  }
+}
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 30;
+  opacity: 0.018;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+  background-size: 256px 256px;
+}
+@layer base {
+  a, button, input, textarea, select {
+    @apply transition-colors duration-150;
+  }
+}
+@supports (view-transition-name: none) {
+  ::view-transition-old(root) {
+    animation: vt-slide-out-left 250ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+  ::view-transition-new(root) {
+    animation: vt-slide-in-right 250ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+  .vt-back::view-transition-old(root) {
+    animation: vt-slide-out-right 250ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+  .vt-back::view-transition-new(root) {
+    animation: vt-slide-in-left 250ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+}
+
+@keyframes vt-slide-out-left {
+  to {
+    opacity: 0.6;
+    transform: translateX(-25%);
+  }
+}
+
+@keyframes vt-slide-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(30%);
+  }
+}
+
+@keyframes vt-slide-out-right {
+  to {
+    opacity: 0.6;
+    transform: translateX(25%);
+  }
+}
+
+@keyframes vt-slide-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(-30%);
+  }
+}
+
+
