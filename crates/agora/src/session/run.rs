@@ -649,6 +649,10 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 // 保持同一个裸流分片：解包器复位到「等新连接的 IDR」，
                                 // 保留已缓存的 SPS/PPS，切换前后是同一条 Annex-B 流。
                                 video.reset_for_switch();
+                                // 热备切换把 reorder 计数清零（RtpReorder::new），
+                                // 「开录后」基线失效；清空后下面的 mark_post_start!() 重取。
+                                post_start_base.depack = None;
+                                post_start_base.reorder_rtx = None;
                                 let old = std::mem::replace(&mut sess, next_sess);
                                 current_video_ssrc = sess.current_video_ssrc;
                                 current_audio_ssrc = sess.current_audio_ssrc;
@@ -1092,6 +1096,11 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                         ));
                     }
                     let part = video.seal_for_rejoin();
+                    // 重进房经 reset_stream_state() 把 depack/reorder 计数清零，
+                    // 旧基线作废（否则收尾 n2 - n 无符号下溢 panic）；清空后新
+                    // 一轨的首个关键帧对齐时由 mark_post_start!() 重取。
+                    post_start_base.depack = None;
+                    post_start_base.reorder_rtx = None;
                     audio.follow(part, video.current_name_secs());
                     if let Err(e) = emit_ready_parts(&job, video.drain_sealed(), &mut audio, false)
                     {
@@ -1164,13 +1173,13 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
         {
             let (n2, d2, l2, r2) = video.depack.stats();
             (
-                n2 - n,
-                d2 - d,
-                l2 - l,
-                r2 - r,
-                video.reorder.gaps() - g,
-                video.reorder.late() - la,
-                super::recv::rtx_seen() - rt,
+                n2.saturating_sub(n),
+                d2.saturating_sub(d),
+                l2.saturating_sub(l),
+                r2.saturating_sub(r),
+                video.reorder.gaps().saturating_sub(g),
+                video.reorder.late().saturating_sub(la),
+                super::recv::rtx_seen().saturating_sub(rt),
             )
         } else {
             // 整场没有对齐出画面：增量无意义，全 0 由 nalus/dropped 总量说话。
