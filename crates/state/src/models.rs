@@ -224,6 +224,11 @@ pub struct RoomRecord {
     /// 不再因旧用户名查不到而被误判「不存在」（docs/04 §4）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_model_id: Option<String>,
+    /// 平台侧房间类型（鲍鱼 App 枚举：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级）。
+    ///
+    /// 0 兼作「未知/免费」缺省值：其它平台恒 0，不渲染徽标。
+    #[serde(default)]
+    pub room_type: i64,
     /// 上次已知直播状态（`LiveStatus::as_str()` 线上值）。
     #[serde(default)]
     pub last_live_status: String,

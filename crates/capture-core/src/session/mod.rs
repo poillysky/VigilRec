@@ -239,6 +239,17 @@ impl SessionRunner {
         self.tracker.as_ref().map(|t| t.part_no()).unwrap_or(0)
     }
 
+    /// 本 part 已累计的时长（秒，来自挂着的 tracker；未挂时 0）。
+    ///
+    /// run 层切分续录时用它累计下一 part 的时长基线（`resume_from` 的
+    /// `accumulated_sec`）。必须在 `finish()` 之前读（`finish()` 会消费 runner）。
+    pub fn part_duration_sec(&self) -> f64 {
+        self.tracker
+            .as_ref()
+            .map(|t| t.part_duration_sec())
+            .unwrap_or(0.0)
+    }
+
     /// 本 part 最后写出的分片序号（无写出时为 `None`）。
     pub fn last_seq(&self) -> Option<u64> {
         self.ordered.last_written()

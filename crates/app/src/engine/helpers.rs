@@ -542,6 +542,11 @@ pub(super) fn source_error_end(
         E::Decrypt(_) => StreamEnd::sources(MediaEnd::Fatal, "decrypt_failed", message)
             .with_retryable(false)
             .with_recovery(Recovery::Stop),
+        // 平台权限错误（鲍鱼游客 1003 换号后仍 1003）：该房间再试也没用，
+        // 走 Stop → 调度解除武装、移出待办（不再重试该房间）。
+        E::Denied(_) => StreamEnd::sources(MediaEnd::Fatal, "permission_denied", message)
+            .with_retryable(false)
+            .with_recovery(Recovery::Stop),
     }
 }
 

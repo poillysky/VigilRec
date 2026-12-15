@@ -348,6 +348,7 @@ fn runtime_state_serializes_as_legacy_string() {
             "online",
             "online_kind",
             "room_name",
+            "room_type",
             "state",
             "stream_plan",
         ]

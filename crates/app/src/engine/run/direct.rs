@@ -100,7 +100,7 @@ impl Engine {
             Ok((_out, bytes)) => bytes,
             Err(e) if should_fall_back_to_single_connection(&e) => {
                 tracing::warn!(error = %e, "直链不支持分块，回退单连接下载");
-                Mp4Downloader::new()
+                match Mp4Downloader::new()
                     .download(
                         c.client.as_ref(),
                         &direct.url,
@@ -110,20 +110,43 @@ impl Engine {
                         cancel_arc.as_ref(),
                     )
                     .await
-                    .map_err(|e| {
-                        StreamEnd::protocol(
+                {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        if let Some(t) = progress_tick.as_ref() {
+                            t.abort();
+                        }
+                        let _ = self.repo.finish_session(
+                            session.id,
+                            Self::ts_ms(),
+                            0,
+                            0,
+                            SessionStatus::Failed,
+                        );
+                        return Err(StreamEnd::protocol(
                             MediaEnd::Fatal,
                             "download_failed",
                             format!("直链下载失败：{e}"),
-                        )
-                    })?
+                        ));
+                    }
+                }
             }
             Err(e) => {
+                if let Some(t) = progress_tick.as_ref() {
+                    t.abort();
+                }
+                let _ = self.repo.finish_session(
+                    session.id,
+                    Self::ts_ms(),
+                    0,
+                    0,
+                    SessionStatus::Failed,
+                );
                 return Err(StreamEnd::protocol(
                     MediaEnd::Fatal,
                     "download_failed",
                     format!("直链分块下载失败：{e}"),
-                ))
+                ));
             }
         };
         if let Some(t) = progress_tick {

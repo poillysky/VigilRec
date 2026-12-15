@@ -466,6 +466,9 @@ impl Engine {
             tracing::debug!(room_id, part_no, ended_init, "part 收工 init 继承记录");
             // 清单时间轴终值必须在 `finish()` 拿走 runner 之前取，切分续录要接着用。
             let part_timeline_ms = runner.timeline_ms();
+            // 本 part 已录时长同理：tracker 是值语义，runner 里的那份只改自己，
+            // 外层 tracker 从未 add_fragment，必须从 runner 现读（否则恒 0）。
+            let part_duration_sec = runner.part_duration_sec();
             let summary = runner.finish();
             bridge.abort();
 
@@ -517,7 +520,7 @@ impl Engine {
             if sealed {
                 let last_seq = last_seq.unwrap_or(0);
                 // 先取本 part 已录时长（seal 会清零），累计给下一 part 续录基线。
-                accumulated_sec += tracker.part_duration_sec();
+                accumulated_sec += part_duration_sec;
                 tracker.seal(Self::ts_ms());
 
                 // 首次切分：part0 之前按「单片」口径 `<host>_<ts>_<seq:06>` 落盘，

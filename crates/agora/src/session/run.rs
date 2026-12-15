@@ -185,6 +185,10 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
             let mut pli_at = tokio::time::Instant::now() + Duration::from_secs(PLI_INTERVAL_SECS);
             // 丢洞后的紧急关键帧请求时刻。`None` = 当前没有未处理的洞。
             let mut gap_pli_at: Option<tokio::time::Instant> = None;
+            // 等 IDR 的升级状态：见「洞」时起算，跨过一次重订阅后继续计时。
+            // `None` = 现在没在等 IDR。idr_wait_resub = 本轮已做过 1 次重订阅。
+            let mut idr_wait_since: Option<tokio::time::Instant> = None;
+            let mut idr_wait_resub = false;
             let mut nack_at = tokio::time::Instant::now() + Duration::from_millis(NACK_INTERVAL_MS);
             let mut check_at = tokio::time::Instant::now();
             let mut resub_count = 0u32;
@@ -759,6 +763,20 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 media_ssrc = *s;
                             }
                             video_track = Some(track.clone());
+                            // 刚拿到视频轨就主动要一个关键帧：网关在订阅后不会
+                            // 主动补 IDR，周期 PLI 要等 join+3s、gap-PLI 还要
+                            // 先见洞再等 300ms 宽限——白等几秒（实测起录 9.6s）。
+                            if media_ssrc != 0 {
+                                let pli = PictureLossIndication {
+                                    sender_ssrc: 0,
+                                    media_ssrc,
+                                };
+                                if let Err(e) = track.write_rtcp(vec![Box::new(pli)]).await {
+                                    tracing::debug!(error = %e, "首个 PLI 发送失败");
+                                } else {
+                                    tracing::info!("视频轨到手，立即发 PLI 请求关键帧");
+                                }
+                            }
                         }
                         spawn_poller(track, is_video, sess.pkt_tx.clone(), sess.ended_tx.clone());
                     }
@@ -784,16 +802,23 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             }
                             let split = video.push(pkt);
                             // 检测到洞即武装：NACK 已由下方周期请求重传，这里给
-                            // 300ms 宽限（RTX 大概率秒到）；到期洞仍在就发紧急 PLI
-                            // 催 IDR，让关键帧赶在 512 包缓冲 flush 之前排队——
-                            // 等 flush（约 3.5s）才发 PLI 的话 IDR 只能在修复态里
-                            // 白等，1 包丢失照样陪葬 4s GOP（实测 fps 13.85）。
+                            // 100ms 宽限（RTX 大概率秒到；实测 RTX 常不回包，300ms
+                            // 宽限白等 → 2026-12-15 砍到 100ms）；到期洞仍在就发
+                            // 紧急 PLI 催 IDR，让关键帧赶在 512 包缓冲 flush 之前
+                            // 排队——等 flush（约 3.5s）才发 PLI 的话 IDR 只能在
+                            // 修复态里白等，1 包丢失照样陪葬 4s GOP（实测 fps 13.85）。
                             if video.reorder.has_holes() && gap_pli_at.is_none() {
                                 gap_pli_at = Some(tokio::time::Instant::now());
+                            }
+                            // 见洞即开始「等 IDR」计时（D 的起点，精确到洞出现那一刻）。
+                            if started && video.reorder.has_holes() && idr_wait_since.is_none() {
+                                idr_wait_since = Some(tokio::time::Instant::now());
                             }
                             if !started && video.is_started() {
                                 started = true;
                                 mark_post_start!();
+                                idr_wait_since = None;
+                                idr_wait_resub = false;
                                 // 恢复出画面 = 上一轮断线/换轨已经恢复，连续重连计数清零。
                                 rejoin_count = 0;
                                 resub_count = 0;
@@ -895,7 +920,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             }
                             pli_at = now + Duration::from_secs(PLI_INTERVAL_SECS);
                         }
-                        // 丢洞后的紧急 PLI：见洞武装，300ms 宽限（给 NACK/RTX
+                        // 丢洞后的紧急 PLI：见洞武装，100ms 宽限（给 NACK/RTX
                         // 一次机会）后仍缺就发。洞在缓冲挂着（未 flush、未进
                         // 修复态）也发：提前催 IDR 让它赶在 flush 前排队，flush
                         // 一出洞 IDR 紧随其后，修复态只吞洞前残帧而非整个 GOP。
@@ -914,9 +939,13 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         {
                                             tracing::debug!(error = %e, "紧急 PLI 发送失败");
                                         }
-                                        tracing::info!("检测到丢包洞，已加发 PLI 请求关键帧");
+                                        tracing::info!(
+                                            rtx = super::recv::rtx_seen(),
+                                            holes = video.reorder.has_holes(),
+                                            "检测到丢包洞，已加发 PLI 请求关键帧"
+                                        );
                                     }
-                                    gap_pli_at = Some(now + Duration::from_millis(300));
+                                    gap_pli_at = Some(now + Duration::from_millis(100));
                                 } else {
                                     gap_pli_at = None;
                                 }
@@ -1011,6 +1040,9 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     last_frame_count = video.frames;
                                     last_frame_at = now;
                                     resub_count = 0;
+                                    // 帧在落盘 = IDR 已填洞 → 等 IDR 的计时清掉。
+                                    idr_wait_since = None;
+                                    idr_wait_resub = false;
                                 } else {
                                     let idle = now.duration_since(last_frame_at).as_secs_f64();
                                     if idle >= VIDEO_STALL_SEC {
@@ -1066,6 +1098,50 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         }
                                     }
                                 }
+                            }
+                            // D：等 IDR 超时升级（2026-12-15）。
+                            // 实测网关不回 RTX，洞只能靠 PLI 催 IDR 填。正常 1–3s 就
+                            // 来；若「仍在等 IDR」持续 IDR_WAIT_ESCALATE_SECS 还没来，
+                            // 先重订阅一次视频流（催 on_add + 新 PLI），再等一个周期
+                            // 还没来就 RoundEnd::Rejoin（换连接）。见洞的条件 =
+                            // reorder 有洞 或 解包器仍处修复态。
+                            if started && (video.reorder.has_holes() || video.depack.is_damaged()) {
+                                let since = *idr_wait_since.get_or_insert(now);
+                                let waited = now.duration_since(since).as_secs();
+                                match idr_wait_action(waited, idr_wait_resub) {
+                                    IdrWaitAction::KeepWaiting => {}
+                                    IdrWaitAction::Resubscribe => {
+                                        idr_wait_resub = true;
+                                        idr_wait_since = Some(now);
+                                        tracing::warn!(
+                                            waited,
+                                            "等 IDR 超时，重订阅视频流并再发 PLI"
+                                        );
+                                        if let Some(stream_id) = &last_video_stream {
+                                            outbox.extend(video_high_stream_json(stream_id));
+                                        }
+                                        if media_ssrc != 0 {
+                                            if let Some(track) = video_track.as_ref() {
+                                                let pli = PictureLossIndication {
+                                                    sender_ssrc: 0,
+                                                    media_ssrc,
+                                                };
+                                                let _ = track.write_rtcp(vec![Box::new(pli)]).await;
+                                            }
+                                        }
+                                    }
+                                    IdrWaitAction::Rejoin => {
+                                        tracing::warn!(
+                                            waited,
+                                            "等 IDR 超时（重订阅后仍无），换连接重进房"
+                                        );
+                                        break Ok(RoundEnd::Rejoin);
+                                    }
+                                }
+                            } else if idr_wait_since.is_some() {
+                                // 洞愈合 / 修复态已退出 → 等 IDR 完成，清计时。
+                                idr_wait_since = None;
+                                idr_wait_resub = false;
                             }
                         }
                     }
@@ -1276,6 +1352,32 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
         streamed,
         part_count,
     })
+}
+
+/// 「等 IDR」升级决定（D，2026-12-15）：洞已存在 `waited` 秒时该做什么。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum IdrWaitAction {
+    /// 还没到阈值，继续等（PLI 已在 100ms 节拍上催）。
+    KeepWaiting,
+    /// 到阈值：重订阅一次视频流 + 再发 PLI。
+    Resubscribe,
+    /// 重订阅后还等了一个阈值：换连接重进房。
+    Rejoin,
+}
+
+/// 等 IDR 超时升级判定。
+///
+/// 实测网关不回 RTX，洞只能靠 PLI 催 IDR 填（正常 1–3s）；超过
+/// `IDR_WAIT_ESCALATE_SECS` 记为「没人理」→ 先 `Resubscribe`，再一个阈值
+/// 仍无 IDR → `Rejoin`。
+pub(super) fn idr_wait_action(waited_secs: u64, already_resubscribed: bool) -> IdrWaitAction {
+    if waited_secs < IDR_WAIT_ESCALATE_SECS {
+        IdrWaitAction::KeepWaiting
+    } else if already_resubscribed {
+        IdrWaitAction::Rejoin
+    } else {
+        IdrWaitAction::Resubscribe
+    }
 }
 
 pub(super) fn next_wake(

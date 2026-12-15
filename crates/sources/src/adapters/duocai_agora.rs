@@ -15,7 +15,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::error::SourceError;
-use crate::kiwi::{duocai_guest_login, Cred, DuocaiIdentity, Signer, ENDPOINT_9648};
+use crate::kiwi::{duocai_guest_login, Cred, DuocaiIdentity};
+use crate::types::{ProxyLeg, WebRtcPlan};
 
 const SIGN_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -156,201 +157,67 @@ pub fn relogin() -> Result<DuocaiIdentity, SourceError> {
     Ok(id)
 }
 
-fn resolve_uid(id: &DuocaiIdentity, uid: &str) -> String {
-    if uid.trim().is_empty() {
-        if id.user_id.trim().is_empty() {
-            crate::kiwi::DUOCAI_DEFAULT_UID.to_string()
-        } else {
-            id.user_id.clone()
-        }
-    } else {
-        uid.to_string()
-    }
-}
-
-fn signer_for(id: &DuocaiIdentity) -> Signer {
-    Signer::new(
-        crate::kiwi::Identity {
-            jwt: id.jwt.clone(),
-            apns: id.apns.clone(),
-            user_id: id.user_id.clone(),
-        },
-        SIGN_TIMEOUT,
-    )
-}
-
-/// 主路径：9648 `/go/ws/chat`（对齐参考项目）。
-fn do_sign(id: &DuocaiIdentity, channel: &str, uid: &str) -> Result<Cred, SourceError> {
-    let use_uid = resolve_uid(id, uid);
-    signer_for(id)
-        .sign_on(ENDPOINT_9648, channel, &use_uid)
-        .map_err(|e| SourceError::Upstream(format!("多彩 Agora 签发失败（9648）: {e}")))
-}
-
-/// 备用路径：9875 旧网关（实测仍能签发 007e，仅在 9648 连续失败时启用）。
-fn do_sign_legacy(id: &DuocaiIdentity, channel: &str, uid: &str) -> Result<Cred, SourceError> {
-    let use_uid = resolve_uid(id, uid);
-    signer_for(id)
-        .sign(channel, &use_uid)
-        .map_err(|e| SourceError::Upstream(format!("多彩 Agora 签发失败（9875 兜底）: {e}")))
-}
-
-// ==================== Agora token 缓存（进房提速） ====================
-//
-// 多彩签 token 每次都要走 9648 WS 全握手（bootstrap→login/init→generate），
-// 比鲍鱼的 `sign_cached` 慢很多。这里加一层「channel|uid → Cred」缓存：
-// 命中直接返回，跳过整个握手；TTL 保守取 5 小时（Agora 官方 007e 默认 24h，
-// 留余量防服务端更短）。同时落盘，进程重启后仍命中。
-
-const TOKEN_TTL_MS: i64 = 5 * 60 * 60 * 1000;
-
-/// token 落盘文件：与身份同目录（data/secrets/duocai_agora_tokens.json）。
-fn token_cache_file() -> PathBuf {
-    let mut p = identity_file();
-    p.pop();
-    p.push("duocai_agora_tokens.json");
-    p
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct CachedToken {
-    cred: Cred,
-    expire_ms: i64,
-}
-
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-struct TokenDisk {
-    #[serde(default)]
-    entries: std::collections::HashMap<String, CachedToken>,
-}
-
-#[derive(Default)]
-struct TokenCacheState {
-    loaded: bool,
-    entries: std::collections::HashMap<String, CachedToken>,
-}
-
-fn token_cache() -> &'static Mutex<TokenCacheState> {
-    static C: std::sync::OnceLock<Mutex<TokenCacheState>> = std::sync::OnceLock::new();
-    C.get_or_init(|| Mutex::new(TokenCacheState::default()))
-}
-
-fn token_key(channel: &str, uid: &str) -> String {
-    format!("{channel}|{uid}")
-}
-
-fn token_cache_load(g: &mut TokenCacheState) {
-    if g.loaded {
-        return;
-    }
-    g.loaded = true;
-    let Ok(raw) = std::fs::read_to_string(token_cache_file()) else {
-        return;
-    };
-    let Ok(disk) = serde_json::from_str::<TokenDisk>(&raw) else {
-        return;
-    };
-    g.entries = disk.entries;
-}
-
-fn token_cache_get(channel: &str, uid: &str) -> Option<Cred> {
-    let key = token_key(channel, uid);
-    let mut g = token_cache().lock().unwrap_or_else(|e| e.into_inner());
-    token_cache_load(&mut g);
-    let now = now_ms();
-    match g.entries.get(&key) {
-        Some(t) if t.expire_ms > now => Some(t.cred.clone()),
-        _ => None,
-    }
-}
-
-fn token_cache_put(channel: &str, uid: &str, cred: &Cred) {
-    let key = token_key(channel, uid);
-    let mut g = token_cache().lock().unwrap_or_else(|e| e.into_inner());
-    token_cache_load(&mut g);
-    g.entries.insert(
-        key,
-        CachedToken {
-            cred: cred.clone(),
-            expire_ms: now_ms() + TOKEN_TTL_MS,
-        },
-    );
-    // 落盘（尽力而为）。
-    let disk = TokenDisk {
-        entries: g.entries.clone(),
-    };
-    if let Ok(json) = serde_json::to_string(&disk) {
-        let path = token_cache_file();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = write_private(&path, json.as_bytes());
-    }
-}
-
-/// 以 0600 写敏感文件（Unix）；其他平台退回普通写。
-///
-/// token 缓存含可进房的凭据，必须避免同机其他用户读取（常见 umask 会得到 0644）。
-fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        // 已存在的文件不会被 mode 改权限，显式收一次。
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        f.write_all(data)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, data)
-    }
-}
-
 /// 为某 channel 签一张多彩自己的 007e Agora token。
 ///
-/// 持久身份优先；若用持久身份签名失败（服务端拒绝旧 JWT），自动重登一次再签。
+/// **与半糖共用同一套签发实现**：`kiwi::sign_cached`（统一缓存 `agora_token.json`、
+/// 9648 kiwi_go 节点池候选优先 → 9875 兜底，TTL 24h）。多彩多一层「持久身份被拒 →
+/// 重登一次（覆写磁盘）再签」（`relogin`）。
 pub fn sign_duocai_agora(channel: &str, uid: &str) -> Result<Cred, SourceError> {
     if channel.is_empty() {
         return Err(SourceError::Upstream("多彩 Agora channel 为空".into()));
     }
-    // 先用该 channel 的缓存 token（跳过 9648 WS 握手，进房显著提速）。
-    if let Some(cred) = token_cache_get(channel, uid) {
-        tracing::debug!(channel, "多彩 agora token 命中缓存");
-        return Ok(cred);
-    }
-    let id = identity()?;
-    let cred = match do_sign(&id, channel, uid) {
-        Ok(c) => c,
+    let id_file = identity_file().to_string_lossy().into_owned();
+    // 统一缓存命中直接返回（`sign_cached` 内部先查缓存）。
+    match crate::kiwi::sign_cached(&id_file, SIGN_TIMEOUT, channel, uid) {
+        Ok(c) => Ok(c),
         Err(first) => {
-            // 持久身份被拒：重登一次（覆写磁盘）再试 9648。
-            let fresh = relogin()?;
-            match do_sign(&fresh, channel, uid) {
-                Ok(c) => c,
-                Err(second) => {
-                    // 9648 连续失败时启用 9875 旧网关兜底（实测仍可签发 007e）。
-                    tracing::warn!(
-                        channel,
-                        error = %second,
-                        "多彩 9648 签发失败，尝试 9875 兜底"
-                    );
-                    do_sign_legacy(&fresh, channel, uid).map_err(|third| {
-                        SourceError::Upstream(format!(
-                            "多彩 Agora 签发失败（9648 重登后仍失败，9875 兜底也失败）: \
-                             first={first}; second={second}; fallback={third}"
-                        ))
-                    })?
-                }
-            }
+            // 持久身份被拒：重登一次（覆写磁盘）再签（sign_cached 内部 9648→9875）。
+            let _fresh = relogin()?;
+            crate::kiwi::sign_cached(&id_file, SIGN_TIMEOUT, channel, uid).map_err(|second| {
+                SourceError::Upstream(format!(
+                    "多彩 Agora 签发失败（重登后仍失败）: first={first}; second={second}"
+                ))
+            })
         }
-    };
-    token_cache_put(channel, uid, &cred);
-    Ok(cred)
+    }
+}
+
+/// 签一个 channel 并组装 `WebRtcPlan`——半糖(449) 与多彩 `resolve` 的唯一实现。
+///
+/// 两个平台的 Agora 凭据走同一套 kiwi 签发，`WebRtcPlan` 的组装规则也只留这一份：
+/// - 永远现场签（`uid` 传空，由 kiwi 身份 `user_id` 顶）：不再有 `config.agora`
+///   的 app_id/token/uid 覆盖（适配器读 `cfg.agora.*` 违反红线 R8）；
+/// - `uid` 非纯数字（UUID 等）走字符串身份（`uid=0`、原文进 `uid_str`），与
+///   通用 Agora URL 解析同一判据；
+/// - 信令一律直连：实测直连 AP 四域名可达，走 api 腿代理反而受代理出口抖动连累。
+pub async fn sign_web_rtc_plan(channel: &str) -> Result<WebRtcPlan, SourceError> {
+    let ch = channel.to_string();
+    let cred = tokio::task::spawn_blocking(move || sign_duocai_agora(&ch, ""))
+        .await
+        .map_err(|e| SourceError::Upstream(format!("Agora 签发任务失败: {e}")))??;
+    web_rtc_plan(cred)
+}
+
+/// `Cred` → `WebRtcPlan`（`sign_web_rtc_plan` 的纯函数部分）。
+pub fn web_rtc_plan(cred: Cred) -> Result<WebRtcPlan, SourceError> {
+    if cred.app_id.trim().is_empty() {
+        return Err(SourceError::Upstream("Agora 签发未返回 appid".into()));
+    }
+    let uid_str = cred.uid.trim().to_string();
+    let parsed_uid = uid_str.parse::<u64>().ok();
+    let string_uid = !uid_str.is_empty() && parsed_uid.is_none();
+    if string_uid {
+        tracing::warn!(channel = %cred.channel, "Agora uid 非数字，按字符串身份进房");
+    }
+    Ok(WebRtcPlan {
+        app_id: cred.app_id,
+        channel: cred.channel,
+        token: cred.token,
+        uid: parsed_uid.unwrap_or(0),
+        uid_str,
+        string_uid,
+        proxy: ProxyLeg::Direct,
+    })
 }
 
 /// 强制用多彩身份登录一次并覆写磁盘（「游客登录」按钮语义：刷新持久身份）。
@@ -381,6 +248,43 @@ mod tests {
     #[test]
     fn empty_channel_rejected() {
         assert!(sign_duocai_agora("", "").is_err());
+    }
+
+    #[test]
+    fn web_rtc_plan_derives_string_uid_and_direct_leg() {
+        let numeric = Cred {
+            app_id: "app".into(),
+            channel: "ch".into(),
+            uid: "42".into(),
+            token: "007e".into(),
+        };
+        let p = web_rtc_plan(numeric).unwrap();
+        assert_eq!(p.app_id, "app");
+        assert_eq!(p.channel, "ch");
+        assert_eq!(p.token, "007e");
+        assert_eq!(p.uid, 42);
+        assert_eq!(p.uid_str, "42");
+        assert!(!p.string_uid);
+        assert_eq!(p.proxy, ProxyLeg::Direct);
+
+        let uuid = Cred {
+            app_id: "app".into(),
+            channel: "ch".into(),
+            uid: "0a1b-uuid".into(),
+            token: "007e".into(),
+        };
+        let q = web_rtc_plan(uuid).unwrap();
+        assert_eq!(q.uid, 0);
+        assert_eq!(q.uid_str, "0a1b-uuid");
+        assert!(q.string_uid);
+
+        let empty_app = Cred {
+            app_id: " ".into(),
+            channel: "ch".into(),
+            uid: "42".into(),
+            token: "007e".into(),
+        };
+        assert!(web_rtc_plan(empty_app).is_err());
     }
 
     const APNS_TEST: &str = "apns";

@@ -163,13 +163,10 @@ export function SettingsScreen() {
 
   return (
     <div className="app-hub">
-      <header
-        className="shrink-0 px-4 pb-2"
-        style={{ paddingTop: 'calc(var(--nav-safe-top) + 8px)' }}
-      >
-        <h1 className="truncate text-center text-[20px] font-normal tracking-[-0.01em] text-[var(--ink)]">
-          系统设置
-        </h1>
+      <header className="app-page-head">
+        <div className="app-page-head__side" />
+        <h1 className="app-page-title">系统设置</h1>
+        <div className="app-page-head__side app-page-head__side--right" />
       </header>
 
       <div className="app-hub__scroll">
@@ -427,15 +424,15 @@ function NetworkSection() {
 
   return (
     <div className="flex flex-col gap-5 pb-8 pt-2">
-      <div className="inline-flex w-full rounded-[9px] bg-[var(--ios-fill)] p-0.5">
+      <div className="seg">
         {NETWORK_TABS.map((t) => (
           <button
             key={t.key}
             type="button"
             onClick={() => setTab(t.key)}
             className={cn(
-              'flex-1 rounded-[7px] py-1.5 text-[13px] font-medium transition-colors',
-              tab === t.key ? 'bg-white text-[#007aff] shadow-sm' : 'text-[var(--mute)]',
+              'seg__item',
+              tab === t.key ? 'seg__item--active' : 'text-[var(--mute)]',
             )}
           >
             {t.label}
@@ -480,7 +477,7 @@ function NetworkSection() {
         type="button"
         disabled={busy}
         onClick={() => void testProxy()}
-        className="h-12 w-full rounded-[12px] bg-white text-[16px] font-semibold text-[#007aff] active:opacity-70 disabled:opacity-50"
+        className="h-12 w-full rounded-[12px] bg-white text-[16px] font-semibold text-[var(--brand)] active:opacity-70 disabled:opacity-50"
       >
         {busy ? '测试中…' : '测试代理连接'}
       </button>
@@ -514,14 +511,14 @@ function AppearanceSection() {
                 onClick={() => setThemeMode(o.value)}
                 className={cn(
                   'flex w-full flex-col items-center gap-2 rounded-[16px] border-2 bg-[var(--ios-cell)] p-2.5 transition-colors active:opacity-70',
-                  active ? 'border-[#007aff]' : 'border-transparent shadow-[var(--shadow-card)]',
+                  active ? 'border-[var(--brand)]' : 'border-transparent shadow-[var(--shadow-card)]',
                 )}
               >
                 <ThemePreview mode={o.value} active={active} />
                 <span
                   className={cn(
                     'flex flex-col items-center gap-1 text-[14px] font-medium',
-                    active ? 'text-[#007aff]' : 'text-[var(--ink)]',
+                    active ? 'text-[var(--brand)]' : 'text-[var(--ink)]',
                   )}
                 >
                   <Icon size={16} />
@@ -559,7 +556,7 @@ function ThemePreview({ mode, active }: { mode: ThemeMode; active: boolean }) {
         style={{ background: dark ? '#2c2c2e' : '#ffffff' }}
       />
       {active && (
-        <span className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[#007aff] text-white">
+        <span className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--brand)] text-white">
           <Check size={10} strokeWidth={3} />
         </span>
       )}
@@ -608,14 +605,14 @@ function AccountSection() {
   return (
     <div className="flex flex-col gap-5 pb-8 pt-2">
       <div className="card flex items-center gap-4 p-4">
-        <span className="flex h-16 w-16 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#5ac8fa] to-[#007aff] text-[24px] font-semibold text-white shadow-[0_8px_20px_rgba(0,122,255,0.3)]">
+        <span className="flex h-16 w-16 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#5ac8fa] to-[var(--brand)] text-[24px] font-semibold text-white shadow-[0_8px_20px_rgba(0,122,255,0.3)]">
           {(username || 'V').slice(0, 1).toUpperCase()}
         </span>
         <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
           <span className="max-w-full truncate text-[20px] font-semibold tracking-[-0.02em] text-[var(--ink)]">
             {username || '未设置用户名'}
           </span>
-          <span className="inline-flex items-center gap-1 rounded-full bg-[rgba(0,122,255,0.1)] px-2 py-0.5 text-[11px] font-medium text-[#007aff]">
+          <span className="inline-flex items-center gap-1 rounded-full bg-[rgba(0,122,255,0.1)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand)]">
             <ShieldCheck size={11} />
             管理员
           </span>
@@ -630,7 +627,7 @@ function AccountSection() {
             onClick={() => setEditing(true)}
             className="flex min-h-[52px] w-full items-center gap-3 px-4 text-left active:bg-[var(--ios-fill)]"
           >
-            <span className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[8px] bg-[rgba(0,122,255,0.1)] text-[#007aff]">
+            <span className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[8px] bg-[rgba(0,122,255,0.1)] text-[var(--brand)]">
               <KeyRound size={17} />
             </span>
             <span className="min-w-0 flex-1 text-[16px] text-[var(--ink)]">修改密码</span>
@@ -674,7 +671,7 @@ function AccountSection() {
               type="button"
               disabled={busy}
               onClick={() => void saveCreds()}
-              className="h-11 flex-1 rounded-[10px] bg-[#007aff] text-[16px] font-semibold text-white disabled:opacity-50"
+              className="h-11 flex-1 rounded-[10px] bg-[var(--brand)] text-[16px] font-semibold text-white disabled:opacity-50"
             >
               {busy ? '保存中…' : '保存并重新登录'}
             </button>
@@ -756,7 +753,7 @@ function StatTile({
 }) {
   const color =
     tone === 'blue'
-      ? 'text-[#007aff]'
+      ? 'text-[var(--brand)]'
       : tone === 'emerald'
         ? 'text-emerald-600'
         : tone === 'amber'
@@ -767,7 +764,7 @@ function StatTile({
   const size = String(value).length > 5 ? 'text-[17px]' : 'text-[22px]'
   const dot =
     tone === 'blue'
-      ? 'bg-[#007aff]'
+      ? 'bg-[var(--brand)]'
       : tone === 'emerald'
         ? 'bg-emerald-500'
         : tone === 'amber'

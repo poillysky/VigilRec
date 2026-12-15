@@ -124,13 +124,14 @@ export function LogsScreen() {
   const list = unreadOnly ? baseList.filter((e) => unreadSeq.has(e.seq)) : baseList
 
   function togglePause(): void {
-    if (!paused) setFrozen(liveList)
+    if (!paused) setFrozen([...events].reverse())
     setPaused((v) => !v)
   }
 
   async function clearAll(): Promise<void> {
     try {
       await Promise.all([clearEvents(), clearNotifications()])
+      setFrozen([])
       toast('已清空', 'success')
     } catch (e) {
       toast((e as Error).message, 'error')
@@ -139,40 +140,37 @@ export function LogsScreen() {
 
   return (
     <div className="app-hub">
-      <header
-        className="grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 px-4 pb-2"
-        style={{ paddingTop: 'calc(var(--nav-safe-top) + 8px)' }}
-      >
-        <span />
-        <h1 className="truncate text-center text-[20px] font-normal tracking-[-0.01em] text-[var(--ink)]">
-          日志与通知
-        </h1>
-        <div className="header-actions-pill justify-self-end">
-          <button
-            type="button"
-            className={cn('header-icon-btn', paused && 'text-amber-500')}
-            aria-label={paused ? '恢复实时' : '暂停滚动'}
-            onClick={togglePause}
-          >
-            {paused ? <Play size={19} /> : <Pause size={19} />}
-          </button>
-          <button type="button" className="header-icon-btn" aria-label="清空日志" onClick={() => void clearAll()}>
-            <Trash2 size={19} />
-          </button>
+      <header className="app-page-head">
+        <div className="app-page-head__side" />
+        <h1 className="app-page-title">日志与通知</h1>
+        <div className="app-page-head__side app-page-head__side--right">
+          <div className="header-actions-pill shrink-0">
+            <button
+              type="button"
+              className={cn('header-icon-btn', paused && 'text-amber-500')}
+              aria-label={paused ? '恢复实时' : '暂停滚动'}
+              onClick={togglePause}
+            >
+              {paused ? <Play size={19} /> : <Pause size={19} />}
+            </button>
+            <button type="button" className="header-icon-btn" aria-label="清空日志" onClick={() => void clearAll()}>
+              <Trash2 size={19} />
+            </button>
+          </div>
         </div>
       </header>
 
       {/* 级别筛选 + 未读操作 */}
       <div className="flex shrink-0 flex-col gap-2 px-4 pb-2">
-        <div className="flex w-full rounded-[10px] bg-[var(--ios-fill)] p-0.5">
+        <div className="seg">
           {FILTERS.map((f) => (
             <button
               key={f.key}
               type="button"
               onClick={() => setFilter(f.key)}
               className={cn(
-                'flex-1 whitespace-nowrap rounded-[8px] px-2 py-1.5 text-[13px] font-medium transition-colors',
-                filter === f.key ? 'bg-white text-[#007aff] shadow-sm' : 'text-[var(--mute)]',
+                'seg__item',
+                filter === f.key ? 'seg__item--active' : 'text-[var(--mute)]',
               )}
             >
               {f.label}
@@ -187,7 +185,7 @@ export function LogsScreen() {
             type="button"
             className={cn(
               'shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-[12px] font-medium active:bg-[var(--ios-fill)]',
-              unreadOnly ? 'bg-[#eaf3ff] text-[#007aff]' : 'text-[var(--mute)]',
+              unreadOnly ? 'bg-[#eaf3ff] text-[var(--brand)]' : 'text-[var(--mute)]',
             )}
             onClick={() => setUnreadOnly((v) => !v)}
           >
@@ -196,7 +194,7 @@ export function LogsScreen() {
           {unread > 0 && (
             <button
               type="button"
-              className="shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-[12px] font-medium text-[#007aff] active:bg-[var(--ios-fill)]"
+              className="shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-[12px] font-medium text-[var(--brand)] active:bg-[var(--ios-fill)]"
               onClick={() => void markAllRead().catch(() => undefined)}
             >
               全部已读

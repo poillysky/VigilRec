@@ -17,9 +17,12 @@ export interface UpdateProgressView {
 }
 
 let updateProgress: UpdateProgressView | null = null
+// useSyncExternalStore 要求快照引用稳定：只在状态变化时换一个新对象。
+let snapshot: { updateProgress: UpdateProgressView | null } = { updateProgress: null }
 const listeners = new Set<() => void>()
 
 function emit() {
+  snapshot = { updateProgress }
   for (const fn of listeners) fn()
 }
 
@@ -33,7 +36,7 @@ export function subscribeSse(listener: () => void): () => void {
 
 /** 读当前瞬时状态（快照必须稳定：返回同一对象引用）。 */
 export function readSseState(): { updateProgress: UpdateProgressView | null } {
-  return { updateProgress }
+  return snapshot
 }
 
 /** 解析一帧进度；坏帧返回 null。 */

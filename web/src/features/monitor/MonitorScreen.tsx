@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import { AlertTriangle, ArrowDown, ExternalLink, Plus, Star, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api/client'
 import { coverUrl } from '@/lib/api/cover'
-import type { Platform, Room, SoopCategoryTheme } from '@/lib/api/types'
+import type { Room, SoopCategoryTheme } from '@/lib/api/types'
 import { useAppStore } from '@/lib/stores/app'
 import { AppPush } from '@/components/ui/AppPush'
 import { AppCenterModal } from '@/components/ui/AppCenterModal'
@@ -34,11 +34,13 @@ import {
   monitorText,
   recorderBps,
   roomDisplayName,
+  roomTypeBadge,
   statusPillClass,
   statusText,
   useRoomRuntime,
 } from './useRoomRuntime'
 import { cn } from '@/lib/utils'
+import { isFullBleedLogo, platformLogo, platformLogoWidth } from '@/lib/platformLogo'
 
 const MONITOR_TAB: TabRoute = '/monitor'
 const MONITOR_ROOT_HREF = makeHref(MONITOR_TAB)
@@ -93,7 +95,9 @@ export function MonitorScreen() {
 
   if (stack.kind === 'edit') {
     const room = stack.roomId ? (rooms.find((r) => r.id === stack.roomId) ?? null) : null
-    return <RoomEditor room={room} onBack={() => history.back()} />
+    // 深链/刷新进入时 rooms 可能还没拉到：等拿到实体再挂 RoomEditor，避免拿空值初始化后被保存覆盖。
+    if (stack.roomId && !room) return <div className="app-hub" />
+    return <RoomEditor key={room?.id ?? 'new'} room={room} onBack={() => history.back()} />
   }
 
   return <MonitorHub onOpen={(id) => go({ kind: 'edit', roomId: id })} onAdd={() => go({ kind: 'add' })} />
@@ -205,29 +209,25 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
 
   return (
     <div className="app-hub relative">
-      <header
-        className="grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 px-4 pb-2"
-        style={{ paddingTop: 'calc(var(--nav-safe-top) + 8px)' }}
-      >
-        <span
-          className="flex min-w-0 items-center gap-1 text-[11.5px] tabular-nums text-[var(--mute)]"
-          title="当前下载总速度"
-        >
-          <ArrowDown size={12} />
-          <span className="truncate">{fmtSpeedShort(totalDownloadBps)}</span>
-        </span>
-        <h1 className="truncate text-center text-[20px] font-normal tracking-[-0.01em] text-[var(--ink)]">
-          监控列表
-        </h1>
-        <div className="header-actions-pill shrink-0 justify-self-end">
-          <div className="header-select shrink-0">
-            <SelectField
-              value={activeFilter}
-              options={filterOptions}
-              title="筛选平台"
-              onChange={setFilterPlatform}
-              className="w-auto min-h-[28px] gap-1 rounded-full px-2 text-[11.5px]"
-            />
+      <header className="app-page-head">
+        <div className="app-page-head__side">
+          <p className="app-page-sub" title="当前下载总速度">
+            <ArrowDown size={11} />
+            <span className="truncate">{fmtSpeedShort(totalDownloadBps)}</span>
+          </p>
+        </div>
+        <h1 className="app-page-title">监控列表</h1>
+        <div className="app-page-head__side app-page-head__side--right">
+          <div className="header-actions-pill shrink-0">
+            <div className="header-select shrink-0">
+              <SelectField
+                value={activeFilter}
+                options={filterOptions}
+                title="筛选平台"
+                onChange={setFilterPlatform}
+                className="w-auto min-h-[28px] gap-1 rounded-full px-2 text-[11.5px]"
+              />
+            </div>
           </div>
         </div>
       </header>
@@ -256,8 +256,10 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
               const name = roomDisplayName(room)
               const st = statusText(r, room.platform, ov, liveMeta)
               const mt = monitorText(room, r, ov)
+              const tb = roomTypeBadge(r.room_type)
               const err = errLabel(r)
               const platformName = platforms.find((p) => p.id === room.platform)?.name || room.platform
+              const logo = platformLogo(room.platform)
 
               return (
                 <div key={room.id} className="relative overflow-hidden">
@@ -275,37 +277,60 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
                     <Trash2 size={15} />
                   </button>
                   <div
-                    className="relative z-10 flex touch-pan-y items-center gap-2 bg-[var(--ios-cell)] px-3.5 py-2.5 transition-transform duration-200"
+                    className="relative z-10 flex touch-pan-y items-center gap-2 bg-[var(--ios-cell)] px-3.5 py-2 transition-transform duration-200"
                     style={{ transform: swipedId === room.id ? 'translateX(-56px)' : 'translateX(0)' }}
                     onPointerDown={(e) => onRowPointerDown(e, room.id)}
                     onPointerMove={onRowPointerMove}
                     onPointerUp={onRowPointerEnd}
                     onPointerCancel={onRowPointerEnd}
                   >
+                  {logo ? (
+                    <span
+                      className={cn(
+                        'flex h-10 shrink-0 items-center justify-center overflow-hidden rounded-[9px]',
+                        platformLogoWidth(room.platform, true),
+                      )}
+                    >
+                      <img
+                        src={logo}
+                        alt=""
+                        className={cn(
+                          'h-full w-full rounded-[9px]',
+                          isFullBleedLogo(room.platform) ? 'object-cover' : 'object-contain',
+                        )}
+                      />
+                    </span>
+                  ) : (
+                    <span className="inline-flex shrink-0 items-center rounded-full bg-[var(--ios-fill)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--mute)]">
+                      {platformName}
+                    </span>
+                  )}
+
                   {/* 封面角标：底部状态文案 + 右上重要星标，都不占行内宽度 */}
                   <span className="relative shrink-0">
                     {cover ? (
                       <SmartCover
+                        key={cover}
                         src={cover}
                         referrerPolicy="no-referrer"
                         className={cn(
-                          'h-14 w-14 rounded-[12px] bg-[var(--ios-fill)] object-cover',
+                          'h-12 w-12 rounded-[12px] bg-[var(--ios-fill)] object-cover',
                           !room.enabled && 'grayscale',
                         )}
                       />
                     ) : (
-                      <span className="flex h-14 w-14 items-center justify-center rounded-[12px] bg-[var(--ios-fill)] text-[18px] font-semibold text-[var(--mute)]">
+                      <span className="flex h-12 w-12 items-center justify-center rounded-[12px] bg-[var(--ios-fill)] text-[16px] font-semibold text-[var(--mute)]">
                         {name.slice(0, 1)}
                       </span>
                     )}
                     <span
                       className={cn(
-                        'absolute inset-x-0 bottom-0 truncate rounded-b-[12px] px-1 text-center text-[9px] font-medium leading-[13px]',
+                        'absolute inset-x-0 bottom-0 truncate rounded-b-[12px] px-0.5 text-center text-[9px] font-medium leading-[13px]',
                         statusPillClass(r, ov),
                       )}
                       title={st}
                     >
-                      {st}
+                      {tb ? tb.label : st}
                     </span>
                     <button
                       type="button"
@@ -335,17 +360,10 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
                       onOpen(room.id)
                     }}
                   >
-                    {/* 第一行：名称 */}
+                    {/* 第一行：名称 + 监控态（房间类型已并入封面底部角标） */}
                     <div className="flex min-w-0 items-center gap-1">
-                      <span className="min-w-0 shrink truncate text-[15px] font-semibold tracking-[-0.01em] text-[var(--ink)]">
+                      <span className="min-w-0 shrink truncate text-[15px] font-semibold leading-[18px] tracking-[-0.01em] text-[var(--ink)]">
                         {name}
-                      </span>
-                    </div>
-
-                    {/* 第二行：平台 + 监控态 */}
-                    <div className="mt-0.5 flex min-w-0 items-center gap-1">
-                      <span className="inline-flex shrink-0 items-center rounded-full bg-[var(--ios-fill)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--mute)]">
-                        {platformName}
                       </span>
                       <span
                         className={cn(
@@ -355,18 +373,25 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
                       >
                         {mt}
                       </span>
+                      {err && <span className="shrink-0 text-[10px] text-red-500">{err}</span>}
+                    </div>
+
+                    {/* 第二行：直播间标题 */}
+                    <div className="mt-0.5 flex min-w-0 items-center gap-1">
+                      <span className="min-w-0 flex-1 truncate text-[11px] leading-[14px] text-[var(--mute)]">
+                        {r.room_name || '—'}
+                      </span>
                     </div>
 
                     {/* 第三行：实时信息常驻占位（未录制显示「—」），行高不跳 */}
-                    <div className="mt-1 flex min-w-0 items-center gap-1">
-                      <span className="min-w-0 flex-1 truncate text-[10.5px] tabular-nums text-[var(--mute)]">
+                    <div className="mt-0.5 flex min-w-0 items-center gap-1">
+                      <span className="min-w-0 flex-1 truncate text-[10.5px] leading-[13px] tabular-nums text-[var(--mute)]">
                         {rec && r.recorder
                           ? `${fmtBytesShort(r.recorder.bytes || 0)} · ${fmtDur(r.recorder.duration_ms || 0)}${
                               recorderBps(r) > 0 ? ` · ${fmtSpeedShort(recorderBps(r))}` : ''
                             }`
                           : '—'}
                       </span>
-                      {err && <span className="shrink-0 text-[10px] text-red-500">{err}</span>}
                       {rec && gaps > 0 && (
                         <span
                           className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[10px] text-amber-500"
@@ -431,7 +456,7 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
         type="button"
         onClick={onAdd}
         aria-label="添加直播间"
-        className="absolute bottom-5 right-4 z-30 flex h-[56px] w-[56px] items-center justify-center rounded-full bg-[#007aff] text-white shadow-[0_12px_26px_-8px_rgba(0,122,255,0.65)] transition-transform active:scale-95"
+        className="app-fab"
       >
         <Plus size={26} strokeWidth={2.4} />
       </button>
@@ -593,17 +618,22 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
       setSubPlatform('')
       return
     }
+    let cancelled = false
     void (async () => {
       try {
         const r = platform === 'duocai' ? await api.duocaiPlatforms() : await api.baoyuPlatforms()
+        if (cancelled) return
         setSubPlatforms(
           r.platforms as unknown as Array<{ id: number; name: string; channel: string; room_count: number }>,
         )
         setSubPlatform(String(r.platforms[0]?.id ?? ''))
       } catch (e) {
-        toast((e as Error).message, 'error')
+        if (!cancelled) toast((e as Error).message, 'error')
       }
     })()
+    return () => {
+      cancelled = true
+    }
   }, [isAggregator, platform, toast])
 
   // SOOP 分类树
@@ -743,7 +773,17 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
                     }))}
                     title="平台类别"
                     className="add-room-select"
-                    onChange={(v) => setCategory(v as PlatformCategoryKey)}
+                    onChange={(v) => {
+                      setCategory(v as PlatformCategoryKey)
+                      // 切换平台类别：后面的下拉一律重置
+                      setPlatformPick('')
+                      setSubPlatform('')
+                      setTabPick(null)
+                      setRegionPick(null)
+                      setTabGroupPick('')
+                      setSoopThemePick('')
+                      setAdult('all')
+                    }}
                   />
                 </div>
                 <div className="add-room-field min-w-0 flex-1">
@@ -756,6 +796,8 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
                     className="add-room-select"
                     onChange={(v) => {
                       setPlatformPick(v)
+                      // 切换平台：后面的下拉一律重置
+                      setSubPlatform('')
                       setTabPick(null)
                       setRegionPick(null)
                       setTabGroupPick('')
@@ -769,20 +811,22 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
               {isAggregator && (
                 <>
                   <Divider />
-                  <div className="add-room-field px-4">
-                    <span className="add-room-field__label">子平台 / 频道</span>
-                    <SelectField
-                      value={subPlatform}
-                      options={subPlatforms.map((p) => ({
-                        value: String(p.id),
-                        label: p.name || p.channel || String(p.id),
-                        hint: p.room_count ? `${p.room_count} 个房间` : undefined,
-                      }))}
-                      title="选择子平台/频道"
-                      placeholder="选择子平台/频道"
-                      className="add-room-select"
-                      onChange={setSubPlatform}
-                    />
+                  <div className="grid grid-cols-2 gap-x-3 px-4">
+                    <div className="add-room-field min-w-0">
+                      <span className="add-room-field__label">子平台</span>
+                      <SelectField
+                        value={subPlatform}
+                        options={subPlatforms.map((p) => ({
+                          value: String(p.id),
+                          label: p.name || p.channel || String(p.id),
+                          hint: p.room_count ? `${p.room_count} 个房间` : undefined,
+                        }))}
+                        title="选择子平台/频道"
+                        placeholder="选择子平台/频道"
+                        className="add-room-select"
+                        onChange={setSubPlatform}
+                      />
+                    </div>
                   </div>
                 </>
               )}
@@ -860,15 +904,17 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
               {!isAggregator && (current?.room_regions?.length ?? 0) > 0 && (
                 <>
                   <Divider />
-                  <div className="add-room-field px-4">
-                    <span className="add-room-field__label">地区</span>
-                    <SelectField
-                      value={region}
-                      options={regionOptions}
-                      title="地区"
-                      className="add-room-select"
-                      onChange={setRegionPick}
-                    />
+                  <div className="grid grid-cols-2 gap-x-3 px-4">
+                    <div className="add-room-field min-w-0">
+                      <span className="add-room-field__label">地区</span>
+                      <SelectField
+                        value={region}
+                        options={regionOptions}
+                        title="地区"
+                        className="add-room-select"
+                        onChange={setRegionPick}
+                      />
+                    </div>
                   </div>
                 </>
               )}
@@ -908,14 +954,13 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
 /* ─────────────────────────────────────────────────────── 添加 / 编辑 ── */
 
 function RoomEditor({ room, onBack }: { room: Room | null; onBack: () => void }) {
-  const platforms = useAppStore((s) => s.platforms)
   const createRoom = useAppStore((s) => s.createRoom)
   const patchRoom = useAppStore((s) => s.patchRoom)
   const deleteRoom = useAppStore((s) => s.deleteRoom)
   const { toast } = useOverlay()
 
   const [url, setUrl] = useState(room?.live_url ?? '')
-  const [platform, setPlatform] = useState(room?.platform ?? '')
+  const [platform] = useState(room?.platform ?? '')
   const [name, setName] = useState(room?.name ?? '')
   const [important, setImportant] = useState(room?.important ?? false)
   const [enabled, setEnabled] = useState(room?.enabled ?? true)
@@ -923,14 +968,6 @@ function RoomEditor({ room, onBack }: { room: Room | null; onBack: () => void })
   const [checking, setChecking] = useState(false)
   const [busy, setBusy] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
-
-  const platformOptions = useMemo(
-    () =>
-      platforms
-        .filter((p: Platform) => p.kind !== 'transport')
-        .map((p) => ({ value: p.id, label: p.name || p.id })),
-    [platforms],
-  )
 
   async function check(): Promise<void> {
     if (!url.trim() || !platform) {
@@ -1032,16 +1069,6 @@ function RoomEditor({ room, onBack }: { room: Room | null; onBack: () => void })
               className="min-w-0 flex-1 !bg-transparent py-3 text-[16px] text-[var(--ink)] outline-none"
             />
           </label>
-          <Divider />
-          <div className="px-4 py-3">
-            <SelectField
-              value={platform}
-              options={platformOptions}
-              title="选择平台"
-              placeholder="选择平台（可留空自动识别）"
-              onChange={setPlatform}
-            />
-          </div>
           {room && (
             <>
               <Divider />
@@ -1049,7 +1076,7 @@ function RoomEditor({ room, onBack }: { room: Room | null; onBack: () => void })
                 href={room.live_url}
                 target="_blank"
                 rel="noreferrer"
-                className="flex min-h-[48px] items-center justify-between px-4 text-[16px] text-[#007aff] active:bg-[var(--ios-fill)]"
+                className="flex min-h-[48px] items-center justify-between px-4 text-[16px] text-[var(--brand)] active:bg-[var(--ios-fill)]"
               >
                 在浏览器打开直播间
                 <ExternalLink size={16} className="shrink-0 opacity-70" />
@@ -1084,7 +1111,7 @@ function RoomEditor({ room, onBack }: { room: Room | null; onBack: () => void })
             onClick={() => void check()}
           >
             <span className="text-[16px] text-[var(--ink)]">检查直播状态</span>
-            <span className="text-[14px] text-[#007aff]">{checking ? '检查中…' : '检查'}</span>
+            <span className="text-[14px] text-[var(--brand)]">{checking ? '检查中…' : '检查'}</span>
           </button>
           {probe && (
             <>

@@ -103,8 +103,6 @@ impl Engine {
                 format!("房间已禁用：{room_id}"),
             ));
         }
-        // 手动开始 = 用户明确要录：武装该房间（探测到在播会继续自动录）。
-        self.set_armed(room_id, true);
         let cancel = CancelFlag::new();
         let token = self.next_job_token();
         {
@@ -154,6 +152,9 @@ impl Engine {
                 },
             );
         }
+        // 校验全部通过才武装：并发/配额 409 的失败请求不能留下 armed 副作用。
+        // 手动开始 = 用户明确要录：武装该房间（探测到在播会继续自动录）。
+        self.set_armed(room_id, true);
         let engine = self.clone();
         let id = room_id.to_string();
         TaskSet::process_global().spawn(format!("room-run:{id}"), async move {
@@ -169,16 +170,18 @@ impl Engine {
             }
             // 只摘自己的句柄：stop 后立刻重开时，旧任务仍在收尾，不能把新任务的
             // 句柄删掉（否则 is_running 变假 → 调度再开一场，且 stop 取消不了）。
+            // 摘句柄与写回 Idle 在同一把锁里做：若释放锁后再写，新一场可能已经
+            // 起跑（Starting/Probing），这条迟到的 Idle 会把它的状态打回去。
             {
                 let mut jobs = engine.rooms.jobs.lock();
                 if jobs.get(&id).map(|h| h.token) == Some(token) {
                     jobs.remove(&id);
+                    engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
+                        v.state = RoomPhase::Idle;
+                        v.current_session = None;
+                    });
                 }
             }
-            engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
-                v.state = RoomPhase::Idle;
-                v.current_session = None;
-            });
             engine.push_event(
                 EventLevel::Info,
                 NotifyCategory::Recording,
@@ -279,7 +282,8 @@ impl Engine {
                     // 留分支是为了让「所有动作都有归属」在类型层成立。
                     lifecycle::Action::Offline | lifecycle::Action::EmptyChannel => {}
                 }
-                engine.metrics.room_stopped();
+                // `active_rooms` 已在 run_room 进入录制时 +1、离开录制时 -1；
+                // 这里不能再减一次（失败早退没 +1 会把别房的计数减掉）。
             } else {
                 // 正常录到媒体：连续异常计数清零（错误已在 run_room 内清）。
                 engine.rooms.reset_no_media(&id);
@@ -665,9 +669,22 @@ impl Engine {
                     // 分轨的入口 `paths.media` 从不落盘，素材在各 `_u<uid>` 文件里。
                     !crate::engine::finalize::collect_guest_files(&paths.dir).is_empty()
                 } else {
-                    paths.media.exists()
+                    let direct = paths.media.exists()
                         && std::fs::metadata(&paths.media)
                             .map(|m| m.len() > 0)
+                            .unwrap_or(false);
+                    // 关闭合并 + 已切分：part0 已被改名 `-P01`，入口旧名
+                    // `paths.media` 不存在——不能因此把已落盘的 part 判成无素材。
+                    direct
+                        || std::fs::read_dir(&paths.dir)
+                            .map(|rd| {
+                                rd.flatten().any(|e| {
+                                    let p = e.path();
+                                    p.is_file()
+                                        && p.extension() == paths.media.extension()
+                                        && e.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                                })
+                            })
                             .unwrap_or(false)
                 };
                 if had_any_media {
@@ -686,7 +703,26 @@ impl Engine {
                             .finalize_guest_tracks(&session_ref, &paths.dir, &files, &layout)
                             .await;
                     } else {
-                        let _ = self.finalize_and_post(&session_ref, &paths, &layout).await;
+                        // Err 路径没有 `recorded.final_media`：关闭合并 + 已切分时
+                        // part0 被改名 `-P01`，要先按目录找回真实路径再 finalize。
+                        let mut final_paths = paths.clone();
+                        if !final_paths.media.exists() {
+                            if let Some(media) = std::fs::read_dir(&paths.dir).ok().and_then(|rd| {
+                                rd.flatten().map(|e| e.path()).find(|p| {
+                                    p.is_file()
+                                        && p.file_name()
+                                            .and_then(|n| n.to_str())
+                                            .map(|n| n.contains("-P01."))
+                                            .unwrap_or(false)
+                                })
+                            }) {
+                                final_paths.index = media.with_extension("idx");
+                                final_paths.media = media;
+                            }
+                        }
+                        let _ = self
+                            .finalize_and_post(&session_ref, &final_paths, &layout)
+                            .await;
                     }
                 } else {
                     tracing::debug!(room_id, context = %end.message, "0 字节会话，跳过 finalize 直接退避");

@@ -34,7 +34,7 @@ const POOL_TTL: Duration = Duration::from_secs(600);
 /// 8003 引导响应解析出的节点池快照。
 ///
 /// ```text
-/// node[] : { IP, Port(字符串), gid }        → gid → (ip, port)
+/// node[] : { IP, Port(字符串), gid }        → gid → [(ip, port)]
 /// dns[]  : { name, route(base64 56B), gid } → name → (gid, route_id)
 /// session: base64 8B
 /// ```
@@ -43,20 +43,28 @@ const POOL_TTL: Duration = Duration::from_secs(600);
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NodePool {
     pub session: Vec<u8>,
-    nodes: HashMap<u32, (String, u16)>,
+    pub(crate) nodes: HashMap<u32, Vec<(String, u16)>>,
     dns: HashMap<String, (u32, u32)>,
 }
 
 impl NodePool {
     /// gid 对应的业务节点地址。
     pub(crate) fn node(&self, gid: u32) -> Option<(String, u16)> {
-        self.nodes.get(&gid).cloned()
+        self.nodes.get(&gid).and_then(|v| v.first().cloned())
     }
 
     /// dns 名（`kiwi_go` / `kiwi_cdn` …）对应的业务节点地址。
     pub(crate) fn node_by_name(&self, name: &str) -> Option<(String, u16)> {
         let gid = self.dns.get(name)?.0;
         self.node(gid)
+    }
+    /// dns 名 → (gid, route_id)。
+    pub(crate) fn dns_pair(&self, name: &str) -> Option<(u32, u32)> {
+        self.dns.get(name).copied()
+    }
+    /// 某 gid 下**所有**节点（节点池里同名 gid 可能对应多条 node 记录）。
+    pub(crate) fn nodes_for_gid(&self, gid: u32) -> Vec<(String, u16)> {
+        self.nodes.get(&gid).cloned().unwrap_or_default()
     }
 }
 
@@ -87,7 +95,6 @@ pub(crate) fn pool_cached(timeout: Duration) -> Result<Arc<NodePool>, KiwiError>
 pub(crate) fn bootstrap_session(timeout: Duration) -> Result<Vec<u8>, KiwiError> {
     Ok(fetch_pool(timeout)?.session)
 }
-
 /// 走一次 8003 引导并解析出完整节点池（含 session）。
 fn fetch_pool(timeout: Duration) -> Result<NodePool, KiwiError> {
     let attempt = timeout.min(ATTEMPT_TIMEOUT);
@@ -339,7 +346,10 @@ fn parse_pool(v: &serde_json::Value) -> Result<NodePool, KiwiError> {
             }
             .unwrap_or(0);
             if gid > 0 && !ip.is_empty() && port > 0 {
-                pool.nodes.entry(gid).or_insert((ip, port));
+                let list = pool.nodes.entry(gid).or_default();
+                if !list.contains(&(ip.clone(), port)) {
+                    list.push((ip, port));
+                }
             }
         }
     }
@@ -405,6 +415,7 @@ mod tests {
         let v = serde_json::json!({
             "node": [
                 {"IP": "162.14.205.62", "Port": "9111", "gid": 67},
+                {"IP": "162.14.205.63", "Port": 9112, "gid": 67},
                 {"IP": "1.13.188.176", "Port": 7757, "gid": 66},
             ],
             "dns": [
@@ -428,5 +439,10 @@ mod tests {
         // gid 48 未出现在 node 列表 → 取不到地址（封面回退静态 7955）。
         assert_eq!(pool.node_by_name("kiwi_cdn"), None);
         assert_eq!(pool.nodes.len(), 2);
+        assert_eq!(
+            pool.nodes_for_gid(67).len(),
+            2,
+            "同 gid 的多条 node 记录都要保留为候选"
+        );
     }
 }

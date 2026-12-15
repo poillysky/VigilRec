@@ -37,6 +37,14 @@ pub trait RoomControl: Send + Sync {
     async fn start(&self, room_id: &str) -> Result<(), ApiError>;
     /// 停止录制一个房间。
     async fn stop(&self, room_id: &str) -> Result<(), ApiError>;
+    /// 该房间是否还有录制任务在跑（含取消后仍在收尾、句柄未摘的）。
+    ///
+    /// `stop` 只发取消信号、不摘句柄，任务收尾期间仍算「在跑」。控制端点在
+    /// `stop` 之后据此决定要不要立刻写回 Idle：还在跑就别抢跑（收尾还会写
+    /// 运行态），交给任务自己收尾按 token 写。没接引擎时默认 `false`。
+    fn is_running(&self, _room_id: &str) -> bool {
+        false
+    }
     /// 只开启监控（武装），不立刻探测/开录。
     ///
     /// 语义是「这个主播开播就录」：房间离线时也能开，等调度器探到在播再拉起。
@@ -64,10 +72,10 @@ pub trait RoomControl: Send + Sync {
         Err(ApiError::unavailable("录制引擎"))
     }
 
-    /// 用当前 `agora.identity_file` 现场签发一次半糖（kiwi）Agora token（自检用）。
+    /// 现场签发一次半糖（kiwi）Agora token（自检用，走多彩游客身份 + 9648 节点池）。
     ///
-    /// 默认实现返回 503，理由与 `test_platform` 一致：签名依赖身份文件与
-    /// 8003/9875 链路，没接引擎时返回假成功会让用户误以为身份配置可用。
+    /// 默认实现返回 503，理由与 `test_platform` 一致：签名依赖多采身份与
+    /// 8003/9648 链路，没接引擎时返回假成功会让用户误以为身份配置可用。
     async fn agora_sign_test(
         &self,
         _channel: &str,

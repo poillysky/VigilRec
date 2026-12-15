@@ -75,7 +75,8 @@ impl RetryPolicy {
             SourceError::Offline
             | SourceError::Network(_)
             | SourceError::Unknown(_)
-            | SourceError::Decrypt(_) => None,
+            | SourceError::Decrypt(_)
+            | SourceError::Denied(_) => None,
         }
     }
 }

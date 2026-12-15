@@ -95,6 +95,8 @@ struct RoomDetail {
     name: String,
     title: String,
     cover: String,
+    /// 房间类型（App 原生枚举）：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级。
+    room_type: i64,
     encrypt_ext: Option<serde_json::Value>,
 }
 
@@ -110,6 +112,7 @@ impl RoomDetail {
             // room detail 与房间列表同源，封面字段同为 `cover`；不取的话监控页
             // 永远只有首字母占位，缓存里明明有图也没机会请求。
             cover: get("cover"),
+            room_type: int_of(v.get("type")).unwrap_or(0),
             encrypt_ext: v.get("encrypt_ext").filter(|e| !e.is_null()).cloned(),
         }
     }
@@ -133,20 +136,6 @@ fn int_of(v: Option<&serde_json::Value>) -> Option<i64> {
 
 fn str_of(v: Option<&serde_json::Value>) -> String {
     crate::jsonx::as_string(v)
-}
-
-/// 公开版房间详情（供 duocai 借鲍鱼网关游客取 real_room_id 用）。
-pub async fn room_detail_pub(
-    ctx: &AdapterCtx,
-    plat: i64,
-    room_id: &str,
-) -> Result<serde_json::Value, SourceError> {
-    room_detail(ctx, plat, room_id).await
-}
-
-/// 从 room detail JSON 里取 Agora channel（real_room_id，退 current_room_id）。
-pub fn real_room_id_of(data: &serde_json::Value) -> String {
-    RoomDetail::from_value(data).room_id()
 }
 
 // ===== 登录态（委托 vigilrec_net::TokenManager）=====
@@ -600,10 +589,18 @@ async fn room_detail(
         // 新游客登录）→ 用新 token 重试一次。仅游客模式执行（会员号不该被换掉，
         // 会员免次也不会 1003；真 1003 说明会员也到限，走退避即可）。
         //
-        // 换号必须过频率闸（[`claim_reswitch`]）：`invalidate` 清零了
-        // TokenManager 的最小刷新间隔，没有这道闸，高频探测会每 1~2 分钟注册
-        // 一个新游客号。窗口内第二次 1003 直接退避，等下一轮探测。
-        if r.code_of() == 1003 && baoyu_is_guest_mode(ctx) && claim_reswitch() {
+        // **2026-12-15 新规则（老大要求）**：游客模式下 1003 → 换一次号；换号后
+        // **还是 1003** → 直接判 `SourceError::Denied`（权限错误），不再重试该
+        // 房间（经 `Recovery::Stop` → 调度 set_armed(false) 移出待办）。一次
+        // 换号后仍被拒，说明这条房间怎么换号都走不通，再重试只会烧游客号。
+        //
+        // 换号仍过频率闸（[`claim_reswitch`]）：`invalidate` 清零了 TokenManager
+        // 的最小刷新间隔，没有这道闸，高频探测会每 1~2 分钟注册一个新游客号。
+        // 窗口内第二次 1003 不进换号（此前换成退避等下一轮）。
+        if r.code_of() == 1003 && baoyu_is_guest_mode(ctx) {
+            if !claim_reswitch() {
+                return Err(api_error(&r, rate_limit_backoff(ctx)));
+            }
             invalidate_baoyu_token(ctx).await;
             if let Ok(tok2) = baoyu_token(ctx, true).await {
                 r = call_api(
@@ -620,8 +617,16 @@ async fn room_detail(
                     detail_cache_put(&ckey, data.clone());
                     return Ok(data);
                 }
+                // 换号后仍 1003 → 权限错误，不再重试这个房间。
+                if r.code_of() == 1003 {
+                    return Err(SourceError::Denied(format!(
+                        "鲍鱼盒子观看次数不足（换号后仍 1003）: {detail_txt}",
+                        detail_txt = r.msg.trim()
+                    )));
+                }
             }
-            // 换号后仍不足（或换号失败）→ 退回退避，交给调度下一轮
+            // 换号失败 / 换号后是别的错误 → 退回常规分类（api_error）
+            return Err(api_error(&r, rate_limit_backoff(ctx)));
         }
         return Err(api_error(&r, rate_limit_backoff(ctx)));
     }
@@ -806,6 +811,9 @@ pub struct BaoyuRoom {
     pub cover: String,
     pub online: bool,
     pub viewers: i64,
+    /// 房间类型（App 原生枚举，服务端每个房间自带 `type` 字段）：
+    /// 0 免费（不限/大厅）/ 1 门票 / 2 计时 / 3 密码 / 4 等级。
+    pub room_type: i64,
     /// 是否付费房（多彩 `livePayType != 0`；其它平台恒 false）。
     pub paid: bool,
     /// 付费类型：0 免费 / 2 按场 / 4 按分钟（多彩；其它平台 0）。
@@ -1039,6 +1047,7 @@ impl Baoyu {
                 cover: it.cover,
                 online: it.online,
                 viewers: it.viewers,
+                room_type: it.room_type,
                 paid: false,
                 pay_type: 0,
                 price: 0,
@@ -1196,6 +1205,8 @@ struct PlatRoomItem {
     cover: String,
     online: bool,
     viewers: i64,
+    /// 房间类型：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级（App 原生枚举）。
+    room_type: i64,
 }
 
 impl PlatRoomItem {
@@ -1215,6 +1226,7 @@ impl PlatRoomItem {
             cover: str_of(m.get("cover")),
             online: int_of(m.get("online")) == Some(1),
             viewers: int_of(m.get("view_count")).unwrap_or(0),
+            room_type: int_of(m.get("type")).unwrap_or(0),
         })
     }
 }
@@ -1437,8 +1449,10 @@ impl SourceAdapter for Baoyu {
                     title: String::new(),
                     streamer: String::new(),
                     cover: None,
+                    // 房间已从列表消失：类型无从得知，0（免费/不标）。
                     opaque: Some(ProbeData(serde_json::json!({
                         "plat": plat, "rid": rid,
+                        crate::types::OPAQUE_PLAT_ROOM_TYPE: 0,
                     }))),
                 });
             }
@@ -1464,8 +1478,11 @@ impl SourceAdapter for Baoyu {
                         .as_ref()
                         .map(|it| it.cover.clone())
                         .filter(|s| !s.trim().is_empty()),
+                    // 离线分支拿不到 detail 的 type，用列表缓存的已知类型。
                     opaque: Some(ProbeData(serde_json::json!({
                         "plat": plat, "rid": rid,
+                        crate::types::OPAQUE_PLAT_ROOM_TYPE:
+                            cached_item.as_ref().map(|it| it.room_type).unwrap_or(0),
                     }))),
                 });
             }
@@ -1506,6 +1523,10 @@ impl SourceAdapter for Baoyu {
             cover,
             opaque: Some(ProbeData(serde_json::json!({
                 "plat": plat, "rid": rid,
+                // 门票/计时/密码/等级徽标的数据源：detail 的 type 为准（与列表缓存
+                // 取大者防御个别端点缺字段），0=免费不渲染。
+                crate::types::OPAQUE_PLAT_ROOM_TYPE:
+                    d.room_type.max(cached_item.as_ref().map(|it| it.room_type).unwrap_or(0)),
             }))),
         })
     }
@@ -1582,9 +1603,8 @@ impl SourceAdapter for Baoyu {
 
         // 449 半糖：Agora（real_room_id=channel；token 由 kiwi 游客身份现场签发）
         //
-        // 凭据优先级对齐 refs/girlcams manager.newAgoraRecorder：
-        // 平台直给（449 为空）→ 全局 config.agora → kiwi 签发。
-        // 手填 token 且 uid 明确时直接用；否则 uid=0 视为未指定，签发时换成身份 user_id。
+        // 与多彩共用同一份实现 `duocai_agora::sign_web_rtc_plan`（签发 + string_uid
+        // 派生 + ProxyLeg::Direct 全在那边，2026-12-15 统一）。
         if plat == PLAT_BANTANG {
             let channel = rd.room_id();
             if channel.is_empty() {
@@ -1596,57 +1616,8 @@ impl SourceAdapter for Baoyu {
                     SourceError::Offline
                 });
             }
-
-            let agora = &ctx.cfg.agora;
-            let mut app_id = agora.app_id.trim().to_string();
-            let mut token = agora.token.trim().to_string();
-            let mut uid_s = agora.uid.trim().to_string();
-            if uid_s.is_empty() {
-                uid_s = "0".into();
-            }
-
-            if token.is_empty() {
-                let sign_uid = if uid_s == "0" {
-                    String::new()
-                } else {
-                    uid_s.clone()
-                };
-                let identity_file = agora.identity_file.clone();
-                let timeout = Duration::from_secs(if agora.sign_timeout > 0 {
-                    agora.sign_timeout as u64
-                } else {
-                    15
-                });
-                let ch = channel.clone();
-                let cred = tokio::task::spawn_blocking(move || {
-                    crate::kiwi::sign_cached(&identity_file, timeout, &ch, &sign_uid)
-                })
-                .await
-                .map_err(|e| SourceError::Upstream(format!("kiwi 签发任务失败: {e}")))?
-                .map_err(|e| SourceError::Upstream(e.to_string()))?;
-
-                token = cred.token;
-                uid_s = cred.uid;
-                if app_id.is_empty() {
-                    app_id = cred.app_id;
-                }
-            }
-
-            if app_id.is_empty() {
-                return Err(SourceError::Upstream(
-                    "baoyu 半糖缺少 agora.app_id，且 kiwi 签发未返回 appid".into(),
-                ));
-            }
-            let uid_num = uid_s.parse::<u64>().unwrap_or(0);
-            return Ok(StreamPlan::WebRtc(WebRtcPlan {
-                app_id,
-                channel,
-                token,
-                uid: uid_num,
-                uid_str: uid_s,
-                string_uid: false,
-                proxy: ProxyLeg::Api,
-            }));
+            let plan = crate::adapters::duocai_agora::sign_web_rtc_plan(&channel).await?;
+            return Ok(StreamPlan::WebRtc(plan));
         }
 
         // 383 小妲己：优先 getPrivateLimit FLV 直链
@@ -1816,6 +1787,7 @@ mod tests {
             cover: String::new(),
             online: true,
             viewers: 0,
+            room_type: 0,
         };
         let items = vec![mk("疯狂女团"), mk("阿冷不太冷o")];
 
@@ -2046,6 +2018,18 @@ mod tests {
     /// DetailCache 的 key 列表（测试辅助）。
     fn c_keys(c: &DetailCache) -> Vec<String> {
         c.map.keys().cloned().collect()
+    }
+
+    /// 1003 换号后仍 1003 → 权限错误（Denied），不再重试该房间。
+    /// 这里只验证 「api_error 还是把它归 rate_limited」——Denied 是 `room_detail`
+    /// 在换号重试返回仍 1003 时才构造的专用分支（不经过 api_error）。
+    #[test]
+    fn permission_denied_is_non_retryable_and_kind_denied() {
+        let e = SourceError::Denied("鲍鱼盒子观看次数不足（换号后仍 1003）".into());
+        assert!(!e.retryable(), "权限错误不得再重试");
+        assert_eq!(e.kind(), "denied");
+        assert_eq!(e.pause(), None, "Denied 不等退避，直接停");
+        assert!(e.to_string().contains("权限错误"));
     }
 
     #[test]

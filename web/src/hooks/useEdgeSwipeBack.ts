@@ -54,6 +54,7 @@ export function useEdgeSwipeBack({
     let active = false; // 已进入「边缘右滑」意图
     let width = 0;
     let raf = 0;
+    const timers: number[] = [];
 
     const applyTransform = (dx: number) => {
       if (reduceMotion) return;
@@ -92,11 +93,11 @@ export function useEdgeSwipeBack({
       };
       el.addEventListener('transitionend', clear, { once: true });
       // 兜底（transitionend 可能不触发）
-      window.setTimeout(clear, 320);
+      timers.push(window.setTimeout(clear, 320));
 
       if (commit) {
         // 提交：等位移动画过半再回调，避免突兀
-        window.setTimeout(() => onBackRef.current(), reduceMotion ? 0 : 180);
+        timers.push(window.setTimeout(() => onBackRef.current(), reduceMotion ? 0 : 180));
       }
     };
 
@@ -173,6 +174,7 @@ export function useEdgeSwipeBack({
 
     return () => {
       cancelAnimationFrame(raf);
+      timers.forEach((id) => window.clearTimeout(id));
       el.removeEventListener('pointerdown', onPointerDown);
       el.removeEventListener('pointermove', onPointerMove);
       el.removeEventListener('pointerup', onPointerUp);

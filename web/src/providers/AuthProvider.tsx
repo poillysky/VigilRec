@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { api, getToken } from '@/lib/api/client'
+import { api, getToken, setToken } from '@/lib/api/client'
 
 /** loading：探测中；anonymous：未登录/首次使用；authenticated：已登录；offline：服务端不可达 */
 type Status = 'loading' | 'anonymous' | 'authenticated' | 'offline'
@@ -103,6 +103,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           await api.authLogout()
         } catch {
           // 后端不可达也要清掉本地 token，否则页面会卡在「已登录但全 401」
+          setToken(null)
         }
         setStatus('anonymous')
       },

@@ -58,6 +58,8 @@ pub struct RoomMetaPatch<'a> {
     pub cover: Option<&'a str>,
     /// 平台内部 ID（stripchat `modelId`）。
     pub source_model_id: Option<&'a str>,
+    /// 平台侧房间类型（鲍鱼枚举；0=免费/未知，不覆盖已知的非零值）。
+    pub room_type: i64,
     /// 上次已知直播状态。
     pub last_live_status: &'a str,
     /// 写回时刻（ms）。
@@ -241,6 +243,7 @@ impl Repo {
                         room_name: String::new(),
                         cover: None,
                         source_model_id: None,
+                        room_type: 0,
                         last_live_status: String::new(),
                         terminal_at: None,
                         created_at: at_ms,
@@ -287,6 +290,7 @@ impl Repo {
                     room_name: String::new(),
                     cover: None,
                     source_model_id: None,
+                    room_type: 0,
                     last_live_status: String::new(),
                     terminal_at: None,
                     created_at: patch.at_ms,
@@ -315,6 +319,11 @@ impl Repo {
                     rec.source_model_id = Some(mid.to_string());
                     changed = true;
                 }
+            }
+            // 同款「零值不覆盖」：其它平台探测恒传 0，不能抹掉鲍鱼房间的类型。
+            if patch.room_type != 0 && rec.room_type != patch.room_type {
+                rec.room_type = patch.room_type;
+                changed = true;
             }
             if !patch.last_live_status.is_empty() && rec.last_live_status != patch.last_live_status
             {
@@ -372,6 +381,7 @@ impl Repo {
                     room_name: String::new(),
                     cover: None,
                     source_model_id: None,
+                    room_type: 0,
                     last_live_status: String::new(),
                     terminal_at: None,
                     created_at: at_ms,
@@ -1230,6 +1240,7 @@ mod tests {
             room_name: "标题".into(),
             cover: Some("https://cdn.example/a.jpg".into()),
             source_model_id: None,
+            room_type: 0,
             last_live_status: "live".into(),
             terminal_at: None,
             created_at: 1,
@@ -1319,6 +1330,7 @@ mod tests {
                     room_name: "标题",
                     cover: Some("https://cdn/a.jpg"),
                     source_model_id: Some("42"),
+                    room_type: 0,
                     last_live_status: "live",
                     at_ms: 1,
                 }

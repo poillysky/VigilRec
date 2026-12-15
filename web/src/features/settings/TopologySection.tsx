@@ -307,7 +307,7 @@ export function TopologySection({ onOpen }: { onOpen: (id: string) => void }) {
             <ChevronRight size={16} className="shrink-0 text-[var(--mute)]" />
           </button>
           {idx < chain.length - 1 && (
-            <div className="flex flex-col items-center">
+            <div className="flex flex-col items-center pt-2">
               <span className="h-2 w-px bg-[var(--hairline)]" />
               {l.edge && <span className="text-[10px] text-[var(--mute)]">{l.edge}</span>}
               <span className="h-2 w-px bg-[var(--hairline)]" />

@@ -49,6 +49,9 @@ pub struct RoomMeta {
     /// 平台内部 ID（`RoomRecord.source_model_id`），重启后照旧按 ID 查询。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_model_id: Option<String>,
+    /// 平台侧房间类型（鲍鱼枚举：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级）。
+    #[serde(default)]
+    pub room_type: i64,
 }
 
 impl RuntimeRegistry {
@@ -114,6 +117,7 @@ impl RuntimeRegistry {
                     cover: r.cover,
                     last_live_status: r.last_live_status,
                     source_model_id: r.source_model_id,
+                    room_type: r.room_type,
                 },
             );
         }
@@ -141,6 +145,11 @@ impl RuntimeRegistry {
             }
             if v.source_model_id.is_none() {
                 v.source_model_id.clone_from(&m.source_model_id);
+            }
+            // 房间类型同样只在运行态尚无值时回填：探测会写内存态，持久缓存
+            // 只服务「刚重启还没探到」的首屏。
+            if v.room_type == 0 && m.room_type != 0 {
+                v.room_type = m.room_type;
             }
         }
         // `online`/`online_kind` 是 `live_status` 的派生视图，统一在这里归一化，
@@ -253,6 +262,12 @@ impl RuntimeRegistry {
                     changed = true;
                 }
             }
+            // 类型 0=免费不落盘覆盖：其它平台恒 0，写进去会把鲍鱼房间的已知
+            // 类型抹掉。只在非零且变化时更新。
+            if view.room_type != 0 && e.room_type != view.room_type {
+                e.room_type = view.room_type;
+                changed = true;
+            }
             // 只缓存能还原的合法状态，脏值不写盘（下一轮探测会覆盖内存态）。
             if !status.is_empty()
                 && vigilrec_sources::LiveStatus::parse(status).is_some()
@@ -278,6 +293,7 @@ impl RuntimeRegistry {
                 cover: cover.as_deref(),
                 source_model_id: source_model_id.as_deref(),
                 last_live_status: &stored_status,
+                room_type: view.room_type,
                 at_ms: now,
             },
         ) {

@@ -68,6 +68,10 @@ impl RoomControl for Engine {
         Ok(())
     }
 
+    fn is_running(&self, room_id: &str) -> bool {
+        Engine::is_running(self, room_id)
+    }
+
     async fn probe(&self, room_id: &str) -> Result<ProbeResult, ApiError> {
         self.probe_room(room_id).await
     }
@@ -90,23 +94,14 @@ impl RoomControl for Engine {
         if channel.trim().is_empty() {
             return self.agora_sign_test_first_room().await;
         }
-        let cfg = self.store.load_full();
-        let identity_file = cfg.agora.identity_file.trim().to_string();
-        if identity_file.is_empty() {
-            return Err(ApiError::bad_request(
-                "agora.identity_missing",
-                "未配置 agora.identity_file，无法签发半糖 token",
-            ));
-        }
-        let timeout =
-            Duration::from_secs(u64::try_from(cfg.agora.sign_timeout.max(1)).unwrap_or(15));
+        // 与半糖录制同一条签发链：多彩游客身份 + relogin + 统一缓存（2026-12-15 统一）。
         let ch = channel.to_string();
         let sign_uid = uid.trim().to_string();
-        // kiwi 签名是同步阻塞的网络往返（8003 UDP + 9875 KCP），必须丢到阻塞池，
+        // kiwi 签名是同步阻塞的网络往返（8003 UDP + 9648 KCP），必须丢到阻塞池，
         // 否则会卡住整个 tokio worker，把面板与录制一起拖死。
         let started = vigilrec_config::clock::mono();
         let cred = tokio::task::spawn_blocking(move || {
-            vigilrec_sources::kiwi::sign_cached(&identity_file, timeout, &ch, &sign_uid)
+            vigilrec_sources::adapters::duocai_agora::sign_duocai_agora(&ch, &sign_uid)
         })
         .await
         .map_err(|e| ApiError::unavailable(format!("签名任务失败：{e}")))?

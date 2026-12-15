@@ -1,0 +1,121 @@
+/* 页面级排版原语：主 Tab 页头标题 / 统一分段控件 / 浮动新增按钮。
+ * 字阶与间距一律取 01-base.css 的设计令牌，不在页面里写魔法数。
+ */
+
+.app-page-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--space-2);
+  flex-shrink: 0;
+  min-height: 44px;
+  padding: calc(var(--nav-safe-top) + 8px) var(--page-pad-x) var(--space-2);
+}
+
+.app-page-head__side {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+}
+
+.app-page-head__side--right {
+  justify-content: flex-end;
+}
+
+.app-page-title {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-headline);
+  font-weight: 500;
+  line-height: 22px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.app-page-sub {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 分段切换：统一导轨 + 浮起滑块，替换各页内联 Tailwind 拼装 */
+.seg {
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--ios-fill);
+}
+
+.seg__item {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--mute);
+  font-family: inherit;
+  font-size: var(--text-sub);
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  transition:
+    color 0.18s var(--ease-ios, ease),
+    background-color 0.18s var(--ease-ios, ease),
+    box-shadow 0.18s var(--ease-ios, ease);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.seg__item--active {
+  color: var(--brand);
+  background: var(--ios-cell);
+  box-shadow: 0 1px 3px rgba(var(--shadow-color), 0.12);
+  font-weight: 600;
+}
+
+.seg__item--compact {
+  flex: 0 0 auto;
+  padding: 4px 12px;
+}
+
+/* 右下角浮动新增按钮 */
+.app-fab {
+  position: absolute;
+  right: var(--page-pad-x);
+  bottom: var(--space-5);
+  z-index: 30;
+  display: flex;
+  width: 56px;
+  height: 56px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--brand);
+  color: #fff;
+  box-shadow: 0 12px 26px -8px color-mix(in srgb, var(--brand) 65%, transparent);
+  transition:
+    transform 0.18s var(--ease-ios, ease),
+    opacity 0.18s var(--ease-ios, ease);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.app-fab:active {
+  transform: scale(0.94);
+}
+
+.app-fab:disabled {
+  opacity: 0.5;
+}

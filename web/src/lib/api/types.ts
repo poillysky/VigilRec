@@ -23,6 +23,8 @@ export interface RoomRuntime {
   room_name: string
   /** 封面图原始外站 URL（可能为 null）。展示时用 `coverUrl()` 包装。 */
   cover: string | null
+  /** 平台侧房间类型（鲍鱼枚举：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级；其它平台恒 0）。 */
+  room_type?: number
   stream_plan: StreamPlanTag | null
   current_session: number | null
   last_error: ErrorBrief | null
@@ -659,6 +661,8 @@ interface BaoyuRoom {
   cover: string
   online: boolean
   viewers: number
+  /** 房间类型（App 原生枚举）：0 免费（大厅）/ 1 门票 / 2 计时 / 3 密码 / 4 等级。 */
+  room_type: number
   /** 是否付费房（多彩 livePayType != 0）。 */
   paid: boolean
   /** 付费类型：0 免费 / 2 按场 / 4 按分钟。 */

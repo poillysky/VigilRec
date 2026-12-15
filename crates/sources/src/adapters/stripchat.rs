@@ -569,7 +569,18 @@ impl SourceAdapter for Stripchat {
         // cam 按需：在线要 token/群秀细分/封禁标志；离线只在封面缓存过期时补一次
         // （对齐 refs 的 `cached_preview_url` 日更，其余每轮只打 broadcasts 一个请求）。
         let cam = if uid > 0 && (item.is_live || self.preview_due(uid)) {
-            fetch_cam(ctx, uid).await.ok()
+            match fetch_cam(ctx, uid).await {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    if item.is_live {
+                        // 在线房拿不到 cam 就没有 token/封禁/地区标志：硬报在线只会
+                        // 每轮开录必败，本轮判未知等下一轮。
+                        tracing::warn!(error = %e, "stripchat 在线房 cam 接口失败，本轮判未知");
+                        return Ok(Probe::offline(username, LiveStatus::Unknown));
+                    }
+                    None
+                }
+            }
         } else {
             None
         };

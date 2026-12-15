@@ -23,7 +23,6 @@ pub use duocai_login::{
 };
 pub use route::{ROUTE_ID_KIWI_CDN, ROUTE_ID_KIWI_GO, ROUTE_ID_LEGACY};
 pub use signer::{identity_path, load_identity, sign_cached, Cred, Identity, Signer, APP_ID};
-pub(crate) use ws::ENDPOINT_9648;
 
 /// 运行时参数：环境变量优先、内置常量兜底。
 ///

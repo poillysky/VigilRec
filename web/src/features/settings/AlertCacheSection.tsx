@@ -134,7 +134,7 @@ export function AlertSection() {
         type="button"
         disabled={busy || !status?.channels}
         onClick={() => void sendTest()}
-        className="flex h-12 w-full items-center justify-center gap-2 rounded-[12px] bg-white text-[16px] font-semibold text-[#007aff] active:opacity-70 disabled:opacity-40"
+        className="flex h-12 w-full items-center justify-center gap-2 rounded-[12px] bg-white text-[16px] font-semibold text-[var(--brand)] active:opacity-70 disabled:opacity-40"
       >
         {busy ? <Loader2 size={17} className="animate-spin" /> : <Send size={17} />}
         {busy ? '发送中…' : '发送测试消息'}
@@ -161,7 +161,7 @@ export function AlertSection() {
           className="flex min-h-[48px] w-full items-center gap-2 px-4 text-left active:bg-[var(--ios-fill)]"
         >
           <span className="min-w-0 flex-1 text-[15px] text-[var(--ink)]">编辑告警配置</span>
-          <span className="text-[13px] text-[#007aff]">{editing ? '收起' : '展开'}</span>
+          <span className="text-[13px] text-[var(--brand)]">{editing ? '收起' : '展开'}</span>
         </button>
       </div>
 
@@ -256,7 +256,7 @@ export function AlertSection() {
               <button
                 type="button"
                 onClick={() => setChannels((prev) => [...prev, { kind: 'generic', url: '', extra: '' }])}
-                className="flex min-h-[44px] w-full items-center gap-1.5 px-4 text-[14px] text-[#007aff] active:bg-[var(--ios-fill)]"
+                className="flex min-h-[44px] w-full items-center gap-1.5 px-4 text-[14px] text-[var(--brand)] active:bg-[var(--ios-fill)]"
               >
                 <Plus size={15} />
                 添加渠道
@@ -268,7 +268,7 @@ export function AlertSection() {
             type="button"
             disabled={busySaving}
             onClick={() => void saveAlert()}
-            className="h-12 w-full rounded-[12px] bg-[#007aff] text-[16px] font-semibold text-white disabled:opacity-50"
+            className="h-12 w-full rounded-[12px] bg-[var(--brand)] text-[16px] font-semibold text-white disabled:opacity-50"
           >
             {busySaving ? '保存中…' : '保存告警配置'}
           </button>
@@ -342,15 +342,15 @@ export function CacheSection() {
 
   return (
     <div className="flex flex-col gap-4 pb-8 pt-2">
-      <div className="inline-flex w-full rounded-[9px] bg-[var(--ios-fill)] p-0.5">
+      <div className="seg">
         {CACHE_TABS.map((t) => (
           <button
             key={t.key}
             type="button"
             onClick={() => setTab(t.key)}
             className={cn(
-              'flex-1 rounded-[7px] py-1.5 text-[13px] font-medium transition-colors',
-              tab === t.key ? 'bg-white text-[#007aff] shadow-sm' : 'text-[var(--mute)]',
+              'seg__item',
+              tab === t.key ? 'seg__item--active' : 'text-[var(--mute)]',
             )}
           >
             {t.label}

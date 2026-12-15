@@ -50,7 +50,8 @@ export function isFullBleedLogo(id: string): boolean {
   return FULL_BLEED_ICONS.has(id)
 }
 
-/** 图标容器宽度 class：默认 32px 方形容器，fc2 横幅放宽到 56px。 */
-export function platformLogoWidth(id: string): string {
-  return WIDE_ICONS.has(id) ? 'w-14' : 'w-8'
+/** 图标容器宽度 class：默认 32px 方形容器，fc2 横幅放宽到 56px；large 给监控列表用大一号。 */
+export function platformLogoWidth(id: string, large = false): string {
+  if (WIDE_ICONS.has(id)) return large ? 'w-16' : 'w-14'
+  return large ? 'w-10' : 'w-8'
 }

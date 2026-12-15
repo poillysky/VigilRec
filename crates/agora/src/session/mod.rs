@@ -106,6 +106,12 @@ pub const MAX_REJOIN: u32 = 12;
 pub const PLI_INTERVAL_SECS: u64 = 3;
 /// 主动 NACK 的发送间隔（毫秒）。
 pub const NACK_INTERVAL_MS: u64 = crate::params::NACK_INTERVAL_MS;
+/// 丢洞后一直等不到 IDR 的升级阈值（秒）：见洞 + PLI 狂发这么久之无 IDR，
+/// 重订阅一次视频流；再这么久还是没 IDR，就 `RoundEnd::Rejoin` 换连接。
+///
+/// 实测（2026-12-15）网关不回 RTX，洞只能靠 PLI 催 IDR 填——正常 1–3s 就
+/// 来（GOP 上限十几秒）；超过这个数就是「PLI 也没人理」，别再干等。
+pub const IDR_WAIT_ESCALATE_SECS: u64 = 5;
 /// 单个 RTCP NACK 报文最多携带的序号对数。
 pub const NACK_MAX_PAIRS: usize = crate::params::NACK_MAX_PAIRS;
 /// 平台新 token 在 AP 侧生效前的换 ticket 重试窗口（秒）。

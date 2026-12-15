@@ -123,9 +123,8 @@ mod tests {
 
     #[test]
     fn watcher_fires_on_write() {
-        let dir = std::env::temp_dir().join("vigilrec_watch_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let p = dir.join("config.yml");
         std::fs::write(&p, "rpc:\n  bind: :1\n").unwrap();
 
@@ -146,6 +145,5 @@ mod tests {
             counter.load(Ordering::SeqCst) >= 1,
             "文件写入应触发一次热重载回调"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

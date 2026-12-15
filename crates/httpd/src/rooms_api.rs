@@ -120,7 +120,7 @@ pub struct AgoraSignTestInput {
     pub uid: Option<String>,
 }
 
-/// `POST /api/agora/sign_test`：用 `agora.identity_file` 现场签发一次 token。
+/// `POST /api/agora/sign_test`：用多彩游客身份（`duocai_agora`）现场签发一次 token。
 ///
 /// 不传频道时走真实房间（半糖在线列表第一个），这样自检覆盖的不仅是签名器，
 /// 还有「列表 → 房间详情 → real_room_id」这段真实取频道链路。
@@ -708,7 +708,12 @@ async fn delete_room(
     })?;
     // 删除即解除武装并收尾：防「删掉再添加同 URL」带着旧武装立刻开录。
     let _ = st.control.stop(&id).await;
-    st.runtime.remove(&id);
+    // 任务还在收尾（stop 只发取消、不摘句柄）时别抢跑删运行态：它收尾还会
+    // 写回来。没在跑才就地删；在跑的交任务收尾按 token 写回 Idle（房间已
+    // 不在配置里，列表/SSE 都不看它）。
+    if !st.control.is_running(&id) {
+        st.runtime.remove(&id);
+    }
     Ok(Json(json!({ "deleted": id, "url": removed_url })))
 }
 
@@ -729,7 +734,8 @@ async fn start_room(
 ) -> ApiResult<Json<Value>> {
     ensure_room_exists(&st, &id)?;
     st.control.start(&id).await?;
-    st.runtime.update(&id, |v| v.state = RoomPhase::Probing);
+    // 状态由 run_room 自己按 Starting → Probing 推进；这里再写 Probing 会和
+    // 任务收尾的 Idle 抢跑（任务已结束后写回 → 永久停在 Probing）。
     Ok(Json(json!({ "ok": true, "room": id })))
 }
 
@@ -752,10 +758,15 @@ async fn stop_room(
 ) -> ApiResult<Json<Value>> {
     ensure_room_exists(&st, &id)?;
     st.control.stop(&id).await?;
-    st.runtime.update(&id, |v| {
-        v.state = RoomPhase::Idle;
-        v.current_session = None;
-    });
+    // stop 只发取消信号、不摘句柄：任务还要收尾（flush/合并/归档）并自己写
+    // 运行态。这里若抢跑写 Idle，任务收尾期间会被它再改回去，甚至盖掉之后
+    // 新起一场的状态。还在跑就等任务自己收尾；确认没在跑才就地归 Idle。
+    if !st.control.is_running(&id) {
+        st.runtime.update(&id, |v| {
+            v.state = RoomPhase::Idle;
+            v.current_session = None;
+        });
+    }
     Ok(Json(json!({ "ok": true, "room": id })))
 }
 

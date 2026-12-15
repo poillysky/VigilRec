@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChevronLeft, Folder } from 'lucide-react'
 import { api } from '@/lib/api/client'
 import type { DirEntry } from '@/lib/api/types'
@@ -29,12 +29,15 @@ export function FolderPicker({
   const [parent, setParent] = useState<string | null>(null)
   const [entries, setEntries] = useState<DirEntry[]>([])
   const [loading, setLoading] = useState(false)
+  const seq = useRef(0)
 
   const load = useCallback(
     async (target: string): Promise<void> => {
+      const my = ++seq.current
       setLoading(true)
       try {
         const out = await api.fsList(target)
+        if (my !== seq.current) return
         setPath(out.path)
         setParent(out.parent)
         setEntries(
@@ -43,9 +46,9 @@ export function FolderPicker({
             .sort((a, b) => a.name.localeCompare(b.name)),
         )
       } catch (e) {
-        toast((e as Error).message, 'error')
+        if (my === seq.current) toast((e as Error).message, 'error')
       } finally {
-        setLoading(false)
+        if (my === seq.current) setLoading(false)
       }
     },
     [toast],
@@ -55,6 +58,9 @@ export function FolderPicker({
     if (!open) return
     /* eslint-disable-next-line react-hooks/set-state-in-effect */
     void load(initial && initial.trim() ? initial.trim() : '')
+    return () => {
+      seq.current += 1
+    }
   }, [initial, load, open])
 
   return (
@@ -78,7 +84,7 @@ export function FolderPicker({
           <button
             type="button"
             disabled={!path}
-            className="h-10 rounded-[10px] bg-[#007aff] px-4 text-[15px] font-semibold text-white disabled:opacity-50"
+            className="h-10 rounded-[10px] bg-[var(--brand)] px-4 text-[15px] font-semibold text-white disabled:opacity-50"
             onClick={() => {
               if (path) onPick(path)
               onClose()
@@ -95,7 +101,7 @@ export function FolderPicker({
             type="button"
             disabled={!parent || loading}
             onClick={() => parent && void load(parent)}
-            className="flex items-center gap-0.5 rounded-lg px-1 py-1 text-[14px] text-[#007aff] disabled:opacity-40"
+            className="flex items-center gap-0.5 rounded-lg px-1 py-1 text-[14px] text-[var(--brand)] disabled:opacity-40"
           >
             <ChevronLeft size={16} />
             上一级
@@ -113,10 +119,11 @@ export function FolderPicker({
               <button
                 key={e.path}
                 type="button"
+                disabled={loading}
                 onClick={() => void load(e.path)}
-                className="flex w-full items-center gap-2.5 border-b border-[var(--hairline)] px-1 py-2.5 text-left last:border-b-0"
+                className="flex w-full items-center gap-2.5 border-b border-[var(--hairline)] px-1 py-2.5 text-left last:border-b-0 disabled:opacity-50"
               >
-                <Folder size={16} className="shrink-0 text-[#007aff]" />
+                <Folder size={16} className="shrink-0 text-[var(--brand)]" />
                 <span className="min-w-0 flex-1 truncate text-[15px] text-[var(--ink)]">{e.name}</span>
               </button>
             ))

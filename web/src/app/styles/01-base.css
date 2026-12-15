@@ -28,6 +28,24 @@
   --sab: max(env(safe-area-inset-bottom, 0px), 0px);
   --nav-safe-top: var(--sat);
   --page-pad-x: 16px;
+  /* 设计基石：字阶 / 圆角 / 间距。页面层统一从这里取值，不再散落魔法数。 */
+  --text-display: 34px;
+  --text-title: 22px;
+  --text-headline: 17px;
+  --text-body: 15px;
+  --text-sub: 13px;
+  --text-caption: 11px;
+  --radius-xs: 8px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
   --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
   --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
   --tabbar-glass:
@@ -469,45 +487,6 @@ html.theme-dark .app-tabbar__inner::after {
   inset 0 -10px 14px -10px rgba(0, 0, 0, 0.45);
 }
 
-.dark {
-  --ink: #f5f5f7;
-  --ink-muted: #98989d;
-  --mute: var(--ink-muted);
-  --text-secondary: #98989d;
-  --placeholder: #636366;
-  --shadow-color: 0, 0, 0;
-  --login-blue: #0a84ff;
-  --login-blue-deep: #0070e0;
-  --hairline: rgba(84, 84, 88, 0.45);
-  --bg-soft: #2c2c2e;
-  --app-bg-solid: #05070c;
-  --app-bg:
-  radial-gradient(ellipse 120% 50% at 50% 62%, rgba(10, 132, 255, 0.08), transparent 60%),
-  linear-gradient(180deg, #05070c 0%, #05070c 100%);
-  --selection-bg: color-mix(in srgb, var(--login-blue) 34%, transparent);
-}
-
-.dark .app-tabbar {
-  box-shadow: none;
-}
-
-.dark .app-tabbar__inner::before {
-  background:
-  linear-gradient(
-  to bottom,
-  rgba(255, 255, 255, 0.14) 0%,
-  rgba(255, 255, 255, 0.04) 24%,
-  rgba(255, 255, 255, 0) 55%
-  );
-  mix-blend-mode: screen;
-}
-
-.dark .app-tabbar__inner::after {
-  box-shadow:
-  inset 0 -1px 0 rgba(255, 255, 255, 0.06),
-  inset 0 -10px 14px -10px rgba(0, 0, 0, 0.45);
-}
-
 .allow-select, .allow-select * {
   -webkit-user-select: text;
   user-select: text;
@@ -520,16 +499,16 @@ input, textarea {
 }
 
 .ios-group-title {
-  margin: 20px 6px 8px;
-  font-size: 13px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  color: var(--mute);
+  margin: var(--space-5) 6px var(--space-2);
+  font-size: var(--text-sub);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
 }
 
 .card, .ios-group {
   overflow: hidden;
-  border-radius: 18px;
+  border-radius: var(--radius-lg);
   background: var(--ios-cell, #fff);
   box-shadow: var(--shadow-card);
 }

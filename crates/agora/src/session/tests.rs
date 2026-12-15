@@ -10,7 +10,7 @@ use crate::signal::READ_TIMEOUT_SECS;
 use crate::signal::{build_ap_response, join_message_json, UidMode};
 
 use super::recv::{AudioSink, VideoSink};
-use super::run::{next_wake, signal_read_timeout_error};
+use super::run::{idr_wait_action, next_wake, signal_read_timeout_error, IdrWaitAction};
 use super::signal::{ap_multipart, parse_server_ortc, uid_modes_from, DEFAULT_CANDIDATE_PRIORITY};
 use vigilrec_contract::MediaEnd;
 
@@ -618,4 +618,27 @@ fn segment_names_follow_each_parts_own_start() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idr_wait_escalates_resubscribe_then_rejoin() {
+    // D（2026-12-15）：等 IDR 超时 —— 阈值内继续等，到阈值重订阅一次，
+    // 再一个阈值仍无 IDR 就换连接。
+    assert_eq!(idr_wait_action(0, false), IdrWaitAction::KeepWaiting);
+    assert_eq!(
+        idr_wait_action(IDR_WAIT_ESCALATE_SECS - 1, false),
+        IdrWaitAction::KeepWaiting
+    );
+    assert_eq!(
+        idr_wait_action(IDR_WAIT_ESCALATE_SECS, false),
+        IdrWaitAction::Resubscribe
+    );
+    assert_eq!(
+        idr_wait_action(IDR_WAIT_ESCALATE_SECS, true),
+        IdrWaitAction::Rejoin
+    );
+    assert_eq!(
+        idr_wait_action(IDR_WAIT_ESCALATE_SECS * 2, true),
+        IdrWaitAction::Rejoin
+    );
 }

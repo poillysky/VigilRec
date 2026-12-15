@@ -1,4 +1,4 @@
-//! Agora token 签发器：本地 kiwi 游客身份直连 9875，签发 007e token。
+//! Agora token 签发器：本地 kiwi 游客身份走 9648（kiwi_go 节点池）优先，9875 兜底，签发 007e token。
 //!
 //! 对齐 `refs/girlcams/app/internal/kiwi/signer.go` 与 manager 侧的 token 缓存
 //! （`data/secrets/agora_token.json`，24h TTL）。
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::bootstrap::bootstrap_session;
 use super::pb::{pb_int, pb_string, PbValue};
-use super::ws::{KiwiEndpoint, WsClient, ENDPOINT_9875};
+use super::ws::{KiwiEndpoint, WsClient, ENDPOINT_9648, ENDPOINT_9875};
 use super::KiwiError;
 
 /// Agora 真实 App ID。所有鲍鱼系 Agora 子平台共用。
@@ -61,11 +61,25 @@ impl Signer {
     }
 
     /// 为 channel 签发 007e token；uid 为空时用身份里的 user_id。
+    ///
+    /// **9648（kiwi_go，服务器节点池）优先，9875 旧网关最后兜底**（2026-12-15 实测
+    /// 9875 长年握手超时；9648 的节点池候选能签）。两个入口用同一个 kiwi 身份。
     pub fn sign(&self, channel: &str, uid: &str) -> Result<Cred, KiwiError> {
-        self.sign_on(ENDPOINT_9875, channel, uid)
+        match self.sign_on(ENDPOINT_9648, channel, uid) {
+            Ok(c) => Ok(c),
+            Err(first) => {
+                tracing::warn!(channel, error = %first, "kiwi 9648 签发失败，尝试 9875 兜底");
+                match self.sign_on(ENDPOINT_9875, channel, uid) {
+                    Ok(c) => Ok(c),
+                    Err(second) => Err(KiwiError::msg(format!(
+                        "9648 与 9875 均签发失败: 9648={first}; 9875={second}"
+                    ))),
+                }
+            }
+        }
     }
 
-    /// 在指定入口签发 token（多彩列表/token 走 9648，鲍鱼走 9875）。
+    /// 在指定入口签发 token（9648 多彩 kiwi_go；9875 旧网关兜底）。
     pub(crate) fn sign_on(
         &self,
         endpoint: KiwiEndpoint,
@@ -120,9 +134,14 @@ impl Signer {
         let t0 = vigilrec_config::clock::mono();
         let session = bootstrap_session(timeout)?;
         let t_boot = t0.elapsed();
-        // 9648 走节点池动态节点（dns 名 kiwi_go），9875 无对应 dns 名则回退静态地址。
-        let mut client = WsClient::new_auto(&self.identity.jwt, &session, endpoint, timeout)?;
-        client.connect(timeout)?;
+        // 9648 走节点池动态节点（dns 名 kiwi_go）：候选逐个试握手（节点池轮换、
+        // 常有个别节点不通）。9875 静态地址无 dns 名 → resolve_candidates 只返回它自己。
+        let mut client = WsClient::connect_any(
+            &self.identity.jwt,
+            &session,
+            endpoint,
+            (timeout / 3).max(Duration::from_millis(800)),
+        )?;
         let t_connect = t0.elapsed();
 
         // login/init 的 field1 是 apns 设备指纹；空值会让服务端进入未登录状态。
@@ -337,13 +356,24 @@ fn truncate(s: &str, n: usize) -> String {
     if s.len() <= n {
         return s.to_string();
     }
-    format!("{}...", &s[..n])
+    let mut end = n;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_respects_utf8_boundaries() {
+        assert_eq!("abc...", truncate("abcdef", 3));
+        let t = truncate("多彩直播间列表", 5);
+        assert!(t.ends_with("..."));
+    }
 
     #[test]
     fn identity_requires_all_fields() {

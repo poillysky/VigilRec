@@ -171,7 +171,7 @@ export function ConfigFields({
                     type="button"
                     aria-label="选择目录"
                     onClick={() => setPicking(f.path)}
-                    className="shrink-0 rounded-lg px-2 py-1 text-[12px] font-medium text-[#007aff] active:bg-[var(--ios-fill)]"
+                    className="shrink-0 rounded-lg px-2 py-1 text-[12px] font-medium text-[var(--brand)] active:bg-[var(--ios-fill)]"
                   >
                     选择
                   </button>

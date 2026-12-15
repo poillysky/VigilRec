@@ -70,6 +70,8 @@ DROPPED: dict[str, str] = {
     "agora.chrome_path": "不使用浏览器方案",
     "agora.web_uid": "不使用浏览器方案",
     "agora.rec_engine": "恒为原生 WebRTC，无引擎选择",
+    "agora.identity_file": "2026-12-15 统一后按多彩游客身份签发，不再读身份文件配置",
+    "agora.sign_timeout": "2026-12-15 统一后固定 12s（SIGN_TIMEOUT），无配置项",
 }
 
 # 已彻底移除、无替代的旧键（迁移时报错而不是静默丢）。

@@ -170,7 +170,7 @@ impl SourceAdapter for Generic {
 pub fn plan_for_url(url: String) -> StreamPlan {
     let low = url
         .to_lowercase()
-        .split('?')
+        .split(['?', '#'])
         .next()
         .unwrap_or("")
         .to_string();

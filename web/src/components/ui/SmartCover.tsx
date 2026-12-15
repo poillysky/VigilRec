@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Video } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -31,6 +31,12 @@ export function SmartCover({
   const [times, setTimes] = useState(0)
   const [failed, setFailed] = useState(false)
   const timer = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (timer.current !== null) window.clearTimeout(timer.current)
+    }
+  }, [])
 
   const url = times > 0 ? `${src}${src.includes('?') ? '&' : '?'}_r=${times}` : src
 

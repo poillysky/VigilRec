@@ -444,9 +444,9 @@ pub(super) fn apply_scalar_settings(
     );
     // Agora 的音频策略。`crates/app/src/engine.rs` 的 `agora_audio_mode` 是唯一
     // 读取点，取值为 `aac`（转 AAC 128k）或 `copy`（零转码直接拷 Opus）。
-    // 只有这一个字段值得开放：`identity_file`/`sign_timeout`/`frame_rate_mode`/
-    // `max_size_mb` 在 Rust 侧没有读取点（切分走 `recorder.*`，帧率由 RTP
-    // 时间戳决定），给它们开写入口等于制造「改了没反应」的假配置。
+    // 只有这一个字段值得开放：`frame_rate_mode`/`max_size_mb` 在 Rust 侧没有
+    // 读取点（切分走 `recorder.*`，帧率由 RTP 时间戳决定），给它们开写入口
+    // 等于制造「改了没反应」的假配置。（`identity_file`/`sign_timeout` 已删除）
     simple!(
         "agora.audio_mode",
         [("agora", false), ("audio_mode", false)],

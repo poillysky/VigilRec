@@ -69,22 +69,34 @@ fn node_name(endpoint: &KiwiEndpoint) -> Option<&'static str> {
     }
 }
 
-/// 解析实际连接地址：节点池（10 分钟缓存）优先，缺节点/引导失败回退静态常量。
-pub(crate) fn resolve_addr(endpoint: &KiwiEndpoint, timeout: Duration) -> (String, u16) {
+/// 解析**全部候选**地址：节点池该 dns 名的节点在前（（节点池是服务器下发的，可能有好几个/随时轮换），
+/// 静态 endpoint 兜底在后，去重。
+pub(crate) fn resolve_candidates(endpoint: &KiwiEndpoint, timeout: Duration) -> Vec<(String, u16)> {
+    let mut out: Vec<(String, u16)> = Vec::new();
     if let Some(name) = node_name(endpoint) {
         if let Ok(pool) = super::bootstrap::pool_cached(timeout) {
-            if let Some((ip, port)) = pool.node_by_name(name) {
-                return (ip, port);
+            if let Some((gid, _)) = pool.dns_pair(name) {
+                // 系统里同名 gid 可能对应多个 node，全取（HashMap<u32,(ip,port)> 只有一条，
+                // 这里仍把其它同 gid 名字的节点也考虑进来——见 NodePool::nodes_for_gid）。
+                for (ip, port) in pool.nodes_for_gid(gid) {
+                    if !out.contains(&(ip.clone(), port)) {
+                        out.push((ip, port));
+                    }
+                }
             }
         }
     }
-    (endpoint.host.to_string(), endpoint.port)
+    let stat = (endpoint.host.to_string(), endpoint.port);
+    if !out.contains(&stat) {
+        out.push(stat);
+    }
+    out
 }
 
 /// 一次 kiwi WS 会话。
 pub(crate) struct WsClient {
     endpoint: KiwiEndpoint,
-    /// 实际连接地址：默认取 `endpoint`，也可由节点池动态指定（`new_at` / `new_auto`）。
+    /// 实际连接地址：默认取 `endpoint`，也可由节点池动态指定（`new_at` / `connect_any`）。
     host: String,
     port: u16,
     jwt: String,
@@ -151,15 +163,33 @@ impl WsClient {
         })
     }
 
-    /// 节点池优先：按 dns 名取当次可用节点，取不到回退 `endpoint` 的静态常量。
-    pub(crate) fn new_auto(
+    /// **按候选逐个试**：`resolve_candidates` 给的全部地址依次握手，第一个握通的返回；
+    /// 每个候选的握手超时用 `try_timeout`（默认 1.5s 左右即可，握手快；死节点只能干等）。
+    ///
+    /// 服务器节点池会轮换（每轮 10 个 ip:port 全换），kiwi_go 那个 gid 的节点也可能
+    /// 不在当前池里/不通；只试一个地址就会让整条 kiwi 链路挂掉（2026-12-15 实测）。
+    pub(crate) fn connect_any(
         jwt: &str,
         session: &[u8],
         endpoint: KiwiEndpoint,
-        timeout: Duration,
+        try_timeout: Duration,
     ) -> Result<Self, KiwiError> {
-        let (host, port) = resolve_addr(&endpoint, timeout);
-        Self::new_at(jwt, session, endpoint, host, port)
+        let candidates = resolve_candidates(&endpoint, try_timeout);
+        let mut last: Option<KiwiError> = None;
+        for (host, port) in candidates {
+            let mut c = match Self::new_at(jwt, session, endpoint, host.clone(), port) {
+                Ok(c) => c,
+                Err(e) => {
+                    last = Some(e);
+                    continue;
+                }
+            };
+            match c.connect(try_timeout) {
+                Ok(()) => return Ok(c),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| KiwiError::msg("kiwi 没有可用候选地址")))
     }
 
     fn conn(&self) -> Result<&UdpSocket, KiwiError> {
@@ -511,15 +541,18 @@ fn iter_ws_frames(data: &[u8]) -> Vec<WsFrameData> {
             mask = data[cursor..cursor + 4].to_vec();
             cursor += 4;
         }
-        if cursor + length > data.len() {
+        let Some(end) = cursor.checked_add(length) else {
+            return frames;
+        };
+        if end > data.len() {
             return frames;
         }
-        let mut payload = data[cursor..cursor + length].to_vec();
+        let mut payload = data[cursor..end].to_vec();
         if masked {
             payload = xor_multi(&payload, &mask);
         }
         frames.push(WsFrameData { opcode, payload });
-        idx = cursor + length;
+        idx = end;
     }
     frames
 }
@@ -603,5 +636,12 @@ mod tests {
             assert_eq!(1, frames.len(), "长度 {n} 帧数异常");
             assert_eq!(n, frames[0].payload.len(), "长度 {n} 载荷异常");
         }
+    }
+
+    #[test]
+    fn ws_frame_huge_length_does_not_panic() {
+        let mut frame = vec![0x82u8, 127];
+        frame.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(iter_ws_frames(&frame).is_empty());
     }
 }

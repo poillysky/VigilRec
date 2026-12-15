@@ -1173,14 +1173,21 @@ impl Scheduler {
                             );
                         }
                         ErrPolicy::Stop => {
-                            // 本场停止：解除武装、移出待办，发 decrypt_failed 告警。
+                            // 本场停止：解除武装、移出待办。
+                            // 告警键按码区分：`permission_denied`（鲍鱼游客 1003
+                            // 换号后仍 1003）→ permanent_error；解密材料损坏 → decrypt_failed。
                             report.dropped += 1;
                             self.engine.set_armed(&room_id, false);
                             self.rooms.lock().remove(&room_id);
+                            let key = if end.code == "permission_denied" {
+                                vigilrec_config::errcode::alert_key::PERMANENT_ERROR
+                            } else {
+                                vigilrec_config::errcode::alert_key::DECRYPT_FAILED
+                            };
                             self.engine.push_event(
                                 vigilrec_httpd::EventLevel::Warn,
                                 vigilrec_httpd::NotifyCategory::Platform,
-                                vigilrec_config::errcode::alert_key::DECRYPT_FAILED,
+                                key,
                                 &room_id,
                             );
                         }

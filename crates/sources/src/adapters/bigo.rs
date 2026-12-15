@@ -1484,9 +1484,8 @@ impl SourceAdapter for Bigo {
                         {
                             hls_hint = Some(extra_hls.to_string());
                         }
-                        if channel.code == 404 {
-                            return Err(SourceError::Offline);
-                        }
+                        // 404 只是「该房没有原生媒体通道」，不是房间不存在/离线：
+                        // 继续走网页播放候选（hls_hint 与网页地址仍可用）。
                         if channel.code != 200 {
                             tracing::warn!(
                                 code = channel.code,

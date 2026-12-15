@@ -381,12 +381,20 @@ impl DuoCaiRoomClient {
         if let Some(rid) = route_id {
             endpoint.route_id = rid;
         }
-        // 默认地址由节点池动态解析（dns 名 kiwi_go），取不到回退 ENDPOINT_9648。
+        // 默认地址由节点池动态解析（dns 名 kiwi_go）的**候选逐个试握手**；取不到回退 ENDPOINT_9648 静态。
         let mut client = match addr {
-            Some((host, port)) => WsClient::new_at(&identity.jwt, &session, endpoint, host, port)?,
-            None => WsClient::new_auto(&identity.jwt, &session, endpoint, timeout)?,
+            Some((host, port)) => {
+                let mut c = WsClient::new_at(&identity.jwt, &session, endpoint, host, port)?;
+                c.connect(timeout)?;
+                c
+            }
+            None => WsClient::connect_any(
+                &identity.jwt,
+                &session,
+                endpoint,
+                (timeout / 3).max(Duration::from_millis(800)),
+            )?,
         };
-        client.connect(timeout)?;
         let mut login = pb_string(1, &identity.apns);
         login.extend_from_slice(&pb_string(2, &identity.jwt));
         // login_ver 可用环境变量覆盖（服务端版本门禁），默认取端点常量。

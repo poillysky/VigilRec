@@ -113,6 +113,13 @@ pub struct RoomRuntimeView {
     /// 用户名失效也不影响探测（docs/04 §4）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_model_id: Option<String>,
+    /// 平台侧房间类型（鲍鱼 App 枚举：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级）。
+    ///
+    /// 由探测链路写入（`Probe::plat_room_type`），0=免费（前端不渲染徽标）。
+    /// 与封面同款「None 不覆盖」语义：其它平台不写，鲍鱼离线后仍显示最后
+    /// 已知类型（redb `rooms` 表持久化）。
+    #[serde(default)]
+    pub room_type: i64,
     /// 当前取流方案。
     pub stream_plan: Option<StreamPlanTag>,
     /// 当前会话 id。

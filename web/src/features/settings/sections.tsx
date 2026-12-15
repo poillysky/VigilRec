@@ -5,13 +5,11 @@ import { useAppStore } from '@/lib/stores/app'
 import { cn } from '@/lib/utils'
 import { ConfigFields, type ConfigField } from './ConfigFields'
 
-/** 录制参数分区：全局 / FLV / HLS / Agora / RTMP（滑块切换）。 */
+/** 录制参数分区：全局 / FLV / HLS（滑块切换）。 */
 const RECORD_TABS = [
   { key: 'global', label: '全局' },
   { key: 'flv', label: 'FLV' },
   { key: 'hls', label: 'HLS' },
-  { key: 'agora', label: 'Agora' },
-  { key: 'rtmp', label: 'RTMP' },
 ] as const
 
 type RecordTabKey = (typeof RECORD_TABS)[number]['key']
@@ -74,15 +72,15 @@ export function RecordSection() {
 
   return (
     <div className="flex flex-col gap-4 pb-8 pt-2">
-      <div className="inline-flex w-full rounded-[9px] bg-[var(--ios-fill)] p-0.5">
+      <div className="seg">
         {RECORD_TABS.map((t) => (
           <button
             key={t.key}
             type="button"
             onClick={() => setTab(t.key)}
             className={cn(
-              'flex-1 rounded-[7px] py-1.5 text-[13px] font-medium transition-colors',
-              tab === t.key ? 'bg-white text-[#007aff] shadow-sm' : 'text-[var(--mute)]',
+              'seg__item',
+              tab === t.key ? 'seg__item--active' : 'text-[var(--mute)]',
             )}
           >
             {t.label}
@@ -175,15 +173,15 @@ export function ArchiveSection() {
 
   return (
     <div className="flex flex-col gap-4 pb-8 pt-2">
-      <div className="inline-flex w-full rounded-[9px] bg-[var(--ios-fill)] p-0.5">
+      <div className="seg">
         {ARCHIVE_TABS.map((t) => (
           <button
             key={t.key}
             type="button"
             onClick={() => setTab(t.key)}
             className={cn(
-              'flex-1 rounded-[7px] py-1.5 text-[13px] font-medium transition-colors',
-              tab === t.key ? 'bg-white text-[#007aff] shadow-sm' : 'text-[var(--mute)]',
+              'seg__item',
+              tab === t.key ? 'seg__item--active' : 'text-[var(--mute)]',
             )}
           >
             {t.label}
@@ -288,15 +286,15 @@ export function PipelineSection() {
 
   return (
     <div className="flex flex-col gap-4 pb-8 pt-2">
-      <div className="inline-flex w-full rounded-[9px] bg-[var(--ios-fill)] p-0.5">
+      <div className="seg">
         {PIPELINE_TABS.map((t) => (
           <button
             key={t.key}
             type="button"
             onClick={() => setTab(t.key)}
             className={cn(
-              'flex-1 rounded-[7px] py-1.5 text-[13px] font-medium transition-colors',
-              tab === t.key ? 'bg-white text-[#007aff] shadow-sm' : 'text-[var(--mute)]',
+              'seg__item',
+              tab === t.key ? 'seg__item--active' : 'text-[var(--mute)]',
             )}
           >
             {t.label}

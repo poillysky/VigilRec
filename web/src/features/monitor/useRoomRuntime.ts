@@ -228,6 +228,7 @@ const ERR_LABELS: Record<string, string> = {
   network: '网络异常',
   upstream: '平台接口异常',
   rate_limited: '被平台限流',
+  permission_denied: '权限错误',
   auth_expired: '登录已失效',
   unsupported: '不支持的流格式',
   decrypt_failed: '解密失败',
@@ -267,6 +268,7 @@ export function statusText(
       return '需登录'
     }
     if (code === 'PROBE_FAILED') return '不可达'
+    if (code === 'PERMISSION_DENIED') return '权限错误'
   }
   // 首轮探测还没回来：不能显示「离线」，否则每次重启都会把在播房间短暂标成离线
   if (!rt.live_status || rt.live_status === 'unknown') {
@@ -354,4 +356,20 @@ export function monitorPillClass(text: string, enabled: boolean): string {
   if (text === '等待开播') return 'bg-blue-50 text-blue-600'
   if (text.includes('中') || text === '异常') return 'bg-amber-50 text-amber-600'
   return 'bg-slate-100 text-slate-500'
+}
+
+/**
+ * 鲍鱼房间类型徽标（App 原生枚举）：0 免费（大厅）不标，其余类型带色标。
+ * 与添加页（CandidatePicker）同一套配色；类型由探测链路写入运行态并落库，
+ * 离线/重启后仍显示最后已知类型。
+ */
+const ROOM_TYPE_BADGES: Record<number, { label: string; cls: string }> = {
+  1: { label: '门票', cls: 'bg-amber-500 text-white' },
+  2: { label: '计时', cls: 'bg-sky-500 text-white' },
+  3: { label: '密码', cls: 'bg-violet-500 text-white' },
+  4: { label: '等级', cls: 'bg-rose-500 text-white' },
+}
+
+export function roomTypeBadge(roomType: number | undefined | null): { label: string; cls: string } | null {
+  return ROOM_TYPE_BADGES[roomType ?? 0] ?? null
 }

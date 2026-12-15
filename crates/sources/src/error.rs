@@ -31,12 +31,18 @@ pub enum SourceError {
     Network(#[from] vigilrec_net::NetError),
     #[error("解密失败: {0}")]
     Decrypt(String),
+    /// 平台权限错误（如鲍鱼游客 1003 换号后仍 1003）：该房间不值得再重试。
+    ///
+    /// 与 `Auth`（凭据失效，换凭据后可恢复）不同：这是「这条房间走不通」的
+    /// 终局判定，调度侧 `Recovery::Stop` → 解除武装、移出待办（不再重试该房间）。
+    #[error("权限错误: {0}")]
+    Denied(String),
 }
 
 impl SourceError {
     /// 是否可重试（下一轮再探）。
     pub fn retryable(&self) -> bool {
-        !matches!(self, SourceError::Decrypt(_))
+        !matches!(self, SourceError::Decrypt(_) | SourceError::Denied(_))
     }
 
     /// 建议的暂停时长（None=常规轮询间隔 / 按 retry_after）。
@@ -57,6 +63,7 @@ impl SourceError {
             SourceError::Unsupported(_) => "unsupported",
             SourceError::Network(_) => "network",
             SourceError::Decrypt(_) => "decrypt",
+            SourceError::Denied(_) => "denied",
         }
     }
 }

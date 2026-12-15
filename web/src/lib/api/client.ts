@@ -75,8 +75,12 @@ export function getToken(): string | null {
 export function setToken(next: string | null): void {
   token = next
   if (typeof window === 'undefined') return
-  if (next) window.localStorage.setItem(TOKEN_KEY, next)
-  else window.localStorage.removeItem(TOKEN_KEY)
+  try {
+    if (next) window.localStorage.setItem(TOKEN_KEY, next)
+    else window.localStorage.removeItem(TOKEN_KEY)
+  } catch {
+    // 隐私模式/存储被禁：写盘失败不能影响内存里的登录态
+  }
 }
 
 /** 后端错误（保留 `code` 供 i18n 查表）。 */
@@ -129,6 +133,7 @@ async function request<T>(
     ctrl.abort()
   }, REQUEST_TIMEOUT_MS)
   let resp: Response
+  let text: string
   try {
     resp = await fetch(path, {
       method,
@@ -137,6 +142,8 @@ async function request<T>(
       signal: ctrl.signal,
       keepalive: opts?.keepalive,
     })
+    // 读 body 也在超时保护内：只等头返回就清计时器的话，body 挂住会永远 pending。
+    text = await resp.text()
   } catch (e) {
     if ((e as Error)?.name === 'AbortError') {
       // 只有我们自己计时器触发才算超时；页面刷新 / HMR 取消的请求原样冒泡，
@@ -152,7 +159,6 @@ async function request<T>(
   } finally {
     clearTimeout(timer)
   }
-  const text = await resp.text()
   // 401 且本地有 token：说明 token 过期/失效，清掉并通知 AuthProvider 回登录页。
   // 例外：`/api/auth/status` 这类公开接口不触发，避免死循环。
   if (resp.status === 401 && token && !path.startsWith('/api/auth/')) {

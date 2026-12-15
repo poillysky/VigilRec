@@ -122,15 +122,15 @@ export function PlatformSection({
   return (
     <div className="flex flex-col gap-4 pb-8 pt-2">
       {tabs.length > 0 && (
-        <div className="inline-flex w-full rounded-[9px] bg-[var(--ios-fill)] p-0.5">
+        <div className="seg">
           {tabs.map((key) => (
             <button
               key={key}
               type="button"
               onClick={() => onCategoryChange(key)}
               className={cn(
-                'flex-1 rounded-[7px] py-1.5 text-[13px] font-medium transition-colors',
-                activeTab === key ? 'bg-white text-[#007aff] shadow-sm' : 'text-[var(--mute)]',
+                'seg__item',
+                activeTab === key ? 'seg__item--active' : 'text-[var(--mute)]',
               )}
             >
               {PLATFORM_CATEGORY_LABELS[key]}
@@ -390,7 +390,7 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
   return (
     <AppPush title={platform?.name || platformId} onBack={onBack} scrollMode="top" bodyClassName="settings-push-body">
       <div className="flex flex-col gap-4 pb-8 pt-2">
-        <div className="inline-flex w-full rounded-[9px] bg-[var(--ios-fill)] p-0.5">
+        <div className="seg">
           {(
             [
               ['cred', '凭据'],
@@ -404,8 +404,8 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
               type="button"
               onClick={() => setPanel(key)}
               className={cn(
-                'flex-1 rounded-[7px] py-1.5 text-[13px] font-medium transition-colors',
-                panel === key ? 'bg-white text-[#007aff] shadow-sm' : 'text-[var(--mute)]',
+                'seg__item',
+                panel === key ? 'seg__item--active' : 'text-[var(--mute)]',
               )}
             >
               {label}
@@ -491,7 +491,7 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
                     type="button"
                     disabled={busy}
                     onClick={() => void login()}
-                    className="h-10 flex-1 rounded-[10px] bg-[#007aff] text-[15px] font-semibold text-white disabled:opacity-50"
+                    className="h-10 flex-1 rounded-[10px] bg-[var(--brand)] text-[15px] font-semibold text-white disabled:opacity-50"
                   >
                     {busy ? '登录中…' : '登录'}
                   </button>
@@ -501,7 +501,7 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
                     type="button"
                     disabled={busy}
                     onClick={() => void login()}
-                    className="h-10 flex-1 rounded-[10px] bg-[#007aff] text-[15px] font-semibold text-white disabled:opacity-50"
+                    className="h-10 flex-1 rounded-[10px] bg-[var(--brand)] text-[15px] font-semibold text-white disabled:opacity-50"
                   >
                     {busy ? '登录中…' : '会员登录'}
                   </button>
@@ -1093,7 +1093,7 @@ export function MouflonPanel({ platformId }: { platformId?: string }) {
                     <span
                       className={cn(
                         'flex h-5 w-5 shrink-0 items-center justify-center rounded-full border',
-                        on ? 'border-[#007aff] bg-[#007aff] text-white' : 'border-slate-300 bg-white',
+                        on ? 'border-[var(--brand)] bg-[var(--brand)] text-white' : 'border-slate-300 bg-white',
                       )}
                     >
                       {on && <CheckCircle2 size={12} />}
@@ -1139,7 +1139,7 @@ export function MouflonPanel({ platformId }: { platformId?: string }) {
           type="button"
           disabled={busy}
           onClick={() => void add()}
-          className="shrink-0 rounded-[10px] bg-[#007aff] px-3 text-white disabled:opacity-50"
+          className="shrink-0 rounded-[10px] bg-[var(--brand)] px-3 text-white disabled:opacity-50"
           aria-label="添加密钥"
         >
           <Plus size={18} />
@@ -1150,7 +1150,7 @@ export function MouflonPanel({ platformId }: { platformId?: string }) {
         type="button"
         disabled={busy}
         onClick={() => void sync()}
-        className="h-11 w-full rounded-[10px] bg-[var(--ios-fill)] text-[15px] font-medium text-[#007aff] disabled:opacity-50"
+        className="h-11 w-full rounded-[10px] bg-[var(--ios-fill)] text-[15px] font-medium text-[var(--brand)] disabled:opacity-50"
       >
         从云端同步密钥表
       </button>
@@ -1354,15 +1354,15 @@ export function ProxyPanel() {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="inline-flex w-full rounded-[9px] bg-[var(--ios-fill)] p-0.5">
+      <div className="seg">
         {PROXY_TABS.map((t) => (
           <button
             key={t.key}
             type="button"
             onClick={() => setTab(t.key)}
             className={cn(
-              'flex-1 rounded-[7px] py-1.5 text-[13px] font-medium transition-colors',
-              tab === t.key ? 'bg-white text-[#007aff] shadow-sm' : 'text-[var(--mute)]',
+              'seg__item',
+              tab === t.key ? 'seg__item--active' : 'text-[var(--mute)]',
             )}
           >
             {t.label}
@@ -1382,7 +1382,7 @@ export function ProxyPanel() {
                   type="button"
                   disabled={busyLeg === leg.leg}
                   onClick={() => void testLeg(leg.leg)}
-                  className="rounded-lg px-2 py-0.5 text-[12px] font-medium text-[#007aff] active:bg-[var(--ios-fill)] disabled:opacity-50"
+                  className="rounded-lg px-2 py-0.5 text-[12px] font-medium text-[var(--brand)] active:bg-[var(--ios-fill)] disabled:opacity-50"
                 >
                   {busyLeg === leg.leg ? '测试中…' : '测试'}
                 </button>
@@ -1427,7 +1427,7 @@ export function ProxyPanel() {
                   <button
                     type="button"
                     onClick={() => void saveAuth(leg.leg)}
-                    className="shrink-0 rounded-[10px] bg-[#007aff] px-3 text-[13px] font-medium text-white"
+                    className="shrink-0 rounded-[10px] bg-[var(--brand)] px-3 text-[13px] font-medium text-white"
                   >
                     保存
                   </button>

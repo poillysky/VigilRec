@@ -1160,7 +1160,9 @@ impl SourceAdapter for Soop {
             });
         }
         let bno = if api_bno.is_empty() { bno } else { api_bno };
-        if bno.is_empty() || rmd.is_empty() {
+        // 没有档位就没有可下发的播放地址：resolve 也要求 presets 非空（否则报
+        // opaque 不完整）。这里先判掉，避免「probe 说在线、resolve 必失败」。
+        if bno.is_empty() || rmd.is_empty() || presets.is_empty() {
             return Ok(Probe::offline(channel, LiveStatus::Unknown));
         }
         let streamer = [nick, page_nick, channel.clone()]

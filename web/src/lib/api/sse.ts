@@ -179,17 +179,14 @@ export function connectSse(opts: SseOptions): () => void {
         cache: 'no-store',
       })
       if (!resp.ok) {
-        // 401：token 失效/未就位。清 token 并跳登录页（与 REST 客户端同一套处理），
-        // 只标记 closed 不跳的话会卡在业务页看着一片 401 却永远连不上。
+        // 401：token 失效/未就位。清 token 并走 REST 同一套 unauthorized 事件，
+        // 让 AuthProvider 切回登录页；同时 stop 掉本轮重连，避免 3s 一次死循环。
         if (resp.status === 401) {
           setState('closed', 'unauthorized')
           setToken(null)
-          if (
-            typeof window !== 'undefined' &&
-            !window.location.hash.startsWith('#/login')
-          ) {
-            const here = window.location.hash.replace(/^#/, '') || '/monitor'
-            window.location.hash = `#/login?redirect=${encodeURIComponent(here)}`
+          closed = true
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new Event('vigilrec:unauthorized'))
           }
           return
         }

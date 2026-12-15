@@ -421,9 +421,6 @@ impl Config {
         if self.agora.uid.is_empty() {
             self.agora.uid = "0".into();
         }
-        if self.agora.sign_timeout <= 0 {
-            self.agora.sign_timeout = 15;
-        }
     }
 }
 
@@ -541,7 +538,6 @@ mod tests {
         c.monitor.heartbeat_timeout = 0;
         c.alert.min_interval = 0;
         c.agora.uid.clear();
-        c.agora.sign_timeout = 0;
         c.output.archive_merge_gap_sec = -1;
         c.net.limits.per_host_rps = 0;
         c.record.poll_interval_ms = 0;
@@ -560,7 +556,6 @@ mod tests {
         assert_eq!(c.monitor.heartbeat_timeout, 10);
         assert_eq!(c.alert.min_interval, 300);
         assert_eq!(c.agora.uid, "0");
-        assert_eq!(c.agora.sign_timeout, 15);
         assert_eq!(c.output.archive_merge_gap_sec, 5);
         assert_eq!(c.net.limits.per_host_rps, 8);
         assert_eq!(c.record.poll_interval_ms, 1200);

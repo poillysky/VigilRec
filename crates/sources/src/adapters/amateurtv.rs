@@ -493,7 +493,10 @@ impl SourceAdapter for AmateurTv {
             .and_then(|v| v.as_u64())
             .map(|h| h as u32)
         {
-            Some(h) => format!("{fmp4}&variant={h}"),
+            Some(h) => {
+                let sep = if fmp4.contains('?') { '&' } else { '?' };
+                format!("{fmp4}{sep}variant={h}")
+            }
             None => fmp4.to_string(),
         };
         Ok(StreamPlan::Hls(HlsPlan {

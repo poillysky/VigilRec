@@ -118,10 +118,6 @@ export function useAppViewport() {
       const skipViewportFight = shouldSkipViewportFight();
 
       if (gap <= KEYBOARD_THRESHOLD) {
-        if (pinnedFormTyping) {
-          ensureFormFieldAboveKeyboard(gap);
-          return;
-        }
         if (stabilityTimer) {
           window.clearTimeout(stabilityTimer);
           stabilityTimer = null;
@@ -134,6 +130,8 @@ export function useAppViewport() {
         );
         if (!stillPinned) unlockPinnedPage();
         if (!isStandalone()) applyLayoutHeight();
+        // 键盘已收起但输入框仍聚焦（iOS 点 Done 不 blur）：也要把键盘态/锁页收干净
+        if (pinnedFormTyping) ensureFormFieldAboveKeyboard(gap);
         return;
       }
 
@@ -241,26 +239,31 @@ export function useAppViewport() {
       pinUnderlyingScrollers();
       pinMainLayout();
     };
+    const transientTimers: number[] = [];
     const onOrientationChange = () => {
       if (stabilityTimer) window.clearTimeout(stabilityTimer);
       commitKeyboard(false, 0);
-      window.setTimeout(() => {
-        layoutH = window.innerHeight;
-        applyLayoutHeight();
-        applyVisualHeight();
-        healViewport();
-      }, 200);
+      transientTimers.push(
+        window.setTimeout(() => {
+          layoutH = window.innerHeight;
+          applyLayoutHeight();
+          applyVisualHeight();
+          healViewport();
+        }, 200),
+      );
     };
     const onFocusOut = () => {
-      window.setTimeout(() => {
-        if (isEditableFocused()) return;
-        commitKeyboard(false, 0);
-        pinDocumentScroll();
-        applyLayoutHeight();
-        applyVisualHeight();
-        healViewport();
-      }, 120);
-      window.setTimeout(healViewport, 400);
+      transientTimers.push(
+        window.setTimeout(() => {
+          if (isEditableFocused()) return;
+          commitKeyboard(false, 0);
+          pinDocumentScroll();
+          applyLayoutHeight();
+          applyVisualHeight();
+          healViewport();
+        }, 120),
+      );
+      transientTimers.push(window.setTimeout(healViewport, 400));
     };
 
     window.addEventListener('resize', onWinResize);
@@ -273,6 +276,7 @@ export function useAppViewport() {
 
     return () => {
       boot.forEach((id) => window.clearTimeout(id));
+      transientTimers.forEach((id) => window.clearTimeout(id));
       if (stabilityTimer) window.clearTimeout(stabilityTimer);
       window.removeEventListener('resize', onWinResize);
       window.visualViewport?.removeEventListener('resize', onViewportSignal);

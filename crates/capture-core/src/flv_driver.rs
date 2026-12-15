@@ -246,6 +246,7 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
         activity: activity.clone(),
         cancel: job.cancel.clone(),
         finished: false,
+        fatal: None,
     };
 
     // 首片的文件与文件头**都不在这里创建/写入**：等第一个音视频 tag 到齐，
@@ -359,6 +360,9 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
     }
 
     let (bytes, fragments) = sink.close();
+    if let Some(end) = sink.fatal.take() {
+        return Err(end);
+    }
     Ok(FlvResult {
         bytes,
         fragments,
@@ -428,6 +432,8 @@ struct FlvSink {
     activity: Arc<AtomicI64>,
     cancel: CancelFlag,
     finished: bool,
+    /// 写线程建立/轮转失败的终局错误：`finished` 只是让读循环收工，不能把 Err 吞成 Ok。
+    fatal: Option<StreamEnd>,
 }
 
 /// tag 是否是编解码 sequence header（AVC/AAC 配置包）。
@@ -550,6 +556,11 @@ impl FlvSink {
                     "FLV 创建首片文件失败，结束录制"
                 );
                 self.finished = true;
+                self.fatal = Some(StreamEnd::storage(
+                    MediaEnd::Fatal,
+                    "flv_io_failed",
+                    format!("FLV 创建首片文件失败：{e}"),
+                ));
                 false
             }
         }
@@ -671,6 +682,11 @@ impl FlvSink {
             Err(e) => {
                 tracing::error!(error = %e, path = %next.display(), "FLV 轮转开新文件失败，结束录制");
                 self.finished = true;
+                self.fatal = Some(StreamEnd::storage(
+                    MediaEnd::Fatal,
+                    "flv_io_failed",
+                    format!("FLV 轮转开新文件失败：{e}"),
+                ));
             }
         }
     }

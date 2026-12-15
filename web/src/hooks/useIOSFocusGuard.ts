@@ -53,6 +53,8 @@ export function useIOSFocusGuard(enabled = true) {
     };
 
     const onMouseDown = (e: MouseEvent) => {
+      // 桌面鼠标不能 preventDefault：否则点输入框无法定位光标、无法拖选文本
+      if (!window.matchMedia('(pointer: coarse)').matches) return;
       const t = e.target;
       if (!isEditableElement(t) || e.button !== 0) return;
       if (!shouldGuard(t)) return;
@@ -75,10 +77,13 @@ export function useIOSFocusGuard(enabled = true) {
       afterFocus(t);
     };
 
+    let focusOutTimer: number | null = null;
     const onFocusOut = (e: FocusEvent) => {
       const from = e.target;
       if (!isPinnedFocusSurface(from)) return;
-      window.setTimeout(() => {
+      if (focusOutTimer !== null) window.clearTimeout(focusOutTimer);
+      focusOutTimer = window.setTimeout(() => {
+        focusOutTimer = null;
         const active = document.activeElement;
         if (isPinnedFocusSurface(active)) return;
         if (active instanceof Element && active.closest(PINNED_FOCUS_SEL)) {
@@ -101,6 +106,7 @@ export function useIOSFocusGuard(enabled = true) {
     document.addEventListener('focusout', onFocusOut, true);
 
     return () => {
+      if (focusOutTimer !== null) window.clearTimeout(focusOutTimer);
       document.removeEventListener('mousedown', onMouseDown, true);
       document.removeEventListener('touchend', onTouchEnd, true);
       document.removeEventListener('focusin', onFocusIn, true);

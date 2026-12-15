@@ -24,7 +24,6 @@ platforms_cfg:
 agora:
   app_id: "APPID_123456"
   token: "AGORA_SECRET_TOKEN"
-  identity_file: "/data/agora_identity.json"
 mouflon:
   auth_token: "MOUFLON_AUTH_SECRET"
 alert:

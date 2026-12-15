@@ -754,8 +754,6 @@ pub struct AgoraConfig {
     /// 字符串形式，默认 "0"。
     pub uid: String,
     pub max_size_mb: i64,
-    pub identity_file: String,
-    pub sign_timeout: i64,
     pub audio_mode: String,
     pub frame_rate_mode: String,
     /// 云代理可用性探测开关（docs/02 §1.2 表 16）。
@@ -769,8 +767,6 @@ impl Default for AgoraConfig {
             token: String::new(),
             uid: "0".into(),
             max_size_mb: 0,
-            identity_file: String::new(),
-            sign_timeout: 15,
             audio_mode: String::new(),
             frame_rate_mode: String::new(),
             cloud_proxy: false,

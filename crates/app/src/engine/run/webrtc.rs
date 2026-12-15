@@ -280,20 +280,33 @@ impl Engine {
                 };
                 // part0 可能已在上面的分段循环里用「下一片开始时刻」收尾，
                 // 不能再拿 now 覆盖（否则它的墙钟时长会变成整场时长）。
-                if let Some(rec) = self
-                    .repo
-                    .sessions_of_room(c.room_id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|s| s.id == session.id && s.ended_at.is_none())
-                {
-                    let _ = self.repo.finish_session(
-                        rec.id,
-                        Self::ts_ms(),
-                        settled.as_ref().map(|r| r.bytes).unwrap_or(0),
-                        settled.as_ref().map(|r| r.fragments).unwrap_or(0),
-                        SessionStatus::Completed,
-                    );
+                // Err 时 `settled` 没有 Recorded，也不能把它当 Completed：
+                // 本 run 仍未封口的行（streamed 模式可能已有多片）一并收口，
+                // 成功 Completed，失败 Failed（已有字节取台账 rec.total_bytes）。
+                let ok = settled.is_ok();
+                let (ok_bytes, ok_frags) = match settled.as_ref() {
+                    Ok(r) => (r.bytes, r.fragments),
+                    Err(_) => (0, 0),
+                };
+                if let Ok(rows) = self.repo.sessions_of_run(session.id) {
+                    for rec in rows.into_iter().filter(|r| r.ended_at.is_none()) {
+                        let (bytes, fragments) = if ok {
+                            (ok_bytes, ok_frags)
+                        } else {
+                            (rec.total_bytes, rec.segment_count)
+                        };
+                        let _ = self.repo.finish_session(
+                            rec.id,
+                            Self::ts_ms(),
+                            bytes,
+                            fragments,
+                            if ok {
+                                SessionStatus::Completed
+                            } else {
+                                SessionStatus::Failed
+                            },
+                        );
+                    }
                 }
                 settled
             }

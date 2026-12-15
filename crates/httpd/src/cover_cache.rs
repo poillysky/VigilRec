@@ -1826,6 +1826,7 @@ mod tests {
             cover: cover.to_string(),
             online: false,
             viewers: 0,
+            room_type: 0,
             paid: false,
             pay_type: 0,
             price: 0,

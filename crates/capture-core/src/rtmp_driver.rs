@@ -687,21 +687,30 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
                 empty_rounds = empty_rounds.saturating_add(1);
                 // CDN 对同一 sign 的重复连接基本必拒。空轮立即重签：拿新 sign 后
                 // 在**同一 part** 内续写，这是单片能撑到 max_duration 的关键。
-                if let (Some(refresh), Some((host, port, tun_port))) =
-                    (&job.refresh, &tunnel_target)
-                {
+                // 直连（无隧道）直接把 input_url 换成新地址——之前只在有隧道时
+                // 重签，直连一断就反复用旧 sign 重连，必失败。
+                if let Some(refresh) = &job.refresh {
                     match refresh().await {
                         Ok(new_url) => {
                             if let Some((h, p, path, _)) = parse_rtmp(&new_url) {
-                                if h == *host && p == *port {
-                                    input_url = format!("rtmp://127.0.0.1:{tun_port}{path}");
-                                    tracing::info!("RTMP 断流重签成功，同一 part 续写");
-                                } else {
-                                    tracing::warn!(
-                                        %host,
-                                        new_host = %h,
-                                        "RTMP 重签换了 CDN 节点，隧道无法复用"
-                                    );
+                                match &tunnel_target {
+                                    Some((host, port, tun_port)) => {
+                                        if h == *host && p == *port {
+                                            input_url =
+                                                format!("rtmp://127.0.0.1:{tun_port}{path}");
+                                            tracing::info!("RTMP 断流重签成功，同一 part 续写");
+                                        } else {
+                                            tracing::warn!(
+                                                %host,
+                                                new_host = %h,
+                                                "RTMP 重签换了 CDN 节点，隧道无法复用"
+                                            );
+                                        }
+                                    }
+                                    None => {
+                                        input_url = new_url;
+                                        tracing::info!("RTMP 断流重签成功，同一 part 续写");
+                                    }
                                 }
                             }
                         }
@@ -725,7 +734,7 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
                 _ = job.cancel.cancelled() => break,
             }
         }
-        if written_any {
+        if written_any || job.cancel.is_cancelled() {
             Ok(())
         } else {
             Err(StreamEnd::infra(
@@ -739,8 +748,9 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
     if let Some(w) = writer.take() {
         let _ = w.finish();
     }
-    // 成功收尾：最后一片发封口事件，台账里它才不会永远停在 Recording。
-    if result.is_ok() {
+    // 收尾：最后一片发封口事件，台账里它才不会永远停在 Recording。
+    // Err 路径也要发（有字节时）：否则最后一片 ended_at 为空，被 merge 过滤掉。
+    if result.is_ok() || tracker.part_bytes() > 0 {
         if let (Some(last), Some(hook)) = (parts.last(), job.on_part.as_ref()) {
             let ended = now_ms();
             let sealed = PartSealed {

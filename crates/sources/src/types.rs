@@ -386,6 +386,17 @@ impl Probe {
             obj.insert(OPAQUE_SOURCE_ID.to_string(), serde_json::Value::String(id));
         }
     }
+
+    /// 平台侧房间类型（鲍鱼 App 枚举：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级）。
+    ///
+    /// 只在适配器显式写入 [`OPAQUE_PLAT_ROOM_TYPE`] 时有值；其它平台一律 `None`，
+    /// 上层不渲染类型徽标。
+    pub fn plat_room_type(&self) -> Option<i64> {
+        self.opaque
+            .as_ref()
+            .and_then(|d| d.0.get(OPAQUE_PLAT_ROOM_TYPE))
+            .and_then(|v| v.as_i64())
+    }
 }
 
 /// 适配器私有上下文载体（JSON）。禁止放凭据。
@@ -394,6 +405,13 @@ pub struct ProbeData(pub serde_json::Value);
 
 /// `opaque` 里平台内部 ID 的键名（[`Probe::source_id`] / [`Probe::set_source_id`] 的约定）。
 pub const OPAQUE_SOURCE_ID: &str = "source_id";
+
+/// `opaque` 里平台侧房间类型（App 原生枚举）的键名（[`Probe::plat_room_type`] 约定）。
+///
+/// 目前只有鲍鱼适配器写入：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级。
+/// 刻意不用 `room_type` 做键名——多彩探测已在 opaque 里放了同名的自有语义字段，
+/// 泛化读取会把多彩的类型数值误映射进鲍鱼的枚举徽标。
+pub const OPAQUE_PLAT_ROOM_TYPE: &str = "plat_room_type";
 
 /// 平台直播状态（对齐 05§3.6 语义态）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

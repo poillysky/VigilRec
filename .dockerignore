@@ -1,0 +1,23 @@
+# 构建上下文瘦身：只留 Dockerfile 真正会 COPY 的东西
+.git
+.github
+.claude
+.idea
+.vscode
+.screenshots
+docs
+target
+refs
+data
+media
+logs
+web/node_modules
+web/out
+web/.next
+web/*.tsbuildinfo
+config.yml
+check-config
+help
+*.log
+.DS_Store
+**/.DS_Store

@@ -20,6 +20,7 @@
 import { create } from 'zustand'
 import { api, ApiError } from '@/lib/api/client'
 import { connectSse, frameEvent, frameVersion, shouldApply } from '@/lib/api/sse'
+import { resetSseState } from './sse'
 import type {
   BusEvent,
   DiskEntry,
@@ -72,7 +73,7 @@ interface AppState {
   connect: () => void
   disconnect: () => void
   refreshAll: () => Promise<void>
-  refreshRooms: () => Promise<void>
+  refreshRooms: (ifFrameAt?: number) => Promise<void>
   refreshPlatforms: () => Promise<void>
   refreshConfig: () => Promise<void>
   refreshNotifications: () => Promise<void>
@@ -174,27 +175,33 @@ export const useAppStore = create<AppState>((set, get) => {
       const full = incoming.length > 0 && incoming.every(isFull)
       if (full) {
         next.rooms = incoming as unknown as Room[]
-      } else if (incoming.length > 0 && incoming.every((r) => typeof r.id === 'string')) {
-        const byId = new Map(cur.rooms.map((r) => [r.id, r]))
+      } else if (incoming.length === 0) {
+        // rooms 帧是全量运行态：空数组 = 一个房间都没有（删完了最后一个）。
+        // 不清会让旧房间一直留在列表里。
+        if (cur.rooms.length > 0) next.rooms = []
+      } else if (incoming.every((r) => typeof r.id === 'string')) {
+        const patchById = new Map<string, Record<string, unknown>>()
+        for (const inc of incoming) patchById.set(inc.id as string, inc)
         let changed = false
-        for (const inc of incoming) {
-          const id = inc.id as string
-          const old = byId.get(id)
-          if (!old) continue
+        const patched = cur.rooms.map((room) => {
+          const inc = patchById.get(room.id)
+          if (!inc) return room
+          const nextRoom = { ...room }
           if ('runtime' in inc) {
-            old.runtime = inc.runtime as Room['runtime']
+            nextRoom.runtime = inc.runtime as Room['runtime']
             changed = true
           }
           if (typeof inc.enabled === 'boolean') {
-            old.enabled = inc.enabled
+            nextRoom.enabled = inc.enabled
             changed = true
           }
           if (typeof inc.name === 'string') {
-            old.name = inc.name
+            nextRoom.name = inc.name
             changed = true
           }
-        }
-        if (changed) next.rooms = cur.rooms.slice()
+          return nextRoom
+        })
+        if (changed) next.rooms = patched
       }
     }
 
@@ -246,10 +253,13 @@ export const useAppStore = create<AppState>((set, get) => {
 
     // ------------------------------------------------------------ REST
 
-    refreshRooms: async () => {
+    refreshRooms: async (ifFrameAt) => {
       const gen = ++roomsGen
       const out = await api.listRooms()
       if (gen !== roomsGen) return
+      // snapshot 首帧后那次刷新带水位：请求期间已有更新的 SSE 帧（水位前进）
+      // → 这份 REST 快照是旧的，丢掉，别盖掉实时值。
+      if (ifFrameAt !== undefined && get().sseFrameVersion !== ifFrameAt) return
       set({ rooms: out.rooms, configVersion: out.version })
     },
 
@@ -353,7 +363,8 @@ export const useAppStore = create<AppState>((set, get) => {
               }
               applySnapshot(parsed.payload, parsed.version, true, true)
               void get().refreshPlatforms()
-              void get().refreshRooms()
+              // 带上刚应用的帧号：期间来了更新的帧就丢弃这份 REST，别盖掉实时值。
+              void get().refreshRooms(get().sseFrameVersion)
             } catch {
               // 坏帧丢弃：宁可少一帧，也不能让状态半新半旧。
             }
@@ -409,6 +420,7 @@ export const useAppStore = create<AppState>((set, get) => {
     disconnect: () => {
       stopSse?.()
       stopSse = null
+      resetSseState()
       set({ sseState: 'closed' })
     },
 

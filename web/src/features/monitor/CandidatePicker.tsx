@@ -7,6 +7,7 @@ import { coverUrl } from '@/lib/api/cover'
 import { AppPush } from '@/components/ui/AppPush'
 import { SmartCover } from '@/components/ui/SmartCover'
 import { useOverlay } from '@/components/overlay/OverlayContext'
+import { roomTypeBadge } from './useRoomRuntime'
 import { cn } from '@/lib/utils'
 
 export type CandKind = 'baoyu' | 'duocai' | 'bigo' | 'stripchat' | 'fc2' | 'nsfw' | 'raw'
@@ -20,11 +21,18 @@ export interface CandItem {
   online: boolean
   viewers: number
   adult?: boolean
+  /** 鲍鱼房间类型（App 原生枚举）：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级。 */
+  roomType?: number
   /** 建房间用的 url；raw 模式下就是用户输入的原串 */
   url: string
 }
 
 const PAGE_SIZE = 60
+
+function baoyuRoomTypeBadge(roomType: number | undefined, kind: CandKind) {
+  if (kind !== 'baoyu') return null
+  return roomTypeBadge(roomType)
+}
 
 /**
  * 在线房间候选页（添加直播间第二步）。
@@ -131,6 +139,7 @@ export function CandidatePickerPage({
             cover: x.cover,
             online: x.online,
             viewers: x.viewers,
+            roomType: x.room_type,
             url: `${plat}/${x.room_id}`,
           }))
           nextTotal = mapped.length
@@ -231,9 +240,12 @@ export function CandidatePickerPage({
 
   const shown = useMemo(() => {
     const kw = q.trim().toLowerCase()
-    if (!kw) return items
-    return items.filter((it) => `${it.name}${it.title}`.toLowerCase().includes(kw))
-  }, [items, q])
+    let list = items
+    if (adult === 'normal') list = list.filter((it) => !it.adult)
+    else if (adult === 'adult') list = list.filter((it) => it.adult)
+    if (!kw) return list
+    return list.filter((it) => `${it.name}${it.title}`.toLowerCase().includes(kw))
+  }, [adult, items, q])
 
   const allSelected = shown.length > 0 && shown.every((it) => selected.has(it.key))
 
@@ -319,6 +331,7 @@ export function CandidatePickerPage({
           {shown.map((it) => {
             const on = selected.has(it.key)
             const src = coverUrl(it.cover, platform)
+            const typeBadge = baoyuRoomTypeBadge(it.roomType, kind)
             return (
               <button
                 key={it.key}
@@ -328,7 +341,7 @@ export function CandidatePickerPage({
               >
                 <div className="relative aspect-[4/3] w-full bg-[var(--ios-fill)]">
                   {src ? (
-                    <SmartCover src={src} className="h-full w-full object-cover" />
+                    <SmartCover key={src} src={src} className="h-full w-full object-cover" />
                   ) : (
                     <span className="flex h-full w-full items-center justify-center opacity-30">
                       <Video size={20} strokeWidth={1.6} />
@@ -339,13 +352,28 @@ export function CandidatePickerPage({
                       LIVE
                     </span>
                   )}
+                  {typeBadge && (
+                    <span
+                      className={cn(
+                        'absolute right-1 top-1 rounded px-1 text-[9px] font-bold',
+                        typeBadge.cls,
+                      )}
+                    >
+                      {typeBadge.label}
+                    </span>
+                  )}
                   {it.adult && (
-                    <span className="absolute right-1 top-1 rounded bg-black/60 px-1 text-[9px] font-bold text-white">
+                    <span
+                      className={cn(
+                        'absolute top-1 rounded bg-black/60 px-1 text-[9px] font-bold text-white',
+                        typeBadge ? 'right-11' : 'right-1',
+                      )}
+                    >
                       19+
                     </span>
                   )}
                   {on && (
-                    <span className="absolute bottom-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-[#007aff] text-[11px] font-bold text-white">
+                    <span className="absolute bottom-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--brand)] text-[11px] font-bold text-white">
                       ✓
                     </span>
                   )}
@@ -363,31 +391,33 @@ export function CandidatePickerPage({
         </div>
       )}
 
-      {paged && items.length < total && (
+      {paged && offset < total && (
         <button
           type="button"
           disabled={loadingMore}
-          className="mb-2 mt-2 h-10 w-full rounded-[10px] bg-[var(--ios-fill)] text-[14px] font-medium text-[#007aff] disabled:opacity-50"
+          className="mb-2 mt-2 h-10 w-full rounded-[10px] bg-[var(--ios-fill)] text-[14px] font-medium text-[var(--brand)] disabled:opacity-50"
           onClick={() => void load(true)}
         >
           {loadingMore ? '加载中…' : '加载更多'}
         </button>
       )}
 
-      <div className="cand-page__foot">
-        <span className="cand-page__count">
-          已选 {selected.size} / {items.length}
-          {paged && total > items.length ? ` · 共 ${total}` : ''}
-        </span>
-        <button
-          type="button"
-          disabled={confirming}
-          className="cand-page__submit"
-          onClick={() => void confirm()}
-        >
-          {confirming ? '添加中…' : '添加'}
-        </button>
-      </div>
+      {!loading && (
+        <div className="cand-page__foot">
+          <span className="cand-page__count">
+            已选 {selected.size} / {items.length}
+            {paged && total > offset ? ` · 共 ${total}` : ''}
+          </span>
+          <button
+            type="button"
+            disabled={confirming}
+            className="cand-page__submit"
+            onClick={() => void confirm()}
+          >
+            {confirming ? '添加中…' : '添加'}
+          </button>
+        </div>
+      )}
     </AppPush>
   )
 }

@@ -20,7 +20,7 @@
   margin-inline: auto;
 }
 
-.app-push__body.settings-push-body {
+.app-push__body {
   width: 100%;
   max-width: 792px;
   margin-inline: auto;

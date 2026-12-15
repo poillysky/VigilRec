@@ -17,9 +17,7 @@ use crate::adapter::{AdapterCtx, SourceAdapter};
 use crate::error::SourceError;
 use crate::kiwi::duocai_room::{self, RoomInfo, DEFAULT_MENU, LIVE_CHANNELS};
 use crate::kiwi::{DuocaiIdentity, KiwiError};
-use crate::types::{
-    LiveStatus, Probe, ProbeData, ProbeFlags, ProxyLeg, RoomRef, StreamPlan, WebRtcPlan,
-};
+use crate::types::{LiveStatus, Probe, ProbeData, ProbeFlags, RoomRef, StreamPlan};
 
 use super::baoyu::{Baoyu, BaoyuRoom, BaoyuSubPlatform, TokenState};
 use super::duocai_agora;
@@ -107,6 +105,8 @@ fn room_to_baoyu(r: &RoomInfo) -> BaoyuRoom {
         online: r.online_hint(),
         // 界面热度 = f21 / 2（§35 实测对齐），不是原始 f21。
         viewers: r.heat as i64,
+        // 鲍鱼房间类型枚举对多彩不适用：多彩房免费/付费由 paid/pay_type 表达，恒 0（免费）。
+        room_type: 0,
         // 免费/付费/PK 区分（§37 实测）：f9 livePayType、f10 liveFee、f14 battleId。
         paid: r.is_paid(),
         pay_type: r.live_pay_type,
@@ -138,9 +138,16 @@ fn live_probe(r: &RoomInfo) -> Probe {
     }
 }
 
-fn offline_probe(name: &str, room_type: i64) -> Probe {
+fn offline_probe(name: &str, room_type: i64, menu_id: i64, real_room_id: i64) -> Probe {
     let mut p = Probe::offline(name.to_string(), LiveStatus::Offline);
     p.raw_status = Some(format!("type={room_type}"));
+    // 与 live_probe 同构：离线 probe 也带 opaque，手动开录（force）时能拿到
+    // channel 去签 token 进房（由 Agora 的 no_publisher 兜底，同 baoyu 449）。
+    p.opaque = Some(ProbeData(serde_json::json!({
+        "menu_id": menu_id,
+        "real_room_id": real_room_id,
+        "room_type": room_type,
+    })));
     p
 }
 
@@ -528,7 +535,9 @@ impl SourceAdapter for DuoCai {
 
         // 1) 先拿多彩房信息（主要为了主播名，以及供 f28 兜底）。
         //    频道快照 → 详情缓存 → 现场 fetch_infos，逐级取，尽量不空打上游。
-        let info: Option<RoomInfo> = Self::room_info(menu_id, room_id).await?;
+        //    拿不到（上游临时错误）不拦本函数：半糖(449) 才是权威判据，不能因
+        //    多彩信息失败把整轮探活判成报错。
+        let info: Option<RoomInfo> = Self::room_info(menu_id, room_id).await.ok().flatten();
         let name = info
             .as_ref()
             .map(|r| r.name.trim().to_string())
@@ -549,72 +558,67 @@ impl SourceAdapter for DuoCai {
             return Ok(if verdict {
                 // 半糖确认在线：多彩房信息只用于补元信息（封面/标题），拿不到也无妨。
                 info.as_ref().map(live_probe).unwrap_or_else(|| {
-                    let mut p = offline_probe(&name, 0);
+                    let mut p = offline_probe(&name, 0, menu_id, room_id);
                     p.status = LiveStatus::Public;
                     p.raw_status = Some("bantang=online".to_string());
                     p
                 })
             } else {
                 // 半糖列表里没有 = 真离线。此时即使多彩 f28==2 也不采信。
-                offline_probe(&name, info.as_ref().map(|r| r.room_type).unwrap_or(0))
+                offline_probe(
+                    &name,
+                    info.as_ref().map(|r| r.room_type).unwrap_or(0),
+                    menu_id,
+                    room_id,
+                )
             });
         }
 
-        // 3) 半糖列表不可用（无登录态/网络/不完整）→ 回退多彩自身 f28 判据；
-        //    真正在播与否仍由编排器的 Agora `no_publisher` 实测兜底。
+        // 3) 半糖列表不可用（无登录态/网络/不完整）→ 回退多彩自身 `is_on_air()`
+        //    （`f28==2` 真人房型 + `f12==2` 在播）；只认 `is_live()` 会把下播房
+        //    也判在线。真正在播与否仍由编排器的 Agora `no_publisher` 实测兜底。
         match info {
-            Some(r) if r.is_live() => Ok(live_probe(&r)),
+            Some(r) if r.is_on_air() => Ok(live_probe(&r)),
             Some(r) => Ok(offline_probe(
                 if name.is_empty() { &r.name } else { &name },
                 r.room_type,
+                menu_id,
+                room_id,
             )),
-            None => Ok(offline_probe(room.name, 0)),
+            None => Ok(offline_probe(room.name, 0, menu_id, room_id)),
         }
     }
 
     async fn resolve(&self, _ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
-        if !probe.live() {
-            return Err(SourceError::Offline);
-        }
-        let d = probe
-            .opaque
-            .as_ref()
-            .ok_or_else(|| SourceError::Upstream("duocai probe 缺少 opaque".into()))?;
+        // 不在入口按 `probe.live` 直接拒绝：手动开录要求「平台说离线也真的试一次」，
+        // 由 Agora 的「无发布者/首帧超时」给出真实结论。拿不到 channel 时，若探测
+        // 本身就是离线则按 `Offline` 返回（与 baoyu 半糖 449 同一标准逻辑）。
+        let was_live = probe.live();
+        let d = probe.opaque.as_ref().ok_or_else(|| {
+            if was_live {
+                SourceError::Upstream("duocai probe 缺少 opaque".into())
+            } else {
+                SourceError::Offline
+            }
+        })?;
         let channel =
             d.0.get("real_room_id")
                 .and_then(|v| v.as_i64())
                 .filter(|v| *v > 0)
                 .map(|v| v.to_string())
-                .ok_or_else(|| SourceError::Upstream("duocai probe 缺少 real_room_id".into()))?;
+                .ok_or_else(|| {
+                    if was_live {
+                        SourceError::Upstream("duocai probe 缺少 real_room_id".into())
+                    } else {
+                        SourceError::Offline
+                    }
+                })?;
 
-        // 多彩自己签 007e token（9648，命中 token 缓存则跳过握手）。
-        let ch = channel.clone();
-        let cred = tokio::task::spawn_blocking(move || duocai_agora::sign_duocai_agora(&ch, ""))
-            .await
-            .map_err(|e| SourceError::Upstream(format!("多彩 Agora 签发任务失败: {e}")))??;
-
-        // uid 可能不是纯数字（UUID 等）：非数字时走字符串身份，不能静默塞 0。
-        // 与通用 Agora URL 解析（agora.rs:52-54）保持同一判据。
-        let uid_str = cred.uid.trim().to_string();
-        let parsed_uid = uid_str.parse::<u64>().ok();
-        let string_uid = !uid_str.is_empty() && parsed_uid.is_none();
-        if string_uid {
-            tracing::warn!(
-                channel = %cred.channel,
-                "多彩 Agora uid 非数字，按字符串身份进房"
-            );
-        }
-        Ok(StreamPlan::WebRtc(WebRtcPlan {
-            app_id: cred.app_id,
-            channel: cred.channel,
-            token: cred.token,
-            uid: parsed_uid.unwrap_or(0),
-            uid_str,
-            string_uid,
-            // 多彩是境内平台，AP 选路/ticket/收流一律直连；它在 `platforms_cfg`
-            // 里也是 `use_proxy=false`，这里显式声明腿，避免全局 api 代理被误用。
-            proxy: ProxyLeg::Direct,
-        }))
+        // 与半糖(449)同一份实现：`duocai_agora::sign_web_rtc_plan`（签发 +
+        // string_uid 派生 + ProxyLeg::Direct 全在那边，2026-12-15 统一）。
+        Ok(StreamPlan::WebRtc(
+            duocai_agora::sign_web_rtc_plan(&channel).await?,
+        ))
     }
 }
 
@@ -657,6 +661,17 @@ mod tests {
     #[test]
     fn name_is_duocai() {
         assert_eq!(<DuoCai as SourceAdapter>::name(&DuoCai), "duocai");
+    }
+
+    /// 离线 probe 也要带 opaque 的 channel：手动开录（force）时 resolve 才能
+    /// 照常签 token 进房，由 Agora no_publisher 兜底（与 baoyu 449 同标准）。
+    #[test]
+    fn offline_probe_carries_channel_opaque() {
+        let p = offline_probe("room", 0, 6, 740255908);
+        assert!(!p.live());
+        let d = p.opaque.expect("offline probe opaque");
+        assert_eq!(d.0["menu_id"], 6);
+        assert_eq!(d.0["real_room_id"], 740255908);
     }
 
     fn room(id: i64, menu: i64, heat: u64) -> RoomInfo {

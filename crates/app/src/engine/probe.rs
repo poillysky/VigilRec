@@ -239,6 +239,7 @@ impl Engine {
             None
         };
         let live = probe.live();
+        let plat_room_type = probe.plat_room_type();
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
             // 离线只更新在线状态与协议标签，不碰主播名/标题/封面：离线态平台
             // 通常只回频道 ID 与「主播当前离线。」这类占位文案（SOOP 实测），
@@ -258,6 +259,11 @@ impl Engine {
                 if let Some(c) = probe.cover.as_deref().filter(|s| !s.trim().is_empty()) {
                     v.cover = Some(c.to_string());
                 }
+            }
+            // 平台侧房间类型（鲍鱼门票/计时/密码/等级）：None=平台不区分，
+            // 保持原值不清空——与封面同款「空值不覆盖」语义。
+            if let Some(t) = plat_room_type {
+                v.room_type = t;
             }
             // lite 模式没有 resolve 结果：不能拿 None 覆盖上一次的有效协议标签。
             if resolve {
@@ -444,6 +450,7 @@ impl Engine {
         self.clear_error(room_id);
         self.remember_source_id(room_id, &probe);
         let live = probe.live();
+        let plat_room_type = probe.plat_room_type();
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
             // 离线只更新封面：离线态平台通常只回频道 ID（SOOP 页面 `szBjNick`
             // 回频道号、标题回「主播当前离线。」），写进去会把记住的主播名和
@@ -462,6 +469,10 @@ impl Engine {
             // 唯一入口（离线房间也一样）。
             if let Some(c) = probe.cover.as_deref().filter(|s| !s.trim().is_empty()) {
                 v.cover = Some(c.to_string());
+            }
+            // 同上：None（非鲍鱼平台）不清空已知的房间类型。
+            if let Some(t) = plat_room_type {
+                v.room_type = t;
             }
         });
         Ok(status)

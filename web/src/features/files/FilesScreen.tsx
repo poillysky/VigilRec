@@ -1,7 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { ChevronRight, FileVideo, Folder, FolderMinus, Loader2, Play, Search, Trash2, Wand2, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ChevronRight, FileVideo, FolderMinus, Loader2, Play, Search, Trash2, Wand2, X } from 'lucide-react'
 import { api } from '@/lib/api/client'
 import type { ArtifactRecord, DirEntry, FsProbeResult } from '@/lib/api/types'
 import { useAppStore } from '@/lib/stores/app'
@@ -14,6 +14,7 @@ import type { TabRoute } from '@/shell'
 import { makeHref } from '@/shell/nav/urlNav'
 import { usePageHistory, useTabLocation, useTabUrlSync } from '@/shell/nav/useTabHistory'
 import { cn } from '@/lib/utils'
+import folderIcon from '@/assets/folder.png'
 
 const FILES_TAB: TabRoute = '/files'
 const FILES_ROOT_HREF = makeHref(FILES_TAB)
@@ -48,6 +49,8 @@ export function FilesScreen() {
   const [deletingDir, setDeletingDir] = useState(false)
   const [confirmDir, setConfirmDir] = useState<DirEntry | null>(null)
   const [cleaning, setCleaning] = useState(false)
+  /** 最近一次成功加载的目录栈：loadDir 失败时用它回滚地址栈。 */
+  const lastGoodStack = useRef<Stack>({ kind: 'dir', root: 'archive', segments: [] })
   const { toast } = useOverlay()
 
   const basePath = useMemo(() => {
@@ -90,8 +93,12 @@ export function FilesScreen() {
             .filter((e) => !e.name.startsWith('.'))
             .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name)),
         )
+        lastGoodStack.current = { kind: 'dir', root: key, segments }
         if (!path) setStack({ kind: 'dir', root: key, segments })
       } catch (e) {
+        // 列目录失败：把地址栈退回上一个成功加载的目录，否则面包屑是失败路径、
+        // 列表却还是旧目录的内容（地址栏也跟着新 stack 走）。
+        setStack(lastGoodStack.current)
         toast((e as Error).message, 'error')
       } finally {
         setLoading(false)
@@ -191,11 +198,6 @@ export function FilesScreen() {
   function goto(index: number): void {
     const nextSegments = stack.segments.slice(0, index)
     goDir({ kind: 'dir', root: stack.root, segments: nextSegments })
-    void loadDir(
-      [basePath.replace(/\/+$/, ''), ...nextSegments].filter(Boolean).join('/'),
-      stack.root,
-      nextSegments,
-    )
   }
 
   /** 手动清理 staging：无引用残骸 + 空目录。 */
@@ -295,7 +297,6 @@ export function FilesScreen() {
       return
     }
     goDir({ kind: 'dir', root: key, segments: [] })
-    void loadDir(base, key, [])
   }
 
   function enter(e: DirEntry): void {
@@ -306,7 +307,6 @@ export function FilesScreen() {
         segments: [...(stack.kind === 'dir' ? stack.segments : []), e.name],
       }
       goDir(next)
-      void loadDir(e.path, next.root, next.kind === 'dir' ? next.segments : [])
       return
     }
     const segments = stack.kind === 'dir' ? stack.segments : stack.segments
@@ -328,37 +328,34 @@ export function FilesScreen() {
 
   return (
     <div className="app-hub relative">
-      <header
-        className="grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 px-4 pb-2"
-        style={{ paddingTop: 'calc(var(--nav-safe-top) + 8px)' }}
-      >
-        {segments.length > 0 ? (
-          <BackButton
-            label="返回"
-            className="!min-h-0 !gap-0 !px-0.5 !py-0 justify-self-start [&_svg]:size-5"
-            onClick={() => goto(segments.length - 1)}
-          />
-        ) : (
-          <span />
-        )}
-        <h1 className="truncate text-center text-[20px] font-normal tracking-[-0.01em] text-[var(--ink)]">
-          文件管理
-        </h1>
-        <div className="header-actions-pill justify-self-end">
-          <div className="inline-flex rounded-[9px] bg-[var(--ios-fill)] p-0.5">
-            {(['archive', 'staging'] as RootKey[]).map((k) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => switchRoot(k)}
-                className={cn(
-                  'rounded-[7px] px-3 py-1 text-[13px] font-medium transition-colors',
-                  stack.root === k ? 'bg-white text-[#007aff] shadow-sm' : 'text-[var(--mute)]',
-                )}
-              >
-                {k === 'archive' ? '归档' : '暂存'}
-              </button>
-            ))}
+      <header className="app-page-head">
+        <div className="app-page-head__side">
+          {segments.length > 0 && (
+            <BackButton
+              label="返回"
+              className="!min-h-0 !gap-0 !px-0.5 !py-0 [&_svg]:size-5"
+              onClick={() => goto(segments.length - 1)}
+            />
+          )}
+        </div>
+        <h1 className="app-page-title">文件管理</h1>
+        <div className="app-page-head__side app-page-head__side--right">
+          <div className="header-actions-pill shrink-0">
+            <div className="seg">
+              {(['archive', 'staging'] as RootKey[]).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => switchRoot(k)}
+                  className={cn(
+                    'seg__item seg__item--compact',
+                    stack.root === k ? 'seg__item--active' : 'text-[var(--mute)]',
+                  )}
+                >
+                  {k === 'archive' ? '归档' : '暂存'}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       </header>
@@ -426,18 +423,16 @@ export function FilesScreen() {
                 <button
                   type="button"
                   onClick={() => enter(e)}
-                  className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3.5 text-left"
+                  className="flex min-w-0 flex-1 items-center gap-3 px-4 py-2.5 text-left"
                 >
                   <span
                     className={cn(
                       'flex shrink-0 items-center justify-center overflow-hidden rounded-[12px]',
-                      e.is_dir
-                        ? 'h-11 w-11 bg-[#fff4d6] text-[#e69b00]'
-                        : 'h-11 w-16 bg-[#f0eefc] text-[#6b5bd2]',
+                      e.is_dir ? 'h-10 w-10' : 'h-10 w-14 bg-[#f0eefc] text-[#6b5bd2]',
                     )}
                   >
                     {e.is_dir ? (
-                      <Folder size={24} strokeWidth={1.8} fill="currentColor" fillOpacity={0.25} />
+                      <img src={folderIcon.src} alt="" className="h-full w-full object-contain" />
                     ) : (
                       <FileThumb artifactId={artifactByEntry.get(e.path)?.id} />
                     )}
@@ -480,7 +475,7 @@ export function FilesScreen() {
           aria-label="清理暂存（无引用残骸 + 空目录）"
           title="清理暂存（无引用残骸 + 空目录）"
           onClick={() => void cleanStaging()}
-          className="absolute bottom-5 right-4 z-30 flex h-[56px] w-[56px] items-center justify-center rounded-full bg-[#007aff] text-white shadow-[0_12px_26px_-8px_rgba(0,122,255,0.65)] transition-transform active:scale-95 disabled:opacity-50"
+          className="app-fab"
         >
           {cleaning ? (
             <Loader2 size={24} className="animate-spin" />
@@ -558,21 +553,26 @@ function ArtifactViewer({
   }, [artifacts, path])
 
   useEffect(() => {
+    let alive = true
     void (async () => {
       try {
         const out = await api.listArtifacts(undefined, 500)
-        setArtifacts(out.artifacts)
+        if (alive) setArtifacts(out.artifacts)
       } catch {
         // 索引没加载到不影响播放（stream 只认 id）
       }
       try {
         const sep = path.lastIndexOf('/')
         const dir = sep >= 0 ? path.slice(0, sep) : ''
-        setProbe(await api.fsProbe(dir, path.slice(sep + 1)))
+        const p = await api.fsProbe(dir, path.slice(sep + 1))
+        if (alive) setProbe(p)
       } catch {
         // 规格探测可失败（文件被移走 / ffprobe 不可用），不阻断页面
       }
     })()
+    return () => {
+      alive = false
+    }
   }, [path, root])
 
   async function remove(): Promise<void> {
@@ -631,7 +631,7 @@ function ArtifactViewer({
         ) : undefined
       }
     >
-      <div className="flex flex-col gap-4 px-4 pb-10 pt-2">
+      <div className="flex flex-col gap-4 pb-10 pt-2">
         <div className="overflow-hidden rounded-[18px] bg-black shadow-[var(--shadow-card)]">
           {streamUrl ? (
             playing ? (

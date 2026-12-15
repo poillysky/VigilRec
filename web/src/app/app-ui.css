@@ -8,6 +8,7 @@
  * 06-auth     登录注册
  * 07-modal    模态框
  * 08-shell    外壳与底部导航
+ * 09-page     页面级排版原语：大标题 / 分段控件 / FAB
  */
 @import "./styles/01-base.css";
 @import "./styles/02-hub.css";
@@ -17,3 +18,4 @@
 @import "./styles/06-auth.css";
 @import "./styles/07-modal.css";
 @import "./styles/08-shell.css";
+@import "./styles/09-page.css";
