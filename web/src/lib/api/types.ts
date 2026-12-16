@@ -92,6 +92,12 @@ export interface RoomInput {
   live_status?: string
 }
 
+/** `POST /api/rooms/batch` 的响应：成功房间 + 逐条失败原因。 */
+export interface RoomBatchOutcome {
+  rooms: Room[]
+  errors: Array<{ index: number; code: string; message: string }>
+}
+
 export interface PlatformField {
   key: string
   type: string

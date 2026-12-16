@@ -179,6 +179,10 @@ impl Engine {
                     engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
                         v.state = RoomPhase::Idle;
                         v.current_session = None;
+                        // 正常下播走 `Action::Offline` early return，没经过
+                        // `set_state(Finalizing)`；这里兜底清掉实时进度，否则
+                        // 前端「总速度」会永远挂着上一场的平均值。
+                        v.recorder = None;
                     });
                 }
             }

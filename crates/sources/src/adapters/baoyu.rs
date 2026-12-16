@@ -838,7 +838,13 @@ pub struct BaoyuRoom {
     pub cover2: String,
 }
 
-/// 取业务 token；遇到 1035 时 invalidate 后强制重登一次再试。
+/// 取业务 token 调接口；遇到 1035（登录失效）或游客 1003（观看次数不足）
+/// 时自动处理一次再试。
+///
+/// 1035 → invalidate 后强制重登一次；1003 且游客模式 → 复用 [`claim_reswitch`]
+/// 换号（invalidate → force 新游客 token）重试一次。此前 1003 换号只在
+/// `room_detail` 里有，列表路径（子平台列表 / 房间列表）遇 1003 直接报错，
+/// 游客额度用尽的体感就是「点添加房间就报上游限流」。
 ///
 /// 抽出来是因为子平台列表/房间列表/detail 三处都要这套「失效重登」，
 /// 各写一遍必然有一处忘了先 invalidate（那样 force 会被最小刷新间隔节流挡住，
@@ -846,39 +852,26 @@ pub struct BaoyuRoom {
 async fn call_with_relogin<F, Fut, T>(ctx: &AdapterCtx, mut call: F) -> Result<T, SourceError>
 where
     F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Result<(i64, T), SourceError>>,
+    Fut: std::future::Future<Output = Result<(ByResp, T), SourceError>>,
 {
     let tok = baoyu_token(ctx, false).await?;
-    let (code, out) = call(tok.token.clone()).await?;
-    if code == 1035 {
+    let (mut r, mut out) = call(tok.token.clone()).await?;
+    if r.code_of() == 1035 {
         invalidate_baoyu_token(ctx).await;
         let tok2 = baoyu_token(ctx, true).await?;
-        let (code2, out2) = call(tok2.token).await?;
-        // 重登后的业务码必须校验：新 token 仍被拒（1035/1003 等）时把业务
-        // 错误抛出去，而不是把 data=null 解析成空列表当成功返回。
-        if !is_ok_code(code2) {
-            return Err(api_error(
-                &ByResp {
-                    code: code2,
-                    data: None,
-                    msg: String::new(),
-                },
-                rate_limit_backoff(ctx),
-            ));
-        }
-        return Ok(out2);
+        (r, out) = call(tok2.token.clone()).await?;
     }
-    // 首次调用同理：业务失败在这里显式报错（此前调用方依赖 data=None 的
-    // unwrap_or_default 静默吞掉，前端表现为「无子平台/无房间」）。
-    if !is_ok_code(code) {
-        return Err(api_error(
-            &ByResp {
-                code,
-                data: None,
-                msg: String::new(),
-            },
-            rate_limit_backoff(ctx),
-        ));
+    // 游客 1003（观看次数不足）：与 room_detail 同一套换号规则——invalidate
+    // 当前槽 → force 刷新（新 device_id 走新游客登录）→ 新 token 重试一次。
+    // 会员不换号（会员免次，真 1003 说明会员也到限，交给 api_error 退避）。
+    if r.code_of() == 1003 && baoyu_is_guest_mode(ctx) && claim_reswitch() {
+        invalidate_baoyu_token(ctx).await;
+        if let Ok(tok2) = baoyu_token(ctx, true).await {
+            (r, out) = call(tok2.token.clone()).await?;
+        }
+    }
+    if !is_ok_code(r.code_of()) {
+        return Err(api_error(&r, rate_limit_backoff(ctx)));
     }
     Ok(out)
 }
@@ -898,80 +891,111 @@ async fn fill_missing_room_counts(
     host: &str,
     out: &mut [BaoyuSubPlatform],
 ) {
-    for p in out.iter_mut().filter(|p| p.room_count <= 0) {
-        let biz = serde_json::json!({
-            "id": p.id, "room_type": 0, "page": 1, "page_size": 1,
-        })
-        .to_string();
+    let missing: Vec<(usize, i64)> = out
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.room_count <= 0)
+        .map(|(i, p)| (i, p.id))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    // 各缺数子平台互不依赖：并发补，别串行把弹窗拖成 N 个 RTT。
+    let results = futures::future::join_all(missing.iter().map(|(_, id)| {
         let api = api.clone();
         let host = host.to_string();
-        let got = call_with_relogin(ctx, |tok| {
-            let api = api.clone();
-            let host = host.clone();
-            let biz = biz.clone();
-            async move {
-                let r = call_api(
-                    &api,
-                    &host,
-                    "/api/live/plat/detail",
-                    &biz,
-                    &tok,
-                    Method::Get,
-                )
-                .await?;
-                let n = r
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get("room_count"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                Ok((r.code_of(), n))
-            }
-        })
-        .await;
-        // 补数失败就保留 0：房间数只是列表上的展示值，为它让整个子平台列表失败不划算。
+        async move {
+            let biz = serde_json::json!({
+                "id": id, "room_type": 0, "page": 1, "page_size": 1,
+            })
+            .to_string();
+            call_with_relogin(ctx, |tok| {
+                let api = api.clone();
+                let host = host.clone();
+                let biz = biz.clone();
+                async move {
+                    let r = call_api(
+                        &api,
+                        &host,
+                        "/api/live/plat/detail",
+                        &biz,
+                        &tok,
+                        Method::Get,
+                    )
+                    .await?;
+                    let n = r
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("room_count"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    Ok((r, n))
+                }
+            })
+            .await
+        }
+    }))
+    .await;
+    // 补数失败就保留 0：房间数只是列表上的展示值，为它让整个子平台列表失败不划算。
+    for ((i, _), got) in missing.iter().zip(results) {
         if let Ok(n) = got {
-            p.room_count = n;
+            out[*i].room_count = n;
         }
     }
+}
+
+/// 子平台列表缓存 TTL：与房间列表同 30s（docs 04「列表刷新统一策略」）。
+const SUB_PLATFORM_TTL: Duration = Duration::from_secs(30);
+
+static SUB_PLATFORMS: OnceLock<ListCache<Vec<BaoyuSubPlatform>>> = OnceLock::new();
+
+fn sub_platform_cache() -> &'static ListCache<Vec<BaoyuSubPlatform>> {
+    SUB_PLATFORMS
+        .get_or_init(|| ListCache::new(SUB_PLATFORM_TTL, crate::adapters::list_cache::MAX_STALE))
+}
+
+/// 子平台列表的回源实现（`sub_platforms` 的缓存体）。
+async fn fetch_sub_platforms(ctx: &AdapterCtx) -> Result<Vec<BaoyuSubPlatform>, SourceError> {
+    let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let host = by_host(ctx);
+    let biz = serde_json::json!({"module": "live"}).to_string();
+    let list = call_with_relogin(ctx, |tok| {
+        let api = api.clone();
+        let host = host.clone();
+        let biz = biz.clone();
+        async move {
+            let r = call_api(&api, &host, "/api/live/plat/list", &biz, &tok, Method::Get).await?;
+            let list = r
+                .data
+                .as_ref()
+                .and_then(|d| d.get("list"))
+                .and_then(|l| l.as_array())
+                .cloned()
+                .unwrap_or_default();
+            Ok((r, list))
+        }
+    })
+    .await?;
+    let mut out: Vec<BaoyuSubPlatform> = list
+        .iter()
+        .map(|p| BaoyuSubPlatform {
+            id: int_of(p.get("id")).unwrap_or(0),
+            name: str_of(p.get("name")),
+            channel: str_of(p.get("channel")),
+            cover: str_of(p.get("cover")),
+            room_count: int_of(p.get("room_count")).unwrap_or(0),
+        })
+        .collect();
+    fill_missing_room_counts(ctx, &api, &host, &mut out).await;
+    Ok(out)
 }
 
 impl Baoyu {
     /// 列出全部子平台（供平台弹窗的「子平台」下拉）。
     pub async fn sub_platforms(ctx: &AdapterCtx) -> Result<Vec<BaoyuSubPlatform>, SourceError> {
-        let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
-        let host = by_host(ctx);
-        let biz = serde_json::json!({"module": "live"}).to_string();
-        let list = call_with_relogin(ctx, |tok| {
-            let api = api.clone();
-            let host = host.clone();
-            let biz = biz.clone();
-            async move {
-                let r =
-                    call_api(&api, &host, "/api/live/plat/list", &biz, &tok, Method::Get).await?;
-                let list = r
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get("list"))
-                    .and_then(|l| l.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                Ok((r.code_of(), list))
-            }
-        })
-        .await?;
-        let mut out: Vec<BaoyuSubPlatform> = list
-            .iter()
-            .map(|p| BaoyuSubPlatform {
-                id: int_of(p.get("id")).unwrap_or(0),
-                name: str_of(p.get("name")),
-                channel: str_of(p.get("channel")),
-                cover: str_of(p.get("cover")),
-                room_count: int_of(p.get("room_count")).unwrap_or(0),
-            })
-            .collect();
-        fill_missing_room_counts(ctx, &api, &host, &mut out).await;
-        Ok(out)
+        sub_platform_cache()
+            .get_or_load("all", || fetch_sub_platforms(ctx))
+            .await
     }
 
     /// 拉某子平台的房间列表；`keyword` 非空时按主播名/标题兜底过滤。
@@ -1088,6 +1112,7 @@ impl Baoyu {
         select_slot("member");
         // 身份变了，列表口径也变（游客看不到会员房），丢掉旧的整份列表快照。
         plat_cache().clear().await;
+        sub_platform_cache().clear().await;
         Ok(true)
     }
 
@@ -1107,6 +1132,7 @@ impl Baoyu {
         select_slot("guest");
         // 身份变了，列表口径也变，丢掉旧的整份列表快照。
         plat_cache().clear().await;
+        sub_platform_cache().clear().await;
         Ok(true)
     }
 
@@ -1254,7 +1280,6 @@ async fn fetch_plat_rooms(
         "id": plat, "room_type": 0, "page": 1, "page_size": 1000,
     })
     .to_string();
-    let backoff = rate_limit_backoff(ctx);
     // 这份列表是子平台下**所有**房间状态的唯一来源：一次失败不能让整平台
     // 退回逐房间慢探测（重启后个别房间要等十几秒才出状态就是这个原因）。
     // 先快速重试一次，仍失败才交给调用方回退。
@@ -1274,9 +1299,6 @@ async fn fetch_plat_rooms(
                     Method::Get,
                 )
                 .await?;
-                if !is_ok_code(r.code_of()) {
-                    return Err(api_error(&r, backoff));
-                }
                 let (list, room_count) = r
                     .data
                     .as_ref()
@@ -1290,13 +1312,14 @@ async fn fetch_plat_rooms(
                         )
                     })
                     .unwrap_or_default();
-                Ok((r.code_of(), (list, room_count)))
+                Ok((r, (list, room_count)))
             }
         })
         .await;
         match r {
             Ok(v) => break v,
-            Err(e) if tries == 0 => {
+            // 限流/额度类错误（含 1003 退避）同一 token 再打还是一样，别再空等 300ms 重试。
+            Err(e) if tries == 0 && !matches!(e, SourceError::RateLimited { .. }) => {
                 tries = 1;
                 tracing::debug!(plat, error = %e, "子平台列表请求失败，300ms 后重试");
                 tokio::time::sleep(Duration::from_millis(300)).await;

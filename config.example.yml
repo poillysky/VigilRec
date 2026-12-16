@@ -19,16 +19,21 @@ proxy:
   platforms: []
 output:
   staging: ./media/staging
+  staging_roots: []
   archive: ./media/archive
   container: mp4
-  archive_mode: once
   keep_source: false
   min_archive_mb: 0
   archive_merge_enabled: true
+  archive_merge_mode: parts
+  archive_merge_parts_per_group: 3
   archive_merge_max_duration_sec: 7200
   archive_merge_max_size_mb: 2048
   archive_merge_gap_sec: 5
   archive_merge_delete_parts: true
+  archive_merge_copy: true
+  archive_merge_missing_guard: warn
+  archive_merge_missing_max_ratio: 0.05
   # 合并时间轴口径（docs/03 §4.0）：
   #   preserved（默认）= 以原始直播时间轴为基座，断流空洞保留，成品时长≈直播跨度（对账/二次剪辑）
   #   compressed       = 每片归零后拼接，空洞压掉，成品时长≈可播时长之和（纯回看）
@@ -61,6 +66,7 @@ recorder:
   max_size_mb: 500
   max_retries: 0
   file_template: '{site}/{host}/{date}/{host}_{date}_{time}.mp4'
+  staging_template: '{platform}/{host}/{date}/{host}_{date}_{time}'
   audio_only: false
   flv:
     rw_timeout_sec: 0
@@ -89,8 +95,17 @@ net:
     api: ''
     cdn: ''
     browse: ''
+    upload: ''
     # 期望出口地区（ISO 3166-1，如 US）；空 = 不校验
     expected_exit_loc: ''
+  proxy_auth:
+    api: { username: '', password: '' }
+    cdn: { username: '', password: '' }
+    browse: { username: '', password: '' }
+    upload: { username: '', password: '' }
+  proxy_fallback: direct
+  proxy_backups: []
+  periodic_probe: true
   limits:
     per_host_rps: 8
     # 平台分组 RPS（同一平台多 host 合计）；0 = 不设平台级闸
@@ -101,12 +116,16 @@ record:
   empty_round_limit: 10
   pending_limit: 20
   segment_fail_limit: 5
+  segment_timeout_sec: 300
   write_queue: 256
 post:
   gen_srt: false
   script: ''
   workers: 2
   queue_size: 64
+  adaptive_concurrency: true
+  cpu_high_pct: 80.0
+  cpu_low_pct: 55.0
 pipeline:
   stages: []
 monitor:
@@ -133,10 +152,9 @@ agora:
   token: ''
   uid: '0'
   max_size_mb: 0
-  identity_file: ''
-  sign_timeout: 15
   audio_mode: ''
   frame_rate_mode: ''
+  cloud_proxy: false
 mouflon:
   worker_url: ''
   auth_token: ''
@@ -152,6 +170,7 @@ profiles:
   default:
     kind: fsw
     platform_proxies: {}
+    platform_overrides: {}
     probe_budget:
       max_inflight: 0
       min_interval_ms: 0

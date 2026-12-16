@@ -45,6 +45,7 @@ import type {
   ProxyProbeReply,
   ProxyStatus,
   Room,
+  RoomBatchOutcome,
   RoomInput,
   RoomList,
   SessionRecord,
@@ -431,6 +432,10 @@ export const api = {
   getRoom: (id: string) => request<Room>('GET', `/api/rooms/${encodeURIComponent(id)}`),
 
   createRoom: (input: RoomInput) => request<Room>('POST', '/api/rooms', input),
+
+  /** 一次批量添加多个房间（服务端一次 config.mutate 落盘一次）。 */
+  createRoomsBatch: (items: RoomInput[]) =>
+    request<RoomBatchOutcome>('POST', '/api/rooms/batch', { items }),
 
   updateRoom: (id: string, input: RoomInput) =>
     request<Room>('PUT', `/api/rooms/${encodeURIComponent(id)}`, input),

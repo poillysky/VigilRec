@@ -61,13 +61,17 @@ pub(super) fn spawn_recorder_progress(
             let duration_ms =
                 u64::try_from(Engine::ts_ms().saturating_sub(started_ms)).unwrap_or(0);
             engine.runtime.update(&room_id, |v: &mut RoomRuntimeView| {
-                v.recorder = Some(RecorderProgressView {
-                    session_id,
-                    bytes,
-                    segments,
-                    gaps,
-                    duration_ms,
-                });
+                // 采样期间任务可能已收尾把 state 打回 Idle，此时不能再把
+                // recorder 写回去（否则残留会一直挂在总速度上）。
+                if v.state == RoomPhase::Recording {
+                    v.recorder = Some(RecorderProgressView {
+                        session_id,
+                        bytes,
+                        segments,
+                        gaps,
+                        duration_ms,
+                    });
+                }
             });
         }
     })

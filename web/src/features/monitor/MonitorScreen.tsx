@@ -192,9 +192,13 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
     [activeFilter, rooms],
   )
 
-  /** 顶栏左边的「当前下载总速度」：所有在录房间速率之和。 */
+  /** 顶栏左边的「当前下载总速度」：只在录（state === 'Recording'）房间速率之和。 */
   const totalDownloadBps = useMemo(
-    () => rooms.reduce((sum, room) => sum + recorderBps(room.runtime), 0),
+    () =>
+      rooms.reduce(
+        (sum, room) => sum + (room.runtime.state === 'Recording' ? recorderBps(room.runtime) : 0),
+        0,
+      ),
     [rooms],
   )
 
@@ -507,7 +511,6 @@ function splitLines(text: string): string[] {
 /** 从顶栏「+」进入的添加页：选平台 → 拉候选 / 粘贴批量 → 建房间。 */
 function AddRoomScreen({ onBack }: { onBack: () => void }) {
   const platforms = useAppStore((s) => s.platforms)
-  const createRoom = useAppStore((s) => s.createRoom)
   const refreshRooms = useAppStore((s) => s.refreshRooms)
   const { toast } = useOverlay()
 
@@ -701,15 +704,13 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
     setPicker({ kind: 'raw', lines: splitLines(urlText) })
   }
 
-  /** 候选确认 → 逐条建房间。 */
+  /** 候选确认 → 一次批量建房间（整批只落盘一次 config）。 */
   const addSelected = useCallback(
     async (items: CandItem[]): Promise<void> => {
       setCreating(true)
-      let ok = 0
-      let fail = 0
-      for (const it of items) {
-        try {
-          await createRoom({
+      try {
+        const out = await api.createRoomsBatch(
+          items.map((it) => ({
             platform: platform || undefined,
             url: it.url,
             name: undefined,
@@ -717,22 +718,25 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
             host_name: it.name || undefined,
             room_name: it.title || undefined,
             live_status: it.online ? 'live' : 'offline',
-          })
-          ok += 1
-        } catch {
-          fail += 1
-        }
+          })),
+        )
+        const ok = out.rooms.length
+        const fail = out.errors.length
+        setCreating(false)
+        setPicker(null)
+        setUrlText('')
+        if (ok && !fail) toast(`已添加 ${ok} 个房间`, 'success')
+        else if (ok && fail) toast(`成功 ${ok} 个，失败 ${fail} 个：${out.errors[0].message}`, 'warn')
+        else if (fail) toast(`添加失败：${out.errors[0].message}`, 'error')
+        else toast('添加失败', 'error')
+        await refreshRooms()
+        if (ok) onBack()
+      } catch (e) {
+        setCreating(false)
+        toast(`添加失败：${(e as Error).message}`, 'error')
       }
-      setCreating(false)
-      setPicker(null)
-      setUrlText('')
-      if (ok && !fail) toast(`已添加 ${ok} 个房间`, 'success')
-      else if (ok && fail) toast(`成功 ${ok} 个，失败 ${fail} 个`, 'warn')
-      else toast('添加失败', 'error')
-      await refreshRooms()
-      if (ok) onBack()
     },
-    [createRoom, platform, refreshRooms, toast, onBack],
+    [platform, refreshRooms, toast, onBack],
   )
 
   const lineCount = splitLines(urlText).length

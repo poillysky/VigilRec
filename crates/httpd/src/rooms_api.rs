@@ -92,6 +92,7 @@ pub struct RoomList {
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/rooms", get(list_rooms).post(create_room))
+        .route("/api/rooms/batch", post(create_room_batch))
         .route(
             "/api/rooms/{id}",
             get(get_room)
@@ -418,11 +419,25 @@ async fn create_room(
 
     let cfg = st.config.store().load_full();
     sync_room_records(&st, &cfg);
+    seed_room_after_create(&st, &created_id, existed, &input, confirmed_source_id).await;
+    let idx = find_room_index(&cfg, &created_id)
+        .ok_or_else(|| ApiError::internal("房间写入后找不到，配置可能被并发替换"))?;
+    Ok(Json(room_object(&st, &created_id, &cfg.rooms[idx])))
+}
+
+/// 新建（或幂等命中）之后的运行态播种与善后，`create_room` 与 `create_room_batch` 共用。
+async fn seed_room_after_create(
+    st: &Arc<AppState>,
+    id: &str,
+    existed: bool,
+    input: &RoomInput,
+    confirmed_source_id: Option<String>,
+) {
     // 预校验拿到的内部 ID 立刻进运行态：本轮之后的探测（含 `known_source_id`）
     // 都走 v2 按 ID 查询，主播改名也能跟随；落库由 `RuntimeRegistry::remember`
     // 在下一轮同步时写入 redb `rooms.source_model_id`。
     if let Some(mid) = confirmed_source_id {
-        st.runtime.update(&created_id, |v| {
+        st.runtime.update(id, |v| {
             v.source_model_id = Some(mid);
         });
     }
@@ -430,7 +445,7 @@ async fn create_room(
     // 可能残留的武装状态——否则「删掉再添加」会带着旧武装立刻开录，表现为
     // 「刚添加就一瞬间变成录制中」。已存在的房间不动（幂等添加不应打断录制）。
     if !existed {
-        let _ = st.control.stop(&created_id).await;
+        let _ = st.control.stop(id).await;
     }
     // 播种封面：添加弹窗刚探测到的封面直接写进运行态，列表立刻能显示，不必
     // 等下一轮后台探测。接受 http(s) 外站封面，以及多彩私有封面伪 URL
@@ -438,7 +453,7 @@ async fn create_room(
     if let Some(cover) = input.cover.as_deref().map(str::trim).filter(|c| {
         c.starts_with("http://") || c.starts_with("https://") || c.starts_with("duocai-img://")
     }) {
-        st.runtime.update(&created_id, |v| {
+        st.runtime.update(id, |v| {
             v.cover = Some(cover.to_string());
         });
         // 添加即预热：后台把封面取下来落盘，列表第一次渲染就走本地缓存，
@@ -463,7 +478,7 @@ async fn create_room(
         .map(str::trim)
         .filter(|s| is_known_live_status(s));
     if host_seed.is_some() || room_seed.is_some() || status_seed.is_some() {
-        st.runtime.update(&created_id, |v| {
+        st.runtime.update(id, |v| {
             if let Some(h) = host_seed {
                 v.host_name = h.to_string();
             }
@@ -478,14 +493,179 @@ async fn create_room(
     // 非 UI 客户端（没带种子）新增房间：后台补一次探测，几秒内自动补齐信息。
     if !existed && host_seed.is_none() && room_seed.is_none() && status_seed.is_none() {
         let st2 = st.clone();
-        let probe_id = created_id.clone();
+        let probe_id = id.to_string();
         vigilrec_task::TaskSet::process_global().spawn("room-probe", async move {
             let _ = st2.control.probe(&probe_id).await;
         });
     }
-    let idx = find_room_index(&cfg, &created_id)
-        .ok_or_else(|| ApiError::internal("房间写入后找不到，配置可能被并发替换"))?;
-    Ok(Json(room_object(&st, &created_id, &cfg.rooms[idx])))
+}
+
+/// `POST /api/rooms/batch` 的请求体。
+#[derive(Debug, Default, Deserialize)]
+pub struct RoomBatchInput {
+    /// 待添加的房间，逐条语义与 `POST /api/rooms` 相同。
+    pub items: Vec<RoomInput>,
+}
+
+/// 批量添加里逐条失败的原因。
+#[derive(Debug, Serialize)]
+pub struct RoomBatchError {
+    /// 对应 `items` 的下标。
+    pub index: usize,
+    /// 错误码（与 `ApiError::code` 同口径）。
+    pub code: String,
+    /// 可读原因。
+    pub message: String,
+}
+
+/// 批量添加响应。
+#[derive(Debug, Serialize)]
+pub struct RoomBatchOutcome {
+    /// 成功的房间（按 `items` 顺序）。
+    pub rooms: Vec<RoomObject>,
+    /// 逐条失败原因（按 `index` 升序）。
+    pub errors: Vec<RoomBatchError>,
+}
+
+/// 批量添加内部：已通过归一化/平台校验、待写入的一条。
+struct PreparedRoom {
+    input: RoomInput,
+    platform: String,
+    url: String,
+    id: String,
+    confirmed_source_id: Option<String>,
+}
+
+/// `POST /api/rooms/batch`：一次请求添加多个房间。
+///
+/// 与逐条 `POST /api/rooms` 等价（同样的归一化 / 已知平台 / precheck / 幂等 upsert），
+/// 区别在于**整批只做一次 `config.mutate`**：逐条调用每条都要克隆整份配置并整份
+/// 落盘一次（候选列表全选 178 条 = 178 次保存，NAS 上还反复撞 rename EBUSY），
+/// 批量接口只落盘一次。单条校验失败只记进 `errors`，不影响其余条目。
+async fn create_room_batch(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<RoomBatchInput>,
+) -> ApiResult<Json<RoomBatchOutcome>> {
+    let mut errors: Vec<RoomBatchError> = Vec::new();
+    let mut prepared: Vec<PreparedRoom> = Vec::new();
+
+    for (index, input) in body.items.into_iter().enumerate() {
+        let raw_url = input.url.clone().unwrap_or_default();
+        // 与 create_room 同一套：显式平台优先；否则按原始串猜。
+        let platform_guess = input
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| detect_platform(&raw_url));
+        let url = match normalize_room_url(&platform_guess, &raw_url) {
+            Ok(u) => u,
+            Err(e) => {
+                errors.push(RoomBatchError {
+                    index,
+                    code: e.code,
+                    message: e.message,
+                });
+                continue;
+            }
+        };
+        let platform = input
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| detect_platform(&url));
+        let known = vigilrec_sources::capability::builtin_matrix()
+            .iter()
+            .any(|c| c.id == platform);
+        if !known {
+            errors.push(RoomBatchError {
+                index,
+                code: codes::ROOM_UNKNOWN_PLATFORM.to_string(),
+                message: format!("未知平台：{platform}"),
+            });
+            continue;
+        }
+        let confirmed_source_id = match st.precheck_room(&platform, &url).await {
+            Ok(RoomPrecheck::Missing) => {
+                errors.push(RoomBatchError {
+                    index,
+                    code: codes::STRIPCHAT_USER_NOT_FOUND.to_string(),
+                    message: format!("Stripchat 上不存在这个主播：{url}"),
+                });
+                continue;
+            }
+            Ok(RoomPrecheck::Confirmed(id)) => Some(id),
+            Ok(RoomPrecheck::Skipped) => None,
+            Err(e) => {
+                errors.push(RoomBatchError {
+                    index,
+                    code: e.code,
+                    message: e.message,
+                });
+                continue;
+            }
+        };
+        let id = vigilrec_state::models::room_id_for(&url);
+        prepared.push(PreparedRoom {
+            input,
+            platform,
+            url,
+            id,
+            confirmed_source_id,
+        });
+    }
+
+    let mut upserted: Vec<(String, bool)> = Vec::with_capacity(prepared.len());
+    if !prepared.is_empty() {
+        st.config.mutate(|cfg| {
+            for p in &prepared {
+                if let Some(existing) = cfg.rooms.iter_mut().find(|r| r.url == p.url) {
+                    // 幂等：已存在则只补用户显式给的非空字段（同 POST /api/rooms）。
+                    if let Some(n) = p.input.name.as_deref().filter(|s| !s.trim().is_empty()) {
+                        existing.name = n.trim().to_string();
+                    }
+                    if let Some(e) = p.input.enabled {
+                        existing.enabled = Some(e);
+                    }
+                    if let Some(i) = p.input.important {
+                        existing.important = i;
+                    }
+                    if let Some(pf) = p.input.profile.as_deref() {
+                        existing.profile = non_empty(pf);
+                    }
+                    let eid = vigilrec_state::models::room_id_for(&existing.url);
+                    upserted.push((eid, true));
+                } else {
+                    cfg.rooms.push(vigilrec_config::RoomConfig {
+                        platform: p.platform.clone(),
+                        url: p.url.clone(),
+                        name: p.input.name.as_deref().unwrap_or("").trim().to_string(),
+                        enabled: p.input.enabled,
+                        important: p.input.important.unwrap_or(false),
+                        profile: p.input.profile.as_deref().and_then(non_empty),
+                    });
+                    upserted.push((p.id.clone(), false));
+                }
+            }
+            Ok(true)
+        })?;
+    }
+
+    let cfg = st.config.store().load_full();
+    sync_room_records(&st, &cfg);
+
+    let mut rooms = Vec::with_capacity(upserted.len());
+    for (p, (id, existed)) in prepared.iter().zip(upserted.iter()) {
+        seed_room_after_create(&st, id, *existed, &p.input, p.confirmed_source_id.clone()).await;
+        let idx = find_room_index(&cfg, id)
+            .ok_or_else(|| ApiError::internal("房间写入后找不到，配置可能被并发替换"))?;
+        rooms.push(room_object(&st, id, &cfg.rooms[idx]));
+    }
+    errors.sort_by_key(|e| e.index);
+    Ok(Json(RoomBatchOutcome { rooms, errors }))
 }
 
 /// `PUT /api/rooms/{id}`：整对象替换（未给字段回默认值）。
@@ -1201,6 +1381,63 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["error"]["detail"]["submitted"], 0, "{body}");
         assert_eq!(v["error"]["detail"]["current"], 1, "{body}");
+    }
+
+    async fn post_on(router: Router, path: &str, body: &str) -> (StatusCode, String) {
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    #[tokio::test]
+    async fn create_room_batch_adds_valid_items_and_reports_bad_ones() {
+        let r = rooms_router(|_| {});
+        let body = r#"{"items":[
+            {"platform":"generic","url":"https://a.b/c","name":"A"},
+            {"platform":"generic","url":"https://d.e/f","name":"B"},
+            {"platform":"generic","url":"   "}
+        ]}"#;
+        let (status, out) = post_on(r.clone(), "/api/rooms/batch", body).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["rooms"].as_array().unwrap().len(), 2, "{out}");
+        assert_eq!(v["errors"].as_array().unwrap().len(), 1, "{out}");
+        assert_eq!(v["errors"][0]["index"], 2, "{out}");
+
+        // 整批只动一次版本号（一次 config.mutate）。
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/rooms")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&bytes)).unwrap();
+        assert_eq!(v["rooms"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v["version"], 1, "{v}");
+
+        // 幂等：同 URL 再提交不新增。
+        let again = r#"{"items":[{"platform":"generic","url":"https://a.b/c"}]}"#;
+        let (status, out) = post_on(r.clone(), "/api/rooms/batch", again).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["rooms"].as_array().unwrap().len(), 1, "{out}");
     }
 
     #[test]
