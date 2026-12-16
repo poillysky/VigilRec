@@ -41,6 +41,8 @@ pub struct Config {
     /// ffmpeg 镜像、二进制更新清单与替换开关。
     pub update: UpdateConfig,
     pub agora: AgoraConfig,
+    /// Kiwi 网关（鲍鱼/多彩共用：9648 主网关、9875 旧网关、8003 节点池引导）。
+    pub kiwi: KiwiConfig,
     pub mouflon: MouflonConfig,
     /// Telegram MTProto 直传（`18§6.3` / N-7）：>2 GiB 成品走客户端协议。
     pub mtproto: MtProtoConfig,
@@ -202,6 +204,15 @@ pub struct RelayConfig {
     /// 自定义头），所以只允许回环或内网地址——绑到 `0.0.0.0` 等于把主播画面
     /// 公开。校验在 `validate::validate_relay` 里做。
     pub bind: String,
+    /// 转发访问令牌（可选）。非空时 `/stream/{room}` 与 `/api/relay/*` 需带
+    /// `?token=` 或请求头；系统登录鉴权启用时也允许它只读访问
+    /// `/api/relay/rooms` 与 `/api/cover`（Rex 插件用）。
+    pub token: String,
+    /// 对外访问根地址（可选，如 `https://vigil.example.com`）。
+    ///
+    /// 反代终止 HTTPS 后，Rex 导入链接与内嵌服务地址需要外部域名；配了它
+    /// 则永远以它为准（忽略请求头），空 = 按请求头自动推断。
+    pub public_url: String,
 }
 
 impl RelayConfig {
@@ -774,6 +785,42 @@ impl Default for AgoraConfig {
     }
 }
 
+/// Kiwi 网关内置默认地址（鲍鱼与多彩共用）。
+pub const KIWI_HOST_DEFAULT: &str = "123.207.49.60";
+pub const KIWI_PORT_DEFAULT: u16 = 9648;
+pub const KIWI_LEGACY_HOST_DEFAULT: &str = "162.14.199.148";
+pub const KIWI_LEGACY_PORT_DEFAULT: u16 = 9875;
+pub const KIWI_BOOTSTRAP_HOST_DEFAULT: &str = "75a89a88ffdd4b5eab6d58994a3854a0.aliyunl.com";
+pub const KIWI_BOOTSTRAP_PORT_DEFAULT: u16 = 8003;
+
+/// Kiwi 网关参数（鲍鱼与多彩共用）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KiwiConfig {
+    /// 9648 主网关地址（kiwi_go 业务/签发入口，支持节点池时仍动态选路）。
+    pub host: String,
+    pub port: u16,
+    /// 9875 旧网关地址（登录/签发兜底）。
+    pub legacy_host: String,
+    pub legacy_port: u16,
+    /// 8003 节点池引导地址。
+    pub bootstrap_host: String,
+    pub bootstrap_port: u16,
+}
+
+impl Default for KiwiConfig {
+    fn default() -> Self {
+        Self {
+            host: KIWI_HOST_DEFAULT.into(),
+            port: KIWI_PORT_DEFAULT,
+            legacy_host: KIWI_LEGACY_HOST_DEFAULT.into(),
+            legacy_port: KIWI_LEGACY_PORT_DEFAULT,
+            bootstrap_host: KIWI_BOOTSTRAP_HOST_DEFAULT.into(),
+            bootstrap_port: KIWI_BOOTSTRAP_PORT_DEFAULT,
+        }
+    }
+}
+
 /// MOUFLON 密钥同步。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -801,6 +848,21 @@ pub struct PlatformConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sub_proxies: BTreeMap<String, bool>,
     pub extra: BTreeMap<String, String>,
+}
+
+impl PlatformConfig {
+    /// 显式选择的登录身份（存于 `extra`，值 `"member"` / `"guest"`；缺省按默认）。
+    ///
+    /// 持久化在 `config.yml`，重启后保留；取代早先只放进程内存的身份选择。
+    pub const ACTIVE_IDENTITY_KEY: &'static str = "active_identity";
+
+    /// 读取显式选择的登录身份（空串视为未选择）。
+    pub fn active_identity(&self) -> Option<&str> {
+        self.extra
+            .get(Self::ACTIVE_IDENTITY_KEY)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 /// 单个房间。
@@ -835,5 +897,37 @@ mod tests {
     #[test]
     fn net_default_disables_ech() {
         assert!(NetConfig::default().ech_hosts.is_empty());
+    }
+
+    #[test]
+    fn kiwi_defaults_are_builtin_shared_gateways() {
+        let k = KiwiConfig::default();
+        assert_eq!(k.host, KIWI_HOST_DEFAULT);
+        assert_eq!(k.port, KIWI_PORT_DEFAULT);
+        assert_eq!(k.legacy_host, KIWI_LEGACY_HOST_DEFAULT);
+        assert_eq!(k.legacy_port, KIWI_LEGACY_PORT_DEFAULT);
+        assert_eq!(k.bootstrap_host, KIWI_BOOTSTRAP_HOST_DEFAULT);
+        assert_eq!(k.bootstrap_port, KIWI_BOOTSTRAP_PORT_DEFAULT);
+        let yaml = serde_yaml::to_string(&Config::default()).expect("serialize");
+        assert!(yaml.contains("kiwi:"), "Config 序列化应包含 kiwi 段");
+    }
+
+    /// 平台登录身份显式选择（`extra.active_identity`）必须随 config.yml 往返保留。
+    #[test]
+    fn platform_active_identity_persists_via_extra() {
+        let mut p = PlatformConfig::default();
+        assert_eq!(p.active_identity(), None);
+        p.extra.insert(
+            PlatformConfig::ACTIVE_IDENTITY_KEY.to_string(),
+            "guest".to_string(),
+        );
+        let text = serde_yaml::to_string(&p).expect("serialize");
+        let back: PlatformConfig = serde_yaml::from_str(&text).expect("deserialize");
+        assert_eq!(back.active_identity(), Some("guest"));
+        p.extra.insert(
+            PlatformConfig::ACTIVE_IDENTITY_KEY.to_string(),
+            "  ".to_string(),
+        );
+        assert_eq!(p.active_identity(), None, "空白视为未选择");
     }
 }

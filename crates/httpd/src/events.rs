@@ -269,6 +269,9 @@ pub struct EventBus {
     notifications: VecDeque<Notification>,
     unread: usize,
     next_notify_id: u64,
+    /// 清空操作的代数：`clear_events` / `clear_notifications` 自增，SSE 据此
+    /// 给其它标签页补发一份 snapshot（否则它们还显示已经清掉的列表）。
+    epoch: u64,
     /// 落盘句柄；`None` = 纯内存（测试与未显式挂载的实例）。
     store: Option<EventStore>,
 }
@@ -290,6 +293,7 @@ impl EventBus {
             notifications: VecDeque::new(),
             unread: 0,
             next_notify_id: 1,
+            epoch: 0,
             store: None,
         }
     }
@@ -590,6 +594,7 @@ impl EventBus {
     pub fn clear_notifications(&mut self) {
         self.notifications.clear();
         self.unread = 0;
+        self.epoch = self.epoch.wrapping_add(1);
         self.persist_notifications();
     }
 
@@ -599,11 +604,17 @@ impl EventBus {
     /// 清完后 `next_seq` 不回退，已连的 SSE 客户端凭 `Last-Event-ID` 发现缺口走首帧重同步。
     pub fn clear_events(&mut self) {
         self.buffer.clear();
+        self.epoch = self.epoch.wrapping_add(1);
         if let Some(store) = self.store.as_mut() {
             if let Err(e) = store.truncate_events() {
                 tracing::warn!("清空事件落盘失败（内存已清）：{e}");
             }
         }
+    }
+
+    /// 清空/通知变更代数（SSE 广播 snapshot 用）。
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 }
 

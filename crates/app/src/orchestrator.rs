@@ -1110,6 +1110,9 @@ impl Scheduler {
                     // 这里用 quiet 版本，避免每轮探测失败都刷事件和日志。
                     self.engine
                         .set_error_quiet(&room_id, &end.code, &end.message);
+                    // 探测失败也要落到运行态：首次探测就失败时不能一直停在空
+                    // live_status；已有已知状态时 set_live(Unknown) 会保留上次值。
+                    self.engine.set_live(&room_id, LiveStatus::Unknown, false);
                     // 平台级熔断：只统计「重试可能自愈」的瞬时错误，避免一个房间的
                     // 配置问题把同平台其它房间一起停掉。
                     if let Some(platform) = platform_of(&cfg, &room_id) {
@@ -1503,14 +1506,13 @@ impl Scheduler {
 
     /// 尝试开录。返回 `Some(毫秒)` 表示要尽快重试（按连续失败次数指数退避）。
     async fn try_start(&self, room_id: &str, now: i64, report: &mut RoundReport) -> Option<i64> {
-        // 上一场已确认「进房成功但没有任何发布者」→ 判定主播离线，5 分钟内
-        // 不再重开。探测仍可能报在播（频道号静态存在），只能靠会话结果兜底。
-        if let Some((code, at)) = self.engine.last_error_code_at(room_id) {
-            if code == "agora.no_media_live" {
-                let waited = now.saturating_sub(at);
-                if waited < OFFLINE_RETRY_MS {
-                    return Some(OFFLINE_RETRY_MS - waited);
-                }
+        // 上一场已确认「平台在线但拿不到流」→ 5 分钟内不再重开。冷却记在
+        // RoomState（不能读 runtime.last_error：探测成功会清掉错误快照，且展示
+        // 码会把 agora.* 收敛成 session_failed）。
+        if let Some(at) = self.engine.last_no_media_at(room_id) {
+            let waited = now.saturating_sub(at);
+            if waited < OFFLINE_RETRY_MS {
+                return Some(OFFLINE_RETRY_MS - waited);
             }
         }
         // 平台接口偶发失败 / Agora AP 临时失败（软失败）：按连续次数指数退避，

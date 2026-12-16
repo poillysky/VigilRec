@@ -108,6 +108,13 @@ function useLayers(): Layer[] {
         return `${String(st.name ?? '-')}${st.enabled === true ? '' : '(关)'}`
       })
       .join(' · ')
+    const hasGenSrt = pipeline.some(
+      (s) =>
+        s &&
+        typeof s === 'object' &&
+        (s as Record<string, unknown>).name === 'gen_srt' &&
+        (s as Record<string, unknown>).enabled === true,
+    )
 
     const proc = stats?.process ?? null
 
@@ -184,7 +191,7 @@ function useLayers(): Layer[] {
           { k: '切片时长', v: `${numOf(rec.max_duration)} 秒（0 = 不限）` },
           { k: '切片体积', v: `${numOf(rec.max_size_mb)} MB（0 = 不限）` },
           { k: '写队列', v: `${numOf(record.write_queue)} 槽` },
-          { k: '最小成品体积', v: `${numOf(out.min_archive_mb)} MB` },
+          { k: '最小成品体积', v: `${Math.max(numOf(rec.min_file_size_mb), numOf(out.min_archive_mb))} MB` },
         ],
         bar: staging?.used_pct ?? null,
       },
@@ -230,7 +237,7 @@ function useLayers(): Layer[] {
           { k: 'worker 数', v: `${numOf(post.workers)}` },
           { k: '已完成 / 失败', v: `${stats?.post.completed ?? 0} / ${stats?.post.failed ?? 0}` },
           { k: '管道阶段', v: `${pipelineOn} / ${pipeline.length} 启用${pipelineNames ? `：${pipelineNames}` : ''}` },
-          { k: 'SRT 生成', v: post.gen_srt ? '开' : '关' },
+          { k: 'SRT 生成', v: hasGenSrt ? '开' : '关' },
           { k: 'ffmpeg 进程', v: `${proc?.ffmpeg_count ?? 0}` },
           { k: '累计录制', v: `${stats?.recordings.total ?? 0} 场` },
           { k: '累计体积', v: fmtBytes(stats?.recordings.total_size) },

@@ -253,7 +253,7 @@ fn merge_channels(per_menu: Vec<(i64, Vec<RoomInfo>)>) -> Vec<(RoomInfo, Vec<Str
     merged
 }
 
-/// 并发现场拉多个频道；全部失败时重登一次再试（与单频道自救策略一致）。
+/// 现场拉多个频道（共用一条 kiwi 连接、房号去重统一拉详情）；全部失败时重登一次再试（与单频道自救策略一致）。
 async fn fetch_menus(menus: &[i64]) -> Result<Vec<(i64, Vec<RoomInfo>)>, SourceError> {
     let identity = current_identity().await?;
     let menus_owned = menus.to_vec();

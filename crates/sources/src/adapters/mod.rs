@@ -20,4 +20,4 @@ pub mod room_list;
 pub mod soop;
 pub mod stripchat;
 
-pub use room_list::{supports_room_list, RoomSummary};
+pub use room_list::RoomSummary;

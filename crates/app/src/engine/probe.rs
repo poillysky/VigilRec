@@ -32,9 +32,15 @@ impl Engine {
             .update(room_id, |v| v.source_model_id = Some(id.to_string()));
     }
 
-    /// 房间名 → 房间 ID（转推端点用 URL 里的房间名寻址）。
+    /// 房间引用（稳定 id 或配置里的房间名）→ 房间 ID（转推端点寻址用）。
+    ///
+    /// 优先按 id 精确匹配（Rex 插件用稳定 id 拼 `/stream/<id>`，避免同名房间
+    /// 撞车），再按房间名兜底兼容旧客户端。
     pub(crate) fn room_id_by_name(&self, name: &str) -> Option<String> {
         let cfg = self.store.load_full();
+        if let Some(r) = cfg.rooms.iter().find(|r| room_id_for(&r.url) == name) {
+            return Some(room_id_for(&r.url));
+        }
         cfg.rooms
             .iter()
             .find(|r| r.name == name)
@@ -123,15 +129,42 @@ impl Engine {
                 format!("房间不存在：{room_id}"),
             )
         })?;
+        self.plan_for_room(&cfg, &room).await
+    }
+
+    /// 未加入配置的全平台房间（Rex 浏览平台全量列表后直接转推）：
+    /// 用临时 RoomConfig 走同一套探测+解析，不写配置/数据库。
+    pub(crate) async fn relay_plan_for_ext(
+        &self,
+        platform: &str,
+        url: &str,
+    ) -> Result<StreamPlan, (String, String)> {
+        let cfg = self.store.load_full();
+        let room = vigilrec_config::RoomConfig {
+            platform: platform.to_string(),
+            url: url.to_string(),
+            name: String::new(),
+            enabled: Some(true),
+            important: false,
+            profile: None,
+        };
+        self.plan_for_room(&cfg, &room).await
+    }
+
+    async fn plan_for_room(
+        &self,
+        cfg: &Arc<Config>,
+        room: &vigilrec_config::RoomConfig,
+    ) -> Result<StreamPlan, (String, String)> {
         let adapter = self.adapters.for_platform(&room.platform).ok_or_else(|| {
             (
                 "unknown_platform".to_string(),
                 format!("未知平台：{}", room.platform),
             )
         })?;
-        let client = self.client_for(&room, &cfg);
-        let profile = self.profile_for(&room, &cfg);
-        let ctx = self.adapter_ctx(&cfg, &room, &profile, client);
+        let client = self.client_for(room, cfg);
+        let profile = self.profile_for(room, cfg);
+        let ctx = self.adapter_ctx(cfg, room, &profile, client);
         let roomref = RoomRef {
             platform: &room.platform,
             url: &room.url,

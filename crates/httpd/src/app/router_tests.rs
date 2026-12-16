@@ -345,7 +345,7 @@ async fn put_config_accepts_platform_credential_fields() {
         p["password"], "p1",
         "密码明文出现在 /api/config：{cfg_body}"
     );
-    assert_eq!(p["password"], "***", "{cfg_body}");
+    assert_eq!(p["password"], "**", "密码掩码应与真实位数一致：{cfg_body}");
 }
 
 /// 掩码回写必须被**跳过**（不是 400）：前端密码框预填的就是掩码，
@@ -374,11 +374,12 @@ async fn put_config_skips_mask_writeback() {
     assert_eq!(v["skipped"], "masked", "{body}");
 
     // 真实值没被动过：掩码回写若落盘，密码就变成 `re***et` 六个字符。
-    // GET 吐的是整段 `***`（新口径），所以这里断言脱敏后的形态，
-    // 同时上面的提交值刻意用旧形态 `re***et`，顺便验证 is_masked 的兼容判据。
+    // GET 吐的是与真实密码等长的 `*` 掩码（`real-secret` 11 位），所以这里
+    // 断言脱敏后的形态；同时上面的提交值刻意用旧形态 `re***et`，顺便验证
+    // is_masked 的兼容判据。
     let (_, cfg_body) = get_on(r, "/api/config").await;
     assert!(
-        cfg_body.contains("\"password\":\"***\""),
+        cfg_body.contains("\"password\":\"***********\""),
         "原始密码被覆盖了：{cfg_body}"
     );
 }

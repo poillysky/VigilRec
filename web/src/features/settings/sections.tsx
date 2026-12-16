@@ -2,14 +2,18 @@
 
 import { useMemo, useState } from 'react'
 import { useAppStore } from '@/lib/stores/app'
+import { useOverlay } from '@/components/overlay/OverlayContext'
+import { SwToggle } from '@/components/ui/SwToggle'
 import { cn } from '@/lib/utils'
 import { ConfigFields, type ConfigField } from './ConfigFields'
 
-/** 录制参数分区：全局 / FLV / HLS（滑块切换）。 */
+/** 取流协议分区：全局 / FLV / HLS / AGORA / RTMP（滑块切换）。 */
 const RECORD_TABS = [
   { key: 'global', label: '全局' },
   { key: 'flv', label: 'FLV' },
   { key: 'hls', label: 'HLS' },
+  { key: 'agora', label: 'AGORA' },
+  { key: 'rtmp', label: 'RTMP' },
 ] as const
 
 type RecordTabKey = (typeof RECORD_TABS)[number]['key']
@@ -20,10 +24,10 @@ const RECORD_GLOBAL_FIELDS: ConfigField[] = [
   { path: 'recorder.max_concurrent', label: '并发录制上限', kind: 'number', min: 1 },
   { path: 'recorder.min_valid_duration', label: '最短有效时长（秒）', kind: 'number', min: 0 },
   { path: 'recorder.stall_timeout', label: '卡流超时（秒）', kind: 'number', min: 5 },
-  { path: 'recorder.stall_err_divisor', label: '卡流容错除数', kind: 'number', min: 0 },
-  { path: 'recorder.start_gate_seconds', label: '开播确认窗口（秒）', kind: 'number', min: 0 },
-  { path: 'recorder.min_file_size_mb', label: '最小成品体积（MB）', kind: 'number', min: 0 },
-  { path: 'recorder.max_retries', label: '失败重试次数', kind: 'number', min: 0 },
+  { path: 'recorder.stall_err_divisor', label: '卡流容错除数', kind: 'number', min: 0, hint: '0/1=关闭加速' },
+  { path: 'recorder.start_gate_seconds', label: '同平台启动间隔（秒）', kind: 'number', min: 0 },
+  { path: 'recorder.min_file_size_mb', label: '最小成品体积（MB）', kind: 'number', min: 1 },
+  { path: 'recorder.max_retries', label: '失败重试上限', kind: 'number', min: 0, hint: '0=不限' },
   { path: 'recorder.audio_only', label: '仅录制音频', kind: 'bool' },
 ]
 
@@ -37,6 +41,7 @@ const HLS_FIELDS: ConfigField[] = [
   { path: 'record.empty_round_limit', label: '空轮上限', kind: 'number', min: 1 },
   { path: 'record.pending_limit', label: '挂起上限', kind: 'number', min: 1 },
   { path: 'record.segment_fail_limit', label: '分片失败上限', kind: 'number', min: 1 },
+  { path: 'record.segment_timeout_sec', label: '单片下载超时（秒）', kind: 'number', min: 1 },
 ]
 
 /** FLV 直链：原生解析器。 */
@@ -67,6 +72,32 @@ const FLV_FIELDS: ConfigField[] = [
   },
 ]
 
+/** AGORA：WebRTC 取流（仅开放有真实读取点的字段）。 */
+const AGORA_FIELDS: ConfigField[] = [
+  {
+    path: 'agora.audio_mode',
+    label: '音频策略',
+    kind: 'select',
+    options: [
+      { value: 'copy', label: '直接拷贝（零转码）' },
+      { value: 'aac', label: '转 AAC 128k' },
+    ],
+  },
+  { path: 'agora.cloud_proxy', label: '云代理探测（TURN 中继）', kind: 'bool' },
+]
+
+/** RTMP：ffmpeg 拉流；读写超时复用 `recorder.flv.rw_timeout_sec`，切分参数归归档配置。 */
+const RTMP_FIELDS: ConfigField[] = [
+  {
+    path: 'recorder.flv.rw_timeout_sec',
+    label: '读写超时（秒）',
+    kind: 'number',
+    min: 0,
+    zeroIsDefault: true,
+    defaultValue: '15',
+  },
+]
+
 export function RecordSection() {
   const [tab, setTab] = useState<RecordTabKey>('global')
 
@@ -91,14 +122,16 @@ export function RecordSection() {
       {tab === 'global' && <ConfigFields fields={RECORD_GLOBAL_FIELDS} />}
       {tab === 'flv' && <ConfigFields fields={FLV_FIELDS} />}
       {tab === 'hls' && <ConfigFields fields={HLS_FIELDS} />}
+      {tab === 'agora' && <ConfigFields fields={AGORA_FIELDS} />}
+      {tab === 'rtmp' && <ConfigFields fields={RTMP_FIELDS} />}
     </div>
   )
 }
 
-/** 归档与水位分区：归档合并 / 切片与存储 / 磁盘水位（滑块切换）。 */
+/** 切分与归档分区：归档合并 / 切片与存储 / 磁盘水位（滑块切换）。 */
 const ARCHIVE_TABS = [
   { key: 'store', label: '切片与存储' },
-  { key: 'merge', label: '归档合并' },
+  { key: 'merge', label: '归档模式' },
   { key: 'watermark', label: '磁盘水位' },
 ] as const
 
@@ -114,11 +147,14 @@ const MERGE_TIMELINE_OPTIONS = [
   { value: 'compressed', label: '压缩空洞' },
 ]
 
-/** 归档合并（output 段）。 */
-const ARCHIVE_MERGE_FIELDS: ConfigField[] = [
-  { path: 'output.keep_source', label: '归档后保留原件（关=删除原件）', kind: 'bool' },
-  { path: 'output.archive_merge_enabled', label: '自动合并分片为成品', kind: 'bool' },
-  { path: 'output.archive_merge_copy', label: '直拼合并（开=直拼 关=重编）', kind: 'bool' },
+/** 单片转移模式：每个切片封口即直接转移归档，不合并。
+ * `输出.keep_source` 用反转开关展示为「转移后删除原片」，不在通用字段里直出。 */
+const SINGLE_TRANSFER_FIELDS: ConfigField[] = [
+  { path: 'output.min_archive_mb', label: '最小归档体积（MB）', kind: 'number', min: 0 },
+]
+
+/** 切分合并转移模式：按分组参数凑片后合并成一个成品再转移。 */
+const MERGE_TRANSFER_FIELDS: ConfigField[] = [
   { path: 'output.archive_merge_mode', label: '合并模式', kind: 'select', options: MERGE_MODE_OPTIONS },
   { path: 'output.archive_merge_parts_per_group', label: '合并分组片数', kind: 'number', min: 1 },
   { path: 'output.archive_merge_max_duration_sec', label: '合并单组时长上限（秒）', kind: 'number', min: 0 },
@@ -153,23 +189,68 @@ const WATERMARK_FIELDS: ConfigField[] = [
 
 export function ArchiveSection() {
   const [tab, setTab] = useState<ArchiveTabKey>('store')
+  const [switching, setSwitching] = useState(false)
+  const [savingKeep, setSavingKeep] = useState(false)
+  const [savingCopy, setSavingCopy] = useState(false)
   const settings = useAppStore((s) => s.settings)
-  const mergeMode = ((settings.output ?? {}) as Record<string, unknown>).archive_merge_mode
+  const updateField = useAppStore((s) => s.updateField)
+  const { toast } = useOverlay()
+  const output = (settings.output ?? {}) as Record<string, unknown>
+  const mergeMode = output.archive_merge_mode
+  const mergeEnabled = output.archive_merge_enabled !== false
+  const keepSource = output.keep_source === true
+  const copyMerge = output.archive_merge_copy !== false
 
-  // 「按片数」只认 合并分组片数；「按时长大小」才用 时长/体积 上限。
-  const mergeFields = useMemo(
-    () =>
-      ARCHIVE_MERGE_FIELDS.filter((f) => {
-        if (f.path === 'output.archive_merge_parts_per_group') return mergeMode !== 'duration'
-        if (
-          f.path === 'output.archive_merge_max_duration_sec' ||
-          f.path === 'output.archive_merge_max_size_mb'
-        )
-          return mergeMode === 'duration'
-        return true
-      }),
-    [mergeMode],
-  )
+  // 两种模式互斥：单片转移或切分合并转移，只显示当前模式的配置。
+  const mergeFields = useMemo(() => {
+    if (!mergeEnabled) return SINGLE_TRANSFER_FIELDS
+    return MERGE_TRANSFER_FIELDS.filter((f) => {
+      if (f.path === 'output.archive_merge_parts_per_group') return mergeMode !== 'duration'
+      if (
+        f.path === 'output.archive_merge_max_duration_sec' ||
+        f.path === 'output.archive_merge_max_size_mb'
+      )
+        return mergeMode === 'duration'
+      return true
+    })
+  }, [mergeEnabled, mergeMode])
+
+  async function switchMode(next: boolean): Promise<void> {
+    if (switching || next === mergeEnabled) return
+    setSwitching(true)
+    try {
+      await updateField('output.archive_merge_enabled', next)
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      setSwitching(false)
+    }
+  }
+
+  async function toggleMergeCopy(isCopy: boolean): Promise<void> {
+    if (savingCopy) return
+    setSavingCopy(true)
+    try {
+      await updateField('output.archive_merge_copy', isCopy)
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      setSavingCopy(false)
+    }
+  }
+
+  async function toggleDeleteSource(next: boolean): Promise<void> {
+    if (savingKeep) return
+    setSavingKeep(true)
+    try {
+      // 开关正向语义是「转移后删除原片」，配置存的是反向的 keep_source。
+      await updateField('output.keep_source', !next)
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      setSavingKeep(false)
+    }
+  }
 
   return (
     <div className="flex flex-col gap-4 pb-8 pt-2">
@@ -189,7 +270,93 @@ export function ArchiveSection() {
         ))}
       </div>
 
-      {tab === 'merge' && <ConfigFields fields={mergeFields} />}
+      {tab === 'merge' && (
+        <div className="flex flex-col gap-3">
+          <div className="ios-group">
+            <div className="flex min-h-[48px] items-center gap-3 px-4 py-1.5">
+              <span className="min-w-0 flex-1 text-[15px] text-[var(--ink)]">落盘转移模式</span>
+            </div>
+            <div>
+              <div className="ml-4 h-px bg-[var(--hairline)]" />
+              <SwToggle
+                checked={!mergeEnabled}
+                disabled={switching}
+                ariaLabel="单片转移"
+                onChange={(next) => void switchMode(!next)}
+                label="单片转移"
+              />
+            </div>
+            <div>
+              <div className="ml-4 h-px bg-[var(--hairline)]" />
+              <SwToggle
+                checked={mergeEnabled}
+                disabled={switching}
+                ariaLabel="切分合并转移"
+                onChange={(next) => void switchMode(next)}
+                label="切分合并转移"
+              />
+            </div>
+          </div>
+          {!mergeEnabled && (
+            <ConfigFields
+              fields={mergeFields}
+              leading={
+                <SwToggle
+                  checked={!keepSource}
+                  disabled={savingKeep}
+                  ariaLabel="转移后删除原片"
+                  onChange={(next) => void toggleDeleteSource(next)}
+                  label="转移后删除原片"
+                />
+              }
+            />
+          )}
+          {mergeEnabled && (
+            <ConfigFields
+              fields={mergeFields}
+              leading={
+                <div className="flex min-h-[48px] items-center gap-3 px-4 py-1.5">
+                  <span className="min-w-0 flex-1 text-[15px] text-[var(--ink)]">合并方式</span>
+                  <span
+                    role="group"
+                    aria-label="合并方式：直拼或重编"
+                    className="flex shrink-0 overflow-hidden rounded-[6px] border border-[var(--hairline)] bg-[var(--ios-fill)]"
+                  >
+                    <button
+                      type="button"
+                      disabled={savingCopy}
+                      aria-pressed={copyMerge}
+                      onClick={() => void toggleMergeCopy(true)}
+                      className={cn(
+                        'min-w-[56px] px-3 py-1.5 text-[13px] font-medium transition-colors disabled:opacity-50',
+                        copyMerge
+                          ? 'bg-[var(--brand)] text-white'
+                          : 'text-[var(--mute)] active:bg-[var(--hairline)]',
+                      )}
+                    >
+                      直拼
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingCopy}
+                      aria-pressed={!copyMerge}
+                      onClick={() => void toggleMergeCopy(false)}
+                      className={cn(
+                        'min-w-[56px] border-l border-[var(--hairline)] px-3 py-1.5 text-[13px] font-medium transition-colors disabled:opacity-50',
+                        !copyMerge
+                          ? 'bg-[var(--brand)] text-white'
+                          : 'text-[var(--mute)] active:bg-[var(--hairline)]',
+                      )}
+                    >
+                      重编
+                    </button>
+                  </span>
+                </div>
+              }
+            />
+          )}
+        </div>
+      )}
       {tab === 'store' && <ConfigFields fields={ARCHIVE_STORE_FIELDS} />}
       {tab === 'watermark' && <ConfigFields fields={WATERMARK_FIELDS} />}
     </div>
@@ -253,6 +420,7 @@ function PipelineStagesEditor() {
             label: '取帧秒数（空 = 自动中点）',
             kind: 'number',
             min: 0,
+            optional: true,
           })
         }
         if (s.name === 'audio_convert') {
@@ -263,7 +431,13 @@ function PipelineStagesEditor() {
               kind: 'select',
               options: AUDIO_CODEC_OPTIONS,
             },
-            { path: `pipeline.stages[${i}].options.bitrate`, label: '码率', kind: 'text', placeholder: '128k' },
+            {
+              path: `pipeline.stages[${i}].options.bitrate`,
+              label: '码率（空 = 默认 128k）',
+              kind: 'text',
+              placeholder: '128k',
+              optional: true,
+            },
             { path: `pipeline.stages[${i}].options.keep_original`, label: '保留原文件', kind: 'bool' },
           )
         }

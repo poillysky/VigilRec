@@ -19,7 +19,7 @@
 //! 进程重启先读盘，未过期直接复用；服务端报 1035 时 `invalidate` 后强制重登。
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -92,9 +92,6 @@ struct RoomDetail {
     play_url: String,
     real_room_id: String,
     current_room_id: String,
-    name: String,
-    title: String,
-    cover: String,
     /// 房间类型（App 原生枚举）：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级。
     room_type: i64,
     encrypt_ext: Option<serde_json::Value>,
@@ -107,11 +104,6 @@ impl RoomDetail {
             play_url: get("play_url"),
             real_room_id: get("real_room_id"),
             current_room_id: get("current_room_id"),
-            name: get("name"),
-            title: get("title"),
-            // room detail 与房间列表同源，封面字段同为 `cover`；不取的话监控页
-            // 永远只有首字母占位，缓存里明明有图也没机会请求。
-            cover: get("cover"),
             room_type: int_of(v.get("type")).unwrap_or(0),
             encrypt_ext: v.get("encrypt_ext").filter(|e| !e.is_null()).cloned(),
         }
@@ -155,7 +147,7 @@ fn tokens() -> &'static vigilrec_net::TokenManager {
 /// **显式选择优先**：用户点过「游客登录」后，业务请求改用游客 token——否则
 /// 按钮只是写了一份没人用的 token，界面与身份都不变（点击像没反应）。
 fn account_key(ctx: &AdapterCtx) -> String {
-    account_key_with(ctx, selected_guest())
+    account_key_with(ctx, selected_guest(ctx))
 }
 
 /// 纯函数形态（便于单测显式选择，不依赖全局状态）。
@@ -176,21 +168,13 @@ fn member_key(ctx: &AdapterCtx) -> Option<String> {
 
 /// 用户显式选择的身份（点「账号登录」/「游客登录」决定）。
 ///
-/// `None` = 未选择，按默认（配了账号走会员槽，否则游客槽）。只放内存：
-/// 进程重启回默认，token 本身仍在 `data/secrets/tokens/` 持久化。
-static ACTIVE_SLOT: std::sync::OnceLock<std::sync::Mutex<Option<&'static str>>> =
-    std::sync::OnceLock::new();
-
-fn active_slot() -> &'static std::sync::Mutex<Option<&'static str>> {
-    ACTIVE_SLOT.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-fn select_slot(slot: &'static str) {
-    *active_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
-}
-
-fn selected_guest() -> bool {
-    *active_slot().lock().unwrap_or_else(|e| e.into_inner()) == Some("guest")
+/// 持久化在 `config.yml` 的 `platforms_cfg.baoyu.extra.active_identity`
+/// （`member` / `guest`），进程重启后保持；缺省（未写）按默认：配了账号走
+/// 会员槽，否则游客槽。token 本身仍由 `data/secrets/tokens/` 持久化。
+fn selected_guest(ctx: &AdapterCtx) -> bool {
+    ctx.platform_cfg()
+        .and_then(|c| c.active_identity())
+        .is_some_and(|v| v.eq_ignore_ascii_case("guest"))
 }
 
 fn now_ms() -> i64 {
@@ -224,7 +208,7 @@ async fn baoyu_token(
         .unwrap_or_default();
     // 游客模式（显式选择或压根没配账号）下刷新只走游客登录，避免把会员
     // token 写进 `baoyu-guest` 槽。
-    let guest_mode = selected_guest() || member_key(ctx).is_none();
+    let guest_mode = selected_guest(ctx) || member_key(ctx).is_none();
     // 登录/游客态是平台接口，走 api 腿（不是 cdn 腿）。
     let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
     // 接口域名在闭包外算好：`AdapterCtx` 不能跨 await 移进 'static 闭包。
@@ -247,15 +231,13 @@ async fn baoyu_token(
                     // GUEST_SLOT 并把当前身份切到游客，会员 token 仍在原槽可切回。
                     Err(e) => {
                         tracing::warn!(platform = "baoyu", error = %e, "会员登录失败，回退游客");
+                        // 会员登录失败仍走游客兜底：能看多少算多少，好过整条断。
+                        // 身份选择以 `config.yml` 的 active_identity 为准，这里只把
+                        // 游客 token 同时写入游客槽并返回给当前槽位使用（extra.member
+                        // =false，token_state 不会误判成会员；重启后显式选择仍保留）。
                         if let Ok(rec) = guest_login(&http, &host).await {
-                            tokens().store(GUEST_SLOT, rec).await;
-                            select_slot("guest");
-                            // 返回 Err 让 get_or_refresh 记退避；身份已就位，
-                            // 后续请求经 account_key()（selected_guest=true）
-                            // 直接走游客槽，不丢这次登录成果。
-                            return Err(vigilrec_net::TokenError::Refresh(
-                                "会员登录失败，已回退游客身份（token 已写入游客槽）".into(),
-                            ));
+                            tokens().store(GUEST_SLOT, rec.clone()).await;
+                            return Ok(rec);
                         }
                     }
                 }
@@ -280,7 +262,78 @@ async fn invalidate_baoyu_token(ctx: &AdapterCtx) {
 /// 与 [`baoyu_token`] 内的 `guest_mode` 判断保持一致：自动换号只在游客模式下启用
 /// （会员号免次、不应被自动换掉）。
 fn baoyu_is_guest_mode(ctx: &AdapterCtx) -> bool {
-    selected_guest() || member_key(ctx).is_none()
+    selected_guest(ctx) || member_key(ctx).is_none()
+}
+
+/// 当前实际生效身份是否游客（会员登录失败回退游客时也按游客处理，避免误放行
+/// 会员专属房型）。只读 token 缓存，不触发网络登录。
+async fn baoyu_guest_active(ctx: &AdapterCtx) -> bool {
+    match Baoyu::token_state(ctx).await {
+        Ok(s) => s.active != "member",
+        Err(_) => baoyu_is_guest_mode(ctx),
+    }
+}
+
+/// 在线房型 → 探测状态：会员不限全部按 Public；游客仅 type=0（免费/普通）可播，
+/// 其它房型按无权限的在线态返回（Ticket / PerMinute / Private），不让自动调度开录。
+fn baoyu_room_status(live: bool, room_type: i64, guest: bool) -> LiveStatus {
+    if !live {
+        return LiveStatus::Offline;
+    }
+    if !guest || room_type <= 0 {
+        return LiveStatus::Public;
+    }
+    match room_type {
+        2 => LiveStatus::PerMinute,
+        3 => LiveStatus::Private,
+        _ => LiveStatus::Ticket,
+    }
+}
+
+/// 用子平台房间列表里的一行组装探针结果（不调用 `room/detail`）。
+fn baoyu_probe_from_list(plat: i64, rid: &str, it: &PlatRoomItem, guest: bool) -> Probe {
+    let mut name = it.name.trim().to_string();
+    if name.is_empty() {
+        name = format!("鲍鱼{plat}-{rid}");
+    }
+    let title = if it.title.trim().is_empty() {
+        name.clone()
+    } else {
+        it.title.clone()
+    };
+    let cover = if it.cover.trim().is_empty() {
+        None
+    } else {
+        Some(it.cover.clone())
+    };
+    Probe {
+        status: baoyu_room_status(it.online, it.room_type, guest),
+        raw_status: None,
+        flags: crate::types::ProbeFlags::NONE,
+        title,
+        streamer: name,
+        cover,
+        opaque: Some(ProbeData(serde_json::json!({
+            "plat": plat, "rid": rid,
+            crate::types::OPAQUE_PLAT_ROOM_TYPE: it.room_type,
+        }))),
+    }
+}
+
+/// 列表不可用/不完整时的探针结果：保留上次运行态，不猜离线、不回落 detail。
+fn baoyu_probe_unknown(plat: i64, rid: &str) -> Probe {
+    Probe {
+        status: LiveStatus::Unknown,
+        raw_status: None,
+        flags: crate::types::ProbeFlags::NONE,
+        title: String::new(),
+        streamer: String::new(),
+        cover: None,
+        opaque: Some(ProbeData(serde_json::json!({
+            "plat": plat, "rid": rid,
+            crate::types::OPAQUE_PLAT_ROOM_TYPE: 0,
+        }))),
+    }
 }
 
 /// 1003 自动换号的频率闸（进程级软闸）。
@@ -294,10 +347,51 @@ fn baoyu_is_guest_mode(ctx: &AdapterCtx) -> bool {
 /// 的极端情况；窗口内超限退避，等下一轮探测再试。
 const RESWITCH_WINDOW_MS: i64 = 10_000;
 
-static LAST_RESWITCH_MS: std::sync::OnceLock<std::sync::Mutex<i64>> = std::sync::OnceLock::new();
+static LAST_RESWITCH_MS: OnceLock<Mutex<i64>> = OnceLock::new();
 
-fn last_reswitch_ms() -> &'static std::sync::Mutex<i64> {
-    LAST_RESWITCH_MS.get_or_init(|| std::sync::Mutex::new(0))
+fn last_reswitch_ms() -> &'static Mutex<i64> {
+    LAST_RESWITCH_MS.get_or_init(|| Mutex::new(0))
+}
+
+/// 每个房间最近一次自动换号时刻：总换号次数不限，只防止同一房间频繁换号。
+static LAST_RESWITCH_BY_ROOM: OnceLock<Mutex<BTreeMap<String, i64>>> = OnceLock::new();
+
+fn last_reswitch_by_room() -> &'static Mutex<BTreeMap<String, i64>> {
+    LAST_RESWITCH_BY_ROOM.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// 今日自动换号次数（按东八区自然日重置；进程级统计，重启归零）。
+static RESWITCH_STATS: std::sync::OnceLock<std::sync::Mutex<(i64, u32)>> =
+    std::sync::OnceLock::new();
+
+fn reswitch_stats() -> &'static std::sync::Mutex<(i64, u32)> {
+    RESWITCH_STATS.get_or_init(|| std::sync::Mutex::new((0, 0)))
+}
+
+fn local_day(now: i64) -> i64 {
+    (now + 8 * 3600 * 1000) / 86_400_000
+}
+
+fn record_reswitch() {
+    let mut st = reswitch_stats().lock().unwrap_or_else(|e| e.into_inner());
+    let day = local_day(now_ms());
+    if st.0 != day {
+        *st = (day, 1);
+    } else {
+        st.1 = st.1.saturating_add(1);
+    }
+}
+
+/// 今日已自动换号次数（东八区自然日）。
+pub fn today_reswitch_count() -> u32 {
+    let mut st = reswitch_stats().lock().unwrap_or_else(|e| e.into_inner());
+    let day = local_day(now_ms());
+    if st.0 != day {
+        *st = (day, 0);
+        0
+    } else {
+        st.1
+    }
 }
 
 /// 尝试占一次换号名额：窗口内首次返回 true 并记账；窗口内重复请求返回 false。
@@ -306,14 +400,83 @@ fn try_claim_reswitch(now: i64, last: i64, window_ms: i64) -> bool {
     now - last >= window_ms
 }
 
-fn claim_reswitch() -> bool {
+fn claim_reswitch(ctx: &AdapterCtx) -> bool {
+    let window_ms = reswitch_window_ms(ctx);
     let mut last = last_reswitch_ms().lock().unwrap_or_else(|e| e.into_inner());
-    if try_claim_reswitch(now_ms(), *last, RESWITCH_WINDOW_MS) {
+    if try_claim_reswitch(now_ms(), *last, window_ms) {
         *last = now_ms();
         true
     } else {
         false
     }
+}
+
+/// 同房间换号间隔（毫秒）：总换号次数不限制，同一房间两次自动换号至少间隔
+/// `rate_limit_sec`（默认 60s），避免单个房间反复烧新游客号。
+fn room_reswitch_cooldown_ms(ctx: &AdapterCtx) -> i64 {
+    ctx.platform_cfg()
+        .and_then(|c| c.extra.get("rate_limit_sec"))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .map(|secs| secs.saturating_mul(1000))
+        .unwrap_or(DEFAULT_RATE_LIMIT_SECS as i64 * 1000)
+}
+
+/// 纯函数：全局频率闸 + 同房间冷却同时满足才允许换号。
+fn try_claim_room_reswitch(
+    now: i64,
+    last_global: i64,
+    last_room: i64,
+    global_window_ms: i64,
+    room_cooldown_ms: i64,
+) -> bool {
+    try_claim_reswitch(now, last_global, global_window_ms)
+        && now.saturating_sub(last_room) >= room_cooldown_ms
+}
+
+/// 按房间key占一次换号名额（room_detail 用）：既受全局登录频率闸约束，
+/// 又保证同一房间不在短时间反复换号。
+fn claim_reswitch_room(ctx: &AdapterCtx, room_key: &str) -> bool {
+    let window_ms = reswitch_window_ms(ctx);
+    let cooldown_ms = room_reswitch_cooldown_ms(ctx);
+    let now = now_ms();
+    let mut last = last_reswitch_ms().lock().unwrap_or_else(|e| e.into_inner());
+    let mut per_room = last_reswitch_by_room()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_room = per_room.get(room_key).copied().unwrap_or(0);
+    if !try_claim_room_reswitch(now, *last, prev_room, window_ms, cooldown_ms) {
+        return false;
+    }
+    *last = now;
+    per_room.insert(room_key.to_string(), now);
+    // 只保留一天内的记录，避免房间多了地图无限增长。
+    let cutoff = now.saturating_sub(24 * 3600 * 1000);
+    per_room.retain(|_, at| *at >= cutoff);
+    true
+}
+
+/// 游客自动换号开关：`platforms_cfg.baoyu.extra.guest_auto_reswitch`（缺省开启）。
+fn guest_auto_reswitch(ctx: &AdapterCtx) -> bool {
+    ctx.platform_cfg()
+        .and_then(|c| c.extra.get("guest_auto_reswitch"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "off"
+            )
+        })
+        .unwrap_or(true)
+}
+
+/// 换号冷却窗口（毫秒）：`platforms_cfg.baoyu.extra.reswitch_window_sec`（缺省 10s）。
+fn reswitch_window_ms(ctx: &AdapterCtx) -> i64 {
+    ctx.platform_cfg()
+        .and_then(|c| c.extra.get("reswitch_window_sec"))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .map(|secs| secs.saturating_mul(1000))
+        .unwrap_or(RESWITCH_WINDOW_MS)
 }
 
 // ===== 业务 API 调用（AES(body) + auth/once/ts，POST JSON 或 GET query）=====
@@ -597,12 +760,13 @@ async fn room_detail(
         // 换号仍过频率闸（[`claim_reswitch`]）：`invalidate` 清零了 TokenManager
         // 的最小刷新间隔，没有这道闸，高频探测会每 1~2 分钟注册一个新游客号。
         // 窗口内第二次 1003 不进换号（此前换成退避等下一轮）。
-        if r.code_of() == 1003 && baoyu_is_guest_mode(ctx) {
-            if !claim_reswitch() {
+        if r.code_of() == 1003 && baoyu_is_guest_mode(ctx) && guest_auto_reswitch(ctx) {
+            if !claim_reswitch_room(ctx, &ckey) {
                 return Err(api_error(&r, rate_limit_backoff(ctx)));
             }
             invalidate_baoyu_token(ctx).await;
             if let Ok(tok2) = baoyu_token(ctx, true).await {
+                record_reswitch();
                 r = call_api(
                     &api,
                     &host,
@@ -864,9 +1028,14 @@ where
     // 游客 1003（观看次数不足）：与 room_detail 同一套换号规则——invalidate
     // 当前槽 → force 刷新（新 device_id 走新游客登录）→ 新 token 重试一次。
     // 会员不换号（会员免次，真 1003 说明会员也到限，交给 api_error 退避）。
-    if r.code_of() == 1003 && baoyu_is_guest_mode(ctx) && claim_reswitch() {
+    if r.code_of() == 1003
+        && baoyu_is_guest_mode(ctx)
+        && guest_auto_reswitch(ctx)
+        && claim_reswitch(ctx)
+    {
         invalidate_baoyu_token(ctx).await;
         if let Ok(tok2) = baoyu_token(ctx, true).await {
+            record_reswitch();
             (r, out) = call(tok2.token.clone()).await?;
         }
     }
@@ -1106,10 +1275,9 @@ impl Baoyu {
         let host = by_host(ctx);
         let rec = login(&http, &host, &user, &pass).await?;
         // 写回会员槽位，让后续请求直接复用这份刚验证过的 token；
-        // 同时把「当前身份」切到会员，界面与业务请求一起生效。
+        // 身份持久化（active_identity=member）由 HTTP 层在成功后写入 config.yml。
         let slot = member_key(ctx).ok_or_else(|| SourceError::Auth("未填写用户名".into()))?;
         tokens().store(&slot, rec).await;
-        select_slot("member");
         // 身份变了，列表口径也变（游客看不到会员房），丢掉旧的整份列表快照。
         plat_cache().clear().await;
         sub_platform_cache().clear().await;
@@ -1119,8 +1287,8 @@ impl Baoyu {
     /// 强制走游客登录一次（供「游客登录」按钮）。
     ///
     /// 游客 token 写进 `baoyu-guest` 槽，会员 token 在 `baoyu-<用户名>` 槽，两者
-    /// 互不覆盖；点完**当前身份切到游客**（后续业务请求用游客 token），想切回
-    /// 会员点「账号登录」即可。
+    /// 互不覆盖；身份持久化（active_identity=guest）由 HTTP 层在成功后写入
+    /// config.yml，重启后仍走游客；想切回会员点「账号登录」即可。
     ///
     /// 游客态的价值是「不填账号也能先看看有哪些子站」：`/api/tourist_login`
     /// 不需要凭据，但能看到的子平台通常不全、房间 detail 可能要求会员。
@@ -1129,7 +1297,6 @@ impl Baoyu {
         let host = by_host(ctx);
         let rec = guest_login(&http, &host).await?;
         tokens().store(GUEST_SLOT, rec).await;
-        select_slot("guest");
         // 身份变了，列表口径也变，丢掉旧的整份列表快照。
         plat_cache().clear().await;
         sub_platform_cache().clear().await;
@@ -1163,10 +1330,11 @@ impl Baoyu {
                     == Some(true)
         });
         let guest_ok = guest.as_ref().is_some_and(|r| r.is_usable(now));
+        let explicit_guest = selected_guest(ctx);
         Ok(TokenState {
             member: member_ok,
             guest: guest_ok,
-            active: if selected_guest() {
+            active: if explicit_guest {
                 if guest_ok {
                     "guest"
                 } else if member_ok {
@@ -1183,7 +1351,7 @@ impl Baoyu {
             },
             expires_at_ms: {
                 let active_guest =
-                    (selected_guest() && guest_ok) || (!selected_guest() && !member_ok && guest_ok);
+                    (explicit_guest && guest_ok) || (!explicit_guest && !member_ok && guest_ok);
                 if active_guest {
                     guest.map(|r| r.expires_at_ms)
                 } else {
@@ -1216,9 +1384,10 @@ pub struct TokenState {
 
 /// 子平台房间列表缓存 TTL。
 ///
-/// 鲍鱼 `/api/live/plat/detail` 一次返回整个子平台的 `room_list`（含 `online`），
-/// 30 秒一次就能覆盖该平台下所有房间的在线状态；比逐房间 `room/detail` 省掉
-/// N-1 次请求（房间多时还能显著降低 1003「观看次数不足」风险）。
+/// 鲍鱼 `/api/live/plat/detail` 一次返回整个子平台的 `room_list`（在线房间 +
+/// `type` 房型），是探测的唯一数据源：30 秒一次就能覆盖该平台下所有监控房间，
+/// 不再逐房间打 `/api/live/room/detail`（游客额度按次扣，且门票/付费房
+/// detail 对游客直接 1003，逐个探测既烧额度又会触发无意义的换号）。
 const PLAT_LIST_TTL: Duration = Duration::from_secs(30);
 
 /// 子平台房间列表里的一行（只取探测需要的字段）。
@@ -1401,30 +1570,6 @@ fn bantang_name_verdict(items: &[PlatRoomItem], complete: bool, want: &str) -> O
     }
 }
 
-impl Baoyu {
-    /// 探测用：把 room detail 转 Probe。
-    async fn probe_room(
-        &self,
-        ctx: &AdapterCtx,
-        plat: i64,
-        room_id: &str,
-    ) -> Result<(RoomDetail, bool), SourceError> {
-        let data = room_detail(ctx, plat, room_id).await?;
-        let d = RoomDetail::from_value(&data);
-        let ext = d.encrypt_ext.as_ref();
-        // Agora 直给型（474/475）：无 play_url/real_room，靠 encrypt_ext 判在线。
-        let agora_live = (plat == PLAT_MIYU || plat == PLAT_SWAG)
-            && ext.is_some_and(|e| {
-                str_of(e.get("playType")) == "agora"
-                    && !str_of(e.get("token")).is_empty()
-                    && !str_of(e.get("channelId")).is_empty()
-            });
-        let playable = !d.room_id().is_empty() || agora_live;
-        let live = !d.play_url.is_empty() || playable;
-        Ok((d, live))
-    }
-}
-
 /// 子平台级代理开关：显式配置优先，缺省继承平台 `use_proxy`。
 ///
 /// Hot51(473) 缺省为「走代理」：它的 RTMP 源站按出口地区/IP 做 ACL，
@@ -1457,101 +1602,30 @@ impl SourceAdapter for Baoyu {
 
     async fn probe(&self, ctx: &AdapterCtx, room: &RoomRef<'_>) -> Result<Probe, SourceError> {
         let (plat, rid) = parse_baoyu_url(room.url)?;
-        // 列表只用来判「房间还在不在」：实测 `plat/detail` 的 `room_list[].online`
-        // 在 449/473/474/475 上**恒为 1**（甚至 110/110），不是直播状态，绝不能
-        // 拿它当 `Public`，否则所有房间都会显示在线、每轮都白试一次取流。
-        // 真正的直播状态以 `room/detail` 的 `play_url`/`encrypt_ext` 为准。
-        let cached_item = match plat_room_cached(ctx, plat, &rid).await {
-            CachedRoom::Hit(it) => Some(it),
-            // 列表完整但不含该房间 = 已删除/下架：判离线，不再打慢速 detail。
-            CachedRoom::Absent => {
-                return Ok(Probe {
-                    status: LiveStatus::Offline,
-                    raw_status: None,
-                    flags: crate::types::ProbeFlags::NONE,
-                    title: String::new(),
-                    streamer: String::new(),
-                    cover: None,
-                    // 房间已从列表消失：类型无从得知，0（免费/不标）。
-                    opaque: Some(ProbeData(serde_json::json!({
-                        "plat": plat, "rid": rid,
-                        crate::types::OPAQUE_PLAT_ROOM_TYPE: 0,
-                    }))),
-                });
-            }
-            CachedRoom::Unknown => None,
-        };
-        // 列表未覆盖（分页截断/接口失败）：退回单房间 detail，行为不变。
-        //
-        // detail 明确说房间记录不存在时，`room_detail` 会返回 `Offline`：
-        // 这就是「主播已下线、房间被平台回收」，不能再变成探测错误去刷 ERROR。
-        let (d, live) = match self.probe_room(ctx, plat, &rid).await {
-            Ok(v) => v,
-            Err(SourceError::Offline) => {
-                // 房间记录已不存在 / 当前没有直播数据：按离线返回。名字留空，
-                // 让上层保留用户配置的主播名（`probe_status` 只在 `streamer`
-                // 非空时覆盖面板字段）。
-                return Ok(Probe {
-                    status: LiveStatus::Offline,
-                    raw_status: None,
-                    flags: crate::types::ProbeFlags::NONE,
-                    title: String::new(),
-                    streamer: String::new(),
-                    cover: cached_item
-                        .as_ref()
-                        .map(|it| it.cover.clone())
-                        .filter(|s| !s.trim().is_empty()),
-                    // 离线分支拿不到 detail 的 type，用列表缓存的已知类型。
-                    opaque: Some(ProbeData(serde_json::json!({
-                        "plat": plat, "rid": rid,
-                        crate::types::OPAQUE_PLAT_ROOM_TYPE:
-                            cached_item.as_ref().map(|it| it.room_type).unwrap_or(0),
-                    }))),
-                });
-            }
-            Err(e) => return Err(e),
-        };
-        let mut name = d.name.clone();
-        if name.is_empty() {
-            if let Some(it) = cached_item.as_ref().filter(|it| !it.name.is_empty()) {
-                name = it.name.clone();
-            }
+        // 探测**只读子平台房间列表**（一次请求覆盖整平台，30s 缓存）：列表项自带
+        // 在线状态与房型 `type`，足够判在播与游客房型门禁。绝不再逐房间打
+        // `room/detail`：游客额度按次扣，且门票/付费房 detail 对游客直接 1003，
+        // 会把「房型不可录」误判成「观看次数不足」去反复换游客号。
+        let guest = baoyu_guest_active(ctx).await;
+        match plat_room_cached(ctx, plat, &rid).await {
+            CachedRoom::Hit(it) => Ok(baoyu_probe_from_list(plat, &rid, &it, guest)),
+            // 列表完整但不含该房间 = 已离线/下架。
+            CachedRoom::Absent => Ok(Probe {
+                status: LiveStatus::Offline,
+                raw_status: None,
+                flags: crate::types::ProbeFlags::NONE,
+                title: String::new(),
+                streamer: String::new(),
+                cover: None,
+                // 房间不在列表里：类型无从得知，0（免费/不标）。
+                opaque: Some(ProbeData(serde_json::json!({
+                    "plat": plat, "rid": rid,
+                    crate::types::OPAQUE_PLAT_ROOM_TYPE: 0,
+                }))),
+            }),
+            // 列表获取失败/不完整：判未知保留上次状态，不回落 detail。
+            CachedRoom::Unknown => Ok(baoyu_probe_unknown(plat, &rid)),
         }
-        if name.is_empty() {
-            name = format!("鲍鱼{plat}-{rid}");
-        }
-        let title = if d.title.is_empty() {
-            cached_item
-                .as_ref()
-                .map(|it| it.title.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| name.clone())
-        } else {
-            d.title.clone()
-        };
-        let cover = if d.cover.trim().is_empty() {
-            cached_item
-                .as_ref()
-                .map(|it| it.cover.clone())
-                .filter(|s| !s.trim().is_empty())
-        } else {
-            Some(d.cover.clone())
-        };
-        Ok(Probe {
-            status: crate::status::from_live(live),
-            raw_status: None,
-            flags: crate::types::ProbeFlags::NONE,
-            title,
-            streamer: name,
-            cover,
-            opaque: Some(ProbeData(serde_json::json!({
-                "plat": plat, "rid": rid,
-                // 门票/计时/密码/等级徽标的数据源：detail 的 type 为准（与列表缓存
-                // 取大者防御个别端点缺字段），0=免费不渲染。
-                crate::types::OPAQUE_PLAT_ROOM_TYPE:
-                    d.room_type.max(cached_item.as_ref().map(|it| it.room_type).unwrap_or(0)),
-            }))),
-        })
     }
 
     async fn resolve(&self, ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
@@ -1570,8 +1644,29 @@ impl SourceAdapter for Baoyu {
                 .ok_or_else(|| SourceError::Upstream("probe 缺少 rid".into()))?
                 .to_string();
 
+        // 游客只能录普通房（type=0），会员不限。先用列表带下来的房型拦截，
+        // **不要先调 room_detail**：门票/计时等非普通房对游客 detail 必返 1003，
+        // 先打 detail 会白白触发一次「换游客号」（额度根本没被普通房消耗）。
+        let probe_type =
+            d.0.get(crate::types::OPAQUE_PLAT_ROOM_TYPE)
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+        let guest = baoyu_guest_active(ctx).await;
+        if guest && probe_type > 0 {
+            return Err(SourceError::Denied(format!(
+                "鲍鱼游客只能开录普通房间（当前房型 {}），请切换会员账号",
+                probe_type
+            )));
+        }
         let data = room_detail(ctx, plat, &rid).await?;
         let rd = RoomDetail::from_value(&data);
+        let room_type = rd.room_type.max(probe_type);
+        if guest && room_type > 0 {
+            return Err(SourceError::Denied(format!(
+                "鲍鱼游客只能开录普通房间（当前房型 {}），请切换会员账号",
+                room_type
+            )));
+        }
         let rcode = data.get("code").and_then(|c| c.as_i64());
         // room_detail 返回的是 data 段，这里重新拉整响应判断 code 不便；实际 code 已在 room_detail 校验。
         let _ = rcode;
@@ -1784,13 +1879,15 @@ mod tests {
             "title": "标题A",
             "cover": "https://cdn/a.jpg",
             "online": "1",
-            "view_count": "1234"
+            "view_count": "1234",
+            "type": "2"
         });
         let it = PlatRoomItem::from_value(&m).unwrap();
         assert_eq!((it.id, it.room_id), (4306222, 4306223));
         assert_eq!((it.name.as_str(), it.title.as_str()), ("主播A", "标题A"));
         assert!(it.online);
         assert_eq!(it.viewers, 1234);
+        assert_eq!(it.room_type, 2, "列表项自带房型 type");
 
         let m2 = serde_json::json!({"id": 7, "room_id": 0, "online": 0});
         let it2 = PlatRoomItem::from_value(&m2).unwrap();
@@ -1912,7 +2009,7 @@ mod tests {
         );
         let member = AdapterCtx::bare(
             vigilrec_net::PlainClient::new(),
-            std::sync::Arc::new(cfg),
+            std::sync::Arc::new(cfg.clone()),
             "baoyu",
         );
         let guest = AdapterCtx::bare(
@@ -1920,12 +2017,30 @@ mod tests {
             std::sync::Arc::new(vigilrec_config::Config::default()),
             "baoyu",
         );
-        // 全局 ACTIVE_SLOT 可能被其它用例影响，这里只断言「未配账号=游客」的稳定一档。
         assert!(baoyu_is_guest_mode(&guest));
         // 配了账号且未显式选游客时为会员模式（不被自动换号）。
-        // 注意 selected_guest() 是进程级全局，若别处已 select 过游客则此断言不稳，
-        // 故显式重置为“非游客”的语义用 account_key_with 侧证。
+        assert!(!baoyu_is_guest_mode(&member));
         assert_eq!(member_key(&member).as_deref(), Some("baoyu-alice"));
+
+        // 显式选择游客持久化在 config.yml 的 extra.active_identity：
+        // 即使配了会员账号，也走游客槽且启用自动换号。
+        let mut guest_cfg = cfg;
+        guest_cfg
+            .platforms_cfg
+            .get_mut("baoyu")
+            .unwrap()
+            .extra
+            .insert(
+                vigilrec_config::PlatformConfig::ACTIVE_IDENTITY_KEY.into(),
+                "guest".into(),
+            );
+        let explicit_guest = AdapterCtx::bare(
+            vigilrec_net::PlainClient::new(),
+            std::sync::Arc::new(guest_cfg),
+            "baoyu",
+        );
+        assert!(baoyu_is_guest_mode(&explicit_guest));
+        assert_eq!(account_key(&explicit_guest), GUEST_SLOT);
     }
 
     /// gen_device_id 每次都是新的 32 位小写 hex（换号即换设备身份）。
@@ -1954,6 +2069,94 @@ mod tests {
         assert!(try_claim_reswitch(1_000_000 + win, 1_000_000, win));
         // 超窗 → 允许。
         assert!(try_claim_reswitch(1_000_000 + win + 1, 1_000_000, win));
+    }
+
+    #[test]
+    fn baoyu_room_status_gates_guest_non_public_rooms() {
+        assert_eq!(baoyu_room_status(true, 0, true), LiveStatus::Public);
+        assert_eq!(baoyu_room_status(true, 1, true), LiveStatus::Ticket);
+        assert_eq!(baoyu_room_status(true, 2, true), LiveStatus::PerMinute);
+        assert_eq!(baoyu_room_status(true, 3, true), LiveStatus::Private);
+        assert_ne!(baoyu_room_status(true, 4, true), LiveStatus::Public);
+        // 会员不限房型。
+        for t in 0..=4 {
+            assert_eq!(baoyu_room_status(true, t, false), LiveStatus::Public);
+        }
+        assert_eq!(baoyu_room_status(false, 1, false), LiveStatus::Offline);
+    }
+
+    #[test]
+    fn probe_from_list_uses_room_type_without_detail() {
+        let item = |room_type: i64, online: bool| PlatRoomItem {
+            id: 4876,
+            room_id: 4876,
+            name: "主播".into(),
+            title: "标题".into(),
+            cover: "https://cdn/a.jpg".into(),
+            online,
+            viewers: 100,
+            room_type,
+        };
+        // 游客正常房：列表命中即在线可录。
+        let p = baoyu_probe_from_list(449, "4876", &item(0, true), true);
+        assert_eq!(p.resolved(), LiveStatus::Public);
+        assert!(p.live());
+        assert_eq!(p.streamer, "主播");
+        assert_eq!(p.title, "标题");
+        // 游客门票/计时/密码房：只给 GATED 状态，不进入自动开录。
+        assert_eq!(
+            baoyu_probe_from_list(449, "4876", &item(1, true), true).resolved(),
+            LiveStatus::Ticket
+        );
+        assert_eq!(
+            baoyu_probe_from_list(449, "4876", &item(2, true), true).resolved(),
+            LiveStatus::PerMinute
+        );
+        // 会员不限房型。
+        assert_eq!(
+            baoyu_probe_from_list(449, "4876", &item(1, true), false).resolved(),
+            LiveStatus::Public
+        );
+        // 列表里 online=0 → 离线，但仍保留房型供徽标展示。
+        let off = baoyu_probe_from_list(449, "4876", &item(1, false), false);
+        assert_eq!(off.resolved(), LiveStatus::Offline);
+        assert_eq!(off.plat_room_type(), Some(1));
+        // 列表缺失（Unknown）不猜离线、不回落 detail。
+        let unk = baoyu_probe_unknown(449, "4876");
+        assert_eq!(unk.resolved(), LiveStatus::Unknown);
+        assert_eq!(unk.plat_room_type(), Some(0));
+    }
+
+    #[test]
+    fn room_reswitch_gate_blocks_same_room_frequency_only() {
+        let now = 1_000_000;
+        let global_win = 10_000;
+        let room_cd = 60_000;
+        assert!(try_claim_room_reswitch(now, 0, 0, global_win, room_cd));
+        // 全局登录频率闸仍然生效。
+        assert!(!try_claim_room_reswitch(
+            now,
+            now - 5_000,
+            0,
+            global_win,
+            room_cd
+        ));
+        // 同一房间 60s 内二次 1003 不再换号。
+        assert!(!try_claim_room_reswitch(
+            now,
+            now - 20_000,
+            now - 30_000,
+            global_win,
+            room_cd
+        ));
+        // 冷却过后可再换。
+        assert!(try_claim_room_reswitch(
+            now,
+            now - 20_000,
+            now - room_cd,
+            global_win,
+            room_cd
+        ));
     }
 
     /// detail 缓存：过期项在 get 时被删除、put 时全量修剪，不会无界增长。

@@ -12,16 +12,20 @@ impl RoomControl for Engine {
         platform: &str,
         url: &str,
     ) -> Result<vigilrec_httpd::app::RoomPrecheck, ApiError> {
-        if platform != "stripchat" {
-            return Ok(vigilrec_httpd::app::RoomPrecheck::Skipped);
-        }
         use vigilrec_httpd::app::RoomPrecheck;
-        let ctx = self.platform_ctx("stripchat")?;
-        match vigilrec_sources::adapters::stripchat::lookup_user_id(&ctx, url).await {
-            Ok(Some(id)) => Ok(RoomPrecheck::Confirmed(id.to_string())),
-            Ok(None) => Ok(RoomPrecheck::Missing),
+        let ctx = self.platform_ctx(platform)?;
+        match vigilrec_sources::platform_ops::precheck_room(&ctx, platform, url).await {
+            Ok(vigilrec_sources::platform_ops::PrecheckOutcome::Skipped) => {
+                Ok(RoomPrecheck::Skipped)
+            }
+            Ok(vigilrec_sources::platform_ops::PrecheckOutcome::Confirmed(id)) => {
+                Ok(RoomPrecheck::Confirmed(id))
+            }
+            Ok(vigilrec_sources::platform_ops::PrecheckOutcome::Missing) => {
+                Ok(RoomPrecheck::Missing)
+            }
             Err(e) => {
-                tracing::warn!(platform, url, error = %e, "stripchat 用户名校验失败，放行添加");
+                tracing::warn!(platform, url, error = %e, "平台预校验失败，放行添加");
                 Ok(RoomPrecheck::Skipped)
             }
         }
@@ -89,6 +93,8 @@ impl RoomControl for Engine {
         channel: &str,
         uid: &str,
     ) -> Result<AgoraSignTestResult, ApiError> {
+        // 显式频道不走 adapter_ctx，先同步一次 Kiwi 网关参数。
+        vigilrec_sources::kiwi::sync_from_config(&self.store.load_full());
         // 空频道 = 用半糖在线列表第一个房间的真实频道。走完整适配器链路
         // （列表 → 详情 → real_room_id → kiwi 签发），比固定假频道更能验证实现。
         if channel.trim().is_empty() {
@@ -149,234 +155,6 @@ impl RoomControl for Engine {
             .await
             .map_err(|e| ApiError::bad_request("mouflon.sync_failed", e))
     }
-
-    async fn baoyu_platforms(
-        &self,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuSubPlatform>, ApiError> {
-        let ctx = self.platform_ctx("baoyu")?;
-        vigilrec_sources::adapters::baoyu::Baoyu::sub_platforms(&ctx)
-            .await
-            .map_err(|e| ApiError::bad_request("baoyu.list_failed", format!("拉取子平台失败：{e}")))
-    }
-
-    async fn baoyu_rooms(
-        &self,
-        plat_id: i64,
-        keyword: &str,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuRoom>, ApiError> {
-        let ctx = self.platform_ctx("baoyu")?;
-        vigilrec_sources::adapters::baoyu::Baoyu::sub_rooms(&ctx, plat_id, keyword)
-            .await
-            .map_err(|e| ApiError::bad_request("baoyu.rooms_failed", format!("拉取房间失败：{e}")))
-    }
-
-    async fn baoyu_login(&self) -> Result<bool, ApiError> {
-        let ctx = self.platform_ctx("baoyu")?;
-        vigilrec_sources::adapters::baoyu::Baoyu::login_now(&ctx)
-            .await
-            .map_err(|e| ApiError::bad_request("baoyu.login_failed", format!("登录失败：{e}")))
-    }
-
-    async fn baoyu_guest_login(&self) -> Result<bool, ApiError> {
-        let ctx = self.platform_ctx("baoyu")?;
-        vigilrec_sources::adapters::baoyu::Baoyu::guest_login_now(&ctx)
-            .await
-            .map_err(|e| {
-                ApiError::bad_request("baoyu.guest_login_failed", format!("游客登录失败：{e}"))
-            })
-    }
-
-    async fn baoyu_token_state(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::baoyu::TokenState, ApiError> {
-        let ctx = self.platform_ctx("baoyu")?;
-        vigilrec_sources::adapters::baoyu::Baoyu::token_state(&ctx)
-            .await
-            .map_err(|e| ApiError::bad_request("baoyu.state_failed", format!("读登录态失败：{e}")))
-    }
-
-    /// Pandatv 强制账密登录（清进程内缓存重打 `/v1/member/login`）。
-    async fn pandatv_login(&self) -> Result<(), ApiError> {
-        let ctx = self.platform_ctx("pandatv")?;
-        vigilrec_sources::adapters::pandatv::force_login(&ctx)
-            .await
-            .map(|_| ())
-            .map_err(|e| ApiError::bad_request("pandatv.login_failed", format!("登录失败：{e}")))
-    }
-
-    /// Pandatv 登录态三态（`/v1/member/login_info`）。
-    async fn pandatv_state(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::pandatv::LoginState, ApiError> {
-        let ctx = self.platform_ctx("pandatv")?;
-        Ok(vigilrec_sources::adapters::pandatv::login_state(&ctx).await)
-    }
-
-    /// SOOP 强制账密登录（`LoginAction.php`，含官方复检）。
-    async fn soop_login(&self) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
-        let ctx = self.platform_ctx("soop")?;
-        vigilrec_sources::adapters::soop::force_login(&ctx)
-            .await
-            .map_err(|e| ApiError::bad_request("soop.login_failed", format!("登录失败：{e}")))
-    }
-
-    /// SOOP 登录态两态+网络位（`get_private_info.php`）。
-    async fn soop_state(&self) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
-        let ctx = self.platform_ctx("soop")?;
-        Ok(vigilrec_sources::adapters::soop::login_state(&ctx).await)
-    }
-
-    /// SOOP 动态分类树（一级+二级，接口下发，不硬编码）。
-    async fn soop_categories(
-        &self,
-    ) -> Result<Vec<vigilrec_sources::adapters::soop::SoopCategoryTheme>, ApiError> {
-        let ctx = self.platform_ctx("soop")?;
-        vigilrec_sources::adapters::soop::Soop::categories(&ctx)
-            .await
-            .map_err(|e| {
-                ApiError::bad_request("soop.categories_failed", format!("拉取分类失败：{e}"))
-            })
-    }
-
-    async fn duocai_platforms(
-        &self,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuSubPlatform>, ApiError> {
-        let ctx = self.platform_ctx("duocai")?;
-        vigilrec_sources::adapters::duocai::DuoCai::sub_platforms(&ctx)
-            .await
-            .map_err(|e| {
-                ApiError::bad_request("duocai.list_failed", format!("拉取子平台失败：{e}"))
-            })
-    }
-
-    async fn duocai_rooms(
-        &self,
-        plat_id: i64,
-        keyword: &str,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuRoom>, ApiError> {
-        let ctx = self.platform_ctx("duocai")?;
-        vigilrec_sources::adapters::duocai::DuoCai::sub_rooms(&ctx, plat_id, keyword)
-            .await
-            .map_err(|e| ApiError::bad_request("duocai.rooms_failed", format!("拉取房间失败：{e}")))
-    }
-
-    async fn duocai_login(&self) -> Result<bool, ApiError> {
-        let ctx = self.platform_ctx("duocai")?;
-        vigilrec_sources::adapters::duocai::DuoCai::login_now(&ctx)
-            .await
-            .map_err(|e| ApiError::bad_request("duocai.login_failed", format!("登录失败：{e}")))
-    }
-
-    async fn duocai_guest_login(&self) -> Result<bool, ApiError> {
-        let ctx = self.platform_ctx("duocai")?;
-        vigilrec_sources::adapters::duocai::DuoCai::guest_login_now(&ctx)
-            .await
-            .map_err(|e| {
-                ApiError::bad_request("duocai.guest_login_failed", format!("游客登录失败：{e}"))
-            })
-    }
-
-    async fn duocai_token_state(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::baoyu::TokenState, ApiError> {
-        let ctx = self.platform_ctx("duocai")?;
-        vigilrec_sources::adapters::duocai::DuoCai::token_state(&ctx)
-            .await
-            .map_err(|e| ApiError::bad_request("duocai.state_failed", format!("读登录态失败：{e}")))
-    }
-
-    async fn bigo_rooms(
-        &self,
-        tab: &str,
-    ) -> Result<Vec<vigilrec_sources::adapters::bigo::BigoRoom>, ApiError> {
-        let ctx = self.platform_ctx("bigo")?;
-        vigilrec_sources::adapters::bigo::Bigo::list_rooms(&ctx, tab)
-            .await
-            .map_err(|e| ApiError::bad_request("bigo.rooms_failed", format!("拉取房间失败：{e}")))
-    }
-
-    async fn stripchat_rooms(
-        &self,
-        tab: &str,
-        sort: &str,
-        tag: &str,
-        limit: u32,
-        offset: u32,
-    ) -> Result<
-        (
-            Vec<vigilrec_sources::adapters::stripchat::StripchatRoom>,
-            u64,
-        ),
-        ApiError,
-    > {
-        let ctx = self.platform_ctx("stripchat")?;
-        vigilrec_sources::adapters::stripchat::Stripchat::list_rooms(
-            &ctx, tab, sort, tag, limit, offset,
-        )
-        .await
-        .map_err(|e| ApiError::bad_request("stripchat.rooms_failed", format!("拉取房间失败：{e}")))
-    }
-
-    async fn fc2_rooms(
-        &self,
-        tab: &str,
-        limit: u32,
-        offset: u32,
-    ) -> Result<(Vec<vigilrec_sources::adapters::fc2::Fc2Room>, u64), ApiError> {
-        let ctx = self.platform_ctx("fc2")?;
-        vigilrec_sources::adapters::fc2::Fc2::list_rooms(&ctx, tab, limit, offset)
-            .await
-            .map_err(|e| ApiError::bad_request("fc2.rooms_failed", format!("拉取房间失败：{e}")))
-    }
-
-    async fn nsfw_rooms(
-        &self,
-        platform: &str,
-        tab: &str,
-        region: &str,
-        limit: u32,
-        offset: u32,
-    ) -> Result<(Vec<vigilrec_sources::adapters::RoomSummary>, u64), ApiError> {
-        let ctx = self.platform_ctx(platform)?;
-        let result = match platform {
-            "chaturbate" => {
-                vigilrec_sources::adapters::chaturbate::Chaturbate::list_rooms(
-                    &ctx, tab, region, limit, offset,
-                )
-                .await
-            }
-            "cam4" => {
-                vigilrec_sources::adapters::cam4::Cam4::list_rooms(&ctx, tab, region, limit, offset)
-                    .await
-            }
-            "camsoda" => {
-                vigilrec_sources::adapters::camsoda::CamSoda::list_rooms(
-                    &ctx, tab, region, limit, offset,
-                )
-                .await
-            }
-            "amateurtv" => {
-                vigilrec_sources::adapters::amateurtv::AmateurTv::list_rooms(
-                    &ctx, tab, region, limit, offset,
-                )
-                .await
-            }
-            "pandatv" => {
-                vigilrec_sources::adapters::pandatv::PandaTv::list_rooms(&ctx, tab, limit, offset)
-                    .await
-            }
-            "soop" => {
-                vigilrec_sources::adapters::soop::Soop::list_rooms(&ctx, tab, limit, offset).await
-            }
-            _ => {
-                return Err(ApiError::bad_request(
-                    "nsfw.no_room_list",
-                    format!("平台 {platform} 不提供在线房间列表"),
-                ))
-            }
-        };
-        result.map_err(|e| ApiError::bad_request("nsfw.rooms_failed", format!("拉取房间失败：{e}")))
-    }
 }
 
 impl Engine {
@@ -385,29 +163,41 @@ impl Engine {
     /// 直接复用适配器 `probe` + `resolve`，不在这里重写「详情 → real_room_id」
     /// 与凭据优先级——否则自检通过而正式录制走另一条路径，等于没测。
     async fn agora_sign_test_first_room(&self) -> Result<AgoraSignTestResult, ApiError> {
-        const PLAT_BANTANG: i64 = 449;
+        let (platform, sub) = vigilrec_sources::capability::agora_sign_test_source();
         let cfg = self.store.load_full();
-        let ctx = self.platform_ctx("baoyu")?;
-        let rooms = vigilrec_sources::adapters::baoyu::Baoyu::sub_rooms(&ctx, PLAT_BANTANG, "")
-            .await
-            .map_err(|e| ApiError::unavailable(format!("拉取半糖在线列表失败：{e}")))?;
-        let room = rooms
+        let ctx = self.platform_ctx(platform)?;
+        let mut selectors = BTreeMap::new();
+        selectors.insert("sub".to_string(), sub.to_string());
+        let page = vigilrec_sources::platform_ops::candidates(
+            &ctx,
+            platform,
+            &vigilrec_sources::add_model::CandidateQuery {
+                selectors,
+                q: String::new(),
+                limit: 500,
+                offset: 0,
+            },
+        )
+        .await
+        .map_err(|e| ApiError::unavailable(format!("拉取半糖在线列表失败：{e}")))?;
+        let room = page
+            .items
             .iter()
             .find(|r| r.online)
-            .or_else(|| rooms.first())
-            .ok_or_else(|| ApiError::bad_request("baoyu.no_rooms", "半糖在线列表为空"))?;
-        let url = format!("baoyu://{PLAT_BANTANG}/{}", room.room_id);
-        let adapter = self.adapters.for_platform("baoyu").ok_or_else(|| {
+            .or_else(|| page.items.first())
+            .ok_or_else(|| ApiError::bad_request("platform.no_rooms", "半糖在线列表为空"))?;
+        let url = format!("{platform}://{sub}/{}", room.key);
+        let adapter = self.adapters.for_platform(platform).ok_or_else(|| {
             ApiError::bad_request(
                 "unknown_platform",
                 format!(
-                    "未知平台：baoyu（可用：{}）",
+                    "未知平台：{platform}（可用：{}）",
                     self.adapters.names().join("/")
                 ),
             )
         })?;
         let room_cfg = vigilrec_config::RoomConfig {
-            platform: "baoyu".to_string(),
+            platform: platform.to_string(),
             url,
             name: room.name.clone(),
             enabled: Some(true),
@@ -429,8 +219,8 @@ impl Engine {
             .map_err(|e| ApiError::bad_request("probe_failed", format!("探测失败：{e}")))?;
         if !probe.live() {
             return Err(ApiError::bad_request(
-                "baoyu.room_offline",
-                format!("半糖房间 {} 未开播", room.room_id),
+                "agora.room_offline",
+                format!("示例房间 {} 未开播", room.key),
             ));
         }
         let plan = adapter.resolve(&actx, &probe).await.map_err(|e| {
@@ -439,7 +229,7 @@ impl Engine {
         let StreamPlan::WebRtc(w) = plan else {
             return Err(ApiError::bad_request(
                 "agora.not_webrtc",
-                "半糖房间返回的不是 WebRTC 流",
+                "示例房间返回的不是 WebRTC 流",
             ));
         };
         Ok(AgoraSignTestResult {

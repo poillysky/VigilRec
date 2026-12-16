@@ -2,47 +2,40 @@
 //!
 //! 分层：`docs/2-分层设计/16-L7接入层.md`、契约：`docs/1-架构/04-数据模型与API契约.md`。
 
+pub mod add_api;
 pub mod alert_api;
 pub mod app;
 pub mod assets;
 pub mod auth;
-pub mod baoyu_api;
-pub mod bigo_api;
 pub mod cache_api;
 pub mod cover_cache;
 pub mod data_api;
 pub mod diagnose_api;
-pub mod duocai_api;
 pub mod emitter;
 pub mod error;
 pub mod event_store;
 pub mod events;
-pub mod fc2_api;
 pub mod fs_watch;
 pub mod fsguard;
 pub mod meta_api;
 pub mod mouflon_api;
 pub mod notify_bridge;
-pub mod nsfw_api;
 pub mod observe_bridge;
-pub mod pandatv_api;
+pub mod platform_account_api;
 pub mod platform_api;
 pub mod platform_health_api;
 pub mod proxy_api;
-pub mod room_search;
+pub mod relay_api;
 pub mod rooms_api;
-pub mod rooms_cache;
 pub mod routes_sse;
 pub mod secret_api;
-pub mod soop_api;
 pub mod state;
-pub mod stripchat_api;
 pub mod update_api;
 
 pub use app::default_readiness;
 pub use app::{
-    build_router, AgoraSignTestResult, AppState, ErrorBriefView, NoopControl, PostControl,
-    ProbeResult, RecorderProgressView, RoomControl, RoomRuntimeView, RuntimeRegistry,
+    build_router, AgoraSignTestResult, AppState, ErrorBriefView, NoopControl, PlatformOps,
+    PostControl, ProbeResult, RecorderProgressView, RoomControl, RoomRuntimeView, RuntimeRegistry,
     StreamPlanTag, API_VERSION, PLATFORM_MATRIX_VERSION, SERVICE_NAME,
 };
 pub use assets::{asset_count, asset_names, resolve as resolve_static, INDEX_FILE};

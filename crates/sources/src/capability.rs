@@ -52,7 +52,10 @@ impl PlatformKind {
     }
 }
 
-/// 平台字段描述（前端据此渲染表单控件）。
+/// 平台字段描述（前端据此按统一模板渲染表单控件）。
+///
+/// 同一套模板覆盖所有平台：字段按 `section` 归组（账号/播放/连接/扩展）、
+/// `label` 提供统一中文名、`secret` 标记需要遮挡与眼睛开关的凭据字段。
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PlatformField {
     pub key: String,
@@ -61,16 +64,125 @@ pub struct PlatformField {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     pub default: String,
+    /// 中文标签（前端唯一来源，不再维护 key→label 字典）。
+    pub label: String,
+    /// 分组：`account` 账号与凭据 / `playback` 播放参数 / `connection` 网络连接 / `extension` 扩展。
+    pub section: String,
+    /// 是否敏感字段（遮挡显示 + 眼睛回读）。
+    pub secret: bool,
+    /// 输入占位提示（空则前端按类型给默认提示）。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub placeholder: String,
+    /// 下拉选项统一中文标签（value → label），前端不再维护选项字典。
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub option_labels: std::collections::BTreeMap<String, String>,
+}
+
+/// 选项值的统一中文标签（全平台共用一套词表）。
+fn option_label(v: &str) -> Option<&'static str> {
+    Some(match v {
+        "origin" => "原画",
+        "uhd" => "超高清",
+        "hd" => "高清",
+        "sd" => "标清",
+        "ld" => "流畅",
+        "150Kbps" => "150K",
+        "400Kbps" => "400K",
+        "1.2Mbps" => "1.2M",
+        "2Mbps" => "2M",
+        "3Mbps" => "3M",
+        "sound" => "纯音频",
+        "h264" => "H.264（兼容最好）",
+        "h265" => "H.265（更省带宽）",
+        "auto" => "自动",
+        "en-US" => "英文 en-US",
+        "zh-CN" => "中文 zh-CN",
+        "true" => "优先取高",
+        "false" => "优先取低",
+        "0" => "不限制",
+        "2160" => "2160p",
+        "1440" => "1440p",
+        "1080" => "1080p",
+        "720" => "720p",
+        "540" => "540p",
+        "480" => "480p",
+        "360" => "360p",
+        "240" => "240p",
+        _ => return None,
+    })
+}
+
+/// 统一登录能力描述（前端「账号与登录」模板唯一依据）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PlatformAuth {
+    /// `account` 账号密码登录 / `cookie` Cookie 登录 / `guest` 仅游客 / `none` 免登录
+    pub mode: &'static str,
+    pub state: bool,
+    pub login: bool,
+    pub guest: bool,
+    pub credential: bool,
+}
+
+impl PlatformAuth {
+    pub fn none() -> Self {
+        Self {
+            mode: "none",
+            state: false,
+            login: false,
+            guest: false,
+            credential: false,
+        }
+    }
+}
+
+/// 字段 key 的统一元数据（label / section / secret）。
+fn field_meta(key: &str) -> (String, String, bool) {
+    let (label, section, secret) = match key {
+        "quality" => ("画质", "playback", false),
+        "preferred_codec" => ("编码", "playback", false),
+        "language" => ("语言", "playback", false),
+        "prefers_higher_resolution" => ("画质回退方向", "playback", false),
+        "host" => ("接口域名", "connection", false),
+        "app_id" => ("应用 ID", "connection", false),
+        "username" => ("账号", "account", false),
+        "password" => ("密码", "account", true),
+        "cookie" => ("Cookie", "account", true),
+        "mouflon_keys" => ("解密密钥", "extension", true),
+        "guest_auto_reswitch" => ("游客自动换号", "extension", false),
+        "reswitch_window_sec" => ("换号冷却（秒）", "extension", false),
+        "rate_limit_sec" => ("观看不足退避（秒）", "extension", false),
+        _ => (key, "extension", false),
+    };
+    (label.to_string(), section.to_string(), secret)
 }
 
 impl PlatformField {
+    fn with_meta_defaults(mut self) -> Self {
+        let (label, section, secret) = field_meta(&self.key);
+        self.label = label;
+        self.section = section;
+        self.secret = secret;
+        self.option_labels = self
+            .options
+            .iter()
+            .filter_map(|o| option_label(o).map(|l| (o.clone(), l.to_string())))
+            .collect();
+        self
+    }
+
     fn select(key: &str, options: &[&str], default: &str) -> Self {
         Self {
             key: key.into(),
             kind: "select".into(),
             options: options.iter().map(|s| s.to_string()).collect(),
             default: default.into(),
+            label: String::new(),
+            section: String::new(),
+            secret: false,
+            placeholder: String::new(),
+            option_labels: std::collections::BTreeMap::new(),
         }
+        .with_meta_defaults()
     }
     fn text(key: &str) -> Self {
         Self {
@@ -78,7 +190,13 @@ impl PlatformField {
             kind: "text".into(),
             options: vec![],
             default: String::new(),
+            label: String::new(),
+            section: String::new(),
+            secret: false,
+            placeholder: String::new(),
+            option_labels: std::collections::BTreeMap::new(),
         }
+        .with_meta_defaults()
     }
     /// 密文单行输入（前端渲染成 `type=password` + 眼睛开关）。
     ///
@@ -92,24 +210,28 @@ impl PlatformField {
             kind: "password".into(),
             options: vec![],
             default: String::new(),
+            label: String::new(),
+            section: String::new(),
+            secret: true,
+            placeholder: String::new(),
+            option_labels: std::collections::BTreeMap::new(),
         }
+        .with_meta_defaults()
     }
     /// 多行文本（Cookie 这类整段请求头，单行输入框看不全也改不动）。
-    ///
-    /// 落点仍是 `PlatformConfig.cookie` 这类**结构体字段**而不是 `extra`：
-    /// `state.rs` 的文本槽循环已把 `cookie` 列为可写槽位，且掩码回写拦截
-    /// 也在那一层——放进 `extra` 会绕过掩码判定。
-    /// 带默认值的单行文本（域名这类「有出厂值但可覆盖」的槽位）。
-    ///
-    /// 默认值进矩阵而不是只写死在适配器里：前端要能显示「当前生效的是什么」，
-    /// 否则用户看到一个空输入框，不知道留空会用哪个域名。
     fn text_with_default(key: &str, default: &str) -> Self {
         Self {
             key: key.into(),
             kind: "text".into(),
             options: vec![],
             default: default.into(),
+            label: String::new(),
+            section: String::new(),
+            secret: false,
+            placeholder: String::new(),
+            option_labels: std::collections::BTreeMap::new(),
         }
+        .with_meta_defaults()
     }
 
     fn textarea(key: &str) -> Self {
@@ -118,7 +240,22 @@ impl PlatformField {
             kind: "textarea".into(),
             options: vec![],
             default: String::new(),
+            label: String::new(),
+            section: String::new(),
+            secret: false,
+            placeholder: String::new(),
+            option_labels: std::collections::BTreeMap::new(),
         }
+        .with_meta_defaults()
+    }
+
+    /// 覆盖默认中文标签（个别字段的选项需要区别于通用 `true/false` 词表）。
+    fn with_option_labels(mut self, pairs: &[(&str, &str)]) -> Self {
+        self.option_labels = pairs
+            .iter()
+            .map(|(v, l)| ((*v).to_string(), (*l).to_string()))
+            .collect();
+        self
     }
 }
 
@@ -149,6 +286,22 @@ pub type RoomTabGroupSpec = (
     &'static [(&'static str, &'static str)],
 );
 
+/// 平台实际会产出的直播状态（结构页「直播状态」展示）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LiveStatusSpec {
+    pub value: String,
+    pub label: String,
+    pub color: String,
+}
+
+/// 平台房间类型（如鲍鱼：免费/门票/计时/密码/等级），用于「结构」页展示。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RoomTypeSpec {
+    pub value: i64,
+    pub label: String,
+    pub tone: String,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PlatformCapability {
     /// 稳定 id（与配置 `platform`、`name()` 三处一致）。
@@ -165,6 +318,8 @@ pub struct PlatformCapability {
     pub needs_credential: bool,
     /// 优先级（`P0`..`P3`）。
     pub priority: Priority,
+    /// 是否聚合平台（一个账号/入口下聚合多个子平台，如鲍鱼、多彩）。
+    pub aggregator: bool,
     /// 字段 schema。
     pub fields: Vec<PlatformField>,
     /// 平台专属能力（前端据此决定入口，不再按平台名分支）。
@@ -172,6 +327,15 @@ pub struct PlatformCapability {
     /// 在线列表分类（空 = 该平台没有分类筛选）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub room_tabs: Vec<RoomTab>,
+    /// 前端平台配置页的声明式附加面板：`sub_proxy` 等（见前端 PlatformEditor）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_features: Vec<String>,
+    /// 平台房间类型（空 = 该平台不区分房间类型）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_types: Vec<RoomTypeSpec>,
+    /// 平台实际会产出的直播状态（空 = 非监控平台 / 收流通道）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_statuses: Vec<LiveStatusSpec>,
     /// 两级分类（大洲 → 地区）。非空时前端渲染两个联动下拉，`room_tabs` 留空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub room_tab_groups: Vec<RoomTabGroup>,
@@ -232,6 +396,75 @@ impl PlatformCapability {
     /// 覆盖能力位（构造矩阵时链式调用）。
     pub fn with_capabilities(mut self, caps: PlatformCapabilities) -> Self {
         self.capabilities = caps;
+        self
+    }
+
+    /// 统一登录能力描述（按字段 + 账号能力声明派生，避免前端拼规则）。
+    pub fn auth(&self) -> PlatformAuth {
+        let caps = account_caps(&self.id);
+        let has_cookie = self.fields.iter().any(|f| f.key == "cookie");
+        let mode = if caps.login {
+            "account"
+        } else if has_cookie {
+            "cookie"
+        } else if caps.guest {
+            "guest"
+        } else {
+            "none"
+        };
+        PlatformAuth {
+            mode,
+            state: caps.state,
+            login: caps.login,
+            guest: caps.guest,
+            credential: caps.credential,
+        }
+    }
+
+    /// 声明平台房间类型（结构页展示）。
+    pub fn with_room_types(mut self, items: &[(i64, &str, &str)]) -> Self {
+        self.room_types = items
+            .iter()
+            .map(|(value, label, tone)| RoomTypeSpec {
+                value: *value,
+                label: (*label).to_string(),
+                tone: (*tone).to_string(),
+            })
+            .collect();
+        self
+    }
+
+    /// 声明平台实际会产出的直播状态（结构页展示）。
+    pub fn with_live_statuses(mut self, items: &[(&str, &str)]) -> Self {
+        self.live_statuses = items
+            .iter()
+            .map(|(value, label)| {
+                let parsed = crate::types::LiveStatus::parse(value);
+                let color = parsed.map(|s| s.color()).unwrap_or("slate").to_string();
+                let final_label = if label.is_empty() {
+                    parsed.map(|s| s.label()).unwrap_or(*value).to_string()
+                } else {
+                    (*label).to_string()
+                };
+                LiveStatusSpec {
+                    value: (*value).to_string(),
+                    label: final_label,
+                    color,
+                }
+            })
+            .collect();
+        self
+    }
+
+    /// 标记为聚合平台（结构页展示「聚合平台」）。
+    pub fn with_aggregator(mut self) -> Self {
+        self.aggregator = true;
+        self
+    }
+
+    /// 声明前端平台配置页的附加面板。
+    pub fn with_ui_features(mut self, features: &[&str]) -> Self {
+        self.ui_features = features.iter().map(|f| (*f).to_string()).collect();
         self
     }
 
@@ -299,9 +532,13 @@ fn cap(
         protocols: protocols.iter().map(|s| (*s).to_string()).collect(),
         needs_credential,
         priority,
+        aggregator: false,
         fields,
         capabilities: PlatformCapabilities::default(),
         room_tabs: Vec::new(),
+        ui_features: Vec::new(),
+        room_types: Vec::new(),
+        live_statuses: Vec::new(),
         room_tab_groups: Vec::new(),
         room_regions: Vec::new(),
     }
@@ -333,7 +570,7 @@ fn transport(
 
 /// 内置平台能力矩阵（与 [`crate::registry::AdapterRegistry::builtin`] 一一对应）。
 pub fn builtin_matrix() -> Vec<PlatformCapability> {
-    vec![
+    let mut list = vec![
         // 抖音：**实际只输出 HLS**。`23§1` 早期写「FLV 首选回退 HLS」，但
         // `adapters/douyin.rs` 全文只有 `StreamPlan::Hls` 一条构造（`flv_pull_url`
         // 字段带 `#[allow(dead_code)]` 从未被读），参考实现
@@ -358,12 +595,12 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             ],
         ),
         // 鲍鱼：HLS + 自定义密钥（`key_decoder`，33B 密文还原），
-        // 另有 WebRTC 分支但主路径是私有加密 HLS。
+        // 另有 WebRTC 分支与 473 Hot51 的 RTMP 直取（`StreamPlan::Rtmp`）。
         cap(
             "baoyu",
             "鲍鱼盒子",
             PlatformForm::PrivateHls,
-            &["hls", "flv", "webrtc"],
+            &["hls", "flv", "rtmp", "webrtc"],
             true,
             Priority::P1,
             vec![
@@ -371,6 +608,11 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                 PlatformField::password("password"),
                 // 聚合平台的接口地址是 IP:端口，换 IP 时不能靠改代码。
                 PlatformField::text_with_default("host", "https://103.44.236.131:8001"),
+                // 游客自动换号逻辑（1003 观看次数不足时自动换新游客号）与参数。
+                PlatformField::select("guest_auto_reswitch", &["true", "false"], "true")
+                    .with_option_labels(&[("true", "开启"), ("false", "关闭")]),
+                PlatformField::text_with_default("reswitch_window_sec", "10"),
+                PlatformField::text_with_default("rate_limit_sec", "60"),
             ],
         )
         // 鲍鱼有后端代取房间列表、代登录与专属子弹窗（docs/02、06§B7）。
@@ -380,7 +622,16 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             extra_modal: true,
             login: true,
             multi_guest: false,
-        }),
+        })
+        .with_aggregator()
+        .with_ui_features(&["sub_proxy", "kiwi_gateway"])
+        .with_room_types(&[
+            (0, "免费大厅", "muted"),
+            (1, "门票", "amber"),
+            (2, "计时", "sky"),
+            (3, "密码", "violet"),
+            (4, "等级", "rose"),
+        ]),
         // 多彩：登录走 9875，房间列表/详情/token 走 9648 自有协议
         // （对齐参考项目 `go_ws_client.py`）。不再借鲍鱼聚合网关。
         // 注意：多彩拉流**只有 Agora RTC（WebRTC）一路**，没有 HLS/FLV，
@@ -401,7 +652,18 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             extra_modal: true,
             login: true,
             multi_guest: false,
-        }),
+        })
+        // 鲍鱼/多彩共用 Kiwi 网关（9648/9875/8003），进阶页展示同一份全局参数。
+        // 多彩是单平台（频道分类不是子平台），不标聚合平台。
+        .with_ui_features(&["kiwi_gateway"])
+        // 多彩房间：免费/付费（按场/按分钟）/PK（对齐候选角标 map_baoyu）。
+        .with_room_types(&[
+            (0, "免费", "muted"),
+            (1, "付费", "amber"),
+            (2, "按场", "amber"),
+            (4, "按分钟", "amber"),
+            (5, "PK", "violet"),
+        ]),
         // Stripchat：多 TLD + ECH + MOUFLON 私有加密，`23§2` 明列为私有加密代表。
         cap(
             "stripchat",
@@ -424,7 +686,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                 // `refs/StripchatRecorder/frontend/src/views/SettingsView.vue:1105-1115`
                 // 的 `[2160,1440,1080,720,540,480,360,240]` + `0`。
                 PlatformField::select(
-                    "preferred_resolution",
+                    "quality",
                     &[
                         "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
                     ],
@@ -470,7 +732,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                 PlatformField::text_with_default("host", "https://chaturbate.com"),
                 // 分辨率上限：0 = 最高档；非 0 取最接近该短边的变体。
                 PlatformField::select(
-                    "preferred_resolution",
+                    "quality",
                     &[
                         "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
                     ],
@@ -521,7 +783,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                 // 参考实现用的欧洲入口；换区时改配置即可。
                 PlatformField::text_with_default("host", "https://hu.cam4.com"),
                 PlatformField::select(
-                    "preferred_resolution",
+                    "quality",
                     &[
                         "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
                     ],
@@ -570,7 +832,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             vec![
                 PlatformField::text_with_default("host", "https://www.camsoda.com"),
                 PlatformField::select(
-                    "preferred_resolution",
+                    "quality",
                     &[
                         "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
                     ],
@@ -618,7 +880,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             vec![
                 PlatformField::text_with_default("host", "https://www.amateur.tv"),
                 PlatformField::select(
-                    "preferred_resolution",
+                    "quality",
                     &[
                         "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
                     ],
@@ -667,7 +929,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             vec![
                 PlatformField::text_with_default("host", "https://www.pandalive.co.kr"),
                 PlatformField::select(
-                    "preferred_resolution",
+                    "quality",
                     &[
                         "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
                     ],
@@ -714,7 +976,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             vec![
                 PlatformField::text_with_default("host", "https://play.sooplive.com"),
                 PlatformField::select(
-                    "preferred_resolution",
+                    "quality",
                     &[
                         "0", "2160", "1440", "1080", "720", "540", "480", "360", "240",
                     ],
@@ -760,8 +1022,9 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                 PlatformField::textarea("cookie"),
             ],
         )
-        // 官网 `/OInterface/getRegionList`：大洲 → 国家/地区两级分类，地区表与
-        // 适配器白名单共用 `BIGO_REGION_GROUPS`，避免 UI 与请求校验漂移。
+        // 官网 `/OInterface/getRegionList`：大洲 → 国家/地区两级分类。运行时由
+        // add-model 动态源 `bigo_regions` 拉取；这里的 `BIGO_REGION_GROUPS` 仅作
+        // 上游不可达时的兜底与中文名翻译字典，不再作为唯一地区清单。
         .with_room_tab_groups(crate::adapters::bigo::BIGO_REGION_GROUPS)
         .with_capabilities(PlatformCapabilities {
             room_list: true,
@@ -794,6 +1057,8 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
                 // 登录态 / 成人内容年龄验证：`l_ortkn` 用于 getControlServer 的
                 // `orz` 参数，整条 Cookie 也会随请求发送（`fc2.rs` 的 `fc2_headers`）。
                 PlatformField::textarea("cookie"),
+                // 接口域名：留空回落内置 `https://live.fc2.com`。
+                PlatformField::text_with_default("host", "https://live.fc2.com"),
             ],
         )
         // 两套 `allchannellist.php`：成人区 / 普通区。
@@ -842,10 +1107,153 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             Priority::P0,
             vec![],
         ),
-    ]
+    ];
+    for cap in &mut list {
+        cap.live_statuses = declared_live_statuses(&cap.id);
+    }
+    list
 }
 
-/// 按 id 取能力条目。
+/// 每个平台**实际会产出**的直播状态（与适配器 probe/状态解析逐项对齐）。
+///
+/// 只列该适配器代码里真的会返回的枚举值，不能把全局 LiveStatus 词表整个
+/// 塞给每个平台（抖音不会产出私秀/P2P/群秀/门票，stripchat 的在线要叫大厅）。
+fn declared_live_statuses(id: &str) -> Vec<LiveStatusSpec> {
+    let items: &[(&str, &str)] = match id {
+        "douyin" => &[
+            ("live", "在线"),
+            ("offline", "离线"),
+            ("unsupported", "不支持"),
+            ("rate_limited", "限流中"),
+            ("unknown", "未知"),
+        ],
+        // 鲍鱼：在线 / 离线 + 额度耗尽（1003→限流）/ 登录失效（1035→需登录）。
+        "baoyu" => &[
+            ("live", "在线"),
+            ("auth_required", "需登录"),
+            ("rate_limited", "限流中"),
+            ("offline", "离线"),
+        ],
+        // 多彩：探测只按半糖在线判据 / 自身 f28+f12 给出 Public / Offline。
+        "duocai" => &[("live", "在线"), ("offline", "离线")],
+        // 按 refs/StripchatRecorder 的 status 判定逐项区分：
+        // 公开秀 / 私密秀 / 虚拟私密 / P2P / 群组秀 / 票务秀 / 计时秀 / 等待。
+        "stripchat" => &[
+            ("live", "公开秀"),
+            ("private", "私密秀"),
+            ("virtual_private", "虚拟私密"),
+            ("p2p", "P2P"),
+            ("group_show", "群组秀"),
+            ("ticket", "票务秀"),
+            ("per_minute", "计时秀"),
+            ("stalled", "在线·停流"),
+            ("restricted", "地区受限"),
+            ("blocked", "被封禁"),
+            ("rate_limited", "限流中"),
+            ("idle", "等待"),
+            ("offline", "离线"),
+            ("not_found", "账号不存在"),
+            ("unknown", "未知"),
+        ],
+        "chaturbate" => &[
+            ("live", "在线"),
+            ("private", "私秀"),
+            ("restricted", "受限"),
+            ("rate_limited", "限流中"),
+            ("offline", "离线"),
+            ("unknown", "未知"),
+        ],
+        "cam4" => &[
+            ("live", "在线"),
+            ("private", "私秀"),
+            ("restricted", "受限"),
+            ("stalled", "在线·停流"),
+            ("offline", "离线"),
+            ("not_found", "账号不存在"),
+            ("unknown", "未知"),
+        ],
+        "camsoda" => &[
+            ("live", "在线"),
+            ("private", "私秀"),
+            ("rate_limited", "限流中"),
+            ("offline", "离线"),
+            ("not_found", "账号不存在"),
+            ("unknown", "未知"),
+        ],
+        "amateurtv" => &[
+            ("live", "在线"),
+            ("private", "私秀"),
+            ("stalled", "在线·停流"),
+            ("offline", "离线"),
+            ("not_found", "账号不存在"),
+            ("unknown", "未知"),
+        ],
+        "pandatv" => &[
+            ("live", "在线"),
+            ("private", "私秀"),
+            ("ticket", "门票"),
+            ("point", "积分"),
+            ("restricted", "受限"),
+            ("auth_required", "需登录"),
+            ("rate_limited", "限流中"),
+            ("stalled", "在线·停流"),
+            ("offline", "离线"),
+            ("not_found", "账号不存在"),
+            ("unknown", "未知"),
+        ],
+        "soop" => &[
+            ("live", "在线"),
+            ("private", "私秀"),
+            ("restricted", "受限"),
+            ("auth_required", "需登录"),
+            ("rate_limited", "限流中"),
+            ("offline", "离线"),
+            ("unknown", "未知"),
+        ],
+        "bigo" => &[
+            ("live", "在线"),
+            ("auth_required", "需登录"),
+            ("rate_limited", "限流中"),
+            ("offline", "离线"),
+            ("unknown", "未知"),
+        ],
+        "fc2" => &[
+            ("live", "在线"),
+            ("ticket", "门票"),
+            ("point", "积分"),
+            ("stalled", "在线·停流"),
+            ("auth_required", "需登录"),
+            ("rate_limited", "限流中"),
+            ("offline", "离线"),
+            ("unknown", "未知"),
+        ],
+        "generic" => &[
+            ("live", "在线"),
+            ("offline", "离线"),
+            ("restricted", "受限"),
+            ("auth_required", "需登录"),
+            ("rate_limited", "限流中"),
+            ("unknown", "未知"),
+        ],
+        _ => &[],
+    };
+    let out: Vec<LiveStatusSpec> = items
+        .iter()
+        .map(|(value, label)| {
+            let parsed = crate::types::LiveStatus::parse(value);
+            let color = parsed.map(|s| s.color()).unwrap_or("slate").to_string();
+            LiveStatusSpec {
+                value: (*value).to_string(),
+                label: (*label).to_string(),
+                color,
+            }
+        })
+        .collect();
+    // 只保留平台适配器实际产出的状态：引擎级派生状态（如长期离线）不属于平台结构，
+    // 不在这里重复列出。
+    out
+}
+
 /// 平台根域（探活用的入口 URL，**不含房间路径**）。
 ///
 /// 只收录 URL 可能是裸房间名、无法从 URL 反推域名的平台；返回 `None` 时由
@@ -866,10 +1274,62 @@ pub fn platform_home(id: &str) -> Option<&'static str> {
         "amateurtv" => Some(crate::adapters::amateurtv::HOST_DEFAULT),
         "pandatv" => Some(crate::adapters::pandatv::HOST_DEFAULT),
         "soop" => Some(crate::adapters::soop::HOST_DEFAULT),
+        "fc2" => Some(crate::adapters::fc2::HOST_DEFAULT),
         _ => None,
     }
 }
 
+/// Agora 签名自检使用的示例来源：`(平台 id, 子平台 id)`（半糖 449）。
+pub fn agora_sign_test_source() -> (&'static str, i64) {
+    ("baoyu", 449)
+}
+
+/// 封面名字索引 rebuild 的额外预热来源：`(平台 id, 子平台 id)`。
+///
+/// 放在平台声明层，避免 `httpd::cover_cache` 硬编码平台名与子平台号。
+pub fn cover_warmup_sources() -> Vec<(&'static str, String)> {
+    vec![("baoyu", "449".to_string())]
+}
+
+/// 该平台支持的账号能力（不做网络请求；与能力矩阵同源声明）。
+///
+/// 与 [`PlatformCapabilities::login`] 互补：`login` 只表示「需要登录区」，
+/// 这里细化到「能否查状态 / 能否账号登录 / 能否切游客 / 是否展示账密表单」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccountCaps {
+    pub state: bool,
+    pub login: bool,
+    pub guest: bool,
+    pub credential: bool,
+}
+
+/// 查询平台账号能力声明（唯一真相，平台登录 UI 与 `platform_ops` 共用）。
+pub fn account_caps(platform: &str) -> AccountCaps {
+    match platform.trim().to_ascii_lowercase().as_str() {
+        "baoyu" => AccountCaps {
+            state: true,
+            login: true,
+            guest: true,
+            credential: true,
+        },
+        // 多彩只有游客身份（无账号密码表单）；login 操作按游客登录复用。
+        "duocai" => AccountCaps {
+            state: true,
+            login: false,
+            guest: true,
+            credential: false,
+        },
+        "pandatv" | "soop" => AccountCaps {
+            state: true,
+            login: true,
+            guest: false,
+            credential: true,
+        },
+        _ => AccountCaps::default(),
+    }
+}
+
+/// 按 id 取能力条目。
 pub fn find(id: &str) -> Option<PlatformCapability> {
     builtin_matrix().into_iter().find(|c| c.id == id)
 }
@@ -969,6 +1429,189 @@ mod tests {
         );
     }
 
+    #[test]
+    fn platform_fields_carry_unified_template_metadata() {
+        let sections = ["account", "playback", "connection", "extension"];
+        for cap in builtin_matrix() {
+            for f in &cap.fields {
+                assert!(!f.label.is_empty(), "{}:{} 缺 label", cap.id, f.key);
+                assert!(
+                    sections.contains(&f.section.as_str()),
+                    "{}:{} 非法 section {}",
+                    cap.id,
+                    f.key,
+                    f.section
+                );
+            }
+            if let Some(f) = cap.fields.iter().find(|f| f.key == "cookie") {
+                assert!(f.secret, "{} cookie 必须标记 secret", cap.id);
+            }
+        }
+    }
+
+    #[test]
+    fn aggregator_platforms_are_flagged() {
+        // 只有鲍鱼是聚合平台（子平台聚合）；多彩只有频道分类，不算聚合平台。
+        assert!(find("baoyu").unwrap().aggregator);
+        assert!(!find("duocai").unwrap().aggregator);
+        for cap in builtin_matrix() {
+            if cap.id != "baoyu" {
+                assert!(!cap.aggregator, "{} 不是聚合平台", cap.id);
+            }
+        }
+        // 鲍鱼除 HLS/FLV/WebRTC 外还有 473 Hot51 的 RTMP 直取。
+        let baoyu = find("baoyu").unwrap();
+        assert!(baoyu.protocols.iter().any(|p| p == "rtmp"), "缺少 rtmp");
+    }
+
+    #[test]
+    fn room_types_are_declared_per_platform() {
+        let b = find("baoyu").unwrap();
+        assert_eq!(b.room_types.len(), 5);
+        assert_eq!(b.room_types[1].label, "门票");
+        assert!(find("stripchat").unwrap().room_types.is_empty());
+    }
+
+    #[test]
+    fn live_statuses_are_actual_per_platform() {
+        let douyin = find("douyin").unwrap();
+        let vals: Vec<&str> = douyin
+            .live_statuses
+            .iter()
+            .map(|s| s.value.as_str())
+            .collect();
+        assert!(vals.contains(&"live"));
+        assert!(vals.contains(&"unsupported"));
+        assert!(!vals.contains(&"private"));
+        assert!(!vals.contains(&"ticket"));
+
+        let strip = find("stripchat").unwrap();
+        assert!(strip
+            .live_statuses
+            .iter()
+            .any(|s| s.value == "live" && s.label == "公开秀"));
+        assert!(strip
+            .live_statuses
+            .iter()
+            .any(|s| s.value == "group_show" && s.label == "群组秀"));
+        assert!(strip
+            .live_statuses
+            .iter()
+            .any(|s| s.value == "virtual_private" && s.label == "虚拟私密"));
+        assert!(strip
+            .live_statuses
+            .iter()
+            .any(|s| s.value == "per_minute" && s.label == "计时秀"));
+        assert!(strip.live_statuses.iter().any(|s| s.value == "blocked"));
+        assert!(strip.live_statuses.iter().any(|s| s.value == "restricted"));
+
+        let fc2 = find("fc2").unwrap();
+        assert!(fc2.live_statuses.iter().any(|s| s.value == "rate_limited"));
+        assert!(fc2
+            .live_statuses
+            .iter()
+            .any(|s| s.value == "point" && s.label == "积分"));
+
+        // 统一后的边界：generic 不判删号（404/410 落 unknown），不能挂 not_found；
+        // pandatv 扣币房与 FC2 同样暴露「积分/限流中」；bigo 需登录/限流中落状态。
+        let generic = find("generic").unwrap();
+        assert!(!generic.live_statuses.iter().any(|s| s.value == "not_found"));
+        let pandatv = find("pandatv").unwrap();
+        assert!(pandatv
+            .live_statuses
+            .iter()
+            .any(|s| s.value == "point" && s.label == "积分"));
+        assert!(pandatv
+            .live_statuses
+            .iter()
+            .any(|s| s.value == "rate_limited"));
+        let bigo = find("bigo").unwrap();
+        assert!(bigo
+            .live_statuses
+            .iter()
+            .any(|s| s.value == "auth_required"));
+        assert!(bigo.live_statuses.iter().any(|s| s.value == "rate_limited"));
+
+        let duocai = find("duocai").unwrap();
+        assert!(duocai.room_types.iter().any(|t| t.label == "PK"));
+        assert_eq!(find("agora").unwrap().live_statuses.len(), 0);
+        for cap in builtin_matrix() {
+            if cap.kind == PlatformKind::Transport {
+                continue;
+            }
+            assert!(
+                !cap.live_statuses.is_empty(),
+                "{}: 缺少实际直播状态声明",
+                cap.id
+            );
+            for s in &cap.live_statuses {
+                assert!(crate::types::LiveStatus::parse(&s.value).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn platform_auth_mode_drives_unified_login_template() {
+        assert_eq!(find("baoyu").unwrap().auth().mode, "account");
+        assert_eq!(find("pandatv").unwrap().auth().mode, "account");
+        assert_eq!(find("soop").unwrap().auth().mode, "account");
+        assert_eq!(find("stripchat").unwrap().auth().mode, "cookie");
+        assert_eq!(find("fc2").unwrap().auth().mode, "cookie");
+        assert_eq!(find("douyin").unwrap().auth().mode, "cookie");
+        assert_eq!(find("duocai").unwrap().auth().mode, "guest");
+        assert_eq!(find("generic").unwrap().auth().mode, "none");
+        assert_eq!(find("agora").unwrap().auth().mode, "none");
+    }
+
+    #[test]
+    fn field_options_carry_unified_labels() {
+        let strip = find("stripchat").unwrap();
+        let res = strip.fields.iter().find(|f| f.key == "quality").unwrap();
+        assert_eq!(
+            res.option_labels.get("1080").map(String::as_str),
+            Some("1080p")
+        );
+        let douyin = find("douyin").unwrap();
+        let q = douyin.fields.iter().find(|f| f.key == "quality").unwrap();
+        assert_eq!(
+            q.option_labels.get("origin").map(String::as_str),
+            Some("原画")
+        );
+    }
+
+    #[test]
+    fn account_caps_are_declared_for_login_platforms_only() {
+        for p in ["baoyu", "pandatv", "soop"] {
+            let c = account_caps(p);
+            assert!(c.state && c.login && c.credential, "{p}");
+            assert_eq!(c.guest, p == "baoyu", "{p}");
+        }
+        let d = account_caps("duocai");
+        assert!(d.state && d.guest && !d.login && !d.credential);
+        for p in [
+            "chaturbate",
+            "cam4",
+            "camsoda",
+            "amateurtv",
+            "stripchat",
+            "fc2",
+            "bigo",
+            "douyin",
+            "generic",
+            "agora",
+        ] {
+            assert_eq!(account_caps(p), AccountCaps::default(), "{p}");
+        }
+        for cap in builtin_matrix() {
+            assert_eq!(
+                account_caps(&cap.id).state,
+                cap.capabilities.login,
+                "{}: account_caps.state 必须与 capabilities.login 一致",
+                cap.id
+            );
+        }
+    }
+
     /// 根域探活表必须与各平台 `host` 字段默认值一致，否则会打到错误域名。
     #[test]
     fn platform_home_matches_host_default() {
@@ -983,6 +1626,7 @@ mod tests {
             "amateurtv",
             "pandatv",
             "soop",
+            "fc2",
         ] {
             let cap = find(id).unwrap();
             let host = cap
@@ -996,7 +1640,6 @@ mod tests {
                 "平台 {id} 的根域与 host 默认值不一致"
             );
         }
-        assert_eq!(platform_home("fc2"), None);
         // duocai 走自有 ws 协议，无统一 HTTP 根域（曾误填 baoyu 的 8001 网关）。
         assert_eq!(platform_home("duocai"), None);
     }

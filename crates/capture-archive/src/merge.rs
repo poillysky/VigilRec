@@ -921,7 +921,10 @@ pub fn merge_group(
     let need_reencode = !cfg.copy || !padded.is_empty();
     // 时间轴口径（`docs/03` §4.0）：`preserved` 先算好「每片在直播时间轴上的位置」，
     // 成品时长按跨度算（含空洞），否则空洞会被时长校验误判成 TooLong。
-    let plan = if cfg.timeline == TimelineMode::Preserved {
+    // 重编码保底（`archive_merge_copy=false` 或缺音轨补静音）走 concat filter，
+    // 时间轴逐片归零后拼接，断流空洞必然被压掉：此时不能再按 preserved 的直播
+    // 跨度校验（否则成品短于期望被判 TooShort、整组永久卡 staging）。
+    let plan = if cfg.timeline == TimelineMode::Preserved && !need_reencode {
         build_plan(&kept, &probed_secs)
     } else {
         None
@@ -1150,10 +1153,11 @@ fn run_concat(
         Err(MergeError::Concat(e)) if !reencode_on_copy_failure => Err(MergeError::Concat(e)),
         // 时间轴处理失败要交给调用方按 `compressed` 口径重来，不能被重编码兜过去。
         Err(e @ MergeError::TimelineShift { .. }) => Err(e),
-        Err(_) => {
+        Err(e) => {
             tracing::warn!(
                 parts = inputs.len(),
                 expected_secs = expected,
+                error = %e,
                 "零转码直拼失败，降级重编码保底（唯一允许转码的路径）"
             );
             Ok((reencode(cfg)?, true, expected))
@@ -2556,5 +2560,42 @@ mod tests {
             preserved > compressed + 5.0,
             "preserved 必须保留空洞：{preserved:.3}s vs {compressed:.3}s"
         );
+    }
+
+    /// `preserved` + 重编码保底（`archive_merge_copy=false`）时，concat filter 会把
+    /// 断流空洞压掉：校验期望必须按可播时长之和算，不能按直播跨度，否则永远 TooShort。
+    #[test]
+    fn preserved_with_reencode_validates_against_compressed_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        write_playable_mp4(&a);
+        write_playable_mp4(&b);
+        let parts = vec![part(0, 1_000, 0.6, &a), part(1, 11_000, 0.6, &b)];
+        let cfg = cfg(dir.path())
+            .with_timeline(TimelineMode::Preserved)
+            .with_copy(false)
+            .with_archive_container("mp4");
+        let out = merge_group(
+            &cfg,
+            &parts,
+            &dir.path().join("arch.mp4"),
+            &dir.path().join("work"),
+        )
+        .expect("preserved+重编码应按空洞压缩后的时长通过校验");
+        match out {
+            MergeOutcome::Merged {
+                duration_sec,
+                reencoded,
+                ..
+            } => {
+                assert!(reencoded, "archive_merge_copy=false 应走重编码");
+                assert!(
+                    (duration_sec - 1.2).abs() < 0.8,
+                    "重编码压缩空洞后成品应≈1.2s，实得 {duration_sec:.3}s"
+                );
+            }
+            other => panic!("期望 Merged，实得 {other:?}"),
+        }
     }
 }

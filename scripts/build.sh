@@ -2,7 +2,7 @@
 # 构建脚本：release 二进制 + 内嵌前端。
 #
 # 为什么不能只跑 `cargo build --release`：`crates/httpd/src/assets.rs` 用
-# rust-embed 在**编译期**把 `web/dist` 打进二进制。dist 不存在时 build.rs 会
+# rust-embed 在**编译期**把 `web/out` 打进二进制。out 不存在时 build.rs 会
 # 写一个占位页让编译通过——发布包里就会是「打开是空白页」的版本，而且
 # 编译全程无错无警告，最容易被忽略。
 #

@@ -25,6 +25,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{AdapterCtx, SourceAdapter};
+use crate::adapters::list_cache::ListCache;
 use crate::error::SourceError;
 use crate::types::{
     GuestKind, HlsKeys, HlsPlan, LiveStatus, NativeGuestPlan, NativePlan, Probe, ProbeData,
@@ -667,14 +668,9 @@ impl StudioData {
 // 官网在线房间列表
 // ---------------------------------------------------------------------------
 
-/// 官网 `/OInterface/getRegionList` 返回的完整地区分类（`tabType`），
-/// 按「大洲 → 国家/地区」两级组织。
-///
-/// 首页只展示 9 个热门地区，但接口本身接受全部大洲下的国家/地区代码；
-/// 这里按官网当前返回的 91 个国家/地区 + `ALL` 做白名单，香港/台湾/越南
-/// 等都在内。上游新增地区时只需改这一份表：能力矩阵经
-/// [`crate::capability::RoomTabGroup`] 直接引用它，请求校验也从
-/// [`bigo_room_tab_codes`] 派生，不会再出现第二份白名单。
+/// 官网 `/OInterface/getRegionList` 的兜底地区表（上游不可达时回落）与中文名
+/// 翻译字典：地区清单本身运行时从官网接口动态拉取，未知新地区直接采用上游
+/// `title`；这里只保留中文名与请求校验兜底，不再作为唯一真相。
 ///
 /// 第一级（大洲代码）只用于前端联动分组，**不能**作为 `tab` 请求上游。
 pub type BigoRegionGroup = (
@@ -806,6 +802,170 @@ pub fn bigo_room_tab_codes() -> impl Iterator<Item = &'static str> {
     BIGO_REGION_GROUPS
         .iter()
         .flat_map(|(_, _, tabs)| tabs.iter().map(|(code, _)| *code))
+}
+
+/// 运行时动态地区分组（来自 `/OInterface/getRegionList`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BigoRegionsGroup {
+    pub id: String,
+    pub label: String,
+    pub regions: Vec<BigoRegionEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BigoRegionEntry {
+    pub code: String,
+    pub label: String,
+}
+
+/// 上游地区列表不可达时的回落：把内置兜底表转成同样的动态结构。
+pub fn bigo_region_fallback_groups() -> Vec<BigoRegionsGroup> {
+    BIGO_REGION_GROUPS
+        .iter()
+        .map(|(id, label, tabs)| BigoRegionsGroup {
+            id: (*id).to_string(),
+            label: (*label).to_string(),
+            regions: tabs
+                .iter()
+                .map(|(code, name)| BigoRegionEntry {
+                    code: (*code).to_string(),
+                    label: (*name).to_string(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn localized_continent_label(id: &str, fallback: &str) -> String {
+    BIGO_REGION_GROUPS
+        .iter()
+        .find(|(gid, _, _)| *gid == id)
+        .map(|(_, label, _)| (*label).to_string())
+        .unwrap_or_else(|| fallback.trim().to_string())
+}
+
+fn localized_region_label(code: &str, fallback: &str) -> String {
+    BIGO_REGION_GROUPS
+        .iter()
+        .flat_map(|(_, _, tabs)| tabs.iter())
+        .find(|(cid, _)| *cid == code)
+        .map(|(_, label)| (*label).to_string())
+        .unwrap_or_else(|| fallback.trim().to_string())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RegionListResp {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    data: Option<RegionListData>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RegionListData {
+    #[serde(default)]
+    tabs: Vec<RegionTabNode>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RegionTabNode {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default, rename = "subTabs")]
+    sub_tabs: Vec<RegionTabNode>,
+}
+
+/// 解析 `/OInterface/getRegionList` 响应为「大洲 → 地区」两级；固定在最前补
+/// 「全部地区（ALL）」，与旧静态表的默认行为保持一致。
+fn parse_region_groups(body: &[u8]) -> Result<Vec<BigoRegionsGroup>, SourceError> {
+    let parsed: RegionListResp = serde_json::from_slice(body)
+        .map_err(|e| SourceError::Upstream(format!("BIGO 地区列表解析失败: {e}")))?;
+    if parsed.code != 0 {
+        return Err(SourceError::Upstream(format!(
+            "BIGO 地区列表 code={}",
+            parsed.code
+        )));
+    }
+    let Some(data) = parsed.data else {
+        return Err(SourceError::Upstream("BIGO 地区列表缺少 data".into()));
+    };
+    let mut groups = vec![BigoRegionsGroup {
+        id: "ALL".into(),
+        label: "全部地区".into(),
+        regions: vec![BigoRegionEntry {
+            code: "ALL".into(),
+            label: "全部".into(),
+        }],
+    }];
+    for g in data.tabs {
+        let gid = g.id.trim().to_ascii_uppercase();
+        let gtit = g.title.trim();
+        if gid.is_empty() || gid == "ALL" {
+            continue;
+        }
+        let mut regions = Vec::new();
+        for sub in g.sub_tabs {
+            let code = sub.id.trim().to_ascii_uppercase();
+            if code.is_empty() || code == "ALL" {
+                continue;
+            }
+            let label = localized_region_label(&code, &sub.title);
+            if label.is_empty() {
+                continue;
+            }
+            regions.push(BigoRegionEntry { code, label });
+        }
+        if regions.is_empty() {
+            continue;
+        }
+        groups.push(BigoRegionsGroup {
+            id: gid.clone(),
+            label: localized_continent_label(&gid, gtit),
+            regions,
+        });
+    }
+    if groups.len() <= 1 {
+        return Err(SourceError::Upstream("BIGO 地区列表为空".into()));
+    }
+    Ok(groups)
+}
+
+/// 运行时动态地区分组（`GET /OInterface/getRegionList`，300s 缓存）。
+impl Bigo {
+    pub async fn region_groups(ctx: &AdapterCtx) -> Result<Vec<BigoRegionsGroup>, SourceError> {
+        region_cache()
+            .get_or_load("regions", || fetch_region_groups(ctx))
+            .await
+    }
+}
+
+static REGION_CACHE: OnceLock<ListCache<Vec<BigoRegionsGroup>>> = OnceLock::new();
+const REGION_TTL: Duration = Duration::from_secs(300);
+
+fn region_cache() -> &'static ListCache<Vec<BigoRegionsGroup>> {
+    REGION_CACHE.get_or_init(|| ListCache::new(REGION_TTL, crate::adapters::list_cache::MAX_STALE))
+}
+
+async fn fetch_region_groups(ctx: &AdapterCtx) -> Result<Vec<BigoRegionsGroup>, SourceError> {
+    let url = format!("{API_BASE}/OInterface/getRegionList");
+    let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    wait_turn().await;
+    let resp = api
+        .get(&url, &list_headers(ctx.platform_cfg()))
+        .await
+        .map_err(SourceError::Network)?;
+    if !resp.is_success() {
+        if matches!(resp.status, 429 | 403) {
+            return Err(rate_limited(&resp, "地区列表").await);
+        }
+        return Err(SourceError::Upstream(format!(
+            "BIGO 地区列表接口返回 HTTP {}",
+            resp.status
+        )));
+    }
+    parse_region_groups(&resp.body)
 }
 
 /// 官网列表只给一页，实测 `fetchNum` 约 50~58 条封顶，没有 page/offset/cursor。
@@ -976,7 +1136,14 @@ impl Bigo {
     /// 用，不参与取流；所以只要求 `code=0` 且 `data.resCode="0"`，不判活。
     pub async fn list_rooms(ctx: &AdapterCtx, tab: &str) -> Result<Vec<BigoRoom>, SourceError> {
         let tab = tab.trim();
-        if !bigo_room_tab_codes().any(|code| code == tab) {
+        let known_static = bigo_room_tab_codes().any(|code| code == tab);
+        // 动态地区列表可能含上游新增代码：已缓存过动态清单时一并认。
+        let known_dynamic = region_cache().peek("regions").await.is_some_and(|groups| {
+            groups
+                .iter()
+                .any(|g| g.regions.iter().any(|r| r.code == tab))
+        });
+        if !known_static && !known_dynamic {
             return Err(SourceError::Unsupported(format!(
                 "未知 BIGO 地区: {tab}（可用分类以官网地区列表为准）"
             )));
@@ -1259,13 +1426,24 @@ impl SourceAdapter for Bigo {
         let url = format!("{API_BASE}/studio/getInternalStudioInfo");
         let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
         wait_turn().await;
-        let resp = api
+        let resp = match api
             .post(&url, &api_headers(&site_id, pc), form.into_bytes())
             .await
-            .map_err(map_post_error)?;
+        {
+            Ok(r) => r,
+            Err(e) => match map_post_error(e) {
+                // 429/403 限流落成状态「限流中」，面板可见并走限流退避。
+                SourceError::RateLimited { .. } => {
+                    return Ok(Probe::offline(site_id.clone(), LiveStatus::RateLimited));
+                }
+                other => return Err(other),
+            },
+        };
         if !resp.is_success() {
             if matches!(resp.status, 429 | 403) {
-                return Err(rate_limited(&resp, "API").await);
+                // 仍触发全局冷却惩罚（对齐 refs 403/429 同冷却），再以状态返回。
+                let _ = rate_limited(&resp, "API").await;
+                return Ok(Probe::offline(site_id.clone(), LiveStatus::RateLimited));
             }
             // 404 **不判删号**（docs/04 §4 bigo 行）：BIGO 没有权威的「房间不存在」
             // 字段，落 unknown 保留上次状态，避免一次上游抽风把房间永久摘掉或误判离线。
@@ -1346,6 +1524,9 @@ impl SourceAdapter for Bigo {
                     }
                 }
                 Err(err) => {
+                    if matches!(err, SourceError::RateLimited { .. }) {
+                        return Ok(Probe::offline(site_id.clone(), LiveStatus::RateLimited));
+                    }
                     tracing::warn!(
                         site_id = %site_id,
                         error = %err,
@@ -1361,11 +1542,17 @@ impl SourceAdapter for Bigo {
         let cdn = data.cdn_urls();
 
         // needLogin 房间没有 uniqid 时，API 仍会返回 200/needLogin=true，
-        // 静默当离线会让用户反复等一个永远不会开播的房间。
+        // 静默当离线会让用户反复等一个永远不会开播的房间：落成「需登录」状态。
         if data.need_login && !has_cookie {
-            return Err(SourceError::Auth(
-                "BIGO 房间需要登录（needLogin=true），请在平台配置填写 uniqid Cookie".into(),
-            ));
+            return Ok(Probe {
+                status: LiveStatus::AuthRequired,
+                raw_status: Some("needLogin=1".into()),
+                flags: crate::types::ProbeFlags::NONE,
+                title: data.room_topic.trim().to_string(),
+                streamer,
+                cover,
+                opaque: None,
+            });
         }
 
         // 先判在线，再判播放地址：离线房间没有地址是正常的，不该报成凭据错误。
@@ -1394,13 +1581,20 @@ impl SourceAdapter for Bigo {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .is_some_and(|v| v != 0);
         if hls.is_none() && cdn.is_empty() && !has_native_hint {
-            return Err(if data.need_login {
-                SourceError::Auth(
-                    "BIGO 房间需要登录，但当前 uniqid 未取到播放地址（可能已失效）".into(),
-                )
-            } else {
-                SourceError::Upstream("BIGO 主播在线但接口未下发播放地址".into())
-            });
+            if data.need_login {
+                return Ok(Probe {
+                    status: LiveStatus::AuthRequired,
+                    raw_status: Some("needLogin=1".into()),
+                    flags: crate::types::ProbeFlags::NONE,
+                    title: data.room_topic.trim().to_string(),
+                    streamer,
+                    cover,
+                    opaque: None,
+                });
+            }
+            return Err(SourceError::Upstream(
+                "BIGO 主播在线但接口未下发播放地址".into(),
+            ));
         }
 
         Ok(Probe {
@@ -1837,16 +2031,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn need_login_without_cookie_is_auth_error() {
+    async fn need_login_without_cookie_is_auth_required_status() {
         let body = r#"{"code":0,"data":{"alive":1,"needLogin":true}}"#;
         let client = std::sync::Arc::new(FakeBigo::new(200, body));
         let ctx = ctx_with(client, "");
-        let err = Bigo
+        let p = Bigo
             .probe(&ctx, &room("https://www.bigo.tv/1"))
             .await
-            .unwrap_err();
-        assert!(matches!(err, SourceError::Auth(_)), "{err:?}");
-        assert!(err.to_string().contains("needLogin"));
+            .unwrap();
+        assert_eq!(p.status, LiveStatus::AuthRequired);
+        assert_eq!(p.raw_status.as_deref(), Some("needLogin=1"));
     }
 
     #[tokio::test]
@@ -2189,6 +2383,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parses_dynamic_region_groups_with_fallback_labels() {
+        let body = br#"{
+            "code": 0,
+            "data": {"tabs": [
+                {"id": "AS", "title": "Asia", "subTabs": [
+                    {"id": "IN", "title": "India", "subTabs": []},
+                    {"id": "ZZ", "title": "Newland", "subTabs": []}
+                ]},
+                {"id": "EU", "title": "Europe", "subTabs": [
+                    {"id": "DE", "title": "Germany", "subTabs": []}
+                ]}
+            ]}
+        }"#;
+        let groups = parse_region_groups(body).unwrap();
+        // 固定在最前补「全部地区（ALL）」，与旧静态表默认行为一致。
+        assert_eq!(groups[0].id, "ALL");
+        assert_eq!(groups[0].regions[0].code, "ALL");
+        assert_eq!(groups[1].id, "AS");
+        assert_eq!(groups[1].label, "亚洲", "已知大洲用中文名");
+        assert_eq!(groups[1].regions[0].label, "印度", "已知地区用中文名");
+        assert_eq!(
+            groups[1].regions[1].label, "Newland",
+            "上游新增地区直接采用 title"
+        );
+        assert_eq!(groups[1].regions[1].code, "ZZ");
+    }
+
     #[tokio::test]
     async fn list_rooms_rejects_unknown_tab_without_request() {
         let client = std::sync::Arc::new(FakeBigo::new(200, "").with_get("{}"));
@@ -2234,17 +2456,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rate_limit_carries_retry_after() {
+    async fn rate_limit_is_reported_as_status() {
         let client = std::sync::Arc::new(FakeBigo::new(429, ""));
         let ctx = ctx_with(client, "uniqid-abc");
-        let err = Bigo
+        let p = Bigo
             .probe(&ctx, &room("https://www.bigo.tv/1"))
             .await
-            .unwrap_err();
-        let SourceError::RateLimited { retry_after, .. } = err else {
-            panic!("必须是限流错误");
-        };
-        assert_eq!(retry_after, Some(Duration::from_secs(30)));
+            .unwrap();
+        assert_eq!(p.status, LiveStatus::RateLimited);
     }
 
     /// 403 与 429 同处理：BIGO 边缘用 403 表达风控/限流
@@ -2253,19 +2472,11 @@ mod tests {
     async fn forbidden_is_treated_as_rate_limit() {
         let client = std::sync::Arc::new(FakeBigo::new(403, ""));
         let ctx = ctx_with(client, "uniqid-abc");
-        let err = Bigo
+        let p = Bigo
             .probe(&ctx, &room("https://www.bigo.tv/1"))
             .await
-            .unwrap_err();
-        let SourceError::RateLimited {
-            message,
-            retry_after,
-        } = err
-        else {
-            panic!("403 必须落限流而不是上游错误");
-        };
-        assert!(message.contains("403"), "{message}");
-        assert_eq!(retry_after, Some(Duration::from_secs(30)));
+            .unwrap();
+        assert_eq!(p.status, LiveStatus::RateLimited);
     }
 
     #[tokio::test]

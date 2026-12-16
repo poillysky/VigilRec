@@ -28,6 +28,11 @@ pub async fn require_auth(State(st): State<Arc<AppState>>, req: Request, next: N
     let Some(token) = token else {
         return ApiError::unauthorized(codes::AUTH_MISSING, "缺少访问令牌").into_response();
     };
+    // 直播转发的只读豁免（docs/02 §3.1）：Rex 模块用 `relay.token` 拉直播间
+    // 列表与封面，不开新的登录会话；只允许这两个只读路径，其余接口不认。
+    if relay_read_token_allowed(&st, &req, &token) {
+        return next.run(req).await;
+    }
     let ip = client_ip(req.headers());
     let now = i64::try_from(now_wall_ms()).unwrap_or(0);
     // 校验结果先取出来再 await：`parking_lot` 的守卫不是 `Send`，把它带过
@@ -41,6 +46,25 @@ pub async fn require_auth(State(st): State<Arc<AppState>>, req: Request, next: N
         Ok(_) => next.run(req).await,
         Err(e) => ApiError::from(e).into_response(),
     }
+}
+
+/// 转发令牌是否可用于本次只读请求。
+fn relay_read_token_allowed(st: &AppState, req: &Request, token: &str) -> bool {
+    let path = req.uri().path();
+    let allowed = path == "/api/relay/rooms"
+        || path == "/api/cover"
+        || path == "/api/platforms"
+        || (req.method() == axum::http::Method::GET
+            && path.starts_with("/api/platforms/")
+            && (path.ends_with("/candidates")
+                || path.ends_with("/add-options")
+                || path.ends_with("/add-model")));
+    if !allowed {
+        return false;
+    }
+    let cfg = st.config.store().load_full();
+    let relay_token = cfg.relay.token.trim();
+    cfg.relay.enabled && !relay_token.is_empty() && relay_token == token
 }
 
 /// 从请求里取 token。

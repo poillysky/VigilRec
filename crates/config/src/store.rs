@@ -48,7 +48,8 @@ impl ConfigStore {
     /// 用给定路径初始化（会尝试从文件加载；不存在则落默认）。默认会做一次校验。
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, ReloadError> {
         let path = path.into();
-        let cfg = load(&path)?;
+        let mut cfg = load(&path)?;
+        cfg.resolve_tools(path.parent());
         cfg.validate()?;
         Ok(Self {
             inner: ArcSwap::from_pointee(cfg),
@@ -58,10 +59,12 @@ impl ConfigStore {
     }
 
     /// 用一份现成配置初始化（测试 / app 装配用）。
-    pub fn from_config(path: impl Into<PathBuf>, cfg: Config) -> Self {
+    pub fn from_config(path: impl Into<PathBuf>, mut cfg: Config) -> Self {
+        let path = path.into();
+        cfg.resolve_tools(path.parent());
         Self {
             inner: ArcSwap::from_pointee(cfg),
-            path: path.into(),
+            path,
             write_lock: parking_lot::Mutex::new(()),
         }
     }
@@ -79,7 +82,8 @@ impl ConfigStore {
     /// 从文件热重载：解析→normalize→validate→原子替换。
     /// 失败保留旧快照并返回错误。
     pub fn reload_from_file(&self) -> Result<ReloadOutcome, ReloadError> {
-        let new_cfg = load(&self.path)?;
+        let mut new_cfg = load(&self.path)?;
+        new_cfg.resolve_tools(self.path.parent());
         new_cfg.validate()?;
         Ok(self.swap(new_cfg))
     }
@@ -284,6 +288,36 @@ mod tests {
         assert!(err.is_err(), "非法配置应拒绝");
         // 旧快照仍可用
         assert_eq!(s.load_full().output.container, "mp4");
+    }
+
+    #[test]
+    fn resolves_default_tool_names_into_tools_dir() {
+        let dir = std::env::temp_dir().join("vigilrec_store_test_tools");
+        let _ = std::fs::remove_dir_all(&dir);
+        let tools = dir.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("ffmpeg"), b"x").unwrap();
+        std::fs::write(tools.join("ffprobe"), b"x").unwrap();
+        let mut c = Config::default();
+        c.normalize();
+        let store = ConfigStore::from_config(dir.join("config.yml"), c);
+        let snap = store.load_full();
+        assert_eq!(
+            snap.recorder.ffmpeg_path,
+            tools.join("ffmpeg").to_string_lossy()
+        );
+        assert_eq!(
+            snap.recorder.ffprobe_path,
+            tools.join("ffprobe").to_string_lossy()
+        );
+
+        // 显式配置的路径不能被覆盖。
+        let mut explicit = Config::default();
+        explicit.recorder.ffmpeg_path = "/opt/custom/ffmpeg".into();
+        explicit.normalize();
+        let store = ConfigStore::from_config(dir.join("config.yml"), explicit);
+        assert_eq!(store.load_full().recorder.ffmpeg_path, "/opt/custom/ffmpeg");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

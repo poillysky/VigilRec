@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use vigilrec_media_ffmpeg::probe::probe_with_timeout;
@@ -336,6 +336,9 @@ pub struct PostService {
     env: ServiceEnv,
     queue: Arc<PostQueue>,
     sem: Arc<SyncSemaphore>,
+    /// 当前配置的并发上限（`post.workers`，热更新会改它；`env.max_permits` 只是
+    /// 启动初值）。AIMD 以它为天花板，关闭自适应时恢复到它。
+    base_permits: AtomicUsize,
     ema: parking_lot::Mutex<PressureEma>,
 }
 
@@ -345,6 +348,7 @@ impl std::fmt::Debug for PostService {
             .field("env", &self.env)
             .field("queue", &self.queue)
             .field("permits", &self.sem.permits())
+            .field("base_permits", &self.configured_permits())
             .finish()
     }
 }
@@ -356,8 +360,32 @@ impl PostService {
             env,
             queue: Arc::new(PostQueue::new()),
             sem: SyncSemaphore::new(permits),
+            base_permits: AtomicUsize::new(permits.max(1)),
             ema: parking_lot::Mutex::new(PressureEma::default()),
         }
+    }
+
+    /// 当前配置的并发上限（`post.workers`）。
+    pub fn configured_permits(&self) -> usize {
+        self.base_permits.load(Ordering::Relaxed).max(1)
+    }
+
+    /// 热更新 `post.workers`：上限变化时把信号量重置到新配置值。
+    ///
+    /// 返回是否发生变化；值没变时不动信号量，避免覆盖 AIMD 当前已调低的上限。
+    pub fn set_max_permits(&self, n: usize) -> bool {
+        let n = n.max(1);
+        let old = self.base_permits.swap(n, Ordering::Relaxed);
+        if old == n {
+            return false;
+        }
+        self.sem.set_permits(n);
+        true
+    }
+
+    /// 把信号量恢复到配置上限（关闭自适应并发时调用，清掉 AIMD 压低的许可）。
+    pub fn restore_configured_permits(&self) {
+        self.sem.set_permits(self.configured_permits());
     }
 
     pub fn queue(&self) -> &Arc<PostQueue> {
@@ -398,7 +426,7 @@ impl PostService {
         let level = judge_pressure_with(smoothed, cpu_high, cpu_low);
         let running = self.sem.in_use();
         let current = self.sem.permits();
-        let next = next_pp_permits(level, current, running, self.env.max_permits);
+        let next = next_pp_permits(level, current, running, self.configured_permits());
         self.sem.set_permits(next);
         (current, next)
     }
@@ -1560,6 +1588,25 @@ mod tests {
         // 舒适但没跑满 → 不涨
         let (_, after2) = svc.observe_pressure(PressureSample::new(10.0, 0.9));
         assert_eq!(after2, 1, "running=0 时 Comfortable 不增长");
+    }
+
+    #[test]
+    fn workers_hot_update_and_adaptive_off_restore_permits() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service(dir.path());
+        assert_eq!(svc.configured_permits(), 2);
+        // 热改 worker 数：上限与信号量同步到新值。
+        assert!(svc.set_max_permits(4));
+        assert_eq!(svc.permits(), 4);
+        // 自适应把上限压低。
+        let (_, after) = svc.observe_pressure(PressureSample::new(99.0, 0.5));
+        assert_eq!(after, 1);
+        assert_eq!(svc.permits(), 1);
+        // 关闭自适应后恢复到配置的 worker 数。
+        svc.restore_configured_permits();
+        assert_eq!(svc.permits(), 4);
+        // 相同值不重复重置，避免覆盖 AIMD 当前上限。
+        assert!(!svc.set_max_permits(4));
     }
 
     #[test]

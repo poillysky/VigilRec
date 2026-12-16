@@ -103,9 +103,8 @@ pub fn push_lacing(out: &mut Vec<u8>, len: usize) {
 }
 
 /// Ogg Opus 写器。
-#[derive(Debug)]
 pub struct OggOpusWriter {
-    file: File,
+    out: Box<dyn Write + Send>,
     serial: u32,
     page_seq: u32,
     /// 已写出页面的累计采样数。
@@ -139,8 +138,18 @@ impl OggOpusWriter {
         serial: u32,
     ) -> io::Result<Self> {
         let file = File::create(path)?;
+        Self::from_writer(Box::new(file), channels, sample_rate, serial)
+    }
+
+    /// 由任意字节写端构造（直播旁路用，不落文件）。
+    pub fn from_writer(
+        out: Box<dyn Write + Send>,
+        channels: u8,
+        sample_rate: u32,
+        serial: u32,
+    ) -> io::Result<Self> {
         let mut me = Self {
-            file,
+            out,
             serial,
             page_seq: 0,
             granule: 0,
@@ -229,7 +238,7 @@ impl OggOpusWriter {
         }
         self.flush_page(true)?;
         self.closed = true;
-        self.file.flush()?;
+        self.out.flush()?;
         Ok(self.granule)
     }
 
@@ -262,7 +271,7 @@ impl OggOpusWriter {
         let crc = ogg_crc32(&page);
         let crc_off = PAGE_HEADER_LEN - 5;
         page[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
-        self.file.write_all(&page)?;
+        self.out.write_all(&page)?;
         self.bytes += page.len() as u64;
         self.pages += 1;
         self.page_seq = self.page_seq.wrapping_add(1);
@@ -313,7 +322,7 @@ impl OggOpusWriter {
         let crc = ogg_crc32(&page);
         let crc_off = PAGE_HEADER_LEN - 5;
         page[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
-        self.file.write_all(&page)?;
+        self.out.write_all(&page)?;
         self.bytes += page.len() as u64;
         self.pages += 1;
         self.page_seq = self.page_seq.wrapping_add(1);

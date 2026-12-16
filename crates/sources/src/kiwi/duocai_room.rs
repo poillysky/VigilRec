@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::bootstrap::bootstrap_session;
 use super::pb::{parse_fields, parse_proto, pb_bytes, pb_int, pb_string, varint, PbValue};
-use super::ws::{WsClient, ENDPOINT_9648};
+use super::ws::{endpoint_9648, WsClient};
 use super::DuocaiIdentity;
 use super::KiwiError;
 use crate::adapters::list_cache::ListCache;
@@ -42,7 +42,9 @@ pub(crate) const DEFAULT_MENU: i64 = 6;
 const ROOM_TYPE_LIVE: i64 = 2;
 
 const MAX_PAGE: i64 = 62;
-const DETAIL_BATCH: usize = 50;
+/// 详情批量拉取条数：50→150（实测单批 150 条可正常返回 29KB、150 条记录），
+/// 详情请求降到约 1/3，字段/过滤口径不变。
+const DETAIL_BATCH: usize = 150;
 
 /// 频道列表「新鲜」窗口：窗口内直接返回内存快照，不回源。
 ///
@@ -283,31 +285,87 @@ pub(crate) fn fetch_menu(
     Ok(rooms.into_iter().filter(RoomInfo::is_on_air).collect())
 }
 
-/// 多个频道**并发**拉取（每频道一条独立 kiwi 连接），返回 `(menu_id, 结果)`。
+/// 多个频道共用**一条** kiwi 连接拉取，返回 `(menu_id, 结果)`。
 ///
-/// 合并视图要一次拿六个频道；串行是 6 倍耗时，故用 scoped 线程并发。
+/// 合并视图要一次拿六个频道：旧实现每频道各开一条连接（6 次 bootstrap /
+/// 握手 / login-init），且跨频道重复房间各拉一遍详情。现在共用一条连接：
+/// 1 次 setup + 逐频道翻页取房号，全部房号去重后统一按批拉一次详情，
+/// 再按频道归属过滤 `is_on_air` 回填——上游接口与过滤口径完全不变。
 pub(crate) fn fetch_menus(
     identity: &DuocaiIdentity,
     menus: &[i64],
     timeout: Duration,
 ) -> Vec<(i64, Result<Vec<RoomInfo>, KiwiError>)> {
-    std::thread::scope(|s| {
-        let handles: Vec<_> = menus
-            .iter()
-            .map(|menu| {
-                let identity = identity.clone();
-                let menu = *menu;
-                s.spawn(move || (menu, fetch_menu(&identity, menu, timeout)))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| match h.join() {
-                Ok(v) => v,
-                Err(_) => (0, Err(KiwiError::msg("频道拉取线程异常退出"))),
-            })
-            .collect()
-    })
+    if menus.is_empty() {
+        return Vec::new();
+    }
+    let mut client = match DuoCaiRoomClient::open(identity, timeout) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = e.to_string();
+            return menus
+                .iter()
+                .map(|m| (*m, Err(KiwiError::msg(msg.clone()))))
+                .collect();
+        }
+    };
+
+    let mut per_menu: Vec<(i64, Result<Vec<i64>, KiwiError>)> = Vec::with_capacity(menus.len());
+    let mut all_ids: Vec<i64> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    for &menu in menus {
+        match client.list_ids(menu) {
+            Ok(ids) => {
+                for &id in &ids {
+                    if seen.insert(id) {
+                        all_ids.push(id);
+                    }
+                }
+                per_menu.push((menu, Ok(ids)));
+            }
+            Err(e) => per_menu.push((menu, Err(e))),
+        }
+    }
+
+    // 所有频道房号去重后统一拉详情；任一批失败只让涉及该批的频道报错。
+    let mut details: HashMap<i64, RoomInfo> = HashMap::with_capacity(all_ids.len());
+    let mut failed: HashSet<i64> = HashSet::new();
+    for chunk in all_ids.chunks(DETAIL_BATCH) {
+        match client.infos_batch(chunk) {
+            Ok(rooms) => {
+                for r in rooms {
+                    details.insert(r.real_room_id, r);
+                }
+            }
+            Err(_) => {
+                for &id in chunk {
+                    failed.insert(id);
+                }
+            }
+        }
+    }
+
+    per_menu
+        .into_iter()
+        .map(|(menu, ids_res)| {
+            let res = match ids_res {
+                Err(e) => Err(e),
+                Ok(ids) => {
+                    if ids.iter().any(|id| failed.contains(id)) {
+                        Err(KiwiError::msg("多彩房间详情批次拉取失败"))
+                    } else {
+                        Ok(ids
+                            .iter()
+                            .filter_map(|id| details.get(id))
+                            .filter(|r| r.is_on_air())
+                            .cloned()
+                            .collect())
+                    }
+                }
+            };
+            (menu, res)
+        })
+        .collect()
 }
 
 /// 按关键词搜索真人房；未开播/非真人房也保留（`room_type=0`，前端标「未开播」）。
@@ -377,21 +435,22 @@ impl DuoCaiRoomClient {
             return Err(KiwiError::msg("多彩身份缺少 jwt/apns"));
         }
         let session = bootstrap_session(timeout)?;
-        let mut endpoint = ENDPOINT_9648;
+        let mut endpoint = endpoint_9648();
         if let Some(rid) = route_id {
             endpoint.route_id = rid;
         }
         // 默认地址由节点池动态解析（dns 名 kiwi_go）的**候选逐个试握手**；取不到回退 ENDPOINT_9648 静态。
         let mut client = match addr {
             Some((host, port)) => {
-                let mut c = WsClient::new_at(&identity.jwt, &session, endpoint, host, port)?;
+                let mut c =
+                    WsClient::new_at(&identity.jwt, &session, endpoint.clone(), host, port)?;
                 c.connect(timeout)?;
                 c
             }
             None => WsClient::connect_any(
                 &identity.jwt,
                 &session,
-                endpoint,
+                endpoint.clone(),
                 (timeout / 3).max(Duration::from_millis(800)),
             )?,
         };
@@ -518,22 +577,29 @@ impl DuoCaiRoomClient {
     fn infos(&mut self, ids: &[i64]) -> Result<Vec<RoomInfo>, KiwiError> {
         let mut out = Vec::new();
         for chunk in ids.chunks(DETAIL_BATCH) {
-            let mut packed = Vec::new();
-            for id in chunk {
-                packed.extend_from_slice(&varint(*id as u64));
+            out.extend(self.infos_batch(chunk)?);
+        }
+        Ok(out)
+    }
+
+    /// 单批 `/room/get_info_by_ids`。
+    fn infos_batch(&mut self, ids: &[i64]) -> Result<Vec<RoomInfo>, KiwiError> {
+        let mut packed = Vec::new();
+        for id in ids {
+            packed.extend_from_slice(&varint(*id as u64));
+        }
+        let body = pb_bytes(1, &packed);
+        let inner = self.request_inner("/room/get_info_by_ids", &body)?;
+        let mut out = Vec::new();
+        for (field, wire, value) in parse_fields(&inner) {
+            if field != 1 || wire != 2 {
+                continue;
             }
-            let body = pb_bytes(1, &packed);
-            let inner = self.request_inner("/room/get_info_by_ids", &body)?;
-            for (field, wire, value) in parse_fields(&inner) {
-                if field != 1 || wire != 2 {
-                    continue;
-                }
-                let PbValue::Bytes(record) = value else {
-                    continue;
-                };
-                if let Some(room) = parse_room_record(&record) {
-                    out.push(room);
-                }
+            let PbValue::Bytes(record) = value else {
+                continue;
+            };
+            if let Some(room) = parse_room_record(&record) {
+                out.push(room);
             }
         }
         Ok(out)

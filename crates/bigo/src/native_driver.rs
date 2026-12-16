@@ -394,6 +394,20 @@ impl NativeRecorder {
             .total_fragments
             .saturating_add(summary.as_ref().map_or(fragments, |s| s.fragments));
 
+        // 关闭合并时 part0 走单片模板（无 `-P` 后缀）：首次切分前改名 `-P01`，
+        // 否则首个续片会是 `-P02`，编号出现空档且与归档合并的 part0 约定不一致。
+        // 分轨由 namer 生成带 `-P01` 的路径，跳过。
+        if self.namer.is_none() && self.part_list.len() == 1 {
+            if let Some(part0) = self.part_list.first_mut() {
+                let (media, index) = vigilrec_state::layout::promote_part0_files(
+                    &part0.media_path,
+                    &part0.index_path,
+                );
+                part0.media_path = media;
+                part0.index_path = index;
+            }
+        }
+
         let next_part_no = u32::try_from(self.part_list.len()).unwrap_or(u32::MAX);
         let next = match &self.namer {
             Some(namer) => namer(next_part_no, started_ms),

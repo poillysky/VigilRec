@@ -85,6 +85,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // （凭据都在 API 后面），但把登录页也挡在鉴权后面会死锁——没有 token
         // 就取不到登录页，也就永远拿不到 token。
         // 指标路径也由兜底按当前配置动态匹配（见 `static_handler`）。
+        .merge(crate::relay_api::public_router())
         .fallback(static_handler);
 
     let protected = Router::new()
@@ -121,7 +122,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(crate::secret_api::router())
         .merge(crate::mouflon_api::router())
         .merge(crate::platform_health_api::router())
-        .merge(crate::cover_cache::router());
+        .merge(crate::cover_cache::router())
+        .merge(crate::relay_api::router());
 
     // 平台专属接口统一由 `platform_api::routers()` 提供：装配层不认识平台名，
     // 新增平台只改那一张表。必须在 `.layer(require_auth)` 之前合并，否则后并进来

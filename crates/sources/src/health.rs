@@ -61,16 +61,9 @@ pub fn probe_targets(platform: &str, pc: Option<&PlatformConfig>) -> Vec<ProbeTa
             leg: "api",
         });
     }
-    // CDN 域名只有 stripchat 有固定集合（多 TLD 竞速）；别的平台 CDN 主机
-    // 是从播放地址里现取的，配置期无从枚举。
-    if platform == "stripchat" {
-        for tld in crate::adapters::stripchat::CDN_TLDS {
-            out.push(ProbeTarget {
-                label: format!("CDN · {tld}"),
-                url: format!("https://edge-hls.{tld}/"),
-                leg: "cdn",
-            });
-        }
+    // 平台专属额外目标统一由 `behavior` 声明（当前仅 Stripchat 多 TLD 竞速）。
+    for (label, url, leg) in crate::behavior::extra_health_targets(platform) {
+        out.push(ProbeTarget { label, url, leg });
     }
     out
 }

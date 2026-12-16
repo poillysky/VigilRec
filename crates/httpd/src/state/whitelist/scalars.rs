@@ -11,6 +11,18 @@ use vigilrec_config::Config;
 
 use super::{as_bool, as_f64, as_i64, as_nonneg_i64, as_str, as_str_owned, FieldPath, UpdateError};
 
+/// 端口号：1..=65535。
+fn as_port(field: &str, value: &Value) -> Result<u16, UpdateError> {
+    let n = as_i64(field, value)?;
+    u16::try_from(n)
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| UpdateError::BadValue {
+            field: field.to_string(),
+            msg: "端口需在 1..=65535".into(),
+        })
+}
+
 /// 全局标量字段写入；未命中返回 `Ok(None)`。
 pub(super) fn apply_scalar_settings(
     cfg: &mut Config,
@@ -19,6 +31,31 @@ pub(super) fn apply_scalar_settings(
     value: &Value,
 ) -> Result<Option<bool>, UpdateError> {
     // ── 全局设置（全部显式列举，未列出的即不可写） ─────────
+    //
+    // 代理 URL 可能带回写的 `***@host` userinfo 掩码：写前用旧值把真实 userinfo
+    // 还原，避免「只改了端口」却把密码覆盖成三个星号。
+    if path.matches(&[("proxy", false), ("url", false)]) {
+        let raw = as_str_owned(field, value)?;
+        let want = vigilrec_config::mask::restore_masked_proxy_userinfo(&raw, &cfg.proxy.url)
+            .unwrap_or(raw);
+        let old = std::mem::replace(&mut cfg.proxy.url, want);
+        return Ok(Some(old != cfg.proxy.url));
+    }
+    for leg in ["api", "cdn", "browse", "upload"] {
+        if path.matches(&[("net", false), ("proxies", false), (leg, false)]) {
+            let raw = as_str_owned(field, value)?;
+            let slot = match leg {
+                "api" => &mut cfg.net.proxies.api,
+                "cdn" => &mut cfg.net.proxies.cdn,
+                "browse" => &mut cfg.net.proxies.browse,
+                _ => &mut cfg.net.proxies.upload,
+            };
+            let want =
+                vigilrec_config::mask::restore_masked_proxy_userinfo(&raw, slot).unwrap_or(raw);
+            let old = std::mem::replace(slot, want);
+            return Ok(Some(old != *slot));
+        }
+    }
     macro_rules! simple {
         ($path:literal, $needle:expr, $get:expr, $set:expr, $conv:ident) => {
             if path.matches(&$needle) {
@@ -103,6 +140,52 @@ pub(super) fn apply_scalar_settings(
         |c: &mut Config, v| c.record.segment_fail_limit = v,
         as_i64
     );
+    simple!(
+        "record.segment_timeout_sec",
+        [("record", false), ("segment_timeout_sec", false)],
+        |c: &Config| c.record.segment_timeout_sec,
+        |c: &mut Config, v| c.record.segment_timeout_sec = v,
+        as_nonneg_i64
+    );
+    // HLS 档位等待：`quality_wait_secs = 0` 是显式关闭等待（合法），负数拒绝；
+    // `quality_wait_poll_secs` 0 由 normalize 回落 1s。
+    simple!(
+        "recorder.quality_wait_secs",
+        [("recorder", false), ("quality_wait_secs", false)],
+        |c: &Config| c.recorder.quality_wait_secs,
+        |c: &mut Config, v| c.recorder.quality_wait_secs = v,
+        as_nonneg_i64
+    );
+    simple!(
+        "recorder.quality_wait_poll_secs",
+        [("recorder", false), ("quality_wait_poll_secs", false)],
+        |c: &Config| c.recorder.quality_wait_poll_secs,
+        |c: &mut Config, v| c.recorder.quality_wait_poll_secs = v,
+        as_nonneg_i64
+    );
+    // 直播转发（docs/02 §1.3 relay.*）：开关/监听地址/访问令牌。
+    simple!(
+        "relay.enabled",
+        [("relay", false), ("enabled", false)],
+        |c: &Config| c.relay.enabled,
+        |c: &mut Config, v| c.relay.enabled = v,
+        as_bool
+    );
+    simple!(
+        "relay.bind",
+        [("relay", false), ("bind", false)],
+        |c: &Config| c.relay.bind.clone(),
+        |c: &mut Config, v| c.relay.bind = v,
+        as_str_owned
+    );
+    if path.matches(&[("relay", false), ("token", false)]) {
+        let want = as_str_owned(field, value)?;
+        if vigilrec_config::mask::is_masked(&want) {
+            return Ok(Some(false));
+        }
+        let old = std::mem::replace(&mut cfg.relay.token, want.trim().to_string());
+        return Ok(Some(old != cfg.relay.token));
+    }
     simple!(
         "output.staging",
         [("output", false), ("staging", false)],
@@ -391,6 +474,30 @@ pub(super) fn apply_scalar_settings(
     // 只放行内建节点真正消费的四个键（见 `vigilrec_post::service::BUILTIN_NODE_PARAMS`），
     // 其它键一律拒绝——否则写进 `options` 也没人读，等于制造假配置。
     if let Some((idx, key)) = path.matches_stage_option() {
+        // 空值 = 删除该参数（回落到节点默认，如 extract_cover 自动中点 /
+        // audio_convert 默认 128k）；只放行内建节点真正消费的四个键。
+        if !matches!(key, "at_sec" | "codec" | "bitrate" | "keep_original") {
+            return Err(UpdateError::BadPath(format!(
+                "不支持的节点参数 `{key}`；仅支持 at_sec/codec/bitrate/keep_original"
+            )));
+        }
+        if value.is_null() {
+            let total = cfg.pipeline.stages.len();
+            let stage = cfg
+                .pipeline
+                .stages
+                .get_mut(idx)
+                .ok_or_else(|| UpdateError::BadValue {
+                    field: field.to_string(),
+                    msg: format!("下标 {idx} 越界（共 {total} 个阶段）"),
+                })?;
+            let removed = stage
+                .options
+                .as_mut()
+                .and_then(|opts| opts.remove(key))
+                .is_some();
+            return Ok(Some(removed));
+        }
         let yaml = match key {
             "at_sec" => {
                 let n = as_f64(field, value)?;
@@ -435,24 +542,68 @@ pub(super) fn apply_scalar_settings(
         let old = options.insert(key.to_string(), yaml.clone());
         return Ok(Some(old.as_ref() != Some(&yaml)));
     }
-    simple!(
-        "proxy.url",
-        [("proxy", false), ("url", false)],
-        |c: &Config| c.proxy.url.clone(),
-        |c: &mut Config, v| c.proxy.url = v,
-        as_str_owned
-    );
     // Agora 的音频策略。`crates/app/src/engine.rs` 的 `agora_audio_mode` 是唯一
     // 读取点，取值为 `aac`（转 AAC 128k）或 `copy`（零转码直接拷 Opus）。
-    // 只有这一个字段值得开放：`frame_rate_mode`/`max_size_mb` 在 Rust 侧没有
-    // 读取点（切分走 `recorder.*`，帧率由 RTP 时间戳决定），给它们开写入口
-    // 等于制造「改了没反应」的假配置。（`identity_file`/`sign_timeout` 已删除）
+    // `frame_rate_mode`/`max_size_mb` 在 Rust 侧没有读取点（切分走 `recorder.*`，
+    // 帧率由 RTP 时间戳决定），不给它们开写入口等于制造「改了没反应」的假配置。
     simple!(
         "agora.audio_mode",
         [("agora", false), ("audio_mode", false)],
         |c: &Config| c.agora.audio_mode.clone(),
         |c: &mut Config, v| c.agora.audio_mode = v,
         as_str_owned
+    );
+    // 云代理可用性探测（`engine/run/webrtc.rs` 读取，决定 AP 选路是否带
+    // CLOUD_PROXY 服务并构造 TURN relay）。
+    simple!(
+        "agora.cloud_proxy",
+        [("agora", false), ("cloud_proxy", false)],
+        |c: &Config| c.agora.cloud_proxy,
+        |c: &mut Config, v| c.agora.cloud_proxy = v,
+        as_bool
+    );
+    // Kiwi 网关（鲍鱼/多彩共用）：9648 主网关、9875 旧网关、8003 节点池引导。
+    simple!(
+        "kiwi.host",
+        [("kiwi", false), ("host", false)],
+        |c: &Config| c.kiwi.host.clone(),
+        |c: &mut Config, v| c.kiwi.host = v,
+        as_str_owned
+    );
+    simple!(
+        "kiwi.port",
+        [("kiwi", false), ("port", false)],
+        |c: &Config| c.kiwi.port,
+        |c: &mut Config, v| c.kiwi.port = v,
+        as_port
+    );
+    simple!(
+        "kiwi.legacy_host",
+        [("kiwi", false), ("legacy_host", false)],
+        |c: &Config| c.kiwi.legacy_host.clone(),
+        |c: &mut Config, v| c.kiwi.legacy_host = v,
+        as_str_owned
+    );
+    simple!(
+        "kiwi.legacy_port",
+        [("kiwi", false), ("legacy_port", false)],
+        |c: &Config| c.kiwi.legacy_port,
+        |c: &mut Config, v| c.kiwi.legacy_port = v,
+        as_port
+    );
+    simple!(
+        "kiwi.bootstrap_host",
+        [("kiwi", false), ("bootstrap_host", false)],
+        |c: &Config| c.kiwi.bootstrap_host.clone(),
+        |c: &mut Config, v| c.kiwi.bootstrap_host = v,
+        as_str_owned
+    );
+    simple!(
+        "kiwi.bootstrap_port",
+        [("kiwi", false), ("bootstrap_port", false)],
+        |c: &Config| c.kiwi.bootstrap_port,
+        |c: &mut Config, v| c.kiwi.bootstrap_port = v,
+        as_port
     );
     simple!(
         "mouflon.worker_url",
@@ -480,37 +631,6 @@ pub(super) fn apply_scalar_settings(
         let old = std::mem::replace(&mut cfg.mouflon.auth_token, want);
         return Ok(Some(old != cfg.mouflon.auth_token));
     }
-    simple!(
-        "net.proxies.api",
-        [("net", false), ("proxies", false), ("api", false)],
-        |c: &Config| c.net.proxies.api.clone(),
-        |c: &mut Config, v| c.net.proxies.api = v,
-        as_str_owned
-    );
-    simple!(
-        "net.proxies.cdn",
-        [("net", false), ("proxies", false), ("cdn", false)],
-        |c: &Config| c.net.proxies.cdn.clone(),
-        |c: &mut Config, v| c.net.proxies.cdn = v,
-        as_str_owned
-    );
-    simple!(
-        "net.proxies.browse",
-        [("net", false), ("proxies", false), ("browse", false)],
-        |c: &Config| c.net.proxies.browse.clone(),
-        |c: &mut Config, v| c.net.proxies.browse = v,
-        as_str_owned
-    );
-    // 上传腿（封面抓取 / 成品上传，见 model.rs `ProxiesConfig::upload`）：与
-    // api/cdn/browse 平级，前端 `setSharedProxy` 一次写四腿，漏了这里会让
-    // 「保存共用出口」在第四次写入时抛 `config.not_writable`(403)。
-    simple!(
-        "net.proxies.upload",
-        [("net", false), ("proxies", false), ("upload", false)],
-        |c: &Config| c.net.proxies.upload.clone(),
-        |c: &mut Config, v| c.net.proxies.upload = v,
-        as_str_owned
-    );
     // 期望出口地区（ISO 3166-1 alpha-2）：`cdn-cgi/trace` 的 `loc=` 与它不符
     // 就记 `proxy_exit_mismatch`（22§4.2）。空 = 不校验。
     simple!(

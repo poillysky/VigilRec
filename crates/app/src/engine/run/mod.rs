@@ -198,6 +198,7 @@ impl Engine {
                         // 平台在播但拿不到视频：第一场报错 + 告警，后续只留 WARN
                         // 和错误快照（供调度器 5 分钟冷却）。主播下播后平台状态
                         // 常滞后，不能把这种不一致无限刷成 PermanentError。
+                        engine.rooms.note_no_media(&id);
                         let streak = engine.rooms.bump_no_media(&id);
                         if streak == 1 {
                             engine.set_error(&id, &end.code, &end.message);
@@ -279,6 +280,11 @@ impl Engine {
                         );
                     }
                     lifecycle::Action::Fail => {
+                        // HLS 起录 0 分片走 Fatal 且码为 `no_media_live`：同样纳入
+                        // 5 分钟重开冷却，避免无流房间每 30 秒重开/重复告警。
+                        if end.code == "no_media_live" || end.code == "agora.no_media_live" {
+                            engine.rooms.note_no_media(&id);
+                        }
                         engine.set_error(&id, &end.code, &end.message);
                         engine.record_layer_failure(&end);
                     }

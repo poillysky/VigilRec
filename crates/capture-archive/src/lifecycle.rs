@@ -479,8 +479,9 @@ impl LifecycleSet {
 
     /// 全部域跑一轮。
     ///
-    /// `referenced_for` 按域给引用集合——每个域的 staging 根不同，共用一个集合
-    /// 会让 A 域把 B 域的目录当无主清掉。
+    /// `referenced_for` 返回该域清扫要保护的路径集合。**多个域共享同一个
+    /// staging 根时（`storage_root` 为空即如此），调用方必须给每个域传全量会话
+    /// 的引用集合**；按 profile 域过滤会误把其它域的分片当无主目录清掉。
     pub fn tick_all<F>(
         &mut self,
         now_ms: i64,

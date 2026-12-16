@@ -78,6 +78,7 @@ struct Kctx {
     http: Arc<dyn HttpClient>,
     cookie: Box<dyn Fn() -> String + Send + Sync>,
     orz: Box<dyn Fn() -> String + Send + Sync>,
+    host: String,
 }
 
 struct Inner {
@@ -256,6 +257,7 @@ impl Fc2Keepalive {
                 let c = ctx.clone();
                 Box::new(move || orz_from_cookie(&c))
             },
+            host: super::fc2::host_for(ctx),
         };
         let inner = Arc::new(Inner {
             channel_id: channel_id.to_string(),
@@ -411,9 +413,10 @@ fn is_terminal_disconnect(code: i64) -> bool {
 async fn run_ws_session(inner: &Arc<Inner>) -> SessionEnd {
     let http = inner.kctx.http.clone();
 
+    let base = inner.kctx.host.trim_end_matches('/');
     let mut headers = vec![
-        ("referer".to_string(), "https://live.fc2.com/".to_string()),
-        ("origin".to_string(), "https://live.fc2.com".to_string()),
+        ("referer".to_string(), format!("{base}/")),
+        ("origin".to_string(), base.to_string()),
         (
             "accept".to_string(),
             "application/json, text/javascript, */*; q=0.01".to_string(),
@@ -438,13 +441,13 @@ async fn run_ws_session(inner: &Arc<Inner>) -> SessionEnd {
     // 实时取一次；取不到再退回空串（空串 FC2 也接受，实测可正常出清单）。
     let cookie_for_ver = (inner.kctx.cookie)();
     let channel_version =
-        super::fc2::fetch_channel_version(http.as_ref(), &cookie_for_ver, &inner.channel_id)
+        super::fc2::fetch_channel_version(http.as_ref(), &cookie_for_ver, &inner.channel_id, base)
             .await
             .unwrap_or_default();
     let body = control_form(&inner.channel_id, &channel_version, &orz);
     let resp = match http
         .post(
-            "https://live.fc2.com/api/getControlServer.php",
+            &format!("{base}/api/getControlServer.php"),
             &post_headers,
             body,
         )

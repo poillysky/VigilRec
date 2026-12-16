@@ -33,7 +33,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use vigilrec_capture::{CancelFlag, LifecycleSet, TickReport, DEFAULT_SWEEP_INTERVAL_MS};
-use vigilrec_config::profile::DEFAULT_PROFILE_ID;
 use vigilrec_notify::event::AlertKind;
 use vigilrec_state::models::{SessionRecord, SessionStatus};
 
@@ -43,15 +42,17 @@ use crate::wiring::Wired;
 /// 否则一个盘在两次清扫之间填满，调度器会继续放行新录制。
 pub const PROBE_INTERVAL_MS: i64 = 10_000;
 
-/// 某域的会话媒体路径集合（已归一）。
+/// 全部会话的媒体路径集合（已归一），**不按 profile/域过滤**。
 ///
-/// `profile` 为 `None` 的会话归 `default` 域：那是「房间没指定 profile」，
-/// 而 `resolve_profile(None)` 正是 default 域的来源。
-pub fn referenced_for(sessions: &[SessionRecord], domain: &str) -> HashSet<PathBuf> {
+/// 不能按域拆引用集合：多域（`profiles.*`）经常 shared 同一个 staging 根
+/// （`storage_root` 为空时都落到全局 `output.staging`），而 `sweep_staging`
+/// 会扫描整个根。按域过滤会让先清扫的域（如字母序的 `amateurtv`）把其它域
+/// 正在录 / 待合并的分片当成无主目录删掉。引用集合按物理路径保护，天然跨域；
+/// 每个域仍只清扫自己的根目录，所以共享根也安全。
+pub fn referenced_all(sessions: &[SessionRecord]) -> HashSet<PathBuf> {
     let mut out = HashSet::new();
     for s in sessions {
-        let owner = s.profile.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
-        if owner != domain || s.media_path.trim().is_empty() {
+        if s.media_path.trim().is_empty() {
             continue;
         }
         let media = std::path::Path::new(&s.media_path);
@@ -77,13 +78,19 @@ pub fn referenced_for(sessions: &[SessionRecord], domain: &str) -> HashSet<PathB
 }
 
 /// 跑一轮：有会话表就「探盘 + 按需清扫」，读不到就只探盘。
+///
+/// 所有域拿到同一份全量引用集合：多个域共享 staging/archive 根时必须这样，
+/// 否则任一域都会把别域的未引用文件当无主清掉。
 pub fn tick_once(
     lifecycle: &mut LifecycleSet,
     sessions: Option<&[SessionRecord]>,
     now_ms: i64,
 ) -> Vec<TickReport> {
     match sessions {
-        Some(list) => lifecycle.tick_all(now_ms, false, |domain| referenced_for(list, domain)),
+        Some(list) => {
+            let refs = referenced_all(list);
+            lifecycle.tick_all(now_ms, false, |_| refs.clone())
+        }
         None => lifecycle.probe_all(),
     }
 }
@@ -225,37 +232,26 @@ mod tests {
     }
 
     #[test]
-    fn sessions_split_by_profile_domain() {
+    fn referenced_all_covers_every_domain() {
         let list = vec![
             session(1, Some("nsfw-adult"), "/d/nsfw/staging/a.flv"),
             session(2, Some("default"), "/d/fsw/staging/b.flv"),
-            // 没写 profile 的归 default 域——`resolve_profile(None)` 正是 default
+            // 房间没写 profile 时 None 也必须保护，不能只归 default
             session(3, None, "/d/fsw/staging/c.flv"),
             session(4, Some("nsfw-adult"), "   "),
         ];
-        let nsfw = referenced_for(&list, "nsfw-adult");
-        assert_eq!(nsfw.len(), 1, "空路径不算引用");
-        assert!(
-            nsfw.contains(&vigilrec_capture::normalize(std::path::Path::new(
-                "/d/nsfw/staging/a.flv"
-            )))
-        );
-
-        let fsw = referenced_for(&list, "default");
-        assert_eq!(fsw.len(), 2, "None 与 default 都归 default 域");
-        assert!(
-            fsw.contains(&vigilrec_capture::normalize(std::path::Path::new(
-                "/d/fsw/staging/c.flv"
-            )))
-        );
-    }
-
-    #[test]
-    fn referenced_never_leaks_across_domains() {
-        // A 域的会话不能出现在 B 域的引用集合里，否则 B 域的清扫会把 A 域的
-        // 目录当「有主」而永远清不掉。
-        let list = vec![session(1, Some("a"), "/a/staging/x.flv")];
-        assert!(referenced_for(&list, "b").is_empty());
+        let refs = referenced_all(&list);
+        assert_eq!(refs.len(), 3, "空路径不算引用，其余跨域全部保留");
+        for p in [
+            "/d/nsfw/staging/a.flv",
+            "/d/fsw/staging/b.flv",
+            "/d/fsw/staging/c.flv",
+        ] {
+            assert!(
+                refs.contains(&vigilrec_capture::normalize(std::path::Path::new(p))),
+                "缺引用：{p}"
+            );
+        }
     }
 
     #[test]
@@ -269,7 +265,7 @@ mod tests {
         std::fs::write(&next_part, b"y").unwrap();
 
         let list = vec![session(1, None, media.to_str().unwrap())];
-        let refs = referenced_for(&list, DEFAULT_PROFILE_ID);
+        let refs = referenced_all(&list);
         assert!(refs.contains(&vigilrec_capture::normalize(&media)));
         assert!(
             refs.contains(&vigilrec_capture::normalize(&next_part)),
@@ -288,9 +284,44 @@ mod tests {
 
         let mut s = session(1, None, media.to_str().unwrap());
         s.status = SessionStatus::Completed;
-        let refs = referenced_for(&[s], DEFAULT_PROFILE_ID);
+        let refs = referenced_all(&[s]);
         assert!(refs.contains(&vigilrec_capture::normalize(&media)));
         assert!(!refs.contains(&vigilrec_capture::normalize(&other)));
+    }
+
+    #[test]
+    fn shared_staging_root_does_not_sweep_other_domain_parts() {
+        // 复现生产事故：profiles.* 都没配 storage_root，全都共用同一个 staging 根；
+        // 字母序第一个域（amateurtv）清扫时如果只参考本域会话，就会把 soop 的
+        // 待合并分片当无主目录整个删掉。
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let archive = dir.path().join("archive");
+        let nested = staging.join("soop/졍비지/20261216");
+        std::fs::create_dir_all(&nested).unwrap();
+        let part = nested.join("졍비지_20261216_123153-P01.mp4");
+        std::fs::write(&part, vec![0u8; 64]).unwrap();
+
+        let mut set = LifecycleSet::new();
+        for domain in ["amateurtv", "soop"] {
+            set.add(DomainLifecycle::new(
+                domain,
+                &staging,
+                &archive,
+                Watermark::new(15, 5, 0),
+                vigilrec_capture::JanitorConfig {
+                    grace_sec: 0,
+                    min_archive_bytes: 0,
+                    retention: vigilrec_config::profile::RetentionPolicy::default(),
+                    reserve_bytes: 0,
+                    batch: vigilrec_capture::janitor::RETENTION_BATCH,
+                },
+            ));
+        }
+        // 真实会话里 profile 可能是 None（房间没显式写 profile），仍必须受保护
+        let list = vec![session(1, None, part.to_str().unwrap())];
+        let _ = tick_once(&mut set, Some(&list), now_ms());
+        assert!(part.exists(), "共享 staging 根下其它域的分片绝不能被误删");
     }
 
     #[test]

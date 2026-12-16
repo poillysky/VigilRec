@@ -288,6 +288,8 @@ fn split_writes_new_part_header_before_idr() {
         1_700_000_000,
         // 片头(B 22) + IDR(7) + P(7) < 40，下一个 IDR 才越过上限 → 恰好在它之前切。
         SegmentLimits::new(0, 40),
+        None,
+        None,
     );
     let mut seq = 0u16;
     let mut push = |sink: &mut VideoSink, payload: Vec<u8>, ts: u32| {
@@ -329,6 +331,8 @@ fn param_sets_are_flushed_with_next_picture() {
         "host".into(),
         1_700_000_000,
         SegmentLimits::unlimited(),
+        None,
+        None,
     );
     let mut seq = 0u16;
     let mut push = |sink: &mut VideoSink, payload: Vec<u8>, ts: u32| {
@@ -375,6 +379,8 @@ fn trailing_param_sets_do_not_end_part() {
         "host".into(),
         1_700_000_000,
         SegmentLimits::unlimited(),
+        None,
+        None,
     );
     // 参数集先到，保证首个 IDR 能对齐
     sink.push(RtpPacket {
@@ -429,6 +435,8 @@ fn rotation_drops_pending_param_sets() {
         "host".into(),
         1_700_000_000,
         SegmentLimits::new(0, 20),
+        None,
+        None,
     );
     let mut seq = 0u16;
     let mut push = |sink: &mut VideoSink, payload: Vec<u8>, ts: u32| {
@@ -474,6 +482,8 @@ fn rejoin_resets_stream_state_so_new_gop_waits_for_idr() {
         "host".into(),
         1_700_000_000,
         SegmentLimits::unlimited(),
+        None,
+        None,
     );
     sink.push(RtpPacket {
         sequence: 1,
@@ -505,7 +515,7 @@ fn rejoin_resets_stream_state_so_new_gop_waits_for_idr() {
 #[test]
 fn audio_parts_keep_index_for_pairing() {
     let dir = test_dir("audioidx");
-    let mut audio = AudioSink::new(dir.clone(), "host".into(), 1_700_000_000);
+    let mut audio = AudioSink::new(dir.clone(), "host".into(), 1_700_000_000, None);
     audio.push(&RtpPacket {
         sequence: 1,
         timestamp: 0,
@@ -535,7 +545,7 @@ fn audio_parts_keep_index_for_pairing() {
 #[test]
 fn empty_audio_part_with_only_header_is_dropped() {
     let dir = test_dir("audioempty");
-    let mut audio = AudioSink::new(dir.clone(), "host".into(), 1_700_000_000);
+    let mut audio = AudioSink::new(dir.clone(), "host".into(), 1_700_000_000, None);
     // 打开第一片（writer 建头 ~126B），但一帧都不写，然后跟随视频切到下一片。
     audio.open(1, 1_700_000_000);
     audio.follow(2, 1_700_000_020); // 关掉空片1、打开片2
@@ -573,6 +583,8 @@ fn segment_names_follow_each_parts_own_start() {
         "host".into(),
         start,
         SegmentLimits::unlimited(),
+        None,
+        None,
     );
     assert_eq!(video.current_name_secs(), start, "首片用会话开始时间");
 
@@ -592,7 +604,7 @@ fn segment_names_follow_each_parts_own_start() {
     assert!(vname.ends_with(".h264"), "{vname}");
     let vtime = vname.rsplit_once("_p").expect("含片序号").0;
 
-    let mut audio = AudioSink::new(dir.clone(), "host".into(), start);
+    let mut audio = AudioSink::new(dir.clone(), "host".into(), start, None);
     audio.follow(2, video.current_name_secs());
     // 懒开：follow 只登记 index/时间，首个音频包到达才真正建文件、定 `cur`。
     audio.push(&RtpPacket {

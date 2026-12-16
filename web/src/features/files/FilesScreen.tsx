@@ -37,10 +37,13 @@ function stackHref(s: Stack): string {
  */
 export function FilesScreen() {
   const [roots, setRoots] = useState<string[]>([])
+  const [archiveRoot, setArchiveRoot] = useState('')
+  const [stagingRoots, setStagingRoots] = useState<string[]>([])
   const [stack, setStack] = useState<Stack>({ kind: 'dir', root: 'archive', segments: [] })
   const [entries, setEntries] = useState<DirEntry[]>([])
   const [currentPath, setCurrentPath] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const loadSeqRef = useRef(0)
   const [q, setQ] = useState('')
   /** 逐文件规格缓存：rel → 文本 / 'loading' / 'error' */
   const [specs, setSpecs] = useState<Record<string, string>>({})
@@ -54,9 +57,13 @@ export function FilesScreen() {
   const { toast } = useOverlay()
 
   const basePath = useMemo(() => {
-    const hit = roots.find((r) => r.replace(/\/+$/, '').endsWith(`/${stack.root}`))
-    return hit ?? roots[0] ?? ''
-  }, [roots, stack.root])
+    if (stack.root === 'archive') {
+      if (archiveRoot) return archiveRoot
+      return roots.find((r) => r.replace(/\/+$/, '').endsWith('/archive')) ?? roots[0] ?? ''
+    }
+    if (stagingRoots.length > 0) return stagingRoots[0]
+    return roots.find((r) => r.replace(/\/+$/, '').endsWith('/staging')) ?? roots[0] ?? ''
+  }, [archiveRoot, stagingRoots, roots, stack.root])
 
   const href = stackHref(stack)
   useTabUrlSync(FILES_TAB, href)
@@ -76,6 +83,7 @@ export function FilesScreen() {
     } else {
       setStack({ kind: 'dir', root: key, segments: rest })
     }
+    setQ('')
   })
   const history = usePageHistory(FILES_TAB, FILES_ROOT_HREF, () =>
     setStack({ kind: 'dir', root: 'archive', segments: [] }),
@@ -83,11 +91,15 @@ export function FilesScreen() {
 
   const loadDir = useCallback(
     async (path: string, key: RootKey, segments: string[]) => {
+      const seq = ++loadSeqRef.current
       setLoading(true)
       try {
         const out = await api.fsList(path)
+        if (seq !== loadSeqRef.current) return
         setCurrentPath(out.path)
         if (out.roots?.length) setRoots(out.roots)
+        if (out.archive_root) setArchiveRoot(out.archive_root)
+        if (out.staging_roots?.length) setStagingRoots(out.staging_roots)
         setEntries(
           out.entries
             .filter((e) => !e.name.startsWith('.'))
@@ -96,33 +108,57 @@ export function FilesScreen() {
         lastGoodStack.current = { kind: 'dir', root: key, segments }
         if (!path) setStack({ kind: 'dir', root: key, segments })
       } catch (e) {
+        if (seq !== loadSeqRef.current) return
         // 列目录失败：把地址栈退回上一个成功加载的目录，否则面包屑是失败路径、
         // 列表却还是旧目录的内容（地址栏也跟着新 stack 走）。
         setStack(lastGoodStack.current)
         toast((e as Error).message, 'error')
       } finally {
-        setLoading(false)
+        if (seq === loadSeqRef.current) setLoading(false)
       }
     },
     [toast],
   )
 
-  // 首次：空路径拿默认根（archive）
+  // 首次：先拿根配置（archive/staging 绝对路径与白名单），具体目录由下方 stack 同步 effect 加载。
   useEffect(() => {
+    let alive = true
+    const seq = ++loadSeqRef.current
     void (async () => {
       try {
         const out = await api.fsList('')
-        setRoots(out.roots ?? [])
-        setCurrentPath(out.path)
-        setEntries(
-          out.entries
-            .filter((e) => !e.name.startsWith('.'))
-            .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name)),
-        )
+        if (!alive || seq !== loadSeqRef.current) return
+        const rootsList = out.roots ?? []
+        setRoots(rootsList)
+        const ar =
+          out.archive_root ||
+          rootsList.find((r) => r.replace(/\/+$/, '').endsWith('/archive')) ||
+          ''
+        const sr =
+          out.staging_roots?.length
+            ? out.staging_roots
+            : rootsList.filter((r) => r.replace(/\/+$/, '').endsWith('/staging'))
+        setArchiveRoot(ar)
+        setStagingRoots(sr)
+        // 没有可浏览根时直接回落空态；否则保持 loading，由 stack 同步 effect 拉目标目录。
+        if (!ar && sr.length === 0) {
+          setCurrentPath(out.path)
+          setEntries(
+            out.entries
+              .filter((e) => !e.name.startsWith('.'))
+              .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name)),
+          )
+          setLoading(false)
+        }
       } catch (e) {
+        if (!alive || seq !== loadSeqRef.current) return
+        setLoading(false)
         toast((e as Error).message, 'error')
       }
     })()
+    return () => {
+      alive = false
+    }
   }, [toast])
 
   // 成品索引：文件行靠它匹配 artifact id 取首帧缩略图。
@@ -148,7 +184,10 @@ export function FilesScreen() {
   // 逐文件规格探测（只探当前目录前 12 个，串行避免打爆 ffprobe）
   useEffect(() => {
     if (!currentPath) return
-    const files = entries.filter((e) => !e.is_dir && specs[e.path] === undefined).slice(0, 12)
+    // `…` 视为未完成：目录重载/取消后允许重新探测，避免永久卡在加载态。
+    const files = entries
+      .filter((e) => !e.is_dir && (specs[e.path] === undefined || specs[e.path] === '…'))
+      .slice(0, 12)
     if (!files.length) return
     let cancelled = false
     void (async () => {
@@ -190,6 +229,7 @@ export function FilesScreen() {
   }, [artifacts, entries])
 
   function goDir(next: Stack): void {
+    setQ('')
     setStack(next)
     history.push(stackHref(next))
   }
@@ -205,10 +245,9 @@ export function FilesScreen() {
     setCleaning(true)
     try {
       const r = await api.fsCleanup(basePath)
-      toast(
-        `已清理 ${r.files} 个文件（${(r.bytes / 1024 ** 2).toFixed(0)} MB）、${r.empty_dirs} 个空目录`,
-        'success',
-      )
+      const base = `已清理 ${r.files} 个文件（${(r.bytes / 1024 ** 2).toFixed(0)} MB）、${r.empty_dirs} 个空目录`
+      if (r.errors?.length) toast(`${base}，但有 ${r.errors.length} 项失败`, 'warn')
+      else toast(base, 'success')
       await loadDir(basePath, stack.root, [])
     } catch (e) {
       toast((e as Error).message, 'error')
@@ -282,16 +321,25 @@ export function FilesScreen() {
           toast(`已删除 ${hit.length} 个文件，文件夹已清理`, 'success')
         }
       }
-      await loadDir(currentPath, stack.root, stack.kind === 'dir' ? stack.segments : [])
     } catch (e) {
       toast((e as Error).message, 'error')
     } finally {
+      // 成功或中途失败都刷新当前目录，避免已删除文件仍留在界面上。
+      await loadDir(currentPath, stack.root, stack.kind === 'dir' ? stack.segments : [])
       setDeletingDir(false)
+      setConfirmDir(null)
     }
   }
 
   function switchRoot(key: RootKey): void {
-    const base = roots.find((r) => r.replace(/\/+$/, '').endsWith(`/${key}`))
+    const base =
+      key === 'archive'
+        ? archiveRoot ||
+          roots.find((r) => r.replace(/\/+$/, '').endsWith('/archive')) ||
+          ''
+        : stagingRoots[0] ||
+          roots.find((r) => r.replace(/\/+$/, '').endsWith('/staging')) ||
+          ''
     if (!base) {
       toast(`未配置${key === 'archive' ? '归档' : '暂存'}目录`, 'warn')
       return
@@ -316,6 +364,7 @@ export function FilesScreen() {
   if (stack.kind === 'file') {
     return (
       <ArtifactViewer
+        key={`${stack.root}:${stack.path}`}
         root={stack.root}
         path={stack.path}
         name={stack.name}
@@ -488,12 +537,15 @@ export function FilesScreen() {
       <AppCenterModal
         open={confirmDir !== null}
         title={confirmDir ? `删除文件夹「${confirmDir.name}」` : '删除文件夹'}
-        onClose={() => setConfirmDir(null)}
+        onClose={() => {
+          if (!deletingDir) setConfirmDir(null)
+        }}
         footer={
           <div className="flex gap-2">
             <button
               type="button"
-              className="h-11 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[16px] font-medium text-[var(--ink)]"
+              disabled={deletingDir}
+              className="h-11 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[16px] font-medium text-[var(--ink)] disabled:opacity-50"
               onClick={() => setConfirmDir(null)}
             >
               取消
@@ -504,17 +556,16 @@ export function FilesScreen() {
               disabled={deletingDir}
               onClick={() => {
                 const target = confirmDir
-                setConfirmDir(null)
                 if (target) void deleteDir(target)
               }}
             >
-              删除
+              {deletingDir ? '删除中…' : '删除'}
             </button>
           </div>
         }
       >
         <p className="text-[15px] text-[var(--ink)]">
-          将删除「{confirmDir?.name}」下的全部成品文件。索引外的文件会保留、文件夹也会保留。不可恢复。
+          将删除「{confirmDir?.name}」下的全部成品文件。索引外的文件会保留；若没有索引外文件，空文件夹会一并清理。不可恢复。
         </p>
       </AppCenterModal>
     </div>
@@ -537,6 +588,7 @@ function ArtifactViewer({
   const { toast } = useOverlay()
   const refreshRooms = useAppStore((s) => s.refreshRooms)
   const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([])
+  const [loadingArtifacts, setLoadingArtifacts] = useState(true)
   const [probe, setProbe] = useState<FsProbeResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -556,10 +608,13 @@ function ArtifactViewer({
     let alive = true
     void (async () => {
       try {
-        const out = await api.listArtifacts(undefined, 500)
+        // 按路径反查单条，不受列表条数上限影响（老录像也能正常播放/删除）。
+        const out = await api.listArtifacts(undefined, 2000, path)
         if (alive) setArtifacts(out.artifacts)
       } catch {
-        // 索引没加载到不影响播放（stream 只认 id）
+        // 索引没加载到不影响后续错误提示
+      } finally {
+        if (alive) setLoadingArtifacts(false)
       }
       try {
         const sep = path.lastIndexOf('/')
@@ -610,7 +665,7 @@ function ArtifactViewer({
     }
   }
 
-  const streamUrl = artifact ? api.artifactStreamUrl(artifact.id) : null
+  const streamUrl = artifact && !loadingArtifacts ? api.artifactStreamUrl(artifact.id) : null
 
   return (
     <AppPush
@@ -633,7 +688,12 @@ function ArtifactViewer({
     >
       <div className="flex flex-col gap-4 pb-10 pt-2">
         <div className="overflow-hidden rounded-[18px] bg-black shadow-[var(--shadow-card)]">
-          {streamUrl ? (
+          {loadingArtifacts ? (
+            <div className="flex aspect-video w-full items-center justify-center gap-2 text-[13px] text-white/70">
+              <Loader2 size={16} className="animate-spin" />
+              读取索引中…
+            </div>
+          ) : streamUrl ? (
             playing ? (
               <video
                 src={streamUrl}
@@ -747,12 +807,15 @@ function ArtifactViewer({
       <AppCenterModal
         open={confirmDelete}
         title="删除录像"
-        onClose={() => setConfirmDelete(false)}
+        onClose={() => {
+          if (!busy) setConfirmDelete(false)
+        }}
         footer={
           <div className="flex gap-2">
             <button
               type="button"
-              className="h-11 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[16px] font-medium text-[var(--ink)]"
+              disabled={busy}
+              className="h-11 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[16px] font-medium text-[var(--ink)] disabled:opacity-50"
               onClick={() => setConfirmDelete(false)}
             >
               取消
@@ -763,7 +826,7 @@ function ArtifactViewer({
               disabled={busy}
               onClick={() => void remove()}
             >
-              删除
+              {busy ? '删除中…' : '删除'}
             </button>
           </div>
         }

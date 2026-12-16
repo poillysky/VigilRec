@@ -3,8 +3,8 @@
 //! 适配器只负责把各自上游的房间列表归一成 [`RoomSummary`]，HTTP 层与前端
 //! 只认这一种形状；新增一个「有列表接口」的平台不需要再复制一套响应结构。
 //!
-//! 没有列表接口的平台（如 fc2 / 长尾站点）不实现 `list_rooms`，
-//! 由 `supports_room_list` 显式声明，HTTP 层据此返回明确错误而不是空列表。
+//! 是否有在线列表能力统一由能力矩阵 `capabilities.room_list` 声明（唯一真相），
+//! 不在本模块另维护平台名单。
 
 /// 一条在线房间摘要。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -41,18 +41,6 @@ pub struct RoomSummary {
     /// 这类房间被服务端强制排在头部，观看人数可能远低于后面的房间；不标记
     /// 的话前端「观看量排序」看起来像排错了。其他平台一律 `false`。
     pub promoted: bool,
-}
-
-/// 该平台是否提供在线房间列表接口。
-///
-/// 只列**已有参考实现并落到代码**的平台：Chaturbate（联盟 onlinerooms）、
-/// Cam4（directoryCams）、CamSoda（browse/react）、Amateur.tv（filteredcams）、
-/// Pandatv（`/v1/live`，原 WinkTV）。
-pub fn supports_room_list(platform: &str) -> bool {
-    matches!(
-        platform,
-        "chaturbate" | "cam4" | "camsoda" | "amateurtv" | "pandatv" | "soop"
-    )
 }
 
 /// 2 字母国家码 → 大区（大小写不敏感）。

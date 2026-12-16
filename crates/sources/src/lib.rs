@@ -5,6 +5,8 @@
 
 pub mod adapter;
 pub mod adapters;
+pub mod add_model;
+pub mod behavior;
 pub mod capability;
 pub mod cdn;
 pub mod error;
@@ -13,9 +15,11 @@ pub mod htmlx;
 pub mod jsonx;
 pub mod kiwi;
 pub mod lineage;
+pub mod platform_ops;
 pub mod quality;
 pub mod registry;
 pub mod retry;
+pub mod room_url;
 pub mod roundoutcome;
 pub mod sidecar;
 
@@ -24,6 +28,10 @@ pub mod status;
 pub mod types;
 
 pub use adapter::{AdapterCtx, LegEndpoints, SourceAdapter};
+pub use add_model::{
+    add_model_for, all_add_models, AddModel, CandidatePage, CandidateQuery, CandidateRoom,
+    SelectorSpec,
+};
 pub use capability::{PlatformCapability, PlatformField, PlatformKind};
 pub use cdn::{cdn_candidates_for, CdnCandidateFn};
 pub use error::SourceError;

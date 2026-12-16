@@ -343,7 +343,25 @@ pub(super) fn apply_profiles(
             && path.segments[3].1.is_none()
             && path.segments[4].1.is_none()
         {
-            let want = as_str(field, value)?.trim().to_string();
+            let plat = path.segments[3].0.clone();
+            let leg = path.segments[4].0.clone();
+            if !matches!(leg.as_str(), "api" | "cdn" | "browse" | "upload") {
+                return Err(UpdateError::NotWritable(field.to_string()));
+            }
+            let raw = as_str(field, value)?.trim().to_string();
+            let old_value = cfg_profile
+                .platform_proxies
+                .get(&plat)
+                .map(|g| match leg.as_str() {
+                    "api" => g.api.clone(),
+                    "cdn" => g.cdn.clone(),
+                    "browse" => g.browse.clone(),
+                    _ => g.upload.clone(),
+                })
+                .unwrap_or_default();
+            // 掩码回写：保留旧 userinfo，只应用新 host/path。
+            let want = vigilrec_config::mask::restore_masked_proxy_userinfo(&raw, &old_value)
+                .unwrap_or(raw);
             if !want.is_empty() {
                 let host = vigilrec_config::security::strip_userinfo(&want);
                 if !host.contains("://") || host.split_once("://").is_none_or(|(_, h)| h.is_empty())
@@ -354,15 +372,12 @@ pub(super) fn apply_profiles(
                     });
                 }
             }
-            let group = cfg_profile
-                .platform_proxies
-                .entry(path.segments[3].0.clone())
-                .or_default();
-            let slot = match path.segments[4].0.as_str() {
+            let group = cfg_profile.platform_proxies.entry(plat).or_default();
+            let slot = match leg.as_str() {
                 "api" => &mut group.api,
                 "cdn" => &mut group.cdn,
                 "browse" => &mut group.browse,
-                _ => return Err(UpdateError::NotWritable(field.to_string())),
+                _ => &mut group.upload,
             };
             let old = std::mem::replace(slot, want);
             return Ok(Some(old != *slot));

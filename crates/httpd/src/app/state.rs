@@ -18,7 +18,7 @@ use vigilrec_config::obs::now_wall_ms;
 use vigilrec_config::status::{Liveness, Readiness};
 use vigilrec_config::store::ConfigStore;
 
-use super::control::{NoopControl, PostControl, RoomControl};
+use super::control::{NoopControl, PlatformOps, PostControl, RoomControl};
 use super::registry::RuntimeRegistry;
 use super::reload::{reload_ech, reload_lifecycle, reload_notify, reload_proxy};
 
@@ -93,8 +93,10 @@ pub struct AppState {
     pub runtime: Arc<RuntimeRegistry>,
     /// 文件系统白名单。
     pub fs: Arc<PathGuard>,
-    /// 录制引擎。
+    /// 录制引擎（房间生命周期）。
     pub control: Arc<dyn RoomControl>,
+    /// 平台业务操作（统一候选/登录/选项，泛型接缝）。
+    pub platform: Arc<dyn PlatformOps>,
     /// 后处理。
     pub post: Arc<dyn PostControl>,
     /// 状态库（可选：未初始化时相关端点返 503）。
@@ -162,21 +164,6 @@ pub struct AppState {
     /// `AppState` 而不是某个 `Engine` 字段里，是因为它**与录制无关**：任何
     /// 页面渲染封面都走它，而 `Engine` 在只读路由单测里根本不存在。
     pub covers: Arc<crate::cover_cache::CoverCache>,
-    /// 通用房间列表瞬时防抖（`/api/platforms/nsfw/rooms`，3s；语义缓存见 `ListCache`）。
-    ///
-    /// 放 `AppState` 的理由与 `covers` 相同：列表端点只拿到 `AppState`，
-    /// 而且要跨请求共享——放 handler 里的 `static` 会让单测之间互相污染。
-    pub nsfw_rooms_cache: Arc<
-        crate::rooms_cache::RoomsCache<
-            crate::rooms_cache::Page<vigilrec_sources::adapters::RoomSummary>,
-        >,
-    >,
-    /// Stripchat 房间列表瞬时防抖（`/api/platforms/stripchat/rooms`，3s；语义缓存见 `ListCache`）。
-    pub stripchat_rooms_cache: Arc<
-        crate::rooms_cache::RoomsCache<
-            crate::rooms_cache::Page<vigilrec_sources::adapters::stripchat::StripchatRoom>,
-        >,
-    >,
 }
 
 impl std::fmt::Debug for AppState {
@@ -263,6 +250,7 @@ impl AppState {
             runtime: Arc::new(RuntimeRegistry::new()),
             fs: Arc::new(fs),
             control: Arc::new(NoopControl),
+            platform: Arc::new(NoopControl),
             post: Arc::new(NoopControl),
             repo: None,
             started_ms: i64::try_from(now_wall_ms()).unwrap_or(0),
@@ -274,8 +262,6 @@ impl AppState {
             predictor: None,
             cdn: None,
             covers: Arc::new(crate::cover_cache::CoverCache::new()),
-            nsfw_rooms_cache: Arc::new(crate::rooms_cache::RoomsCache::new()),
-            stripchat_rooms_cache: Arc::new(crate::rooms_cache::RoomsCache::new()),
         }
     }
 
@@ -333,113 +319,6 @@ impl AppState {
         self.control.mouflon_sync().await
     }
 
-    /// 鲍鱼子平台列表（委托录制引擎，见 `RoomControl::baoyu_platforms`）。
-    pub async fn baoyu_platforms(
-        &self,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuSubPlatform>, ApiError> {
-        self.control.baoyu_platforms().await
-    }
-
-    /// 鲍鱼子平台房间列表。
-    pub async fn baoyu_rooms(
-        &self,
-        plat_id: i64,
-        keyword: &str,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuRoom>, ApiError> {
-        self.control.baoyu_rooms(plat_id, keyword).await
-    }
-
-    /// 鲍鱼强制登录。
-    pub async fn baoyu_login(&self) -> Result<bool, ApiError> {
-        self.control.baoyu_login().await
-    }
-
-    /// 鲍鱼游客登录（委托录制引擎，见 `RoomControl::baoyu_guest_login`）。
-    pub async fn baoyu_guest_login(&self) -> Result<bool, ApiError> {
-        self.control.baoyu_guest_login().await
-    }
-
-    /// 鲍鱼登录态快照（委托录制引擎，见 `RoomControl::baoyu_token_state`）。
-    pub async fn baoyu_token_state(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::baoyu::TokenState, ApiError> {
-        self.control.baoyu_token_state().await
-    }
-
-    /// Pandatv 强制账密登录。
-    pub async fn pandatv_login(&self) -> Result<(), ApiError> {
-        self.control.pandatv_login().await
-    }
-
-    /// Pandatv 登录态三态。
-    pub async fn pandatv_state(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::pandatv::LoginState, ApiError> {
-        self.control.pandatv_state().await
-    }
-
-    /// SOOP 强制账密登录（含官方复检）。
-    pub async fn soop_login(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
-        self.control.soop_login().await
-    }
-
-    /// SOOP 登录态两态+网络位。
-    pub async fn soop_state(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
-        self.control.soop_state().await
-    }
-
-    /// SOOP 动态分类树（一级+二级，接口下发）。
-    pub async fn soop_categories(
-        &self,
-    ) -> Result<Vec<vigilrec_sources::adapters::soop::SoopCategoryTheme>, ApiError> {
-        self.control.soop_categories().await
-    }
-
-    /// 多彩子平台列表（委托录制引擎，见 `RoomControl::duocai_platforms`）。
-    pub async fn duocai_platforms(
-        &self,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuSubPlatform>, ApiError> {
-        self.control.duocai_platforms().await
-    }
-
-    /// 多彩子平台房间列表。
-    pub async fn duocai_rooms(
-        &self,
-        plat_id: i64,
-        keyword: &str,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuRoom>, ApiError> {
-        self.control.duocai_rooms(plat_id, keyword).await
-    }
-
-    /// 多彩强制登录。
-    pub async fn duocai_login(&self) -> Result<bool, ApiError> {
-        self.control.duocai_login().await
-    }
-
-    /// 多彩游客登录。
-    pub async fn duocai_guest_login(&self) -> Result<bool, ApiError> {
-        self.control.duocai_guest_login().await
-    }
-
-    /// 多彩登录态快照。
-    pub async fn duocai_token_state(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::baoyu::TokenState, ApiError> {
-        self.control.duocai_token_state().await
-    }
-
-    /// BIGO 官网在线房间列表（委托录制引擎，见 `RoomControl::bigo_rooms`）。
-    pub async fn bigo_rooms(
-        &self,
-        tab: &str,
-    ) -> Result<Vec<vigilrec_sources::adapters::bigo::BigoRoom>, ApiError> {
-        self.control.bigo_rooms(tab).await
-    }
-
     /// 添加房间前的平台预校验（委托录制引擎，见 `RoomControl::precheck_room`）。
     pub async fn precheck_room(
         &self,
@@ -449,54 +328,17 @@ impl AppState {
         self.control.precheck_room(platform, url).await
     }
 
-    /// Stripchat 在线房间列表（委托录制引擎，见 `RoomControl::stripchat_rooms`）。
-    pub async fn stripchat_rooms(
-        &self,
-        tab: &str,
-        sort: &str,
-        tag: &str,
-        limit: u32,
-        offset: u32,
-    ) -> Result<
-        (
-            Vec<vigilrec_sources::adapters::stripchat::StripchatRoom>,
-            u64,
-        ),
-        ApiError,
-    > {
-        self.control
-            .stripchat_rooms(tab, sort, tag, limit, offset)
-            .await
-    }
-
-    /// FC2 在线房间列表（委托录制引擎，见 `RoomControl::fc2_rooms`）。
-    pub async fn fc2_rooms(
-        &self,
-        tab: &str,
-        limit: u32,
-        offset: u32,
-    ) -> Result<(Vec<vigilrec_sources::adapters::fc2::Fc2Room>, u64), ApiError> {
-        self.control.fc2_rooms(tab, limit, offset).await
-    }
-
-    /// 通用在线房间列表（委托录制引擎，见 `RoomControl::nsfw_rooms`）。
-    pub async fn nsfw_rooms(
-        &self,
-        platform: &str,
-        tab: &str,
-        region: &str,
-        limit: u32,
-        offset: u32,
-    ) -> Result<(Vec<vigilrec_sources::adapters::RoomSummary>, u64), ApiError> {
-        self.control
-            .nsfw_rooms(platform, tab, region, limit, offset)
-            .await
-    }
-
     /// 换录制引擎。
     #[must_use]
     pub fn with_control(mut self, control: Arc<dyn RoomControl>) -> Self {
         self.control = control;
+        self
+    }
+
+    /// 换平台业务操作实现（统一候选/登录/选项）。
+    #[must_use]
+    pub fn with_platform(mut self, platform: Arc<dyn PlatformOps>) -> Self {
+        self.platform = platform;
         self
     }
 

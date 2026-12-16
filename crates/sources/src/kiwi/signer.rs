@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::bootstrap::bootstrap_session;
 use super::pb::{pb_int, pb_string, PbValue};
-use super::ws::{KiwiEndpoint, WsClient, ENDPOINT_9648, ENDPOINT_9875};
+use super::ws::{endpoint_9648, endpoint_9875, KiwiEndpoint, WsClient};
 use super::KiwiError;
 
 /// Agora 真实 App ID。所有鲍鱼系 Agora 子平台共用。
@@ -44,7 +44,7 @@ pub struct Cred {
     pub token: String,
 }
 
-/// 用本地 kiwi 游客身份直连 9875 签发 Agora token。
+/// 用本地 kiwi 游客身份签 Agora token（优先 9648 主网关，失败回落 9875）。
 pub struct Signer {
     identity: Identity,
     timeout: Duration,
@@ -65,11 +65,11 @@ impl Signer {
     /// **9648（kiwi_go，服务器节点池）优先，9875 旧网关最后兜底**（2026-12-15 实测
     /// 9875 长年握手超时；9648 的节点池候选能签）。两个入口用同一个 kiwi 身份。
     pub fn sign(&self, channel: &str, uid: &str) -> Result<Cred, KiwiError> {
-        match self.sign_on(ENDPOINT_9648, channel, uid) {
+        match self.sign_on(endpoint_9648(), channel, uid) {
             Ok(c) => Ok(c),
             Err(first) => {
                 tracing::warn!(channel, error = %first, "kiwi 9648 签发失败，尝试 9875 兜底");
-                match self.sign_on(ENDPOINT_9875, channel, uid) {
+                match self.sign_on(endpoint_9875(), channel, uid) {
                     Ok(c) => Ok(c),
                     Err(second) => Err(KiwiError::msg(format!(
                         "9648 与 9875 均签发失败: 9648={first}; 9875={second}"
@@ -103,7 +103,7 @@ impl Signer {
 
         let mut last: Option<KiwiError> = None;
         for _ in 0..2 {
-            match self.generate(endpoint, channel, uid) {
+            match self.generate(endpoint.clone(), channel, uid) {
                 Ok(token) if token.starts_with("007e") => {
                     return Ok(Cred {
                         app_id: super::env_param("DUOCAI_AGORA_APP_ID", APP_ID),
@@ -139,7 +139,7 @@ impl Signer {
         let mut client = WsClient::connect_any(
             &self.identity.jwt,
             &session,
-            endpoint,
+            endpoint.clone(),
             (timeout / 3).max(Duration::from_millis(800)),
         )?;
         let t_connect = t0.elapsed();

@@ -105,6 +105,36 @@ impl Config {
     /// 头，端点本身没法鉴权。所以监听地址必须是回环或内网——绑到公网网卡等于
     /// 把主播画面公开给任何扫到这个端口的人。
     fn validate_relay(&self) -> Result<(), ValidateError> {
+        // public_url 任何时候非空都校验：先配好反代再开转发是常见顺序，
+        // 不该等到开启那一刻才发现地址写错。
+        let public_url = self.relay.public_url.trim();
+        if !public_url.is_empty() {
+            let rest = public_url
+                .strip_prefix("https://")
+                .or_else(|| public_url.strip_prefix("http://"));
+            let Some(rest) = rest else {
+                return Err(ValidateError::new(
+                    "relay.public_url",
+                    "必须以 http:// 或 https:// 开头",
+                ));
+            };
+            if rest.is_empty()
+                || rest.contains('/')
+                || rest.contains('?')
+                || rest.contains('#')
+                || rest.contains('@')
+                || rest.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+                })
+            {
+                return Err(ValidateError::new(
+                    "relay.public_url",
+                    "只填写源地址（如 https://vigil.example.com），不要带路径或查询串",
+                ));
+            }
+        }
         if !self.relay.enabled {
             return Ok(());
         }

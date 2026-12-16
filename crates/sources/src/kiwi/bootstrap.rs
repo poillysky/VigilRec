@@ -11,8 +11,6 @@ use std::time::{Duration, Instant};
 use super::crypto::{base64_decode, decode_hex, hex_encode, rand_bytes, xor_byte};
 use super::KiwiError;
 
-const BOOTSTRAP_HOST: &str = "75a89a88ffdd4b5eab6d58994a3854a0.aliyunl.com";
-const BOOTSTRAP_PORT: u16 = 8003;
 const BOOTSTRAP_CONV: u32 = 0x0bea_d30f;
 const BOOTSTRAP_XOR: u8 = 0x3f;
 /// 参考实现的兜底入口。
@@ -75,6 +73,11 @@ fn pool_cache() -> &'static PoolCache {
     C.get_or_init(|| Mutex::new(None))
 }
 
+/// 丢弃节点池缓存（Kiwi 网关参数热更新后调用）。
+pub(crate) fn reset_pool() {
+    *pool_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// 进程级节点池（10 分钟缓存）：业务主机动态解析用，失败回退调用方的静态常量。
 pub(crate) fn pool_cached(timeout: Duration) -> Result<Arc<NodePool>, KiwiError> {
     {
@@ -115,11 +118,12 @@ fn bootstrap_once(timeout: Duration) -> Result<NodePool, KiwiError> {
     let umid = make_umid();
     let android_id = hex_encode(&rand_bytes(8));
 
-    let addr = (BOOTSTRAP_HOST, BOOTSTRAP_PORT)
+    let net = super::net();
+    let addr = (net.bootstrap_host.as_str(), net.bootstrap_port)
         .to_socket_addrs()
         .ok()
         .and_then(|mut it| it.next())
-        .unwrap_or_else(|| SocketAddr::from((BOOTSTRAP_FALLBACK_IP, BOOTSTRAP_PORT)));
+        .unwrap_or_else(|| SocketAddr::from((BOOTSTRAP_FALLBACK_IP, net.bootstrap_port)));
 
     let pkt = build_bootstrap_packet(&umid, &android_id);
     let sock = UdpSocket::bind("0.0.0.0:0")?;

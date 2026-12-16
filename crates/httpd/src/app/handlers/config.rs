@@ -200,7 +200,9 @@ pub(crate) async fn put_raw_config(
 /// 正是后者——整份写回时漏判一次就等于销毁全部凭据。
 pub(crate) fn contains_mask(v: &Value) -> bool {
     match v {
-        Value::String(s) => vigilrec_config::mask::is_masked(s),
+        Value::String(s) => {
+            vigilrec_config::mask::is_masked(s) || vigilrec_config::mask::has_masked_userinfo(s)
+        }
         Value::Array(items) => items.iter().any(contains_mask),
         Value::Object(map) => map.values().any(contains_mask),
         _ => false,

@@ -66,6 +66,11 @@ struct CdnStateGuard {
 
 impl CdnStateGuard {
     fn export(&self) {
+        // 清缓存后 selector 已 reset 为空：不要用空 JSON 把刚删掉的缓存文件又写回来。
+        if self.selector.is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+            return;
+        }
         if let Some(parent) = self.path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 tracing::warn!(path = %parent.display(), error = %e, "CDN 选路状态目录创建失败");
@@ -244,6 +249,34 @@ pub fn build_with(
                 .map_err(|e| format!("状态库不可读：{e}"))
         });
     }
+    {
+        // 录制与后处理都依赖 ffmpeg/ffprobe；缺失时进程能起但所有房间都会失败，
+        // 用 `/readyz` 提前暴露（`/healthz` 仍只判存活，方便编排区分排障）。
+        let store_probe = store.clone();
+        readiness.register("ffmpeg", move || {
+            let cfg = store_probe.load_full();
+            if !tool_available(&cfg.recorder.ffmpeg_path) {
+                return Err(format!(
+                    "找不到 ffmpeg：{}（检查 PATH 或配置 update.tools_dir / recorder.ffmpeg_path）",
+                    cfg.recorder.ffmpeg_path
+                ));
+            }
+            if !tool_available(&cfg.recorder.ffprobe_path) {
+                return Err(format!(
+                    "找不到 ffprobe：{}（检查 PATH 或配置 update.tools_dir / recorder.ffprobe_path）",
+                    cfg.recorder.ffprobe_path
+                ));
+            }
+            Ok(())
+        });
+    }
+    if !tool_available(&cfg_now.recorder.ffmpeg_path) {
+        tracing::warn!(
+            ffmpeg = %cfg_now.recorder.ffmpeg_path,
+            ffprobe = %cfg_now.recorder.ffprobe_path,
+            "未找到 ffmpeg/ffprobe，录制将无法启动；请安装到 PATH 或运行 scripts/fetch-ffmpeg.sh"
+        );
+    }
     // StateHub 是房间实时状态的唯一权威：引擎写、httpd 的 SSE 订阅读，必须同一份。
     let state_hub = Arc::new(Mutex::new(vigilrec_capture::StateHub::new()));
     let state = Arc::new(
@@ -321,6 +354,7 @@ pub fn build_with(
         Arc::try_unwrap(state)
             .map_err(|_| WireError::Post("AppState 在装配期被意外共享".to_string()))?
             .with_control(engine.clone())
+            .with_platform(engine.clone())
             .with_post(engine.clone())
             // `/api/cache` 需要数据目录与预测引擎：清缓存时同步清内存模型，
             // 只删文件会让「样本 0 条但预测照旧」。
@@ -345,6 +379,7 @@ pub fn build_with(
         state.legs.client(vigilrec_net::ProxyLeg::Api),
     );
     relay.set_ffmpeg(cfg_now.recorder.ffmpeg_path.clone());
+    relay.set_work_dir(crate::relay::work_dir(&layout.state_dir()));
 
     // 配置文件监听（L0-7）：手改 `config.yml` 也要生效。
     //
@@ -396,6 +431,28 @@ pub fn build_with(
     })
 }
 
+/// 命令是否可用：显式路径判 `is_file`，裸命令名沿 `PATH` 查找。
+fn tool_available(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = std::path::Path::new(trimmed);
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+    if path.is_absolute() || has_sep {
+        return path.is_file();
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(trimmed).is_file() || dir.join(format!("{trimmed}.exe")).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 /// 构造后处理服务。
 ///
 /// 通知接缝只在**配了东西**时才注入：`alert.channels` 里没有 discord/telegram、
@@ -409,10 +466,22 @@ fn build_post(
     client: vigilrec_notify::Client,
     upload_client: vigilrec_notify::Client,
 ) -> PostService {
-    let modules_dir = std::env::current_exe()
+    // 二进制旁（裸机部署）优先；容器里二进制在 /usr/local/bin 而模块常挂在
+    // 工作目录 `/app/modules`，找不到时回落到 cwd/modules。
+    let exe_modules = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("modules")))
-        .unwrap_or_else(|| std::path::PathBuf::from("modules"));
+        .and_then(|p| p.parent().map(|d| d.join("modules")));
+    let modules_dir = match exe_modules {
+        Some(d) if d.is_dir() => d,
+        other => {
+            let cwd_modules = std::path::PathBuf::from("modules");
+            if cwd_modules.is_dir() {
+                cwd_modules
+            } else {
+                other.unwrap_or_else(|| std::path::PathBuf::from("modules"))
+            }
+        }
+    };
     // meta 与状态库同根：后处理进度落在 `data/state/meta/` 下，与
     // `data/state/VigilRec.redb` 平级，备份/迁移时整目录搬走即可。
     let meta_root = state_dir.join("meta");

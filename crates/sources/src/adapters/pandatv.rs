@@ -644,11 +644,11 @@ async fn post_form_app(
     Ok(http.post(url, &headers, body).await?)
 }
 
-/// 档位策略：`extra.preferred_resolution` 非 0 时取最接近该短边的变体，
+/// 档位策略：`extra.quality` 非 0 时取最接近该短边的变体，
 /// 否则最高带宽（同 streamget `get_play_url_list` 按 BANDWIDTH 降序取 OD）。
 fn variant_policy(ctx: &AdapterCtx) -> VariantPolicy {
     ctx.platform_cfg()
-        .and_then(|c| c.extra.get("preferred_resolution"))
+        .and_then(|c| c.extra.get("quality"))
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|h| *h > 0)
         .map(VariantPolicy::MaxHeight)
@@ -657,15 +657,17 @@ fn variant_policy(ctx: &AdapterCtx) -> VariantPolicy {
 
 /// `errorData.code` → 语义态。
 ///
-/// 付费房（`needCoinPurchase`/`needUnlimitItem`）归 `Ticket`：yt-dlp 把两者当两个
+/// 付费房（`needCoinPurchase`/`needUnlimitItem`）归 `Ticket`/`Point`：yt-dlp 把两者当两个
 /// 不同的「付费才能看」错误，与密码房（`needPw`/`wrongPw`）语义不同，混成 `Private`
-/// 会让用户去查密码。本机没有购买凭据，`Ticket` 同样不会开录。
+/// 会让用户去查密码。本机没有购买凭据，`Ticket`/`Point` 同样不会开录；
+/// 扣币房与 FC2 统一用 `Point`（积分）表示，同时保留 `POINT` 标志位兜底。
 fn status_for_error(code: &str) -> Option<LiveStatus> {
     match code.trim() {
         "castEnd" => Some(LiveStatus::Offline),
         "needAdult" | "needLogin" => Some(LiveStatus::AuthRequired),
         "needPw" | "wrongPw" => Some(LiveStatus::Private),
-        "needCoinPurchase" | "needUnlimitItem" => Some(LiveStatus::Ticket),
+        "needCoinPurchase" => Some(LiveStatus::Point),
+        "needUnlimitItem" => Some(LiveStatus::Ticket),
         // 代理/机房 IP 被风控时 `live/play` 返回 403 + `errorData.code=block`。
         "block" => Some(LiveStatus::Restricted),
         _ => None,
@@ -1052,10 +1054,7 @@ impl SourceAdapter for PandaTv {
             });
         }
         if info.status == 429 {
-            return Err(SourceError::RateLimited {
-                message: "pandatv member/bj 429".into(),
-                retry_after: None,
-            });
+            return Ok(Probe::offline(id, LiveStatus::RateLimited));
         }
         if !(200..300).contains(&info.status) {
             return Ok(Probe::offline(id, LiveStatus::Unknown));
@@ -1106,6 +1105,12 @@ impl SourceAdapter for PandaTv {
                 cover: None,
                 opaque: None,
             });
+        }
+        if play.status == 429 {
+            return Ok(Probe::offline(
+                if nick.is_empty() { id } else { nick },
+                LiveStatus::RateLimited,
+            ));
         }
         // `live/play` 的业务错误统一走 400，必须解析响应体而不是按状态码丢弃。
         if !(200..300).contains(&play.status) && play.status != 400 {
@@ -1357,10 +1362,11 @@ mod tests {
         );
         assert_eq!(status_for_error("needPw"), Some(LiveStatus::Private));
         assert_eq!(status_for_error("wrongPw"), Some(LiveStatus::Private));
-        // 付费场不是私密：yt-dlp 把它们当两个独立的「需要付费」错误。
+        // 付费场不是私密：yt-dlp 把它们当两个独立的「需要付费」错误；
+        // 扣币房与 FC2 统一用 Point（积分），道具门票用 Ticket。
         assert_eq!(
             status_for_error("needCoinPurchase"),
-            Some(LiveStatus::Ticket)
+            Some(LiveStatus::Point)
         );
         assert_eq!(
             status_for_error("needUnlimitItem"),

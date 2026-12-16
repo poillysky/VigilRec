@@ -46,11 +46,16 @@ impl RetryPolicy {
     /// 平台状态 → 建议暂停时长（`None` = 常规轮询）。
     pub fn for_status(&self, status: LiveStatus) -> Option<Duration> {
         match status {
-            LiveStatus::Public | LiveStatus::Offline | LiveStatus::Unknown => None,
+            LiveStatus::Public | LiveStatus::Offline | LiveStatus::Idle | LiveStatus::Unknown => {
+                None
+            }
             LiveStatus::Private
+            | LiveStatus::VirtualPrivate
             | LiveStatus::P2P
             | LiveStatus::GroupShow
             | LiveStatus::Ticket
+            | LiveStatus::Point
+            | LiveStatus::PerMinute
             | LiveStatus::Stalled => Some(Duration::from_secs(self.private_secs)),
             LiveStatus::LongOffline => Some(Duration::from_secs(self.long_offline_secs)),
             LiveStatus::NotFound => Some(Duration::from_secs(self.not_found_secs)),

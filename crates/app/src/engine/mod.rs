@@ -139,6 +139,7 @@ mod finalize;
 mod helpers;
 mod hooks;
 mod lifecycle;
+mod platform_ops;
 mod probe;
 mod room_state;
 mod run;
@@ -552,8 +553,8 @@ impl Engine {
     }
 
     /// 读取最近一次会话失败（错误码 + 时刻），供调度器判断「主播离线」冷却。
-    pub(crate) fn last_error_code_at(&self, room_id: &str) -> Option<(String, i64)> {
-        self.runtime.get(room_id).last_error.map(|e| (e.code, e.at))
+    pub(crate) fn last_no_media_at(&self, room_id: &str) -> Option<i64> {
+        self.rooms.last_no_media_at(room_id)
     }
 
     /// 清掉房间的最近错误显示。
@@ -888,6 +889,88 @@ impl Engine {
         self.client_for_leg(&profile, &room.platform, vigilrec_config::ProfileLeg::Api)
     }
 
+    /// 转推用：按取流计划声明的出口腿（`plan.proxy`）选客户端。
+    ///
+    /// 之前转推固定拿全局 api 腿客户端，`Cdn` 腿的 BIGO/Stripchat 等计划会
+    /// 走错代理。这里与录制路径复用同一套 `plan_leg` + `client_for_leg`。
+    pub(crate) fn relay_http_for(&self, room_id: &str, plan: &StreamPlan) -> Arc<dyn HttpClient> {
+        let cfg = self.store.load_full();
+        let Some(room) = self.room_cfg(&cfg, room_id) else {
+            return self.direct_client();
+        };
+        self.relay_http_with_room(&cfg, &room, plan)
+    }
+
+    /// 转推用（未加入配置的全平台房间）：按平台+URL 临时构造的房间选客户端。
+    pub(crate) fn relay_http_for_ext(
+        &self,
+        platform: &str,
+        url: &str,
+        plan: &StreamPlan,
+    ) -> Arc<dyn HttpClient> {
+        let cfg = self.store.load_full();
+        let room = vigilrec_config::RoomConfig {
+            platform: platform.to_string(),
+            url: url.to_string(),
+            name: String::new(),
+            enabled: Some(true),
+            important: false,
+            profile: None,
+        };
+        self.relay_http_with_room(&cfg, &room, plan)
+    }
+
+    fn relay_http_with_room(
+        &self,
+        cfg: &Arc<Config>,
+        room: &vigilrec_config::RoomConfig,
+        plan: &StreamPlan,
+    ) -> Arc<dyn HttpClient> {
+        let profile = self.profile_for(room, cfg);
+        match plan_leg(plan) {
+            Some(leg) => self.client_for_leg(&profile, &room.platform, leg),
+            None => self.direct_client(),
+        }
+    }
+
+    /// 转推用：按取流计划解析出的代理 URL（RTMP/Native 裸协议需要原始地址）。
+    pub(crate) fn relay_proxy_for(&self, room_id: &str, plan: &StreamPlan) -> Option<String> {
+        let cfg = self.store.load_full();
+        let room = self.room_cfg(&cfg, room_id)?;
+        self.relay_proxy_with_room(&cfg, &room, plan)
+    }
+
+    /// 转推用（未加入配置的全平台房间）：按平台+URL 临时构造的房间解析代理 URL。
+    pub(crate) fn relay_proxy_for_ext(
+        &self,
+        platform: &str,
+        url: &str,
+        plan: &StreamPlan,
+    ) -> Option<String> {
+        let cfg = self.store.load_full();
+        let room = vigilrec_config::RoomConfig {
+            platform: platform.to_string(),
+            url: url.to_string(),
+            name: String::new(),
+            enabled: Some(true),
+            important: false,
+            profile: None,
+        };
+        self.relay_proxy_with_room(&cfg, &room, plan)
+    }
+
+    fn relay_proxy_with_room(
+        &self,
+        cfg: &Arc<Config>,
+        room: &vigilrec_config::RoomConfig,
+        plan: &StreamPlan,
+    ) -> Option<String> {
+        let profile = self.profile_for(room, cfg);
+        plan_leg(plan)
+            .map(|leg| profile.proxy_for(&room.platform, leg))
+            .filter(|p| !p.trim().is_empty())
+    }
+
     /// 本房间三条腿的出口（适配器按腿发请求用）。
     ///
     /// 三腿一起给：适配器在 `resolve` 里可能同时打 api（房间详情）和 cdn
@@ -910,6 +993,8 @@ impl Engine {
         profile: &ResolvedProfile,
         http: Arc<dyn HttpClient>,
     ) -> AdapterCtx {
+        // Kiwi 网关参数（鲍鱼/多彩共用）每次装配上下文时与当前配置同步。
+        vigilrec_sources::kiwi::sync_from_config(cfg);
         AdapterCtx {
             http,
             cfg: cfg.clone(),

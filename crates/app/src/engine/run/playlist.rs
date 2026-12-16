@@ -599,7 +599,7 @@ impl Engine {
                 // 与 run 结束合并共用房间级串行锁（`merge_gates`），避免同批
                 // 分片被并发读取/删源。只处理已满组，末尾未满组留待后续
                 // （对齐参考 `sealed_only=true`）。
-                if c.cfg.output.archive_merge_enabled && run_id.is_some() {
+                if run_id.is_some() {
                     if let Some(engine) = self.arc() {
                         engine.spawn_rolling_merge(
                             c.cfg,

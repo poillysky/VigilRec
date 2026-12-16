@@ -1,6 +1,6 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { useAppStore } from '@/lib/stores/app'
 import { FolderPicker } from '@/components/ui/FolderPicker'
 import { SelectField } from '@/components/ui/SelectField'
@@ -26,6 +26,8 @@ export interface ConfigField {
   unitScale?: number
   /** 0 = 用默认：界面显示默认数值（defaultValue）而不是 0；不改则仍存 0 */
   zeroIsDefault?: boolean
+  /** 可清空：失焦为空时提交 null（后端删除该可选参数/回落默认） */
+  optional?: boolean
   /** 显示用的默认值：zeroIsDefault 时 0 显示它；文本为空时也显示它（只影响显示） */
   defaultValue?: string
 }
@@ -61,10 +63,13 @@ export function ConfigFields({
   title,
   fields,
   note,
+  leading,
 }: {
   title?: string
   fields: ConfigField[]
   note?: string
+  /** 渲染在同一张 ios-group 卡片最前面的自定义行（如开关） */
+  leading?: ReactNode
   /** 不显示字段的点路径（已不再渲染路径，保留仅为兼容调用方） */
   hidePath?: boolean
 }) {
@@ -80,7 +85,13 @@ export function ConfigFields({
     const out: Record<string, string> = {}
     for (const f of fields) {
       const v = readPath(settings, f.path)
-      if (v === undefined || v === null) {
+      if (f.kind === 'select') {
+        // 配置里是空串/未知值时（如 agora.audio_mode 默认空=copy），显示第一个
+        // 选项而不是占位「请选择」——首项就是该字段的默认语义。
+        const raw = v === undefined || v === null ? '' : String(v)
+        const opts = f.options ?? []
+        out[f.path] = (opts.find((o) => o.value === raw) ?? opts[0])?.value ?? raw
+      } else if (v === undefined || v === null) {
         out[f.path] = ''
       } else if (f.unitScale) {
         const n = Number(v) / f.unitScale
@@ -96,14 +107,38 @@ export function ConfigFields({
     return out
   }, [fields, settings])
 
-  async function save(path: string, raw: string, kind: FieldKind, scale?: number): Promise<void> {
+  async function save(
+    path: string,
+    raw: string,
+    kind: FieldKind,
+    scale?: number,
+    min?: number,
+    optional?: boolean,
+  ): Promise<void> {
     let value: unknown = raw
-    if (kind === 'bool') {
+    if (raw.trim() === '' && optional) {
+      value = null
+    } else if (kind === 'bool') {
       value = raw === 'true'
     } else if (kind === 'number') {
-      const n = Number(raw)
+      const trimmed = raw.trim()
+      if (trimmed === '') {
+        // 清空数字框不能偷偷保存成 0：撤销草稿，恢复显示原值。
+        setDraft((d) => {
+          const next = { ...d }
+          delete next[path]
+          return next
+        })
+        toast('请输入数字', 'warn')
+        return
+      }
+      const n = Number(trimmed)
       if (!Number.isFinite(n)) {
         toast('请输入数字', 'warn')
+        return
+      }
+      if (min !== undefined && n < min) {
+        toast(`不能小于 ${min}`, 'warn')
         return
       }
       value = scale ? n * scale : n
@@ -128,6 +163,12 @@ export function ConfigFields({
     <div>
       {title ? <div className="ios-group-title">{title}</div> : null}
       <div className="ios-group">
+        {leading ? (
+          <>
+            {leading}
+            {fields.length > 0 && <div className="ml-4 h-px bg-[var(--hairline)]" />}
+          </>
+        ) : null}
         {fields.map((f, i) => (
           <div key={f.path}>
             {i > 0 && <div className="ml-4 h-px bg-[var(--hairline)]" />}
@@ -153,7 +194,7 @@ export function ConfigFields({
                   disabled={busy}
                   onChange={() => void save(f.path, values[f.path] === 'true' ? 'false' : 'true', 'bool')}
                 />
-              ) : f.kind === 'text' && /\.(root|dir|path)$/.test(f.path) ? (
+              ) : f.kind === 'text' && /\.(root|dir|path|staging|archive)$/.test(f.path) ? (
                 <div className="flex min-w-0 items-center gap-1">
                   <input
                     type="text"
@@ -193,7 +234,7 @@ export function ConfigFields({
                     const cur = draft[f.path]
                     if (cur === undefined) return
                     if (cur === values[f.path]) return
-                    void save(f.path, e.target.value, f.kind, f.unitScale)
+                    void save(f.path, e.target.value, f.kind, f.unitScale, f.min, f.optional)
                   }}
                 />
               </span>

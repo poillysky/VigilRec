@@ -561,6 +561,15 @@ impl CdnSelector {
         out
     }
 
+    /// 是否没有任何可落盘的状态（统计与主机清单皆空）。
+    ///
+    /// 清缓存后 `reset()` 会把两者清空；退出时守卫据此跳过写盘/清掉旧文件，
+    /// 不再把空的 `cdn_selector.json` 重新写回来。
+    pub fn is_empty(&self) -> bool {
+        let g = self.inner.lock();
+        g.stats.is_empty() && g.hosts.is_empty()
+    }
+
     /// 导出全部状态为 JSON（整存整取，跨进程重启继续累积）。
     pub fn export_state(&self) -> String {
         let g = self.inner.lock();

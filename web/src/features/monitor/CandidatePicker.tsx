@@ -4,217 +4,140 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Loader2, Search, Video, X } from 'lucide-react'
 import { api } from '@/lib/api/client'
 import { coverUrl } from '@/lib/api/cover'
+import type { AddModel, CandidateRoom } from '@/lib/api/types'
 import { AppPush } from '@/components/ui/AppPush'
+import { SelectField } from '@/components/ui/SelectField'
 import { SmartCover } from '@/components/ui/SmartCover'
 import { useOverlay } from '@/components/overlay/OverlayContext'
-import { roomTypeBadge } from './useRoomRuntime'
 import { cn } from '@/lib/utils'
-
-export type CandKind = 'baoyu' | 'duocai' | 'bigo' | 'stripchat' | 'fc2' | 'nsfw' | 'raw'
-
-export interface CandItem {
-  /** 唯一键（房间号 / 主播名 / 原始输入） */
-  key: string
-  name: string
-  title: string
-  cover: string | null
-  online: boolean
-  viewers: number
-  adult?: boolean
-  /** 鲍鱼房间类型（App 原生枚举）：0 免费 / 1 门票 / 2 计时 / 3 密码 / 4 等级。 */
-  roomType?: number
-  /** 建房间用的 url；raw 模式下就是用户输入的原串 */
-  url: string
-}
 
 const PAGE_SIZE = 60
 
-function baoyuRoomTypeBadge(roomType: number | undefined, kind: CandKind) {
-  if (kind !== 'baoyu') return null
-  return roomTypeBadge(roomType)
+/** 角标配色档（与后端 CandidateBadge.tone 对齐）。 */
+const TONE_CLS: Record<string, string> = {
+  amber: 'bg-amber-500 text-white',
+  sky: 'bg-sky-500 text-white',
+  violet: 'bg-violet-500 text-white',
+  rose: 'bg-rose-500 text-white',
+  muted: 'bg-slate-500/85 text-white',
+}
+
+export type PickerMode = 'search' | 'browse'
+
+interface RoomTypeOption {
+  value: number
+  label: string
+  tone: string
+}
+
+function matchesRoomType(it: CandidateRoom, rt: RoomTypeOption): boolean {
+  const { badges } = it
+  // 0 = 免费：无房间类型/付费/PK 任一付费角标（鲍鱼免费大厅、多彩免费房）。
+  if (rt.value === 0) {
+    return !badges.some((b) => b.kind === 'room_type' || b.kind === 'paid' || b.kind === 'pk')
+  }
+  // 多彩「付费」聚合按场/按分钟（paid 角标）。
+  if (rt.label === '付费') return badges.some((b) => b.kind === 'paid')
+  return badges.some((b) => b.label === rt.label)
 }
 
 /**
- * 在线房间候选页（添加直播间第二步）。
- * 「添加」按钮直接推进来的 AppPush 子页（原 AppCenterModal 弹窗）。
+ * 统一候选确认页（添加直播间第二步，两种方式共用）：
+ * - `search`：方式一 —— 把 textarea 输入带到平台搜索，展示匹配候选；
+ *   无列表能力的平台（resolve_only）由后端把输入解析成单个候选。
+ * - `browse`：方式二 —— 展示平台全量房间列表，页内搜索框走服务端搜索。
  *
- * - 聚合平台 / BIGO / NSFW 一次拉全量，搜索走本地过滤
- * - Stripchat / FC2 / NSFW 支持分页「加载更多」
- * - raw 模式：把用户输入的每一行作为候选，逐行调 `testPlatform` 探测
+ * 两个入口最终都通过 `onConfirm` 走批量添加进监控列表。
  */
 export function CandidatePickerPage({
-  kind,
   platform,
-  subPlatform,
-  tab,
-  region,
-  adult,
-  initialLines,
+  addModel,
+  selectors,
+  roomTypes,
+  mode,
+  initialQuery,
   onBack,
   onConfirm,
 }: {
-  kind: CandKind
   platform: string
-  subPlatform?: number
-  tab?: string
-  region?: string
-  adult?: string
-  initialLines?: string[]
+  addModel: AddModel
+  selectors: Record<string, string>
+  roomTypes: RoomTypeOption[]
+  mode: PickerMode
+  initialQuery?: string
   onBack: () => void
-  onConfirm: (items: CandItem[]) => Promise<void> | void
+  onConfirm: (items: CandidateRoom[]) => Promise<void> | void
 }) {
   const { toast } = useOverlay()
-  const [items, setItems] = useState<CandItem[]>([])
+  const [items, setItems] = useState<CandidateRoom[]>([])
   const [selected, setSelected] = useState<Set<string>>(new Set())
-  const [q, setQ] = useState('')
+  const [q, setQ] = useState(() => (mode === 'search' ? (initialQuery ?? '') : ''))
   const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
-  const [offset, setOffset] = useState(0)
   const [total, setTotal] = useState(0)
+  const [hasMore, setHasMore] = useState(false)
   const [confirming, setConfirming] = useState(false)
+  const initialTag = roomTypes[0] ? String(roomTypes[0].value) : ''
+  const [roomTag, setRoomTag] = useState(initialTag)
   const seq = useRef(0)
+  const nextOffsetRef = useRef<number | null>(null)
 
-  const paged = kind === 'stripchat' || kind === 'fc2' || kind === 'nsfw'
+  const sortSpec = useMemo(
+    () => addModel.candidate?.selectors.find((s) => s.key === 'sort') ?? null,
+    [addModel],
+  )
+  const sortOptions = useMemo(
+    () =>
+      sortSpec && sortSpec.options.type === 'static'
+        ? sortSpec.options.options.map((o) => ({ value: o.value, label: o.label, hint: o.hint }))
+        : [],
+    [sortSpec],
+  )
+  const [sort, setSort] = useState(() => sortSpec?.default ?? '')
 
-  /** 拉一页（或全量）数据；append 用于「加载更多」。 */
+  const effectiveSelectors = useMemo(() => {
+    const next: Record<string, string> = {}
+    for (const [key, value] of Object.entries(selectors)) {
+      if (key !== 'sort') next[key] = value
+    }
+    if (sort) next.sort = sort
+    return next
+  }, [selectors, sort])
+  const selectorsJson = useMemo(() => JSON.stringify(effectiveSelectors), [effectiveSelectors])
+  const paged = addModel.candidate?.paging === 'offset'
+
   const load = useCallback(
-    async (append = false): Promise<void> => {
+    async (append: boolean, keyword: string): Promise<void> => {
       const mySeq = ++seq.current
-      if (append) setLoadingMore(true)
-      else setLoading(true)
+      if (append) {
+        setLoadingMore(true)
+      } else {
+        setLoading(true)
+        setItems([])
+        setSelected(new Set())
+        setRoomTag(initialTag)
+        nextOffsetRef.current = null
+        setHasMore(false)
+      }
       try {
-        if (kind === 'raw') {
-          const lines = [...new Set((initialLines ?? []).map((l) => l.trim()).filter(Boolean))]
-          const base: CandItem[] = lines.map((l) => ({
-            key: l,
-            name: l,
-            title: '',
-            cover: null,
-            online: false,
-            viewers: 0,
-            url: l,
-          }))
-          setItems(base)
-          setSelected(new Set(base.map((b) => b.key)))
-          setTotal(base.length)
-          // 逐条探测，拿到主播名/标题/封面
-          await Promise.all(
-            base.map(async (cand) => {
-              try {
-                const d = await api.testPlatform(platform, cand.url)
-                if (seq.current !== mySeq) return
-                setItems((prev) =>
-                  prev.map((it) =>
-                    it.key === cand.key
-                      ? {
-                          ...it,
-                          name: (d.host_name || '').trim() || it.name,
-                          title: (d.room_name || '').trim(),
-                          cover: d.cover ?? null,
-                          online: !!d.live,
-                        }
-                      : it,
-                  ),
-                )
-              } catch {
-                // 单行探测失败不影响其它行
-              }
-            }),
-          )
-          return
-        }
-
-        const nextOffset = append ? offset : 0
-        let mapped: CandItem[] = []
-        let nextTotal = 0
-
-        if (kind === 'baoyu' || kind === 'duocai') {
-          const plat = Number(subPlatform ?? 0)
-          const r =
-            kind === 'duocai' ? await api.duocaiRooms(plat, '') : await api.baoyuRooms(plat, '')
-          mapped = r.rooms.map((x) => ({
-            key: String(x.room_id),
-            name: x.name,
-            title: x.title,
-            cover: x.cover,
-            online: x.online,
-            viewers: x.viewers,
-            roomType: x.room_type,
-            url: `${plat}/${x.room_id}`,
-          }))
-          nextTotal = mapped.length
-          // 多彩列表接口的 online 不是真值（f12 才是）：批量补一次在线真值
-          if (kind === 'duocai' && mapped.length) {
-            try {
-              const online = await api.duocaiOnline(
-                mapped.map((m) => Number(m.key)).filter((n) => Number.isFinite(n)),
-              )
-              mapped = mapped.map((m) => ({ ...m, online: online[m.key] ?? m.online }))
-            } catch {
-              // 真值查询失败就沿用列表自带的状态
-            }
-          }
-        } else if (kind === 'bigo') {
-          const r = await api.bigoRooms(tab ?? 'all', '')
-          mapped = r.rooms.map((x) => ({
-            key: String(x.room_id),
-            name: x.name,
-            title: x.title,
-            cover: x.cover,
-            online: x.online,
-            viewers: x.viewers,
-            url: `https://www.bigo.tv/${x.room_id}`,
-          }))
-          nextTotal = mapped.length
-        } else if (kind === 'stripchat') {
-          const r = await api.stripchatRooms(tab ?? 'all', '', PAGE_SIZE, nextOffset)
-          mapped = r.rooms.map((x) => ({
-            key: x.username,
-            name: x.username,
-            title: x.status,
-            cover: x.cover || x.avatar,
-            online: x.online,
-            viewers: x.viewers,
-            url: x.url,
-          }))
-          nextTotal = r.total
-        } else if (kind === 'fc2') {
-          const r = await api.fc2Rooms(tab ?? 'all', '', PAGE_SIZE, nextOffset)
-          mapped = r.rooms.map((x) => ({
-            key: x.id,
-            name: x.name,
-            title: x.title,
-            cover: x.cover,
-            online: x.online,
-            viewers: x.viewers,
-            url: x.url,
-          }))
-          nextTotal = r.total
-        } else {
-          const r = await api.nsfwRooms(platform, tab ?? 'all', '', PAGE_SIZE, nextOffset, region ?? '')
-          mapped = r.rooms.map((x) => ({
-            key: x.id,
-            name: x.name,
-            title: x.title,
-            cover: x.cover,
-            online: x.online,
-            viewers: x.viewers,
-            adult: x.adult,
-            url: x.url,
-          }))
-          nextTotal = r.total
-        }
-
+        const offset = append ? (nextOffsetRef.current ?? 0) : 0
+        const out = await api.listCandidates(platform, {
+          selectors: JSON.parse(selectorsJson) as Record<string, string>,
+          q: keyword.trim() || undefined,
+          limit: PAGE_SIZE,
+          offset,
+        })
         if (seq.current !== mySeq) return
         setItems((prev) => {
-          if (!append) return mapped
+          if (!append) return out.items
           const seen = new Set(prev.map((p) => p.key))
-          return [...prev, ...mapped.filter((m) => !seen.has(m.key))]
+          return [...prev, ...out.items.filter((it) => !seen.has(it.key))]
         })
-        setOffset(nextOffset + mapped.length)
-        setTotal(nextTotal)
+        nextOffsetRef.current = out.next_offset
+        setTotal(out.total)
+        setHasMore(out.has_more && out.next_offset !== null)
       } catch (e) {
-        toast((e as Error).message, 'error')
+        if (seq.current === mySeq) toast((e as Error).message, 'error')
       } finally {
         if (seq.current === mySeq) {
           setLoading(false)
@@ -222,41 +145,16 @@ export function CandidatePickerPage({
         }
       }
     },
-    [initialLines, kind, offset, platform, region, subPlatform, tab, toast],
+    [platform, selectorsJson, toast, initialTag],
   )
 
-  // 进入本页 = 外部事件：重置本地选中态并拉取候选
+  // 搜索输入防抖（含首屏）：q 变化即重查，分页由「加载更多」自己驱动。
   useEffect(() => {
-    /* eslint-disable-next-line react-hooks/set-state-in-effect */
-    setItems([])
-    setSelected(new Set())
-    setQ('')
-    setOffset(0)
-    setTotal(0)
-    void load(false)
-    // 只在数据源变化时重载，offset 变化由「加载更多」自己驱动
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kind, platform, subPlatform, tab, region, adult])
-
-  const shown = useMemo(() => {
-    const kw = q.trim().toLowerCase()
-    let list = items
-    if (adult === 'normal') list = list.filter((it) => !it.adult)
-    else if (adult === 'adult') list = list.filter((it) => it.adult)
-    if (!kw) return list
-    return list.filter((it) => `${it.name}${it.title}`.toLowerCase().includes(kw))
-  }, [adult, items, q])
-
-  const allSelected = shown.length > 0 && shown.every((it) => selected.has(it.key))
-
-  function toggleAll(): void {
-    setSelected((prev) => {
-      const next = new Set(prev)
-      if (allSelected) shown.forEach((it) => next.delete(it.key))
-      else shown.forEach((it) => next.add(it.key))
-      return next
-    })
-  }
+    const handle = window.setTimeout(() => {
+      void load(false, q)
+    }, 300)
+    return () => window.clearTimeout(handle)
+  }, [q, load])
 
   function toggle(key: string): void {
     setSelected((prev) => {
@@ -267,8 +165,19 @@ export function CandidatePickerPage({
     })
   }
 
+  /** 有房间类型声明的平台（如鲍鱼：免费大厅/门票/计时/密码/等级）才显示类型滑块。 */
+  const activeRoomType = useMemo(
+    () => roomTypes.find((rt) => String(rt.value) === roomTag) ?? null,
+    [roomTypes, roomTag],
+  )
+
+  const visibleItems = useMemo(() => {
+    if (!activeRoomType) return items
+    return items.filter((it) => matchesRoomType(it, activeRoomType))
+  }, [items, activeRoomType])
+
   async function confirm(): Promise<void> {
-    const picked = items.filter((it) => selected.has(it.key))
+    const picked = visibleItems.filter((it) => selected.has(it.key))
     if (!picked.length) {
       toast('请选择至少一个房间', 'warn')
       return
@@ -281,6 +190,11 @@ export function CandidatePickerPage({
     }
   }
 
+  const searchPlaceholder =
+    mode === 'search'
+      ? '输入主播 ID 或名字搜索…'
+      : '在列表内搜索主播名字…'
+
   return (
     <AppPush
       title="选择房间"
@@ -288,50 +202,73 @@ export function CandidatePickerPage({
       scrollMode="top"
       bodyClassName="cand-page-body"
       right={
-        kind !== 'raw' ? (
-          <button
-            type="button"
-            className="app-push__back"
-            style={{ width: 'auto', paddingLeft: 8, paddingRight: 8 }}
-            onClick={toggleAll}
-          >
-            <span className="font-semibold">{allSelected ? '取消全选' : '全选'}</span>
-          </button>
+        sortSpec && sortOptions.length > 0 ? (
+          <SelectField
+            value={sort}
+            options={sortOptions}
+            title={sortSpec.hint ? `${sortSpec.label} · ${sortSpec.hint}` : sortSpec.label}
+            className="cand-sort-select"
+            onChange={setSort}
+          />
         ) : undefined
       }
     >
-      {kind !== 'raw' && (
-        <div className="cand-page__search">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[12px] bg-[var(--ios-fill)] px-3">
-            <Search size={15} className="shrink-0 text-[var(--mute)]" />
-            <input
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-              placeholder="搜索主播名字…"
-              className="min-w-0 flex-1 !bg-transparent py-2.5 text-[15px] text-[var(--ink)] outline-none"
-            />
-            {q && (
-              <button type="button" aria-label="清空" onClick={() => setQ('')}>
-                <X size={15} className="text-[var(--mute)]" />
-              </button>
-            )}
-          </div>
+      <div className="cand-page__search">
+        <div className="flex min-w-0 items-center gap-1.5 rounded-[12px] bg-[var(--ios-fill)] px-3">
+          <Search size={15} className="shrink-0 text-[var(--mute)]" />
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder={searchPlaceholder}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            className="min-w-0 flex-1 !bg-transparent py-2.5 text-[15px] text-[var(--ink)] outline-none"
+          />
+          {q && (
+            <button type="button" aria-label="清空" onClick={() => setQ('')}>
+              <X size={15} className="text-[var(--mute)]" />
+            </button>
+          )}
         </div>
-      )}
+        {roomTypes.length > 0 && (
+          <div className="cand-page__tags" role="tablist" aria-label="房间类型">
+            {roomTypes.map((rt) => {
+              const active = roomTag === String(rt.value)
+              return (
+                <button
+                  key={rt.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    setRoomTag(String(rt.value))
+                    setSelected(new Set())
+                  }}
+                  className={cn('cand-tag', active && 'cand-tag--on')}
+                >
+                  {rt.label}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
 
       {loading ? (
         <div className="flex items-center justify-center gap-2 py-16 text-[14px] text-[var(--mute)]">
           <Loader2 size={16} className="animate-spin" />
           加载中…
         </div>
-      ) : shown.length === 0 ? (
+      ) : items.length === 0 ? (
         <div className="py-16 text-center text-[14px] text-[var(--mute)]">没有匹配的房间</div>
+      ) : visibleItems.length === 0 ? (
+        <div className="py-16 text-center text-[14px] text-[var(--mute)]">该类型暂无房间</div>
       ) : (
         <div className="cand-page__grid">
-          {shown.map((it) => {
+          {visibleItems.map((it) => {
             const on = selected.has(it.key)
             const src = coverUrl(it.cover, platform)
-            const typeBadge = baoyuRoomTypeBadge(it.roomType, kind)
             return (
               <button
                 key={it.key}
@@ -352,26 +289,24 @@ export function CandidatePickerPage({
                       LIVE
                     </span>
                   )}
-                  {typeBadge && (
-                    <span
-                      className={cn(
-                        'absolute right-1 top-1 rounded px-1 text-[9px] font-bold',
-                        typeBadge.cls,
-                      )}
-                    >
-                      {typeBadge.label}
-                    </span>
-                  )}
-                  {it.adult && (
-                    <span
-                      className={cn(
-                        'absolute top-1 rounded bg-black/60 px-1 text-[9px] font-bold text-white',
-                        typeBadge ? 'right-11' : 'right-1',
-                      )}
-                    >
-                      19+
-                    </span>
-                  )}
+                  <span className="absolute right-1 top-1 flex max-w-[85%] items-center gap-1">
+                    {it.badges.map((b, i) => (
+                      <span
+                        key={`${b.kind}-${i}`}
+                        className={cn(
+                          'shrink-0 rounded px-1 text-[9px] font-bold',
+                          TONE_CLS[b.tone] ?? TONE_CLS.muted,
+                        )}
+                      >
+                        {b.label}
+                      </span>
+                    ))}
+                    {it.adult && (
+                      <span className="shrink-0 rounded bg-black/60 px-1 text-[9px] font-bold text-white">
+                        19+
+                      </span>
+                    )}
+                  </span>
                   {on && (
                     <span className="absolute bottom-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--brand)] text-[11px] font-bold text-white">
                       ✓
@@ -379,10 +314,18 @@ export function CandidatePickerPage({
                   )}
                 </div>
                 <div className="px-2.5 py-2">
-                  <div className="truncate text-[13px] font-semibold text-[var(--ink)]">{it.name}</div>
+                  <div className="flex min-w-0 items-baseline gap-1">
+                    <span className="truncate text-[13px] font-semibold text-[var(--ink)]">
+                      {it.name}
+                    </span>
+                    {it.viewers > 0 && (
+                      <span className="shrink-0 text-[11px] text-[var(--mute)] tabular-nums">
+                        · {it.viewers}
+                      </span>
+                    )}
+                  </div>
                   <div className="truncate text-[11px] text-[var(--mute)]">
                     {it.title || (it.online ? '在线' : '离线')}
-                    {it.viewers > 0 ? ` · ${it.viewers}` : ''}
                   </div>
                 </div>
               </button>
@@ -391,12 +334,12 @@ export function CandidatePickerPage({
         </div>
       )}
 
-      {paged && offset < total && (
+      {paged && hasMore && (
         <button
           type="button"
           disabled={loadingMore}
           className="mb-2 mt-2 h-10 w-full rounded-[10px] bg-[var(--ios-fill)] text-[14px] font-medium text-[var(--brand)] disabled:opacity-50"
-          onClick={() => void load(true)}
+          onClick={() => void load(true, q)}
         >
           {loadingMore ? '加载中…' : '加载更多'}
         </button>
@@ -405,8 +348,8 @@ export function CandidatePickerPage({
       {!loading && (
         <div className="cand-page__foot">
           <span className="cand-page__count">
-            已选 {selected.size} / {items.length}
-            {paged && total > offset ? ` · 共 ${total}` : ''}
+            已选 {selected.size} / {visibleItems.length}
+            {paged && total > items.length ? ` · 共 ${total}` : ''}
           </span>
           <button
             type="button"

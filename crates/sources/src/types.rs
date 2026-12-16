@@ -418,13 +418,21 @@ pub const OPAQUE_PLAT_ROOM_TYPE: &str = "plat_room_type";
 pub enum LiveStatus {
     Public,
     Private,
+    /// 虚拟私密秀（Stripchat 专属细分，取流策略同私密秀）。
+    VirtualPrivate,
     P2P,
     GroupShow,
     /// 门票房（付费入场），在播但需要票。
     Ticket,
+    /// 积分房（FC2 会员/按分钟扣点，`online_kind=point` 显示「积分」）。
+    Point,
+    /// 计时秀（Stripchat 按分钟扣点，取流策略同门票）。
+    PerMinute,
     /// 在线但无流：平台接口仍报在播，实际取不到任何播放清单（主播断流/编码器掉线）。
     Stalled,
     Offline,
+    /// 平台侧等待/待开播（Stripchat `status=idle`，参考项目显示「等待」）。
+    Idle,
     LongOffline,
     NotFound,
     RateLimited,
@@ -464,11 +472,15 @@ impl LiveStatus {
         match self {
             LiveStatus::Public => "live",
             LiveStatus::Private => "private",
+            LiveStatus::VirtualPrivate => "virtual_private",
             LiveStatus::P2P => "p2p",
             LiveStatus::GroupShow => "group_show",
             LiveStatus::Ticket => "ticket",
+            LiveStatus::Point => "point",
+            LiveStatus::PerMinute => "per_minute",
             LiveStatus::Stalled => "stalled",
             LiveStatus::Offline => "offline",
+            LiveStatus::Idle => "idle",
             LiveStatus::LongOffline => "long_offline",
             LiveStatus::NotFound => "not_found",
             LiveStatus::RateLimited => "rate_limited",
@@ -481,14 +493,18 @@ impl LiveStatus {
     }
 
     /// 全部状态（固定顺序，供 `/api/meta/live-statuses` 遍历）。
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 19] = [
         Self::Public,
         Self::Private,
+        Self::VirtualPrivate,
         Self::P2P,
         Self::GroupShow,
         Self::Ticket,
+        Self::Point,
+        Self::PerMinute,
         Self::Stalled,
         Self::Offline,
+        Self::Idle,
         Self::LongOffline,
         Self::NotFound,
         Self::RateLimited,
@@ -506,11 +522,14 @@ impl LiveStatus {
         match self {
             Self::Public
             | Self::Private
+            | Self::VirtualPrivate
             | Self::P2P
             | Self::GroupShow
             | Self::Ticket
+            | Self::Point
+            | Self::PerMinute
             | Self::Stalled => "online",
-            Self::Offline | Self::LongOffline => "offline",
+            Self::Offline | Self::LongOffline | Self::Idle => "offline",
             Self::Unknown | Self::RateLimited => "pending",
             Self::Restricted | Self::Blocked | Self::AuthRequired | Self::Unsupported => "blocked",
             Self::NotFound => "terminal",
@@ -522,11 +541,15 @@ impl LiveStatus {
         match self {
             Self::Public => "在线",
             Self::Private => "私秀",
+            Self::VirtualPrivate => "虚拟私密",
             Self::P2P => "P2P",
             Self::GroupShow => "群秀",
             Self::Ticket => "门票",
+            Self::Point => "积分",
+            Self::PerMinute => "计时秀",
             Self::Stalled => "在线·停流",
             Self::Offline => "离线",
+            Self::Idle => "等待",
             Self::LongOffline => "长期离线",
             Self::NotFound => "账号不存在",
             Self::RateLimited => "限流中",
@@ -542,13 +565,13 @@ impl LiveStatus {
     pub fn color(&self) -> &'static str {
         match self {
             Self::Public => "green",
-            Self::Private => "fuchsia",
-            Self::Ticket => "orange",
+            Self::Private | Self::VirtualPrivate => "fuchsia",
+            Self::Ticket | Self::Point | Self::PerMinute => "orange",
             Self::Stalled => "amber",
             Self::P2P => "indigo",
             Self::GroupShow => "cyan",
             Self::Offline | Self::LongOffline | Self::NotFound | Self::Unsupported => "slate",
-            Self::RateLimited | Self::AuthRequired | Self::Unknown => "amber",
+            Self::RateLimited | Self::AuthRequired | Self::Unknown | Self::Idle => "amber",
             Self::Restricted | Self::Blocked => "red",
         }
     }
@@ -567,11 +590,14 @@ impl LiveStatus {
         match self {
             LiveStatus::Public => Some(OnlineKind::Lobby),
             LiveStatus::Stalled => Some(OnlineKind::Stalled),
-            LiveStatus::Private => Some(OnlineKind::Private),
-            LiveStatus::Ticket => Some(OnlineKind::Ticket),
+            LiveStatus::Private | LiveStatus::VirtualPrivate => Some(OnlineKind::Private),
+            LiveStatus::Ticket | LiveStatus::Point | LiveStatus::PerMinute => {
+                Some(OnlineKind::Ticket)
+            }
             LiveStatus::P2P => Some(OnlineKind::P2P),
             LiveStatus::GroupShow => Some(OnlineKind::GroupShow),
             LiveStatus::Offline
+            | LiveStatus::Idle
             | LiveStatus::LongOffline
             | LiveStatus::NotFound
             | LiveStatus::RateLimited
@@ -607,11 +633,15 @@ impl LiveStatus {
         match s.trim().to_ascii_lowercase().as_str() {
             "live" | "public" => Some(LiveStatus::Public),
             "private" => Some(LiveStatus::Private),
+            "virtual_private" | "virtualprivate" => Some(LiveStatus::VirtualPrivate),
             "p2p" => Some(LiveStatus::P2P),
             "group_show" | "groupshow" => Some(LiveStatus::GroupShow),
             "ticket" => Some(LiveStatus::Ticket),
+            "point" => Some(LiveStatus::Point),
+            "per_minute" | "perminute" => Some(LiveStatus::PerMinute),
             "stalled" | "online_stalled" => Some(LiveStatus::Stalled),
             "offline" => Some(LiveStatus::Offline),
+            "idle" | "waiting" => Some(LiveStatus::Idle),
             "long_offline" | "longoffline" => Some(LiveStatus::LongOffline),
             "not_found" | "notfound" => Some(LiveStatus::NotFound),
             "rate_limited" | "ratelimited" => Some(LiveStatus::RateLimited),
@@ -898,7 +928,10 @@ mod tests {
         let pairs = [
             (LiveStatus::Public, OnlineKind::Lobby),
             (LiveStatus::Private, OnlineKind::Private),
+            (LiveStatus::VirtualPrivate, OnlineKind::Private),
             (LiveStatus::Ticket, OnlineKind::Ticket),
+            (LiveStatus::Point, OnlineKind::Ticket),
+            (LiveStatus::PerMinute, OnlineKind::Ticket),
             (LiveStatus::P2P, OnlineKind::P2P),
             (LiveStatus::GroupShow, OnlineKind::GroupShow),
         ];
@@ -908,6 +941,7 @@ mod tests {
         }
         for status in [
             LiveStatus::Offline,
+            LiveStatus::Idle,
             LiveStatus::LongOffline,
             LiveStatus::NotFound,
             LiveStatus::RateLimited,

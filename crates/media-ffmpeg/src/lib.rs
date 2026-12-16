@@ -51,10 +51,10 @@ pub use quality::{
 };
 pub use release::{
     build_platform, community_proxy_url, extract_command, hex_encode, is_local_target,
-    locate_binaries, parse_sha256_file, part_path, plan_parts, platform_pair, purge_stale,
-    read_marker, resolve_asset, rollback, sha256_file, smoke_check, swap_files, wait_until_idle,
-    with_install_lock, write_marker, AssetSpec, BuildMarker, Downloader, InstallOutcome,
-    InstallPlan, ReleaseError, EXTRACT_TIMEOUT, IDLE_POLL_INTERVAL, MANAGED_BINARIES,
-    MARKER_FILE_NAME, PARALLEL_MIN_BYTES, PARALLEL_PARTS, RELEASE_BASE, SMOKE_TIMEOUT,
-    VARIANT_SUFFIXES,
+    locate_binaries, parse_checksum_for_asset, parse_sha256_file, part_path, plan_parts,
+    platform_pair, purge_stale, read_marker, resolve_asset, rollback, sha256_file, smoke_check,
+    swap_files, wait_until_idle, with_install_lock, write_marker, AssetSpec, BuildMarker,
+    Downloader, InstallOutcome, InstallPlan, ReleaseError, CHECKSUMS_NAME, EXTRACT_TIMEOUT,
+    IDLE_POLL_INTERVAL, MANAGED_BINARIES, MARKER_FILE_NAME, PARALLEL_MIN_BYTES, PARALLEL_PARTS,
+    RELEASE_BASE, SMOKE_TIMEOUT, VARIANT_SUFFIXES,
 };

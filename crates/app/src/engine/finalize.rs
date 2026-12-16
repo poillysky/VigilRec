@@ -395,7 +395,10 @@ impl Engine {
             // part0 可能已被滚动合并消费（`archive_merge_delete_parts=true` 时源片
             // 已删）：此时不能按「媒体不存在」失败，要继续合掉本 run 仍在 staging
             // 的尾巴分片（台账里记着每个 part 的路径，不依赖 part0 反推目录）。
-            if finalize_merge_enabled(protocol) && cfg.output.archive_merge_enabled {
+            if finalize_merge_enabled(protocol)
+                && (cfg.output.archive_merge_enabled
+                    || self.run_total_part_count(room_id, paths) > 1)
+            {
                 let (produced, had_parts) = self
                     .merge_run_tail_with_retry(cfg, room, host, room_id, layout, paths)
                     .await;
@@ -464,7 +467,7 @@ impl Engine {
             .unwrap_or(0);
         let duration = probe_duration(&cfg.recorder.ffprobe_path, &paths.media);
         let rule = KeepRule::from_config(
-            cfg.recorder.min_file_size_mb,
+            cfg.recorder.min_file_size_mb.max(cfg.output.min_archive_mb),
             cfg.recorder.min_valid_duration,
         );
         // 容器/可播判定必须先于体积/时长判定：10 字节的占位文件、或 mapping 里
@@ -565,9 +568,10 @@ impl Engine {
         // staging 里是一个 run 的多个 part（`-P01` 起，§18-3）。这里按配置
         // 「每 N 片一组」或「按时长/体积一组」逐组零转码直拼，每组产出一个
         // archive 成品并逐片回填 `merged_into`（对齐参考实现 `merge_run`）。
-        // 合并开关关闭但已经切分（>1 片）时仍强制合成一个成品，避免丢尾片。
-        let part_count = self.run_part_count(room_id, paths);
-        if finalize_merge_enabled(protocol) && (cfg.output.archive_merge_enabled || part_count > 1)
+        // 合并开关关闭且已切分（>1 片）时走同一条归档管线，但按「每片一组」
+        // 逐片各自归档，不再合并（开关关闭 = 不合并）。
+        if finalize_merge_enabled(protocol)
+            && (cfg.output.archive_merge_enabled || self.run_total_part_count(room_id, paths) > 1)
         {
             let (produced, had_parts) = self
                 .merge_run_tail_with_retry(cfg, room, host, room_id, layout, paths)
@@ -989,12 +993,10 @@ impl Engine {
             cfg.output.archive_merge_max_duration_sec,
             cfg.output.archive_merge_max_size_mb,
         );
-        // 合并开关关闭但发生切分时强制「全部并成一组」：用户没开分组合并，
-        // 不该突然拿到多个成品；但尾片必须并进来，不能只归档 part0。
+        // 合并开关关闭 = 不合并：每个 part 各自一组独立归档；开启时按
+        // archive_merge_mode 分组（滚动合并只产出已满组，末尾未满组留给后续）。
         let groups: Vec<vigilrec_capture::Group> = if cfg.output.archive_merge_enabled {
             let mut gs = vigilrec_capture::group_parts(parts, mode, gap_sec, false);
-            // 滚动合并只产出已满组；末尾未满组留给后续分片（与参考
-            // `sealed_only` 的 `kept_open_tail` 语义一致）。
             if sealed_only {
                 if let Some(last) = gs.last() {
                     let slice = &parts[last.start..last.end];
@@ -1007,21 +1009,30 @@ impl Engine {
             }
             gs
         } else {
-            vec![vigilrec_capture::Group {
-                start: 0,
-                end: parts.len(),
-            }]
+            parts
+                .iter()
+                .enumerate()
+                .map(|(i, _)| vigilrec_capture::Group {
+                    start: i,
+                    end: i + 1,
+                })
+                .collect()
         };
 
         let work_root = vigilrec_state::Layout::temp_dir_beside(&paths.media, "merge");
+        // 合并模式：是否删源由 `archive_merge_delete_parts` 控制；单片转移模式：
+        // 是否删源由 `keep_source` 取反控制（开=保留 staging 源片）。
+        let delete_parts = if cfg.output.archive_merge_enabled {
+            cfg.output.archive_merge_delete_parts
+        } else {
+            !cfg.output.keep_source
+        };
         let merge_cfg = vigilrec_capture::merge::MergeConfig::new(
             cfg.recorder.ffmpeg_path.clone(),
             cfg.recorder.ffprobe_path.clone(),
             mode,
             cfg.output.archive_merge_gap_sec,
-            // 删除源分片由 `archive_merge_delete_parts` 决定（对齐参考：
-            // 合并路径只看这个开关，非合并路径才看 `keep_source`）。
-            cfg.output.archive_merge_delete_parts,
+            delete_parts,
             work_root.clone(),
         )
         .with_copy(cfg.output.archive_merge_copy)
@@ -1142,7 +1153,7 @@ impl Engine {
                     continue;
                 }
             };
-            let (path, bytes, duration_sec, suspect) = match outcome {
+            let (path, bytes, duration_sec, mut suspect) = match outcome {
                 vigilrec_capture::MergeOutcome::Merged {
                     artifact,
                     bytes,
@@ -1156,6 +1167,29 @@ impl Engine {
                 }
                 vigilrec_capture::MergeOutcome::Nothing => continue,
             };
+            // 最小归档体积门槛（`output.min_archive_mb` 与全局 `recorder.min_file_size_mb`
+            // 取更严者）：合并后的成品太小则标记可疑并记事件，保留数据不删源。
+            let min_mb = cfg
+                .recorder
+                .min_file_size_mb
+                .max(cfg.output.min_archive_mb)
+                .max(0);
+            let min_bytes = vigilrec_config::units::mb_to_bytes_i64(min_mb);
+            if min_bytes > 0 && bytes < min_bytes {
+                suspect = true;
+                tracing::warn!(
+                    artifact = %path.display(),
+                    bytes,
+                    min_bytes,
+                    "合并成品低于最小归档体积，标记可疑"
+                );
+                self.push_event(
+                    EventLevel::Warn,
+                    NotifyCategory::Storage,
+                    "artifact.suspect_small",
+                    room_id,
+                );
+            }
             let source_sessions: Vec<u64> = slice.iter().map(|p| p.session_id).collect();
             // 容器按成品真实后缀记（单片 ffmpeg 不可用时可能保留原始 TS）。
             let container = path
@@ -1248,7 +1282,7 @@ impl Engine {
 
         // 本 run 全部分组都已消费才允许收空目录；录制中的滚动合并（sealed_only）
         // 一律不删目录（老大要求：录制中不删文件夹），失败组也保留 staging。
-        if failed == 0 && !sealed_only && cfg.output.archive_merge_delete_parts {
+        if failed == 0 && !sealed_only && delete_parts {
             let _ = prune_empty_dirs(&paths.dir, layout.staging_root_of(&paths.dir));
         }
         produced

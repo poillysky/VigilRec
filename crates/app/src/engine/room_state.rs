@@ -15,6 +15,9 @@ pub(crate) struct RoomState {
     pub(super) split_continue: Mutex<BTreeSet<String>>,
     pub(super) no_media_streak: Mutex<BTreeMap<String, u32>>,
     pub(super) resolve_fail_streak: Mutex<BTreeMap<String, u32>>,
+    /// 最近一次「在线但取不到流」的时刻：独立于 `runtime.last_error`（探测成功会清
+    /// 那个错误快照），用于 `try_start` 的 5 分钟重开冷却。
+    pub(super) no_media_at: Mutex<BTreeMap<String, i64>>,
     pub(super) soft_error_at: Mutex<BTreeMap<String, i64>>,
     pub(super) no_publisher_at: Mutex<BTreeMap<String, i64>>,
     /// 「频道内无人推流」连续次数：用于指数退避（主播迟迟不推流时逐步拉长冷却，
@@ -52,6 +55,7 @@ impl Default for RoomState {
             split_continue: Mutex::new(BTreeSet::new()),
             no_media_streak: Mutex::new(BTreeMap::new()),
             resolve_fail_streak: Mutex::new(BTreeMap::new()),
+            no_media_at: Mutex::new(BTreeMap::new()),
             soft_error_at: Mutex::new(BTreeMap::new()),
             no_publisher_at: Mutex::new(BTreeMap::new()),
             no_publisher_streak: Mutex::new(BTreeMap::new()),
@@ -157,9 +161,22 @@ impl RoomState {
         *n
     }
 
+    /// 记录一次「平台在线但取不到流」（供 `try_start` 5 分钟重开冷却）。
+    pub(super) fn note_no_media(&self, room_id: &str) {
+        self.no_media_at
+            .lock()
+            .insert(room_id.to_string(), now_ms());
+    }
+
+    /// 最近一次「在线但取不到流」的时刻（Unix 毫秒）。
+    pub(super) fn last_no_media_at(&self, room_id: &str) -> Option<i64> {
+        self.no_media_at.lock().get(room_id).copied()
+    }
+
     /// 成功录到媒体 / 确认下播后清零连续异常计数。
     pub(super) fn reset_no_media(&self, room_id: &str) {
         self.no_media_streak.lock().remove(room_id);
+        self.no_media_at.lock().remove(room_id);
     }
 
     /// 记录一次上游解析失败，返回连续失败次数。
@@ -369,6 +386,19 @@ mod tests {
         assert_eq!(st.bump_no_media("r"), 2);
         st.reset_no_media("r");
         assert_eq!(st.bump_no_media("r"), 1);
+    }
+
+    #[test]
+    fn no_media_timestamp_drives_cooldown_and_clears_on_reset() {
+        let st = RoomState::default();
+        assert!(st.last_no_media_at("r").is_none());
+        st.note_no_media("r");
+        assert!(st.last_no_media_at("r").is_some());
+        st.reset_no_media("r");
+        assert!(
+            st.last_no_media_at("r").is_none(),
+            "成功录制/确认下播必须清掉重开冷却"
+        );
     }
 
     #[test]

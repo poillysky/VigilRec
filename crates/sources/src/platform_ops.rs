@@ -1,0 +1,52 @@
+//! 平台业务操作统一层（控制面唯一入口）。
+//!
+//! 把「列表/候选、动态选项、登录/游客/登录态」这些平台业务操作收口成泛型函数，
+//! 入参是统一查询（[`CandidateQuery`] / source 名）与 [`AdapterCtx`]，出参是统一
+//! DTO（[`CandidatePage`] / [`SelectorOption`] / [`AccountSnapshot`] / [`LoginOutcome`]）。
+//!
+//! 约定：
+//! - **平台差异只出现在本文件**（L1 层内），上层 `httpd` / `app` 完全不认平台名；
+//! - 平台协议与算法仍复用各适配器现有实现，这里只做分发与归一化；
+//! - 新增平台时：在 `add_model` 声明能力，在本文件补分发分支（后续可演进为
+//!   `RoomDirectory` / `AccountProvider` trait 实现）。
+
+use serde::Serialize;
+
+mod account;
+mod candidates;
+mod options;
+mod precheck;
+
+pub use account::{account_guest, account_login, account_state};
+pub use candidates::candidates;
+pub use options::options;
+pub use precheck::{precheck_room, PrecheckOutcome};
+
+/// 统一登录态快照（替代各平台私有 state DTO）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AccountSnapshot {
+    /// 是否支持查询登录态（否则不触发网络）。
+    pub state_supported: bool,
+    /// 是否支持账号/凭据强制登录。
+    pub login_supported: bool,
+    /// 是否支持切换游客身份。
+    pub guest_supported: bool,
+    /// 前端是否需要展示 username/password 表单。
+    pub credential_login: bool,
+    pub is_login: bool,
+    /// 归一态：`member` / `guest` / `user` / `none` / `unknown`。
+    pub kind: String,
+    /// 前端直接展示的中文文案。
+    pub label: String,
+    /// 附加信息（昵称/账号等）。
+    pub detail: String,
+    /// 请求本身失败（检查失败，不等于未登录）。
+    pub net_fail: bool,
+}
+
+/// 登录/游客操作结果。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LoginOutcome {
+    pub ok: bool,
+    pub message: String,
+}

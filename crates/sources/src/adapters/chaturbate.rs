@@ -132,11 +132,11 @@ fn truthy(v: &serde_json::Value) -> bool {
         || v.as_str().is_some_and(|s| s == "true" || s == "1")
 }
 
-/// 档位策略：`extra.preferred_resolution` 非 0 时取最接近该短边的变体，
+/// 档位策略：`extra.quality` 非 0 时取最接近该短边的变体，
 /// 否则最高带宽（对齐 StreaMonitor `WANTED_RESOLUTION` / streamget `OD`）。
 fn variant_policy(ctx: &AdapterCtx) -> VariantPolicy {
     ctx.platform_cfg()
-        .and_then(|c| c.extra.get("preferred_resolution"))
+        .and_then(|c| c.extra.get("quality"))
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|h| *h > 0)
         .map(VariantPolicy::MaxHeight)
@@ -543,6 +543,10 @@ impl SourceAdapter for Chaturbate {
             Err(SourceError::Unknown(msg)) => {
                 tracing::debug!(error = %msg, "chaturbate 探测无法判定，落 unknown");
                 return Ok(Probe::offline(slug, LiveStatus::Unknown));
+            }
+            // 429 落成限流状态（面板可见 + 走限流退避），不再只是探测错误。
+            Err(SourceError::RateLimited { .. }) => {
+                return Ok(Probe::offline(slug, LiveStatus::RateLimited));
             }
             Err(e) => return Err(e),
         };

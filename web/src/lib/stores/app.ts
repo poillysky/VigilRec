@@ -110,6 +110,8 @@ let generation = 0
 let roomsGen = 0
 let platformsGen = 0
 let configGen = 0
+let notificationsGen = 0
+let eventsGen = 0
 /** SSE 连接清理函数（幂等连接用）。 */
 let stopSse: (() => void) | null = null
 
@@ -279,7 +281,9 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     refreshNotifications: async () => {
+      const gen = ++notificationsGen
       const out = await api.listNotifications()
+      if (gen !== notificationsGen) return
       set({ notifications: out.notifications, unread: out.unread })
     },
 
@@ -303,17 +307,21 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     clearNotifications: async () => {
+      ++notificationsGen
       await api.clearNotifications()
       set({ notifications: [], unread: 0 })
     },
 
     clearEvents: async () => {
+      ++eventsGen
       await api.clearEvents()
       set({ events: [] })
     },
 
     refreshEvents: async (limit = 500) => {
+      const gen = ++eventsGen
       const out = await api.eventHistory(undefined, limit)
+      if (gen !== eventsGen) return
       const merged = new Map<number, BusEvent>()
       for (const e of get().events) merged.set(e.seq, e)
       for (const e of out.events) merged.set(e.seq, e)
@@ -363,6 +371,7 @@ export const useAppStore = create<AppState>((set, get) => {
               }
               applySnapshot(parsed.payload, parsed.version, true, true)
               void get().refreshPlatforms()
+              void get().refreshNotifications()
               // 带上刚应用的帧号：期间来了更新的帧就丢弃这份 REST，别盖掉实时值。
               void get().refreshRooms(get().sseFrameVersion)
             } catch {

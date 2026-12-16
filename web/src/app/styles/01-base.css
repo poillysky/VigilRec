@@ -603,7 +603,7 @@ input, textarea {
   height: 19px;
 }
 
-/* 配置字段控件（旧 web 的 .cfgnum / .cfgtext）：数字右对齐等宽，文本等宽铺满。 */
+/* 配置字段控件（旧 web 的 .cfgnum / .cfgtext）：数字/文本统一左对齐、等宽。 */
 .cfgnum,
 .cfgtext {
   display: block;
@@ -629,12 +629,12 @@ input, textarea {
   opacity: 0.5;
 }
 
-/* 数字字段：等宽右对齐，便于上下比对 */
+/* 数字字段：等宽左对齐，与文本输入框统一 */
 .cfgnum {
   width: 112px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-variant-numeric: tabular-nums;
-  text-align: right;
+  text-align: left;
 }
 
 /* 文本字段：等宽铺满 */

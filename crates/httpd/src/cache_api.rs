@@ -154,11 +154,9 @@ async fn cache_clear(State(st): State<Arc<AppState>>) -> Json<CacheClear> {
     for rel in CACHE_FILES {
         let p = dir.join(rel);
         if let Ok(m) = std::fs::metadata(&p) {
-            if m.is_file() {
+            if m.is_file() && std::fs::remove_file(&p).is_ok() {
                 freed += m.len();
-                if std::fs::remove_file(&p).is_ok() {
-                    removed += 1;
-                }
+                removed += 1;
             }
         }
     }

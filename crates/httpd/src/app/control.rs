@@ -111,153 +111,48 @@ pub trait RoomControl: Send + Sync {
     async fn mouflon_sync(&self) -> Result<usize, ApiError> {
         Err(ApiError::unavailable("录制引擎"))
     }
+}
 
-    /// 列出鲍鱼子平台（聚合平台的会员账号下有哪些子站）。
-    ///
-    /// 默认实现返回 503，理由与 `test_platform` 一致：返回空表在 UI 上就是
-    /// 「一个子平台都没有」，用户会去怀疑账号；真相是这个接缝没接。
-    async fn baoyu_platforms(
-        &self,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuSubPlatform>, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// 拉某子平台的房间列表（`keyword` 为空表示全部）。
-    async fn baoyu_rooms(
-        &self,
-        _plat_id: i64,
-        _keyword: &str,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuRoom>, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// 用当前保存的账号密码强制登录一次（「账号登录」按钮）。
-    async fn baoyu_login(&self) -> Result<bool, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// 强制走游客登录一次（「游客登录」按钮）。
-    async fn baoyu_guest_login(&self) -> Result<bool, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// 当前登录态快照（只读缓存，不触发登录）。
-    async fn baoyu_token_state(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::baoyu::TokenState, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// Pandatv 强制账密登录（「账号登录」按钮）。
-    async fn pandatv_login(&self) -> Result<(), ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// Pandatv 登录态三态（`/v1/member/login_info`）。
-    async fn pandatv_state(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::pandatv::LoginState, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// SOOP 强制账密登录（`LoginAction.php`，含官方复检）。
-    async fn soop_login(&self) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// SOOP 登录态两态+网络位（`get_private_info.php`）。
-    async fn soop_state(&self) -> Result<vigilrec_sources::adapters::soop::LoginState, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// SOOP 动态分类树（一级+二级分类，接口下发）。
-    async fn soop_categories(
-        &self,
-    ) -> Result<Vec<vigilrec_sources::adapters::soop::SoopCategoryTheme>, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// 多采子平台列表（复用鲍鱼聚合平台；多彩=449 同一后端）。
-    async fn duocai_platforms(
-        &self,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuSubPlatform>, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// 多彩某子平台的房间列表。
-    async fn duocai_rooms(
-        &self,
-        _plat_id: i64,
-        _keyword: &str,
-    ) -> Result<Vec<vigilrec_sources::adapters::baoyu::BaoyuRoom>, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// 多彩账号强制登录。
-    async fn duocai_login(&self) -> Result<bool, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// 多彩游客登录。
-    async fn duocai_guest_login(&self) -> Result<bool, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// 多彩登录态快照。
-    async fn duocai_token_state(
-        &self,
-    ) -> Result<vigilrec_sources::adapters::baoyu::TokenState, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// BIGO 官网在线房间列表（`tab` 已由接入层校验过大写白名单）。
-    async fn bigo_rooms(
-        &self,
-        _tab: &str,
-    ) -> Result<Vec<vigilrec_sources::adapters::bigo::BigoRoom>, ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// Stripchat 在线房间列表（`tab` 已由接入层校验过小写白名单；`sort` 已归一，
-    /// `tag` 已校验为字母数字或空串）。
-    async fn stripchat_rooms(
-        &self,
-        _tab: &str,
-        _sort: &str,
-        _tag: &str,
-        _limit: u32,
-        _offset: u32,
-    ) -> Result<
-        (
-            Vec<vigilrec_sources::adapters::stripchat::StripchatRoom>,
-            u64,
-        ),
-        ApiError,
-    > {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// FC2 在线房间列表（`tab` 已由接入层校验过小写白名单）。
-    async fn fc2_rooms(
-        &self,
-        _tab: &str,
-        _limit: u32,
-        _offset: u32,
-    ) -> Result<(Vec<vigilrec_sources::adapters::fc2::Fc2Room>, u64), ApiError> {
-        Err(ApiError::unavailable("录制引擎"))
-    }
-
-    /// 通用在线房间列表（Chaturbate / Cam4 等有列表接口的平台）。
-    ///
-    /// 默认 503：没接录制引擎时绝不用空列表冒充「没有在线房间」。
-    async fn nsfw_rooms(
+/// 平台业务操作接缝（统一添加/登录/登录态/动态选项）。
+///
+/// 与 [`RoomControl`] 分离：后者只管房间录制生命周期；本接缝只暴露泛型平台
+/// 操作，避免每加一个平台就往控制面 trait 里塞专属方法。
+#[async_trait::async_trait]
+pub trait PlatformOps: Send + Sync {
+    async fn platform_candidates(
         &self,
         _platform: &str,
-        _tab: &str,
-        _region: &str,
-        _limit: u32,
-        _offset: u32,
-    ) -> Result<(Vec<vigilrec_sources::adapters::RoomSummary>, u64), ApiError> {
+        _query: vigilrec_sources::add_model::CandidateQuery,
+    ) -> Result<vigilrec_sources::add_model::CandidatePage, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    async fn platform_options(
+        &self,
+        _platform: &str,
+        _source: &str,
+    ) -> Result<Vec<vigilrec_sources::add_model::SelectorOption>, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    async fn platform_account_state(
+        &self,
+        _platform: &str,
+    ) -> Result<vigilrec_sources::platform_ops::AccountSnapshot, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    async fn platform_account_login(
+        &self,
+        _platform: &str,
+    ) -> Result<vigilrec_sources::platform_ops::LoginOutcome, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    async fn platform_account_guest(
+        &self,
+        _platform: &str,
+    ) -> Result<vigilrec_sources::platform_ops::LoginOutcome, ApiError> {
         Err(ApiError::unavailable("录制引擎"))
     }
 }
@@ -302,3 +197,6 @@ impl PostControl for NoopControl {
         Err(ApiError::unavailable("后处理服务"))
     }
 }
+
+#[async_trait::async_trait]
+impl PlatformOps for NoopControl {}

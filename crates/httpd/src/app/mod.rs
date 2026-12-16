@@ -43,7 +43,7 @@ mod router_tests;
 #[cfg(test)]
 mod tests;
 
-pub use control::{NoopControl, PostControl, RoomControl, RoomPrecheck};
+pub use control::{NoopControl, PlatformOps, PostControl, RoomControl, RoomPrecheck};
 pub use handlers::config::settings_ia;
 pub use handlers::sse::{
     bus_frame, fs_change_frame, heartbeat_frame, no_content, platforms_frame, rooms_frame,

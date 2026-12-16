@@ -244,6 +244,12 @@ pub struct AgoraJob {
     pub progress_path: Option<Arc<std::sync::Mutex<PathBuf>>>,
     /// 云代理可用性探测开关（config `agora.cloud_proxy`，docs/02 §1.2 表 16）。
     pub cloud_proxy: bool,
+    /// 直播转推旁路：视频 Annex-B 字节直发（不落文件）。
+    pub live_video_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// 直播转推旁路：音频 Ogg Opus 字节直发（不落文件）。
+    pub live_audio_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// 直播转推旁路：实时帧率提示（fps × 1000，供 ffmpeg raw h264 输入定标）。
+    pub live_fps_hint: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// 分片边界回调（同步调用，实现方只做一次库写入 + 拉起合并 worker）。
@@ -295,7 +301,32 @@ impl AgoraJob {
             token_refresh: None,
             progress_path: None,
             cloud_proxy: false,
+            live_video_tx: None,
+            live_audio_tx: None,
+            live_fps_hint: None,
         }
+    }
+
+    /// 挂直播转推旁路：视频字节不落盘，直接发给转推 worker。
+    ///
+    /// 暂不旁路音频：Ogg 直播页与实时 FLV 混流会被 ffmpeg 解复用/交错缓冲
+    /// 卡住（必须等 EOS 才吐）、FLV 时间戳也会卡死；先保证视频可播。
+    #[must_use]
+    pub fn with_live_output(
+        mut self,
+        video_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        fps_hint: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        self.live_video_tx = Some(video_tx);
+        self.live_audio_tx = None;
+        self.live_fps_hint = Some(fps_hint);
+        self
+    }
+
+    /// 是否处于直播旁路模式（不落盘）。
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.live_video_tx.is_some()
     }
 
     /// 挂云代理可用性探测开关（config `agora.cloud_proxy`）。

@@ -102,11 +102,11 @@ fn private_stream(v: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
-/// 档位策略：`extra.preferred_resolution` 非 0 时取最接近该短边的变体，
+/// 档位策略：`extra.quality` 非 0 时取最接近该短边的变体，
 /// 否则最高带宽（对齐 StreaMonitor `WANTED_RESOLUTION` / streamget `OD`）。
 fn variant_policy(ctx: &AdapterCtx) -> VariantPolicy {
     ctx.platform_cfg()
-        .and_then(|c| c.extra.get("preferred_resolution"))
+        .and_then(|c| c.extra.get("quality"))
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|h| *h > 0)
         .map(VariantPolicy::MaxHeight)

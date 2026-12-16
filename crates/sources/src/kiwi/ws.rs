@@ -1,7 +1,8 @@
 //! kiwi 入口：AES-128-CFB 外层 + KCP 变体 + 单字节 XOR + HTTP/WS。
 //!
-//! 9875 走登录/token，9648 走多彩 `/go/ws/chat` 房间列表；两条入口共用同一套
-//! KCP/Rabbit/protobuf 实现，仅 host/route/握手头不同。
+//! 9648 走多彩 `/go/ws/chat` 房间列表/详情与 Agora 签发；9875 旧网关走登录/init，
+//! 并作为 Agora 签发兜底。两条入口共用同一套 KCP/Rabbit/protobuf 实现，仅
+//! host/route/握手头不同。
 //!
 //! 逐字段对齐 `refs/girlcams/app/internal/kiwi/ws.go` 与参考项目 `go_ws_client.py`。
 
@@ -20,11 +21,13 @@ use super::KiwiError;
 
 /// 一条 kiwi WS 入口的固定参数。
 ///
-/// 9875 走登录/token 签发，9648 走多彩 `/go/ws/chat` 房间列表；两者 KCP、
-/// AES-CFB、Rabbit、protobuf 完全一致，只有 host/route/握手头不同。
-#[derive(Clone, Copy, Debug)]
+/// 9648 走多彩 `/go/ws/chat` 房间列表/详情与 Agora 签发；9875 旧网关走登录/init
+/// 并作为 Agora 签发兜底。两者 KCP、AES-CFB、Rabbit、protobuf 完全一致，只有
+/// host/route/握手头不同。host/port 来自 `config.kiwi`（运行时可通过
+/// [`super::configure_net`] 热更新）。
+#[derive(Clone, Debug)]
 pub(crate) struct KiwiEndpoint {
-    pub host: &'static str,
+    pub host: String,
     pub port: u16,
     /// 服务路由 id（route `[20:24]`）：kiwi_go=0x1a8 / 旧网关=0xe2。
     pub route_id: u32,
@@ -37,28 +40,34 @@ pub(crate) struct KiwiEndpoint {
     pub host_header: Option<&'static str>,
 }
 
-/// 9875：登录 + Agora token 签发。
-pub(crate) const ENDPOINT_9875: KiwiEndpoint = KiwiEndpoint {
-    host: "162.14.199.148",
-    port: 9875,
-    route_id: ROUTE_ID_LEGACY,
-    query: "z=1&nobase64=1",
-    user_agent: "Dart/3.5 (dart:io)",
-    login_ver: "20260226001",
-    host_header: None,
-};
+/// 9875 旧网关：/login/init 握手 + Agora token 签发兜底。
+pub(crate) fn endpoint_9875() -> KiwiEndpoint {
+    let net = super::net();
+    KiwiEndpoint {
+        host: net.legacy_host,
+        port: net.legacy_port,
+        route_id: ROUTE_ID_LEGACY,
+        query: "z=1&nobase64=1",
+        user_agent: "Dart/3.5 (dart:io)",
+        login_ver: "20260226001",
+        host_header: None,
+    }
+}
 
-/// 9648：多彩 `/go/ws/chat`，房间列表/详情/token 签发（对齐
+/// 9648 主网关：多彩 `/go/ws/chat` 房间列表/详情 + Agora token 签发首选（对齐
 /// `refs` 外参考项目 `go_ws_client.py` 的 `WSCHAT_ROUTE`）。
-pub(crate) const ENDPOINT_9648: KiwiEndpoint = KiwiEndpoint {
-    host: "123.207.49.60",
-    port: 9648,
-    route_id: ROUTE_ID_KIWI_GO,
-    query: "z=1&nobase64=1&e=1",
-    user_agent: "Dart/3.13 (dart:io)",
-    login_ver: "20261102001",
-    host_header: Some("127.0.0.1:41277"),
-};
+pub(crate) fn endpoint_9648() -> KiwiEndpoint {
+    let net = super::net();
+    KiwiEndpoint {
+        host: net.host,
+        port: net.port,
+        route_id: ROUTE_ID_KIWI_GO,
+        query: "z=1&nobase64=1&e=1",
+        user_agent: "Dart/3.13 (dart:io)",
+        login_ver: "20261102001",
+        host_header: Some("127.0.0.1:41277"),
+    }
+}
 
 /// 端点 → 节点池里的 dns 名（`kiwi_go` / `kiwi_cdn`）。
 fn node_name(endpoint: &KiwiEndpoint) -> Option<&'static str> {
@@ -72,15 +81,20 @@ fn node_name(endpoint: &KiwiEndpoint) -> Option<&'static str> {
 /// 解析**全部候选**地址：节点池该 dns 名的节点在前（（节点池是服务器下发的，可能有好几个/随时轮换），
 /// 静态 endpoint 兜底在后，去重。
 pub(crate) fn resolve_candidates(endpoint: &KiwiEndpoint, timeout: Duration) -> Vec<(String, u16)> {
+    // 用户显式改过 9648 网关地址/端口时，只走配置地址，不再让节点池覆盖它。
+    let custom_main = endpoint.host != vigilrec_config::model::KIWI_HOST_DEFAULT
+        || endpoint.port != vigilrec_config::model::KIWI_PORT_DEFAULT;
     let mut out: Vec<(String, u16)> = Vec::new();
-    if let Some(name) = node_name(endpoint) {
-        if let Ok(pool) = super::bootstrap::pool_cached(timeout) {
-            if let Some((gid, _)) = pool.dns_pair(name) {
-                // 系统里同名 gid 可能对应多个 node，全取（HashMap<u32,(ip,port)> 只有一条，
-                // 这里仍把其它同 gid 名字的节点也考虑进来——见 NodePool::nodes_for_gid）。
-                for (ip, port) in pool.nodes_for_gid(gid) {
-                    if !out.contains(&(ip.clone(), port)) {
-                        out.push((ip, port));
+    if !custom_main {
+        if let Some(name) = node_name(endpoint) {
+            if let Ok(pool) = super::bootstrap::pool_cached(timeout) {
+                if let Some((gid, _)) = pool.dns_pair(name) {
+                    // 系统里同名 gid 可能对应多个 node，全取（HashMap<u32,(ip,port)> 只有一条，
+                    // 这里仍把其它同 gid 名字的节点也考虑进来——见 NodePool::nodes_for_gid）。
+                    for (ip, port) in pool.nodes_for_gid(gid) {
+                        if !out.contains(&(ip.clone(), port)) {
+                            out.push((ip, port));
+                        }
                     }
                 }
             }
@@ -177,7 +191,7 @@ impl WsClient {
         let candidates = resolve_candidates(&endpoint, try_timeout);
         let mut last: Option<KiwiError> = None;
         for (host, port) in candidates {
-            let mut c = match Self::new_at(jwt, session, endpoint, host.clone(), port) {
+            let mut c = match Self::new_at(jwt, session, endpoint.clone(), host.clone(), port) {
                 Ok(c) => c,
                 Err(e) => {
                     last = Some(e);

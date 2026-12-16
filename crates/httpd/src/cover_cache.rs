@@ -348,6 +348,25 @@ impl CoverCache {
         changed
     }
 
+    /// 把统一候选卡片里的「主播名 → 封面」写进名字索引（按候选自身平台归档）。
+    pub fn capture_candidates(
+        &self,
+        rooms: &[vigilrec_sources::add_model::CandidateRoom],
+    ) -> usize {
+        let now = now_ms();
+        let mut map = self.names.lock();
+        let mut changed = 0usize;
+        for r in rooms {
+            let Some(cover) = r.cover.as_deref() else {
+                continue;
+            };
+            if insert_name_locked(&mut map, &r.name, cover, &r.platform, now) {
+                changed += 1;
+            }
+        }
+        changed
+    }
+
     /// 把一条房间记录（当前主播名 + 历史别名）写进名字索引；返回新增/变化条数。
     ///
     /// rebuild 时扫 redb `rooms` 用：一个房间可能有多个历史名，全部指向同一封面。
@@ -1185,11 +1204,24 @@ async fn rebuild_covers(State(st): State<Arc<AppState>>) -> ApiResult<Json<Cover
         }
     }
     let mut from_449 = 0usize;
-    if let Ok(rooms) = st
-        .baoyu_rooms(vigilrec_sources::adapters::baoyu::PLAT_BANTANG, "")
-        .await
-    {
-        from_449 = st.covers.capture_rooms(&rooms, "baoyu");
+    for (platform, sub) in vigilrec_sources::capability::cover_warmup_sources() {
+        let mut selectors = std::collections::BTreeMap::new();
+        selectors.insert("sub".to_string(), sub);
+        if let Ok(page) = st
+            .platform
+            .platform_candidates(
+                platform,
+                vigilrec_sources::add_model::CandidateQuery {
+                    selectors,
+                    q: String::new(),
+                    limit: 120,
+                    offset: 0,
+                },
+            )
+            .await
+        {
+            from_449 += st.covers.capture_candidates(&page.items);
+        }
     }
     if let Err(e) = st.covers.persist_name_index(&st.state_dir) {
         tracing::warn!(error = %e, "封面名字索引落盘失败");
@@ -1412,8 +1444,9 @@ fn cover_stat_snapshot(st: &AppState) -> CoverStat {
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let p = e.path();
-            // `.mime` 是元数据不是图片，不计数。
-            if p.extension().and_then(|s| s.to_str()) == Some("mime") {
+            // `.mime` 是元数据、`.tmp` 是写盘中间态，都不算图片。
+            let ext = p.extension().and_then(|s| s.to_str());
+            if matches!(ext, Some("mime" | "tmp")) {
                 continue;
             }
             if let Ok(m) = e.metadata() {

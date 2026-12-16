@@ -12,7 +12,13 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+VERSION="${VERSION:-}"
+if [[ -z "$VERSION" ]]; then
+  VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed -E 's/^v//')"
+fi
+if [[ -z "$VERSION" ]]; then
+  VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+fi
 VERSION="${VERSION:-0.0.0}"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
@@ -21,12 +27,12 @@ DIST="dist/vigilrecd-${VERSION}-${OS}-${ARCH}"
 echo "==> 版本 $VERSION / 平台 ${OS}-${ARCH}"
 
 # 前端必须真构建过：占位页打进去的发布包打开是空白页
-if [[ ! -f web/dist/index.html ]]; then
-  echo "==> 未发现 web/dist，先构建前端"
+if [[ ! -f web/out/index.html ]]; then
+  echo "==> 未发现 web/out，先构建前端"
   (cd web && npm install --registry="${NPM_CONFIG_REGISTRY:-https://registry.npmmirror.com}" && npm run build)
 fi
-if grep -q "vigilrecd 前端未构建" web/dist/index.html 2>/dev/null; then
-  echo "!! web/dist/index.html 仍是 build.rs 写的占位页，拒绝打包" >&2
+if grep -q "前端未构建" web/out/index.html 2>/dev/null; then
+  echo "!! web/out/index.html 仍是 build.rs 写的占位页，拒绝打包" >&2
   exit 1
 fi
 
@@ -43,7 +49,7 @@ cp -R docs/. "$DIST/docs/"
 cp config.example.yml "$DIST/" 2>/dev/null || cp config.yml "$DIST/config.example.yml"
 cp README.md "$DIST/" 2>/dev/null || true
 # 前端产物单独附一份：用户想改样式时不必重新装 node 工具链
-cp -R web/dist/. "$DIST/web-dist/"
+cp -R web/out/. "$DIST/web-dist/"
 
 echo "==> 校验 config 样例可被本二进制解析"
 if ! "$DIST/$(basename "$BIN")" --check-config "$DIST/config.example.yml" >/dev/null 2>&1; then

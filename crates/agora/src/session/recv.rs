@@ -195,10 +195,23 @@ pub(super) struct VideoSink {
     pub(super) progress_path: Option<Arc<std::sync::Mutex<PathBuf>>>,
     /// 上次把缓冲刷到磁盘的时刻（面板按文件大小采样「正在录制」字节）。
     pub(super) last_flush: Option<std::time::Instant>,
+    /// 直播旁路：视频 Annex-B 字节直发（Some 时跳过文件落盘）。
+    pub(super) live_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// 直播旁路：实时帧率提示（fps × 1000）。
+    pub(super) fps_hint: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// 直播旁路：帧率测速锚点 `(首次落盘时刻, 当时帧数)`。
+    pub(super) fps_anchor: Option<(std::time::Instant, u64)>,
 }
 
 impl VideoSink {
-    pub(super) fn new(dir: PathBuf, host: String, start_secs: i64, limits: SegmentLimits) -> Self {
+    pub(super) fn new(
+        dir: PathBuf,
+        host: String,
+        start_secs: i64,
+        limits: SegmentLimits,
+        live_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        fps_hint: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Self {
         let mut sink = Self {
             dir,
             host,
@@ -230,6 +243,9 @@ impl VideoSink {
             cur_has_vcl: false,
             progress_path: None,
             last_flush: None,
+            live_tx,
+            fps_hint,
+            fps_anchor: None,
         };
         sink.open_current();
         sink
@@ -265,6 +281,12 @@ impl VideoSink {
         self.cur_part = self.planner.index();
         self.cur_has_vcl = false;
         self.cur_name_secs = self.segment_secs();
+        // 直播旁路：不建文件，字节走 write_unit 的 channel。
+        if self.live_tx.is_some() {
+            self.out = None;
+            self.cur = None;
+            return;
+        }
         let path = self.path_for(self.cur_part, self.cur_name_secs);
         match std::fs::File::create(&path) {
             Ok(f) => {
@@ -292,6 +314,13 @@ impl VideoSink {
     }
 
     pub(super) fn close_current(&mut self, reason: SplitReason) {
+        if self.live_tx.is_some() {
+            self.cur_has_vcl = false;
+            self.out = None;
+            self.cur = None;
+            self.reset_part_stat();
+            return;
+        }
         if let Some(mut w) = self.out.take() {
             if let Err(e) = IoWrite::flush(&mut w) {
                 tracing::warn!(error = %e, "刷新视频分片失败");
@@ -373,6 +402,10 @@ impl VideoSink {
     }
 
     pub(super) fn write_unit(&mut self, unit: &[u8]) {
+        if let Some(tx) = &self.live_tx {
+            let _ = tx.send(unit.to_vec());
+            return;
+        }
         let Some(w) = self.out.as_mut() else {
             return;
         };
@@ -461,6 +494,19 @@ impl VideoSink {
                 self.cur_rtp_last = Some(p.timestamp);
                 // 会话级帧数同样只算落盘帧（收尾 fps 与静默看门狗都依赖它）。
                 self.frames = self.frames.saturating_add(u64::from(p.marker));
+                if let Some(hint) = &self.fps_hint {
+                    // 以「首个真正落盘的 VCL」为锚，避免 join/等 IDR 的长空档把
+                    // 帧率算成 0.1fps（会导致 raw h264 输入时间轴整体慢放）。
+                    let anchor = *self
+                        .fps_anchor
+                        .get_or_insert((now, self.frames.saturating_sub(1)));
+                    let secs = now.duration_since(anchor.0).as_secs_f64();
+                    let delta = self.frames.saturating_sub(anchor.1);
+                    if secs >= 0.8 && delta > 0 {
+                        let fps_milli = (delta as f64 / secs * 1000.0).round() as u64;
+                        hint.store(fps_milli.max(1), std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
             if is_idr {
                 // 参数变化**不切分片、不重进房**：源头已锁高流（switch+fallback），
@@ -628,10 +674,38 @@ pub(super) struct AudioSink {
     pub(super) cur_name_secs: i64,
     /// 是否已为该 index 建好文件（懒开标记）。
     pub(super) opened: bool,
+    /// 直播旁路：Ogg 字节直发（Some 时跳过文件落盘）。
+    pub(super) live_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+/// 把 `std::io::Write` 接到 tokio 无界 channel（直播旁路用）。
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.tx
+            .send(buf.to_vec())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "relay closed"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl AudioSink {
-    pub(super) fn new(dir: PathBuf, host: String, start_secs: i64) -> Self {
+    pub(super) fn new(
+        dir: PathBuf,
+        host: String,
+        start_secs: i64,
+        live_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    ) -> Self {
         let sink = Self {
             dir,
             host,
@@ -647,6 +721,7 @@ impl AudioSink {
             last_samples: 0,
             cur_name_secs: start_secs,
             opened: false,
+            live_tx,
         };
         // 不在 new 里立刻 open：会话开始时视频首帧 IDR 还没到、音频一帧不能写，
         // 此时建文件必产一只只有 Ogg 头的空壳（rejoin 频繁时越堆越多）。
@@ -685,6 +760,25 @@ impl AudioSink {
         // serial 每个分片不同：Ogg 解复用器靠 serial 区分逻辑流，复用同一个值
         // 会让「切分后拼起来」被当成同一条流的重叠页。
         let serial = 0x5647_0000u32.wrapping_add(self.index);
+        if let Some(tx) = &self.live_tx {
+            match OggOpusWriter::from_writer(
+                Box::new(ChannelWriter { tx: tx.clone() }),
+                2,
+                48_000,
+                serial,
+            ) {
+                Ok(w) => {
+                    self.writer = Some(w);
+                    self.cur = None;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "创建直播 Ogg 写器失败");
+                    self.writer = None;
+                    self.cur = None;
+                }
+            }
+            return;
+        }
         match OggOpusWriter::new(&path, 2, 48_000, serial) {
             Ok(w) => {
                 self.writer = Some(w);
@@ -710,7 +804,9 @@ impl AudioSink {
             let had_audio = self.written_samples > 0;
             match w.finish() {
                 Ok(_) => {
-                    if let Some(p) = self.cur.take() {
+                    if self.live_tx.is_some() {
+                        // 直播旁路没有分片文件，不登记 parts。
+                    } else if let Some(p) = self.cur.take() {
                         if had_audio && std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false)
                         {
                             self.parts.push((self.index, p));

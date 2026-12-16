@@ -136,9 +136,17 @@ fn poll_state_frames(
     st: &AppState,
     seen_config_version: &mut u64,
     seen_rooms: &mut String,
+    seen_epoch: &mut u64,
     out: &mut Vec<u8>,
 ) -> bool {
     let mut emitted = false;
+    // 其它标签页清空了事件/通知：补发一份 snapshot，让所有连接一起落地。
+    let epoch = st.bus.lock().epoch();
+    if epoch != *seen_epoch {
+        *seen_epoch = epoch;
+        out.extend_from_slice(snapshot_sse(st).as_bytes());
+        emitted = true;
+    }
     let cfg_version = st.config.version();
     if cfg_version != *seen_config_version {
         *seen_config_version = cfg_version;
@@ -162,6 +170,13 @@ fn poll_state_frames(
     emitted
 }
 
+/// 把当前全量快照编码成一帧 SSE `snapshot`。
+fn snapshot_sse(st: &AppState) -> String {
+    let frame = snapshot_frame(st);
+    let data = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".into());
+    crate::events::format_sse(crate::events::SseEvent::Snapshot, None, &data)
+}
+
 /// 构造 SSE 字节流。
 fn build_stream(
     st: Arc<AppState>,
@@ -181,13 +196,7 @@ fn build_stream(
     // 首轮要发的帧：首连推快照，重连不推；房间状态首帧由 StateHub 提供。
     let mut initial: Vec<String> = Vec::new();
     if last_id.is_none() {
-        let frame = snapshot_frame(&st);
-        let data = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".into());
-        initial.push(crate::events::format_sse(
-            crate::events::SseEvent::Snapshot,
-            None,
-            &data,
-        ));
+        initial.push(snapshot_sse(&st));
     }
     if !first_live.is_empty() {
         let version = st.next_frame_version();
@@ -209,6 +218,7 @@ fn build_stream(
     // 状态帧水位：首帧快照已带全量，之后只推真正变化的切片。
     let seen_config_version = st.config.version();
     let seen_rooms = serde_json::to_string(&rooms_snapshot(&st)).unwrap_or_default();
+    let seen_epoch = st.bus.lock().epoch();
 
     futures::stream::unfold(
         (
@@ -221,6 +231,7 @@ fn build_stream(
             subscription,
             seen_config_version,
             seen_rooms,
+            seen_epoch,
         ),
         move |(
             st,
@@ -232,6 +243,7 @@ fn build_stream(
             sub,
             mut seen_config_version,
             mut seen_rooms,
+            mut seen_epoch,
         )| async move {
             let mut out: Vec<u8> = Vec::new();
             for frame in initial {
@@ -254,7 +266,13 @@ fn build_stream(
                 out.extend_from_slice(crate::events::live_rooms_frame(version, &live).as_bytes());
                 last_beat_ms = vigilrec_config::obs::now_wall_ms();
             }
-            if poll_state_frames(&st, &mut seen_config_version, &mut seen_rooms, &mut out) {
+            if poll_state_frames(
+                &st,
+                &mut seen_config_version,
+                &mut seen_rooms,
+                &mut seen_epoch,
+                &mut out,
+            ) {
                 last_beat_ms = vigilrec_config::obs::now_wall_ms();
             }
             // 自更新进度：单独一条通路（它不是「发生了一件事」，而是持续变化的状态）。
@@ -272,13 +290,18 @@ fn build_stream(
             if out.is_empty() {
                 // 没有新事件：睡一个轮询周期再查一次。
                 tokio::time::sleep(Duration::from_millis(SSE_POLL_MS)).await;
-                let bus = st.bus.lock();
-                for e in bus.since(cursor) {
-                    cursor = e.seq;
-                    if !room_matches(&rooms, &e) {
-                        continue;
+                {
+                    // 必须在下一次 `poll_state_frames` 前释放总线锁：它内部会
+                    // 读 `bus.epoch()` / 构造 snapshot，parking_lot 不可重入，
+                    // 持有到后面会自锁死整条空闲 SSE 连接。
+                    let bus = st.bus.lock();
+                    for e in bus.since(cursor) {
+                        cursor = e.seq;
+                        if !room_matches(&rooms, &e) {
+                            continue;
+                        }
+                        out.extend_from_slice(bus_frame(&e).as_bytes());
                     }
-                    out.extend_from_slice(bus_frame(&e).as_bytes());
                 }
                 let live = st.state_hub.lock().drain(sub);
                 if !live.is_empty() {
@@ -288,7 +311,13 @@ fn build_stream(
                     );
                     last_beat_ms = vigilrec_config::obs::now_wall_ms();
                 }
-                if poll_state_frames(&st, &mut seen_config_version, &mut seen_rooms, &mut out) {
+                if poll_state_frames(
+                    &st,
+                    &mut seen_config_version,
+                    &mut seen_rooms,
+                    &mut seen_epoch,
+                    &mut out,
+                ) {
                     last_beat_ms = vigilrec_config::obs::now_wall_ms();
                 }
             }
@@ -315,6 +344,7 @@ fn build_stream(
                     sub,
                     seen_config_version,
                     seen_rooms,
+                    seen_epoch,
                 ),
             ))
         },

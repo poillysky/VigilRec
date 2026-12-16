@@ -10,7 +10,7 @@
 #   - 改完先跑 `vigilrecd --check-config config.yml` 再启动。
 
 rpc:
-  bind: :8080
+  bind: :18080
 log:
   dir: ./logs
   keep_files: 10
@@ -42,6 +42,9 @@ output:
 relay:
   enabled: false
   bind: 127.0.0.1:0
+  # 转发访问令牌（可选）。非空时 /stream/{room} 与 /api/relay/* 需带 ?token= 或请求头；
+  # 系统登录鉴权启用时，该令牌还可只读访问 /api/relay/rooms 与 /api/cover（Rex 插件用）
+  token: ''
 tiering:
   cold_root: ''
   hot_days: 0

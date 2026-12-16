@@ -176,46 +176,24 @@ pub fn find_room_index(cfg: &vigilrec_config::Config, id: &str) -> Option<usize>
 
 /// 校验 URL 形状。
 pub fn validate_url(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::bad_request(
-            codes::ROOM_BAD_URL,
-            "直播间 URL 不能为空",
-        ));
-    }
-    let with_scheme = if trimmed.contains("://") {
-        trimmed.to_string()
-    } else {
-        format!("https://{trimmed}")
-    };
-    let parsed = url::Url::parse(&with_scheme)
-        .map_err(|e| ApiError::bad_request(codes::ROOM_BAD_URL, format!("URL 解析失败：{e}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(ApiError::bad_request(
-            codes::ROOM_BAD_URL,
-            "只支持 http/https 直播间地址",
-        ));
-    }
-    if parsed.host_str().unwrap_or("").is_empty() {
-        return Err(ApiError::bad_request(codes::ROOM_BAD_URL, "URL 缺少主机名"));
-    }
-    Ok(with_scheme)
+    vigilrec_sources::room_url::validate_url(raw)
+        .map_err(|msg| ApiError::bad_request(codes::ROOM_BAD_URL, msg))
 }
 
-/// 校验 `live_status` 种子是否属于 `LiveStatus::as_str()` 的合法取值。
-///
-/// 不认识的串宁可丢掉（列表先显示「未知」，下一轮探测会纠正），
-/// 也不能把脏值写进运行态——前端按字符串判在播。
 fn is_known_live_status(s: &str) -> bool {
     matches!(
         s,
         "live"
             | "offline"
             | "private"
+            | "virtual_private"
             | "p2p"
             | "group_show"
             | "ticket"
+            | "point"
+            | "per_minute"
             | "stalled"
+            | "idle"
             | "long_offline"
             | "not_found"
             | "rate_limited"
@@ -238,75 +216,18 @@ fn is_known_live_status(s: &str) -> bool {
 /// 唯一例外：`generic`（通用直链）没有适配器的裸串解析，必须是真 http/https URL，
 /// 否则播放时会拿一个不是链接的串去打流。所以 generic 仍强制 `validate_url`。
 pub fn normalize_room_url(platform: &str, raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::bad_request(
-            codes::ROOM_BAD_URL,
-            "直播间 URL 不能为空",
-        ));
-    }
-    // 显式带非 http(s) scheme 的自定义串（如 baoyu://...）原样保留。
-    let has_custom_scheme = trimmed
-        .split_once("://")
-        .map(|(s, _)| !s.is_empty() && s != "http" && s != "https")
-        .unwrap_or(false);
-    // 判断是不是「真链接」：不能只听 URL 解析器——`url` 会把纯数字 `60829777`
-    // 当成合法主机名。所以额外要求：本来就有 http(s):// 前缀，或串里带点/斜杠
-    // 这类域名/路径特征，才认定为 http/https 链接；否则当裸 ID/主播名处理。
-    let looks_like_http = {
-        let t = trimmed.to_ascii_lowercase();
-        if t.starts_with("http://") || t.starts_with("https://") {
-            true
-        } else if has_custom_scheme {
-            false
-        } else {
-            // 无 scheme 前缀时：必须含 `.`（域名特征）才可能是链接——纯数字 / 纯字母
-            // 裸 ID、以及鲍鱼 `449/12345` 这种「数字斜杠数字」都不含点，一律当裸串。
-            t.contains('.') && {
-                let with_scheme = format!("https://{trimmed}");
-                matches!(
-                    url::Url::parse(&with_scheme)
-                        .ok()
-                        .map(|u| u.scheme().to_string())
-                        .as_deref(),
-                    Some("http") | Some("https")
-                )
-            }
-        }
-    };
-
-    if platform == "generic" {
-        // 通用直链必须能解析成「像链接」的 http/https，交给原有校验（含补 scheme）。
-        // 但 `url` 会把纯数字/无点的裸串（如 `60829777`）当成合法主机名，通用直链
-        // 拿这种串没法打流，所以先按「含 scheme 或含点」的口径挡一道。
-        let t = trimmed.to_ascii_lowercase();
-        let plausible = t.starts_with("http://") || t.starts_with("https://") || t.contains('.');
-        if !plausible {
-            return Err(ApiError::bad_request(
-                codes::ROOM_BAD_URL,
-                "通用直链需填写完整 http/https 地址",
-            ));
-        }
-        return validate_url(trimmed);
-    }
-    if has_custom_scheme || !looks_like_http {
-        // 裸 ID / 主播名 / 自定义 scheme：原样交给适配器解析。
-        return Ok(trimmed.to_string());
-    }
-    // 是标准 http/https 链接：走统一规范化（补 scheme、校验 host）。
-    validate_url(trimmed)
+    vigilrec_sources::room_url::normalize_room_url(platform, raw)
+        .map_err(|msg| ApiError::bad_request(codes::ROOM_BAD_URL, msg))
 }
 
 /// 按 URL 推断平台（未识别返回 `generic`）。
-///
-/// 走 `vigilrec_sources` 的适配器注册表，不在接入层写死域名表——平台识别规则
-/// 属于适配层，写死一份在这里必然与适配器漂移。
 pub fn detect_platform(url: &str) -> String {
-    let registry = vigilrec_sources::registry::AdapterRegistry::builtin();
-    registry
-        .detect(url)
-        .map(|a| a.name().to_string())
-        .unwrap_or_else(|| "generic".to_string())
+    vigilrec_sources::room_url::detect_platform(url)
+}
+
+/// 新建房间的平台归属（Q2 统一规则）。
+fn resolve_create_platform(explicit: Option<&str>, raw_url: &str) -> String {
+    vigilrec_sources::room_url::resolve_create_platform(explicit, raw_url)
 }
 
 // ------------------------------------------------------------------ 列表
@@ -344,23 +265,10 @@ async fn create_room(
     Json(input): Json<RoomInput>,
 ) -> ApiResult<Json<RoomObject>> {
     let raw_url = input.url.as_deref().unwrap_or("");
-    // 先确定平台：显式指定优先；否则从原始串猜（裸 ID 猜不出时回退 generic）。
-    let platform_guess = input
-        .platform
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| detect_platform(raw_url));
-    let url = normalize_room_url(&platform_guess, raw_url)?;
+    // 平台归属规则（Q2）：完整 URL 自动识别优先，显式平台只兜底裸 ID / 未识别链接。
+    let platform = resolve_create_platform(input.platform.as_deref(), raw_url);
+    let url = normalize_room_url(&platform, raw_url)?;
     let id = vigilrec_state::models::room_id_for(&url);
-    let platform = input
-        .platform
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| detect_platform(&url));
     let known = vigilrec_sources::capability::builtin_matrix()
         .iter()
         .any(|c| c.id == platform);
@@ -551,15 +459,9 @@ async fn create_room_batch(
 
     for (index, input) in body.items.into_iter().enumerate() {
         let raw_url = input.url.clone().unwrap_or_default();
-        // 与 create_room 同一套：显式平台优先；否则按原始串猜。
-        let platform_guess = input
-            .platform
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| detect_platform(&raw_url));
-        let url = match normalize_room_url(&platform_guess, &raw_url) {
+        // 与 create_room 同一套：完整 URL 自动识别优先，显式平台只兜底裸 ID。
+        let platform = resolve_create_platform(input.platform.as_deref(), &raw_url);
+        let url = match normalize_room_url(&platform, &raw_url) {
             Ok(u) => u,
             Err(e) => {
                 errors.push(RoomBatchError {
@@ -570,13 +472,6 @@ async fn create_room_batch(
                 continue;
             }
         };
-        let platform = input
-            .platform
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| detect_platform(&url));
         let known = vigilrec_sources::capability::builtin_matrix()
             .iter()
             .any(|c| c.id == platform);
@@ -773,7 +668,7 @@ async fn apply_room_update(
             let cfg = st.config.store().load_full();
             find_room_index(&cfg, &id).map(|i| cfg.rooms[i].platform.clone())
         })
-        .unwrap_or_else(|| "generic".to_string());
+        .unwrap_or_else(|| vigilrec_sources::room_url::GENERIC_PLATFORM.to_string());
     let new_url = match input.url.as_deref() {
         Some(u) if !u.trim().is_empty() => Some(normalize_room_url(&platform_guess, u)?),
         Some(_) => return Err(ApiError::bad_request(codes::ROOM_BAD_URL, "URL 不能为空")),
@@ -1059,6 +954,8 @@ async fn list_platforms(State(st): State<Arc<AppState>>) -> Json<Value> {
             // 前端据此决定渲染到「平台管理」卡片网格还是「取流协议 → WebRTC 通道」，
             // 不再靠 id == "agora" 这种硬编码。
             "kind": cap.kind.as_str(),
+            // 是否聚合平台（一个入口聚合多个子平台，如鲍鱼/多彩）。
+            "aggregator": cap.aggregator,
             // 形态必须进响应：前端要按「标准 HLS / 私有加密 / FLV / WebRTC」分组，
             // 只给 protocols 会让 stripchat 看起来和普通 HLS 平台一样。
             "form": cap.form.as_str(),
@@ -1073,6 +970,12 @@ async fn list_platforms(State(st): State<Arc<AppState>>) -> Json<Value> {
             "prerequisites": vigilrec_sources::plan_for(cap.form).prerequisites,
             "protocols": cap.protocols,
             "capabilities": cap.capabilities,
+            "auth": cap.auth(),
+            "room_types": cap.room_types,
+            "live_statuses": cap.live_statuses,
+            // 声明式附加面板（`sub_proxy` / `kiwi_gateway` 等），缺了前端
+            // 会把进阶页误判成「该平台无额外进阶配置」。
+            "ui_features": cap.ui_features,
             // 在线列表分类（前端据此渲染下拉）。空数组表示该平台没有分类。
             "room_tabs": cap.room_tabs,
             // 两级分类（大洲 → 地区）；与 room_tabs 二选一，当前只有 BIGO 使用。
@@ -1107,6 +1010,9 @@ async fn list_platforms(State(st): State<Arc<AppState>>) -> Json<Value> {
             "is_hls": false,
             "prerequisites": Vec::<String>::new(),
             "protocols": [],
+            "auth": vigilrec_sources::capability::PlatformAuth::none(),
+            "room_types": Vec::<vigilrec_sources::capability::RoomTypeSpec>::new(),
+            "live_statuses": Vec::<vigilrec_sources::capability::LiveStatusSpec>::new(),
             "needs_credential": true,
             "priority": "unknown",
             "fields": [],
@@ -1158,10 +1064,15 @@ async fn get_platform(
         "id": cap.id,
         "name": cap.name,
         "kind": cap.kind.as_str(),
+        "aggregator": cap.aggregator,
         "form": cap.form.as_str(),
         "form_label": cap.form.label(),
         "reuses": cap.form.reuses(),
         "protocols": cap.protocols,
+        "auth": cap.auth(),
+        "room_types": cap.room_types,
+        "live_statuses": cap.live_statuses,
+        "ui_features": cap.ui_features,
         "room_tabs": cap.room_tabs,
         "room_tab_groups": cap.room_tab_groups,
         "needs_credential": cap.needs_credential,
@@ -1250,6 +1161,33 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    #[test]
+    fn resolve_create_platform_prefers_detected_full_url() {
+        assert_eq!(
+            super::resolve_create_platform(Some("douyin"), "https://stripchat.com/alice"),
+            "stripchat"
+        );
+        assert_eq!(
+            super::resolve_create_platform(Some("douyin"), "60829777"),
+            "douyin"
+        );
+        assert_eq!(
+            super::resolve_create_platform(None, "https://stripchat.com/alice"),
+            "stripchat"
+        );
+    }
+
+    #[test]
+    fn known_live_status_covers_every_live_status_value() {
+        for s in vigilrec_sources::LiveStatus::ALL {
+            assert!(
+                is_known_live_status(s.as_str()),
+                "种子状态白名单漏了 {}",
+                s.as_str()
+            );
+        }
+    }
 
     #[test]
     fn normalize_room_url_accepts_bare_ids_for_known_platforms() {

@@ -6,6 +6,7 @@ import { api } from '@/lib/api/client'
 import type { AlertStatus, AlertTestReply, CacheStatus, CoverStat } from '@/lib/api/types'
 import { useAppStore } from '@/lib/stores/app'
 import { useOverlay } from '@/components/overlay/OverlayContext'
+import { AppCenterModal } from '@/components/ui/AppCenterModal'
 import { usePanelAction } from '@/hooks/usePanelAction'
 import { cn } from '@/lib/utils'
 
@@ -299,6 +300,7 @@ export function CacheSection() {
   const [cache, setCache] = useState<CacheStatus | null>(null)
   const [cover, setCover] = useState<CoverStat | null>(null)
   const [tab, setTab] = useState<CacheTabKey>('renewable')
+  const [confirm, setConfirm] = useState<'cache' | 'cover' | null>(null)
 
   const load = useCallback(async (): Promise<void> => {
     try {
@@ -326,18 +328,23 @@ export function CacheSection() {
       },
       (e) => toast((e as Error).message, 'error'),
     )
+    setConfirm(null)
   }
 
   async function clearCovers(): Promise<void> {
+    // `DELETE /api/cover` 回的是清空后的 stat（files 恒为 0），清理数量取清前值。
+    const removed = cover?.files ?? 0
     await run(
       '清理失败',
       async () => {
-        const r = await api.clearCovers()
-        toast(`已清理 ${r.files} 个封面`, 'success')
+        await api.clearCovers()
+        toast(`已清理 ${removed} 个封面`, 'success')
         await load()
+        await refreshSystem().catch(() => undefined)
       },
       (e) => toast((e as Error).message, 'error'),
     )
+    setConfirm(null)
   }
 
   return (
@@ -384,7 +391,7 @@ export function CacheSection() {
       <button
         type="button"
         disabled={busy}
-        onClick={() => void clearCache()}
+        onClick={() => setConfirm('cache')}
         className="flex h-12 w-full items-center justify-center gap-2 rounded-[12px] bg-white text-[16px] font-semibold text-red-500 active:opacity-70 disabled:opacity-50"
       >
         {busy ? <Loader2 size={17} className="animate-spin" /> : <Trash2 size={17} />}
@@ -412,7 +419,7 @@ export function CacheSection() {
       <button
         type="button"
         disabled={busy}
-        onClick={() => void clearCovers()}
+        onClick={() => setConfirm('cover')}
         className="flex h-12 w-full items-center justify-center gap-2 rounded-[12px] bg-white text-[16px] font-semibold text-red-500 active:opacity-70 disabled:opacity-50"
       >
         <Trash2 size={17} />
@@ -420,6 +427,38 @@ export function CacheSection() {
       </button>
         </>
       )}
+
+      <AppCenterModal
+        open={confirm !== null}
+        title={confirm === 'cover' ? '清理封面缓存' : '清理可再生缓存'}
+        onClose={() => {
+          if (!busy) setConfirm(null)
+        }}
+      >
+        <p className="text-[14px] leading-relaxed text-[var(--ink)]">
+          {confirm === 'cover'
+            ? '将清空已缓存的封面图片与名字索引，之后列表会重新从外站取图。不可恢复。'
+            : '将清空 ML 样本/模型与 CDN 选路评分账，之后会重新冷启动学习。不影响录像与状态库，不可恢复。'}
+        </p>
+        <div className="mt-4 flex gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setConfirm(null)}
+            className="h-11 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[15px] font-medium text-[var(--ink)] disabled:opacity-50"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void (confirm === 'cover' ? clearCovers() : clearCache())}
+            className="h-11 flex-1 rounded-[10px] bg-[#ff3b30] text-[15px] font-semibold text-white disabled:opacity-50"
+          >
+            {busy ? '清理中…' : '清理'}
+          </button>
+        </div>
+      </AppCenterModal>
     </div>
   )
 }

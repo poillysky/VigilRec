@@ -8,9 +8,10 @@
 // 2. 乐观态（点了开始/停止但 SSE 还没回来的 1–2 帧）只有监控页处理，复用时会闪回；
 // 3. 派生口径（已录时长 `duration_ms`、丢片 `gaps`）无处收口。
 
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useAppStore } from '@/lib/stores/app'
 import type { Room, RoomRuntime } from '@/lib/api/types'
+import { lobbyStatusLabel } from '@/lib/platformMeta'
 
 /** 本地乐观态种类。 */
 type Override = 'starting' | 'stopping' | 'checking'
@@ -66,10 +67,7 @@ type ShowKind = 'lobby' | 'private' | 'ticket' | 'point' | 'p2p' | 'group_show' 
 export function useRoomRuntime() {
   const rooms = useAppStore((s) => s.rooms)
   const byId = useMemo(() => new Map(rooms.map((r) => [r.id, r])), [rooms])
-
-  // 乐观态放 ref，读时按超时自动失效；写入时 bump 一次触发重渲染
-  const overridesRef = useRef<Record<string, { kind: Override; until: number }>>({})
-  const [, force] = useState(0)
+  const [overrides, setOverrides] = useState<Record<string, { kind: Override; until: number }>>({})
 
   const runtimeOf = useCallback(
     (id: string): RoomRuntime => byId.get(id)?.runtime ?? EMPTY_RUNTIME,
@@ -86,45 +84,67 @@ export function useRoomRuntime() {
   const isRecording = useCallback((id: string) => runtimeOf(id).state === 'Recording', [runtimeOf])
 
   const setOverride = useCallback((id: string, kind: Override) => {
-    overridesRef.current[id] = { kind, until: Date.now() + OVERRIDE_TIMEOUT_MS }
-    force((n) => n + 1)
+    setOverrides((prev) => ({
+      ...prev,
+      [id]: { kind, until: Date.now() + OVERRIDE_TIMEOUT_MS },
+    }))
   }, [])
 
-  const overrideOf = useCallback((id: string): Override | '' => {
-    const o = overridesRef.current[id]
-    if (!o) return ''
-    if (Date.now() > o.until) {
-      delete overridesRef.current[id]
-      return ''
-    }
-    return o.kind
-  }, [])
-
-  const clearOverride = useCallback((id: string) => {
-    delete overridesRef.current[id]
-  }, [])
-
-  /** 后端状态已切换到目标态 → 清掉对应 override。 */
-  const reconcileOverride = useCallback(
-    (id: string) => {
-      const o = overridesRef.current[id]
-      if (!o) return
+  const overrideOf = useCallback(
+    (id: string): Override | '' => {
+      const o = overrides[id]
+      if (!o || Date.now() > o.until) return ''
       // checking 不跟后端状态对账（此时后端还没开始跑）
-      if (o.kind === 'checking') return
-      const rt = runtimeOf(id)
+      if (o.kind === 'checking') return o.kind
+      const rt = byId.get(id)?.runtime
+      if (!rt) return o.kind
       if (o.kind === 'starting') {
         // Probing 不能清：手动开录时后端第一帧就是 Probing，清了按钮会闪回。
         // 武装已生效（`armed`）也交还给 monitorText：离线时它应显示「等待开播」。
-        if (STARTED_STATES.includes(rt.state) || rt.armed) delete overridesRef.current[id]
-        return
+        if (STARTED_STATES.includes(rt.state) || rt.armed) return ''
+        return o.kind
       }
-      if (rt.state === 'Finalizing') delete overridesRef.current[id]
-      else if ((rt.state === 'Idle' || rt.state === 'Paused') && !rt.recorder) {
-        delete overridesRef.current[id]
+      if (
+        rt.state === 'Finalizing' ||
+        ((rt.state === 'Idle' || rt.state === 'Paused') && !rt.recorder)
+      ) {
+        return ''
       }
+      return o.kind
     },
-    [runtimeOf],
+    [overrides, byId],
   )
+
+  const clearOverride = useCallback((id: string) => {
+    setOverrides((prev) => {
+      if (!(id in prev)) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }, [])
+
+  /** 超时后重新渲染并清掉过期乐观态，避免后端静默时一直停在「连接中/封装中」。 */
+  useEffect(() => {
+    const entries = Object.entries(overrides)
+    if (entries.length === 0) return
+    const next = Math.min(...entries.map(([, o]) => o.until))
+    const timer = window.setTimeout(() => {
+      setOverrides((prev) => {
+        const now = Date.now()
+        let changed = false
+        const out = { ...prev }
+        for (const [id, o] of Object.entries(prev)) {
+          if (now > o.until) {
+            delete out[id]
+            changed = true
+          }
+        }
+        return changed ? out : prev
+      })
+    }, Math.max(50, next - Date.now() + 20))
+    return () => window.clearTimeout(timer)
+  }, [overrides])
 
   const displayNameOf = useCallback((room: Room) => roomDisplayName(room), [])
 
@@ -138,7 +158,6 @@ export function useRoomRuntime() {
     setOverride,
     overrideOf,
     clearOverride,
-    reconcileOverride,
     displayNameOf,
   }
 }
@@ -159,21 +178,27 @@ function showKind(rt: RoomRuntime): ShowKind {
     return k
   }
   const s = rt.live_status
-  if (s === 'private') return 'private'
-  if (s === 'ticket') return 'ticket'
+  if (s === 'private' || s === 'virtual_private') return 'private'
+  if (s === 'ticket' || s === 'per_minute' || s === 'point') return 'ticket'
   if (s === 'p2p') return 'p2p'
   if (s === 'group_show') return 'group_show'
   if (s === 'live') return 'lobby'
   return ''
 }
 
-function showLabel(rt: RoomRuntime): string {
+function showLabel(rt: RoomRuntime, platform: string): string {
+  const s = rt.live_status
+  const isStrip = platform === 'stripchat'
+  // Stripchat 按 refs 细分：虚拟私密、计时秀与私密秀/票务秀分开显示
+  if (s === 'virtual_private') return '虚拟私密'
+  if (s === 'per_minute') return '计时秀'
   const k = showKind(rt)
-  if (k === 'private') return '私秀'
+  if (k === 'private') return isStrip ? '私密秀' : '私秀'
   if (k === 'point') return '积分'
-  if (k === 'ticket') return '门票'
+  if (k === 'ticket') return isStrip ? '票务秀' : '门票'
   if (k === 'p2p') return 'P2P'
   if (k === 'group_show') {
+    if (isStrip) return '群组秀'
     const t = rt.room_name || ''
     if (t.includes('票务') || /ticket/i.test(t)) return '群秀·门票'
     if (t.includes('计时') || /perminute/i.test(t)) return '群秀·计时'
@@ -220,35 +245,6 @@ export function recorderBps(rt: RoomRuntime): number {
   return (rec.bytes * 1000) / rec.duration_ms
 }
 
-/** `last_error.code` → 易懂中文（原始 code 放 title 便于排查）。 */
-const ERR_LABELS: Record<string, string> = {
-  offline: '当前离线',
-  probe_failed: '探测失败',
-  stage_timeout: '探测超时',
-  network: '网络异常',
-  upstream: '平台接口异常',
-  rate_limited: '被平台限流',
-  permission_denied: '权限错误',
-  auth_expired: '登录已失效',
-  unsupported: '不支持的流格式',
-  decrypt_failed: '解密失败',
-  download_failed: '下载失败',
-  store_failed: '写盘失败',
-  not_found: '房间不存在',
-  unknown: '未知错误',
-}
-
-export function errLabel(rt: RoomRuntime): string {
-  const e = rt.last_error
-  if (!e) return ''
-  const code = String(e.code ?? '').toLowerCase()
-  if (ERR_LABELS[code]) return ERR_LABELS[code]
-  if (code.startsWith('agora')) return '收流服务异常'
-  if (code.startsWith('bigo')) return 'BIGO 接口异常'
-  if (String(e.message ?? '').includes('needLogin')) return '需要登录'
-  return '探测异常'
-}
-
 /**
  * 房间状态：只描述上游直播事实（在线/私秀/离线/需登录…），不掺录制与监控。
  *
@@ -275,8 +271,8 @@ export function statusText(
     return err ? '检测失败' : '检测中…'
   }
   const kind = showKind(rt)
-  if (kind === 'lobby') return platform === 'stripchat' ? '大厅' : '在线'
-  const label = showLabel(rt)
+  if (kind === 'lobby') return lobbyStatusLabel(platform)
+  const label = showLabel(rt, platform)
   if (label) return label
   const meta = liveMeta[rt.live_status ?? '']
   if (meta) return meta.label.replace('在线·', '')

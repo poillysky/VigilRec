@@ -67,6 +67,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
         job.host.clone(),
         start_secs,
         job.limits(),
+        job.live_video_tx.clone(),
+        job.live_fps_hint.clone(),
     );
     // 首片已在 `VideoSink::new` 里打开；这里补挂进度镜像并立即公布一次，
     // 否则首片要等到第一次切片后面板才有字节数（不切片就永远是 0）。
@@ -74,7 +76,12 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     if let Some(cur) = video.cur.clone() {
         video.publish_progress(&cur);
     }
-    let mut audio = AudioSink::new(job.work_dir.clone(), job.host.clone(), start_secs);
+    let mut audio = AudioSink::new(
+        job.work_dir.clone(),
+        job.host.clone(),
+        start_secs,
+        job.live_audio_tx.clone(),
+    );
     let mut rejoin_count = 0u32;
 
     // 「开录后」基线：首个关键帧对齐那一刻的累计计数。depack/reorder 的计数
@@ -1227,6 +1234,24 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     };
     if let Some(t) = warm_task.take() {
         t.abort();
+    }
+    // 直播旁路：不落盘、不收尾封装，结束即返回（发送端 drop 让下游收到 EOF）。
+    if job.is_live() {
+        let _ = outcome;
+        audio.close();
+        return Ok(AgoraResult {
+            parts: Vec::new(),
+            output: None,
+            segments: Vec::new(),
+            video_bytes: video.bytes,
+            audio_bytes: audio.bytes,
+            frames: video.frames,
+            rtp_first: video.rtp_first,
+            rtp_last: video.rtp_last,
+            wall_span_sec: video.wall_span(),
+            streamed: true,
+            part_count: 0,
+        });
     }
 
     // 每场一条 INFO 帧账目：写入帧率、源头 RTP 时间跨度、丢包与恢复计数。

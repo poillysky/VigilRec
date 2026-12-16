@@ -78,11 +78,11 @@ fn non_empty_array(v: &serde_json::Value) -> bool {
     v.as_array().is_some_and(|a| !a.is_empty())
 }
 
-/// 档位策略：`extra.preferred_resolution` 非 0 时取最接近该短边的变体，
+/// 档位策略：`extra.quality` 非 0 时取最接近该短边的变体，
 /// 否则最高带宽（对齐 StreaMonitor `WANTED_RESOLUTION` / streamget `OD`）。
 fn variant_policy(ctx: &AdapterCtx) -> VariantPolicy {
     ctx.platform_cfg()
-        .and_then(|c| c.extra.get("preferred_resolution"))
+        .and_then(|c| c.extra.get("quality"))
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|h| *h > 0)
         .map(VariantPolicy::MaxHeight)
@@ -363,10 +363,8 @@ impl SourceAdapter for CamSoda {
             )
             .await?;
         if resp.status == 403 {
-            return Err(SourceError::RateLimited {
-                message: "camsoda 403".into(),
-                retry_after: None,
-            });
+            // 403 是 camsoda 的限流/风控回执（docs/04 矩阵 RATE_LIMITED），落成状态显示「限流中」。
+            return Ok(Probe::offline(slug, LiveStatus::RateLimited));
         }
         if !(200..300).contains(&resp.status) {
             return Ok(Probe::offline(slug, LiveStatus::Unknown));

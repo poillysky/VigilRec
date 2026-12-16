@@ -941,10 +941,10 @@ fn aid_cache() -> &'static AidCache {
     AID_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
-/// 档位策略来源：`extra.preferred_resolution`（`0`/缺省 = 最高档）。
+/// 档位策略来源：`extra.quality`（`0`/缺省 = 最高档）。
 fn preferred_resolution(ctx: &AdapterCtx) -> u32 {
     ctx.platform_cfg()
-        .and_then(|c| c.extra.get("preferred_resolution"))
+        .and_then(|c| c.extra.get("quality"))
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0)
 }
@@ -1040,10 +1040,7 @@ impl SourceAdapter for Soop {
         let page_headers = soop_headers_authed(ctx, Some(page_url.clone())).await;
         let page = http.get(&page_url, &page_headers).await?;
         if page.status == 429 {
-            return Err(SourceError::RateLimited {
-                message: "soop 播放页 429".into(),
-                retry_after: None,
-            });
+            return Ok(Probe::offline(channel, LiveStatus::RateLimited));
         }
         let page_body = if (200..300).contains(&page.status) {
             // 重定向后的最终地址可能带路径场次号（官方下播时重定向成 /<频道>/null）。
@@ -1086,10 +1083,7 @@ impl SourceAdapter for Soop {
             return Ok(Probe::offline(channel, LiveStatus::AuthRequired));
         }
         if resp.status == 429 {
-            return Err(SourceError::RateLimited {
-                message: "soop player_live_api 429".into(),
-                retry_after: None,
-            });
+            return Ok(Probe::offline(channel, LiveStatus::RateLimited));
         }
         if !(200..300).contains(&resp.status) {
             return Ok(Probe::offline(channel, LiveStatus::Unknown));

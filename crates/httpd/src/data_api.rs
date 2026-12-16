@@ -85,6 +85,8 @@ async fn session_segments(
 struct ArtifactQuery {
     /// 只取某个房间。
     room: Option<String>,
+    /// 按磁盘路径精确匹配（绝对/相对均可，按路径后缀兜底），用于文件详情页反查。
+    path: Option<String>,
     /// 返回条数上限（默认 200，上限 2000）。
     limit: Option<usize>,
 }
@@ -99,6 +101,21 @@ async fn list_artifacts(
         Some(room) => repo.artifacts_of_room(room)?,
         None => repo.list_artifacts()?,
     };
+    if let Some(wanted) = q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let rel = wanted.trim_start_matches("./").trim_start_matches('/');
+        let abs = wanted.starts_with('/');
+        list.retain(|a| {
+            let ap = a.path.trim_start_matches("./").trim_start_matches('/');
+            if ap.is_empty() {
+                return false;
+            }
+            if abs {
+                rel == ap || rel.ends_with(&format!("/{ap}"))
+            } else {
+                ap == rel || ap.ends_with(&format!("/{rel}"))
+            }
+        });
+    }
     // 最新在前：用户打开列表关心的是刚录完的那几个。
     list.sort_by(|a, b| {
         b.created_at
@@ -641,11 +658,35 @@ async fn fs_list(
         q.hidden.unwrap_or(false),
         q.exec_only.unwrap_or(false),
     )?;
+    let cfg = st.config.store().load_full();
+    let canon = |raw: &str| {
+        let raw = raw.trim();
+        std::fs::canonicalize(raw)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| raw.to_string())
+    };
+    let archive_root = if cfg.output.archive.trim().is_empty() {
+        String::new()
+    } else {
+        canon(&cfg.output.archive)
+    };
+    let mut staging_roots: Vec<String> = Vec::new();
+    for raw in std::iter::once(&cfg.output.staging).chain(cfg.output.staging_roots.iter()) {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let p = canon(raw);
+        if !staging_roots.contains(&p) {
+            staging_roots.push(p);
+        }
+    }
     Ok(Json(json!({
         "path": listing.path,
         "parent": listing.parent,
         "entries": listing.entries,
         "roots": st.fs.absolute_roots(),
+        "archive_root": archive_root,
+        "staging_roots": staging_roots,
     })))
 }
 

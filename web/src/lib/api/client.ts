@@ -7,17 +7,9 @@
 // 3. **写操作一律等后端确认**：不做本地乐观更新，版本号由后端返回。
 
 import type {
-  BaoyuLoginReply,
-  BaoyuTokenState,
-  BaoyuPlatformsReply,
-  BaoyuRoomsReply,
-  BigoRoomsReply,
-  Fc2RoomsReply,
-  NsfwRoomsReply,
-  PandatvStateReply,
-  SoopStateReply,
-  SoopCategoryTheme,
-  StripchatRoomsReply,
+  AddModel,
+  AddOptionsReply,
+  CandidatePage,
   MouflonKey,
   MouflonSyncReply,
   MouflonView,
@@ -39,6 +31,8 @@ import type {
   InfoResponse,
   LoadResponse,
   Notification,
+  PlatformAccountSnapshot,
+  PlatformLoginOutcome,
   PlatformList,
   AgoraSignTestResult,
   ProbeResult,
@@ -218,86 +212,13 @@ export const api = {
   clearCovers: () => request<CoverStat>('DELETE', '/api/cover'),
 
   // ---- MOUFLON 密钥表 ----
-  // ---- 鲍鱼盒子：子平台 / 房间 / 会员登录
-  // 聚合平台才有两级房间（子平台 → 房间），所以路径固定 `baoyu` 而不是
-  // `/api/platforms/{id}/...`：写成通配会让 douyin/platforms 也命中再报 400。
-  baoyuPlatforms: () => request<BaoyuPlatformsReply>('GET', '/api/platforms/baoyu/platforms'),
-  baoyuRooms: (plat: number, q?: string) =>
-    request<BaoyuRoomsReply>(
-      'GET',
-      `/api/platforms/baoyu/rooms?plat=${plat}${q ? '&q=' + encodeURIComponent(q) : ''}`,
-    ),
-  baoyuState: () => request<BaoyuTokenState>('GET', '/api/platforms/baoyu/state'),
-  baoyuLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/baoyu/login'),
-  baoyuGuestLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/baoyu/guest'),
-
-  // ---- 多彩：与鲍鱼 449 同一后端，视图/选房/登录接口形态与鲍鱼一致
-  duocaiPlatforms: () => request<BaoyuPlatformsReply>('GET', '/api/platforms/duocai/platforms'),
-  duocaiRooms: (plat: number, q?: string) =>
-    request<BaoyuRoomsReply>(
-      'GET',
-      `/api/platforms/duocai/rooms?plat=${plat}${q ? '&q=' + encodeURIComponent(q) : ''}`,
-    ),
-  duocaiState: () => request<BaoyuTokenState>('GET', '/api/platforms/duocai/state'),
-  /** 批量在线真值（`f12==2`），返回 `room_id -> 是否在播`，卡片轮询用。 */
-  duocaiOnline: async (ids: number[]): Promise<Record<string, boolean>> => {
-    const r = await request<{ online: Record<string, boolean> }>(
-      'GET',
-      `/api/platforms/duocai/online?ids=${ids.join(',')}`,
-    )
-    return r.online
-  },
-  duocaiLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/duocai/login'),
-  duocaiGuestLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/duocai/guest'),
-
-  // ---- Pandatv：账密登录 + 登录态三态（19+ 可见性 = is_adult）
-  pandatvState: () => request<PandatvStateReply>('GET', '/api/platforms/pandatv/state'),
-  pandatvLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/pandatv/login'),
-
-  // ---- SOOP：账密登录（LoginAction.php）+ 登录态两态（get_private_info）
-  soopState: () => request<SoopStateReply>('GET', '/api/platforms/soop/state'),
-  soopLogin: () => request<BaoyuLoginReply>('POST', '/api/platforms/soop/login'),
-  // ---- SOOP：动态分类树（一级 + 二级，接口下发，不硬编码）
-  soopCategories: () =>
-    request<SoopCategoryTheme[]>('GET', '/api/platforms/soop/categories'),
-
-  // ---- BIGO：官网在线房间列表（tab 为地区分类，q 为本地关键字过滤）
-  bigoRooms: (tab: string, q?: string) =>
-    request<BigoRoomsReply>(
-      'GET',
-      `/api/platforms/bigo/rooms?tab=${encodeURIComponent(tab)}${q ? '&q=' + encodeURIComponent(q) : ''}`,
-    ),
-  // ---- Stripchat：在线房间列表（tab 为分区，offset 翻页，q 由后端本地过滤）
-  stripchatRooms: (tab: string, q?: string, limit = 99, offset = 0) =>
-    request<StripchatRoomsReply>(
-      'GET',
-      `/api/platforms/stripchat/rooms?tab=${encodeURIComponent(tab)}&limit=${limit}&offset=${offset}${
-        q ? '&q=' + encodeURIComponent(q) : ''
-      }`,
-    ),
-  // ---- FC2：在线房间列表（tab=adult/all，后端本地分页）
-  fc2Rooms: (tab: string, q?: string, limit = 120, offset = 0) =>
-    request<Fc2RoomsReply>(
-      'GET',
-      `/api/platforms/fc2/rooms?tab=${encodeURIComponent(tab)}&limit=${limit}&offset=${offset}${
-        q ? '&q=' + encodeURIComponent(q) : ''
-      }`,
-    ),
-  /** 通用在线房间列表（Chaturbate / Cam4 等）；tab 为分类，region 为地区码。 */
-  nsfwRooms: (
-    platform: string,
-    tab = 'all',
-    q?: string,
-    limit = 60,
-    offset = 0,
-    region = '',
-  ) =>
-    request<NsfwRoomsReply>(
-      'GET',
-      `/api/platforms/nsfw/rooms?platform=${encodeURIComponent(platform)}&tab=${encodeURIComponent(tab)}&limit=${limit}&offset=${offset}${
-        region ? '&region=' + encodeURIComponent(region) : ''
-      }${q ? '&q=' + encodeURIComponent(q) : ''}`,
-    ),
+  // ---- 平台账号统一接口（登录 / 游客 / 登录态；分发在 sources::platform_ops）
+  platformAccount: (id: string) =>
+    request<PlatformAccountSnapshot>('GET', `/api/platforms/${encodeURIComponent(id)}/account`),
+  platformLogin: (id: string) =>
+    request<PlatformLoginOutcome>('POST', `/api/platforms/${encodeURIComponent(id)}/login`),
+  platformGuest: (id: string) =>
+    request<PlatformLoginOutcome>('POST', `/api/platforms/${encodeURIComponent(id)}/guest`),
   mouflon: () => request<MouflonView>('GET', '/api/mouflon'),
   mouflonKeys: () => request<MouflonKey[]>('GET', '/api/mouflon/keys'),
   mouflonAddKey: (pkey: string, pdkey?: string, keystream?: string) =>
@@ -427,6 +348,13 @@ export const api = {
 
   // ----------------------------------------------------------------- rooms
 
+  /** 下载 Rex 直播间模块：服务端按当前配置生成，内嵌转发令牌与默认服务地址。 */
+  relayRexScript: () => request<string>('GET', '/api/relay/rex.js'),
+
+  /** 获取 Rex 可直接导入的模块链接与 .rex 合集链接。 */
+  relayRexLink: () =>
+    request<{ url: string; collection_url: string }>('GET', '/api/relay/rex-url'),
+
   listRooms: () => request<RoomList>('GET', '/api/rooms'),
 
   getRoom: (id: string) => request<Room>('GET', `/api/rooms/${encodeURIComponent(id)}`),
@@ -507,6 +435,47 @@ export const api = {
 
   listPlatforms: () => request<PlatformList>('GET', '/api/platforms'),
 
+  /** 统一添加模型：平台筛选维度 / 分页 / 搜索声明。 */
+  getAddModel: (platform: string) =>
+    request<AddModel>(
+      'GET',
+      `/api/platforms/${encodeURIComponent(platform)}/add-model`,
+    ),
+
+  /** 动态筛选选项源（聚合子平台 / SOOP 分类树）。 */
+  getAddOptions: (platform: string, source: string, parent?: string) => {
+    const qs = new URLSearchParams({ source })
+    if (parent) qs.set('parent', parent)
+    return request<AddOptionsReply>(
+      'GET',
+      `/api/platforms/${encodeURIComponent(platform)}/add-options?${qs.toString()}`,
+    )
+  },
+
+  /** 统一候选列表（selector 键值原样透传，分页用 next_offset）。 */
+  listCandidates: (
+    platform: string,
+    params: {
+      selectors?: Record<string, string>
+      q?: string
+      limit?: number
+      offset?: number
+    },
+  ) => {
+    const qs = new URLSearchParams()
+    for (const [k, v] of Object.entries(params.selectors ?? {})) {
+      if (v) qs.set(k, v)
+    }
+    if (params.q) qs.set('q', params.q)
+    if (params.limit) qs.set('limit', String(params.limit))
+    if (params.offset) qs.set('offset', String(params.offset))
+    const q = qs.toString()
+    return request<CandidatePage>(
+      'GET',
+      `/api/platforms/${encodeURIComponent(platform)}/candidates${q ? `?${q}` : ''}`,
+    )
+  },
+
   // ---------------------------------------------------------------- config
 
   getConfig: () =>
@@ -532,9 +501,10 @@ export const api = {
   getSession: (id: number) =>
     request<{ session: SessionRecord }>('GET', `/api/sessions/${id}`),
 
-  listArtifacts: (room?: string, limit?: number) => {
+  listArtifacts: (room?: string, limit?: number, path?: string) => {
     const qs = new URLSearchParams()
     if (room) qs.set('room', room)
+    if (path) qs.set('path', path)
     if (limit) qs.set('limit', String(limit))
     const q = qs.toString()
     return request<{ artifacts: ArtifactRecord[] }>(

@@ -73,7 +73,7 @@ pub(super) fn emit_ready_parts(
             }
             usable
         });
-        let dest = part_dest(job, raw.part_no);
+        let mut dest = part_dest(job, raw.part_no);
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -84,6 +84,13 @@ pub(super) fn emit_ready_parts(
             raw.stat.rtp_last,
         );
         mux_part(job, &raw.path, audio_path.as_ref(), &dest, fps)?;
+        // 关闭合并时 part0 走单片模板（无 `-P` 后缀）：一旦还要继续出下一片，
+        // 先把 part0 改名 `-P01`，否则续片会出现 `-P02` 空档。
+        if raw.part_no == 0 && !final_seal {
+            let (media, _index) =
+                vigilrec_state::layout::promote_part0_files(&dest, &dest.with_extension("idx"));
+            dest = media;
+        }
         // 分片已经封成 mp4 并交给 engine，裸流/临时 Ogg 再留着只会在 sta 里
         // 越堆越多（用户看到的“p1..pN.h264 不删”）。成品校验通过后立刻删。
         let _ = std::fs::remove_file(&raw.path);
@@ -173,7 +180,7 @@ pub(super) fn place_segments(
             .saturating_mul(i64::try_from(job.max_segment_sec).unwrap_or(i64::MAX))
             .saturating_mul(1000);
         let started = job.started_ms.saturating_add(offset_ms);
-        let dest = part_dest(job, part_no);
+        let mut dest = part_dest(job, part_no);
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -184,7 +191,17 @@ pub(super) fn place_segments(
                 format!("搬移分片失败 {} -> {}: {e}", src.display(), dest.display()),
             )
         })?;
-        out.push(part_ref(job, part_no, started));
+        // 多片且 part0 未带 `-P` 后缀：补成 `-P01`，与后续 `-P02…` 连续编号。
+        if part_no == 0 && muxed.len() > 1 {
+            let (media, _) =
+                vigilrec_state::layout::promote_part0_files(&dest, &dest.with_extension("idx"));
+            dest = media;
+        }
+        out.push(PartRef {
+            media_path: dest.clone(),
+            index_path: dest.with_extension("idx"),
+            ..part_ref(job, part_no, started)
+        });
     }
     Ok(out)
 }

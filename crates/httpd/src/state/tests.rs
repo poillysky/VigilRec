@@ -94,6 +94,38 @@ fn proxy_auth_paths_resolve_to_leg_and_slot() {
     }
 }
 
+/// 代理 URL 的 `***@host` 掩码回写：保留旧 userinfo，只应用新 host/path；旧值
+/// 无 userinfo 时保持旧值，不把字面 `***` 写成密码。
+#[test]
+fn proxy_url_masked_writeback_preserves_userinfo() {
+    let mut cfg = cfg_with_rooms();
+    cfg.net.proxies.api = "http://u:p@proxy:8080".into();
+    let p = FieldPath::parse("net.proxies.api").unwrap();
+    assert!(apply_update(&mut cfg, &p, &json!("http://***@proxy2:9090")).unwrap());
+    assert_eq!(cfg.net.proxies.api, "http://u:p@proxy2:9090");
+    // 平台级代理腿同样还原（含 upload 腿可写）。
+    cfg.profiles.insert(
+        "stripchat".into(),
+        vigilrec_config::ProfileConfig::default(),
+    );
+    let pp = FieldPath::parse("profiles.stripchat.platform_proxies.stripchat.upload").unwrap();
+    apply_update(&mut cfg, &pp, &json!("socks5://a:b@px:1080")).unwrap();
+    assert!(
+        apply_update(&mut cfg, &pp, &json!("socks5://***@px2:1080")).unwrap(),
+        "host 变更应落盘且保留旧凭据"
+    );
+    let group = cfg.profiles["stripchat"]
+        .platform_proxies
+        .get("stripchat")
+        .unwrap();
+    assert_eq!(group.upload, "socks5://a:b@px2:1080");
+    // 旧值无 userinfo：掩码回写保持旧值，不写入 `***`。
+    cfg.net.proxies.cdn = "http://proxy:8080".into();
+    let p2 = FieldPath::parse("net.proxies.cdn").unwrap();
+    assert!(!apply_update(&mut cfg, &p2, &json!("http://***@proxy:8080")).unwrap());
+    assert_eq!(cfg.net.proxies.cdn, "http://proxy:8080");
+}
+
 /// 分腿认证的掩码回写必须是 no-op。
 ///
 /// `/api/config` 把已存密码吐成 `***`，用户没动它就点保存时前端会原样
@@ -325,6 +357,67 @@ fn record_stop_thresholds_are_writable() {
     assert_eq!(cfg.record.empty_round_limit, 3);
     assert_eq!(cfg.record.pending_limit, 7);
     assert_eq!(cfg.record.segment_fail_limit, 2);
+}
+
+/// HLS 档位等待与单片超时可写（0 合法：quality_wait_secs=0 关闭等待）。
+#[test]
+fn hls_tuning_fields_are_writable_with_validation() {
+    let mut cfg = cfg_with_rooms();
+    for (field, want) in [
+        ("recorder.quality_wait_secs", 0_i64),
+        ("recorder.quality_wait_poll_secs", 2),
+        ("record.segment_timeout_sec", 120),
+    ] {
+        let p = FieldPath::parse(field).unwrap();
+        apply_update(&mut cfg, &p, &json!(want)).unwrap();
+    }
+    assert_eq!(cfg.recorder.quality_wait_secs, 0);
+    assert_eq!(cfg.recorder.quality_wait_poll_secs, 2);
+    assert_eq!(cfg.record.segment_timeout_sec, 120);
+    for field in [
+        "recorder.quality_wait_secs",
+        "recorder.quality_wait_poll_secs",
+        "record.segment_timeout_sec",
+    ] {
+        let p = FieldPath::parse(field).unwrap();
+        let err = apply_update(&mut cfg, &p, &json!(-1)).unwrap_err();
+        assert_eq!(err.code(), "config.bad_value", "{field}");
+    }
+}
+
+/// 管道阶段可选参数可用 null 删除（回落节点默认，如 at_sec 自动中点）。
+#[test]
+fn pipeline_stage_option_can_clear_with_null() {
+    let mut cfg = cfg_with_rooms();
+    cfg.pipeline.stages.push(vigilrec_config::PipelineStage {
+        name: "extract_cover".into(),
+        enabled: Some(true),
+        options: Some(std::collections::BTreeMap::from([(
+            "at_sec".to_string(),
+            serde_yaml::Value::from(5),
+        )])),
+    });
+    let p = FieldPath::parse("pipeline.stages[0].options.at_sec").unwrap();
+    assert!(apply_update(&mut cfg, &p, &json!(null)).unwrap());
+    assert!(
+        cfg.pipeline.stages[0]
+            .options
+            .as_ref()
+            .is_some_and(|o| o.get("at_sec").is_none()),
+        "null 应删除 options.at_sec"
+    );
+    // 再次删除返回未变更。
+    assert!(!apply_update(&mut cfg, &p, &json!(null)).unwrap());
+    // 写入同样生效。
+    assert!(apply_update(&mut cfg, &p, &json!(3.5)).unwrap());
+    assert_eq!(
+        cfg.pipeline.stages[0]
+            .options
+            .as_ref()
+            .unwrap()
+            .get("at_sec"),
+        Some(&serde_yaml::Value::from(3.5))
+    );
 }
 
 /// FLV 三参数可写，且拒绝负值/非整数（0 = 沿用内置默认）。

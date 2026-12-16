@@ -24,6 +24,65 @@ impl Config {
         self.agora_normalize();
         self.mtproto_normalize();
         self.profiles_normalize();
+        self.platforms_normalize();
+    }
+
+    /// 把默认裸命令名 `ffmpeg` / `ffprobe` 解析到 `update.tools_dir` 下的副本。
+    ///
+    /// 部署脚本（`scripts/fetch-ffmpeg.sh`）把二进制装到 `tools/`，但默认配置写的是
+    /// `ffmpeg`（依赖 PATH）。若 PATH 里没有而 `tools/` 有，启动后第一次调用会报
+    /// not found。这里只在「用户保留默认裸名 + tools 目录确实有该文件」时改写为
+    /// 绝对路径；显式配置的路径/命令名一律不动。
+    pub fn resolve_tools(&mut self, config_dir: Option<&std::path::Path>) {
+        let raw = self.update.tools_dir.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        let raw_path = std::path::PathBuf::from(&raw);
+        if raw_path.is_absolute() {
+            candidates.push(raw_path);
+        } else {
+            if let Some(dir) = config_dir {
+                if !dir.as_os_str().is_empty() {
+                    candidates.push(dir.join(&raw));
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join(&raw));
+            }
+        }
+        let Some(dir) = candidates.into_iter().find(|p| p.is_dir()) else {
+            return;
+        };
+        let find = |name: &str| -> Option<String> {
+            for candidate in [dir.join(name), dir.join(format!("{name}.exe"))] {
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+            None
+        };
+        if self.recorder.ffmpeg_path == "ffmpeg" {
+            if let Some(p) = find("ffmpeg") {
+                self.recorder.ffmpeg_path = p;
+            }
+        }
+        if self.recorder.ffprobe_path == "ffprobe" {
+            if let Some(p) = find("ffprobe") {
+                self.recorder.ffprobe_path = p;
+            }
+        }
+    }
+
+    /// 平台参数统一：旧版画质字段 `extra.preferred_resolution` 迁移到统一
+    /// 规范键 `extra.quality`（先写先赢，已有新键时不覆盖）。
+    fn platforms_normalize(&mut self) {
+        for p in self.platforms_cfg.values_mut() {
+            if let Some(old) = p.extra.remove("preferred_resolution") {
+                p.extra.entry("quality".to_string()).or_insert(old);
+            }
+        }
     }
 
     /// Telegram MTProto 段归一（`18§6.3`）。
@@ -360,12 +419,20 @@ impl Config {
 
     /// 转推段归一（`16-L7接入层` §12.2）。
     ///
-    /// 只有 `bind` 一个字段，且「空 = 随机端口」是合法语义（`effective_bind()`
-    /// 会兜成 `127.0.0.1:0`），所以这里只做去空白，不填空、不改语义。
+    /// `bind` 的「空 = 随机端口」是合法语义（`effective_bind()` 会兜成
+    /// `127.0.0.1:0`），所以这里只做去空白，不填空、不改语义。
     /// 去空白是必要的：`" 127.0.0.1:0 "` 原样进 `validate_relay` 会因为解析失败
-    /// 被拒，而用户看不出问题是首尾空格。
+    /// 被拒，而用户看不出问题是首尾空格。`token` 同样去首尾空白。
     fn relay_normalize(&mut self) {
         self.relay.bind = self.relay.bind.trim().to_string();
+        self.relay.token = self.relay.token.trim().to_string();
+        // 对外根地址允许用户带尾斜杠粘贴，归一成不带斜杠的纯源地址。
+        self.relay.public_url = self
+            .relay
+            .public_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
     }
 
     /// 可观测性段归一（`21-可观测性与Grafana` §6）。

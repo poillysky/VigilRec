@@ -5,9 +5,13 @@
 //! - `mask_secret(s)`：单值脱敏，非空一律整段 `***`（不做部分脱敏）。
 //! - `Config::masked()`：返回一份脱敏后的克隆，安全用于 `/api/config` 等响应。
 //!
-//! 唯一例外是平台 **Cookie**：它太长，整段 `***` 会让界面看不出有没有配对、
-//! 是哪个账号，所以走 [`mask_cookie_partial`]——中间整段打成 `⋯` 掩码块，
-//! 只留首尾各一小段；完整值仍只能通过 `POST /api/secret` 显式回读。
+//! 两个例外：
+//! - 平台 **Cookie** 太长，整段 `***` 会让界面看不出有没有配对、是哪个账号，
+//!   所以走 [`mask_cookie_partial`]——只保留第一行一小段，其后全部用 `**`
+//!   表示；完整值仍只能通过 `POST /api/secret` 显式回读。
+//! - 平台 **密码** 走 [`mask_password`]：用与真实密码**等长**的 `*` 表示，
+//!   密码框（`type=password`）显示的点数即真实位数；字符内容不泄露。完整值
+//!   仍只能通过 `POST /api/secret` 显式回读。
 
 use crate::model::{Config, PlatformConfig};
 use serde::Serialize;
@@ -17,59 +21,77 @@ pub const MASK: &str = "***";
 
 /// 长文本凭据（平台 Cookie）的部分掩码标记。
 ///
-/// 真实 Cookie 是 ASCII，不会出现 `⋯`，所以「含该标记」可以无歧义地判定为
-/// 掩码产物，回写时静默忽略。
-pub const PARTIAL_MASK: &str = "⋯";
+/// 掩码形态 = 第一行前缀 + 换行 + 一整段 `*`；回写时识别到该形态一律静默忽略。
+pub const PARTIAL_MASK: &str = "**";
 
-/// 掩码块的长度：在界面上占满一段，而不是只露两个点。
-const PARTIAL_MASK_RUN: usize = 24;
+/// 掩码尾段 `*` 的字符数：在 textarea rows=3 下足以填满第二、三行（桌面/移动都至少两行）。
+const COOKIE_MASK_TAIL_CHARS: usize = 240;
+
+/// 旧版 Cookie 掩码标记（`⋯`），回写拦截需继续兼容已打开的旧页面。
+const LEGACY_PARTIAL_MASK: &str = "⋯";
 
 /// 掩码时首尾各保留的最大字符数（够看清账号/域名，又不至于把整串露出去）。
 const PARTIAL_KEEP_MAX: usize = 72;
 /// 首尾各自最少保留的字符数。
 const PARTIAL_KEEP_MIN: usize = 12;
 
-/// 平台 Cookie 的部分掩码：**藏掉中间绝大部分**，只保留首尾各一小段。
+/// 平台 Cookie 的部分掩码：**保留第一行前缀，后面全部用 `**` 表示**。
 ///
-/// 与 [`mask_secret`] 的整段 `***` 不同，这里保留首尾是为了让用户能认出
-/// 「这是哪个账号、哪个站点」；中间（通常是大部分凭据内容）整体打成
-/// `⋯⋯`，避免整串 Cookie 在截图/共享屏幕时被完整抄走。完整值仍只能通过
-/// `POST /api/secret` 显式回读。
+/// 与 [`mask_secret`] 的整段 `***` 不同，这里保留第一行是为了让用户能认出
+/// 「这是哪个账号、哪个站点」；其余内容统一收成 `**`，避免整串 Cookie 在
+/// 截图/共享屏幕时被完整抄走。完整值仍只能通过 `POST /api/secret` 显式回读。
 pub fn mask_cookie_partial(s: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
     let chars: Vec<char> = s.chars().collect();
-    // 首尾保留量按总长收缩：长 Cookie 最多各留 72 字符，短的就少留。
+    // 第一行保留量按总长收缩：长 Cookie 最多留 72 字符，短的就少留。
     let keep = (chars.len() / 8).clamp(PARTIAL_KEEP_MIN, PARTIAL_KEEP_MAX);
-    // 太短的值露首尾等于直接露全文，退回整段遮。
+    // 太短的值露第一行等于直接露全文，退回整段遮。
     if chars.len() <= keep * 2 + 8 {
         return MASK.into();
     }
-    let head: String = chars[..keep].iter().collect();
-    let tail: String = chars[chars.len() - keep..].iter().collect();
-    format!("{head}{}{tail}", PARTIAL_MASK.repeat(PARTIAL_MASK_RUN))
+    let first_line = s.lines().next().unwrap_or(s);
+    let head: String = first_line.trim().chars().take(keep).collect();
+    // 第一行保留前缀，后面用足量 `*` 填满剩余行（textarea rows=3：第二、三行）。
+    format!("{head}\n{}", "*".repeat(COOKIE_MASK_TAIL_CHARS))
 }
 
-/// 该值是否是部分掩码产物（含 `⋯⋯` 标记）。
+/// 该值是否是部分掩码产物（新版 `**` 结尾或旧版 `⋯`）。
 pub fn is_partial_mask(s: &str) -> bool {
-    s.contains(PARTIAL_MASK)
+    s.ends_with(PARTIAL_MASK) || s.contains(LEGACY_PARTIAL_MASK)
+}
+
+/// 平台密码掩码：用与真实密码**等长**的 `*` 表示。
+///
+/// 密码框是 `type=password`，展示为点数；等长掩码让用户能直观核对位数，
+/// 同时不泄露任何字符与前缀。空串仍保留空串语义（未配置）。
+pub fn mask_password(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    "*".repeat(s.chars().count())
 }
 
 /// 该值是否**是**脱敏产物（而不是恰好含 `***` 的真实值）。
 ///
-/// [`mask_secret`] 现在只产出 `***` 一种形态，判据本可以退化成全等比较，
-/// 但仍然保留「含 `***` 且两侧各不超过 2 个字符」的宽松形式，理由有两条：
-///
-/// - 前端可能持有旧版本服务端给出的 `ab***yz`，页面还开着的时候服务端
-///   升级了，回写时仍应被认成掩码；
-/// - 用户真的把密码设成 `***` 时无法再写回，这是有意的取舍——把「看起来
-///   像掩码」误判成真实值会静默把凭据改成星号串，代价远大于要求用户换
-///   一个不含连续星号的密码。
+/// 识别两种形态：
+/// - 全星号串（任意长度，含 `mask_password` 的等长掩码与 `mask_secret` 的
+///   `***`）——**任何**纯星号值都视为掩码，这是有意的取舍：把「看起来像
+///   掩码」误判成真实值会静默把凭据改成星号串，代价远大于要求用户换一个
+///   不含纯星号的密码；
+/// - 旧版部分掩码（含 `***` 且两侧各不超过 2 个字符，如 `ab***yz`），
+///   用于兼容页面打开期间服务端升级的场景。
 ///
 /// 判据不能放宽成「含 `***`」：真实的密码完全可能包含连续星号
 /// （`p***w0rd!`），把这类值判成掩码会让用户无法设置这种密码。
 pub fn is_masked(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.chars().all(|c| c == '*') {
+        return true;
+    }
     let Some(pos) = s.find(MASK) else {
         return false;
     };
@@ -102,6 +124,8 @@ impl Config {
 
         // agora.token
         c.agora.token = mask_opt(&c.agora.token);
+        // relay.token：转发访问令牌，与登录会话同等敏感
+        c.relay.token = mask_opt(&c.relay.token);
         // mouflon.auth_token
         c.mouflon.auth_token = mask_opt(&c.mouflon.auth_token);
         // mtproto.api_hash：`my.telegram.org` 的应用 hash，与 api_id 配对即可
@@ -159,7 +183,8 @@ fn mask_opt(s: &str) -> String {
 }
 
 fn mask_platform(p: &mut PlatformConfig) {
-    p.password = mask_opt(&p.password);
+    // 密码走等长 `*` 掩码：界面密码框显示的点数即真实位数。
+    p.password = mask_password(&p.password);
     // Cookie 是长串，整段 `***` 会让界面完全看不出「有没有配对/是哪个账号」；
     // 改为中间只打 8 个码，完整值仍走 `/api/secret` 显式回读。
     p.cookie = mask_cookie_partial(&p.cookie);
@@ -191,6 +216,49 @@ fn mask_platform(p: &mut PlatformConfig) {
 /// `extra` 的 key 是否指向凭据。
 fn extra_key_is_secret(key: &str) -> bool {
     crate::security::sensitive_keys().contains(key) || key.contains("key") || key.contains("token")
+}
+
+/// 代理 URL 是否带 userinfo 掩码（`scheme://***@host`）。
+pub fn has_masked_userinfo(url: &str) -> bool {
+    let Some(scheme_end) = url.find("://") else {
+        return false;
+    };
+    let after = &url[scheme_end + 3..];
+    let Some(at) = after.find('@') else {
+        return false;
+    };
+    &after[..at] == MASK
+}
+
+/// 处理代理 URL 的掩码回写：`incoming` 的 userinfo 是 `***` 时用 `old` 的真实
+/// userinfo 还原（保留用户改过的新 host/path，不把字面星号写进密码位）。
+///
+/// 返回 `None` = incoming 没有掩码，调用方按原值写；返回 `Some(old)` = 旧值本身
+/// 没有可还原的 userinfo，保持旧值不动，避免把真实代理凭据抹成 `***`。
+pub fn restore_masked_proxy_userinfo(incoming: &str, old: &str) -> Option<String> {
+    if !has_masked_userinfo(incoming) {
+        return None;
+    }
+    let Some(old_scheme) = old.find("://") else {
+        return Some(old.to_string());
+    };
+    let old_after = &old[old_scheme + 3..];
+    let Some(old_at) = old_after.find('@') else {
+        return Some(old.to_string());
+    };
+    let old_userinfo = &old_after[..old_at];
+    if old_userinfo.is_empty() || old_userinfo == MASK {
+        return Some(old.to_string());
+    }
+    let scheme_end = incoming.find("://")?;
+    let after = &incoming[scheme_end + 3..];
+    let at = after.find('@')?;
+    Some(format!(
+        "{}{}@{}",
+        &incoming[..scheme_end + 3],
+        old_userinfo,
+        &after[at + 1..]
+    ))
 }
 
 /// 对 `scheme://user:pass@host` 形式的 userinfo 脱敏，保留 host。
@@ -238,6 +306,17 @@ mod tests {
         assert_eq!(mask_secret("0123456789abcdef0123456789abcdef"), MASK);
     }
 
+    #[test]
+    fn password_mask_matches_real_length() {
+        assert_eq!(mask_password(""), "");
+        assert_eq!(mask_password("a"), "*");
+        assert_eq!(mask_password("ab"), "**");
+        assert_eq!(mask_password("secret"), "******");
+        assert_eq!(mask_password("中文密码123"), "*******");
+        assert!(is_masked(&mask_password("a")));
+        assert!(is_masked(&mask_password("secret")));
+    }
+
     /// 空串保留空串语义：没配凭据和配了凭据是两件事，前端据此显示「未配置」。
     #[test]
     fn mask_keeps_empty_as_empty() {
@@ -251,26 +330,34 @@ mod tests {
     fn legacy_partial_mask_is_still_recognized() {
         assert!(is_masked("ab***yz"));
         assert!(is_masked("***"));
+        assert!(is_masked("*"));
+        assert!(is_masked("**"));
+        assert!(is_masked("********"));
+        assert!(!is_masked(""));
         assert!(!is_masked("p***w0rd!"));
     }
 
-    /// 平台 Cookie 走部分掩码：只留首尾各一小段，中间整段打码，可被回写拦截识别。
+    /// 平台 Cookie 走部分掩码：保留第一行，后面全部 `**`。
     #[test]
-    fn cookie_partial_mask_keeps_ends_and_marks_middle() {
-        let cookie = "PHPSESSID=utlisjk4mdhmj3jmuqid8f5421; path=/; domain=live.fc2.com; Secure";
+    fn cookie_partial_mask_keeps_first_line_and_masks_rest() {
+        let cookie = "PHPSESSID=utlisjk4mdhmj3jmuqid8f5421\npath=/; domain=live.fc2.com; Secure";
         let masked = mask_cookie_partial(cookie);
         assert!(is_partial_mask(&masked));
         assert!(!is_partial_mask(cookie));
-        // 首尾保留，便于确认「这是哪条 Cookie」
         assert!(masked.starts_with("PHPSESSID="));
-        assert!(masked.ends_with("Secure"));
-        // 中间大部分被打码：掩码后长度明显小于原文
-        assert!(masked.chars().count() < cookie.chars().count());
-        // 掩码块足够长（≥24 个 ⋯），不是只露两个点
-        assert!(masked.matches(PARTIAL_MASK).count() >= 24);
-        // 太短的值露首尾等于露全文，退回整段掩码
+        assert!(masked.ends_with("**"));
+        assert!(!masked.contains("Secure"), "第一行之后的内容必须被遮住");
+        assert!(masked.contains('\n'), "第二、三行由 * 填充");
+        assert!(masked.lines().count() >= 2);
+        assert!(masked.matches('*').count() >= 200);
+        // 太短的值露第一行等于露全文，退回整段掩码
         assert_eq!(mask_cookie_partial("session=abc"), MASK);
         assert_eq!(mask_cookie_partial(""), "");
+    }
+
+    #[test]
+    fn legacy_ellipsis_mask_writeback_is_still_detected() {
+        assert!(is_partial_mask(&format!("abc{}xyz", "⋯".repeat(24))));
     }
 
     #[test]
@@ -292,6 +379,10 @@ proxy:
         let dump = serde_yaml::to_string(&m).unwrap();
         assert!(!dump.contains("supersecrettoken"), "token 不得明文出现");
         assert!(!dump.contains("mypassword"), "password 不得明文出现");
+        assert_eq!(
+            m.platforms_cfg["baoyu"].password, "**********",
+            "密码掩码应与原文等长"
+        );
         assert!(
             !dump.contains("pxypass") && !dump.contains("proxypass"),
             "代理密码不得明文"

@@ -12,7 +12,7 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct ProbeGuard {
     /// 只靠 Drop 维持连接存活，主链不读它（下划线前缀表明「持有即全部语义」）。
-    _keepalive: Option<vigilrec_sources::adapters::fc2_ws_keepalive::Fc2Keepalive>,
+    _keepalive: Option<vigilrec_sources::behavior::ProbeKeepalive>,
 }
 
 impl ProbeGuard {
@@ -64,42 +64,23 @@ pub(crate) struct DefaultStageHooks;
 #[async_trait]
 impl StageHooks for DefaultStageHooks {
     async fn before_probe(&self, ctx: &AdapterCtx, url: &str) -> ProbeGuard {
-        // FC2：control WS 守护必须在**探测之前**建立。probe 内部
-        // （`stream_missing`→`fetch_playlist`）若此时无守护会自开一条短 control WS、
-        // 拿到即关；紧接着 resolve/acquire 再开第二条 WS，两条同 cookie 的 control
-        // WS 并发重叠 → 服务端按多连接（4512）互踢，或给后来者「陪跑死 token」
-        // （master 200、子清单/分片全 403）。先 acquire 守护，probe/resolve 全程复用
-        // 守护独占的 WS，从探测起就不打架。非 fc2 平台内部返回 None，零成本。
+        // 需要独占长连接的平台必须在**探测之前**建好守护（规则见
+        // `sources::behavior`）；不需要的平台返回 None，零成本。
         ProbeGuard {
-            _keepalive:
-                vigilrec_sources::adapters::fc2_ws_keepalive::Fc2Keepalive::acquire_for_url(
-                    ctx, url,
-                )
-                .await,
+            _keepalive: vigilrec_sources::behavior::acquire_probe_guard(ctx, url).await,
         }
     }
 
     fn start_gate_ms(&self, platform: &str, base_ms: i64) -> i64 {
-        // FC2 单 Cookie 并发 control WS 有上限（超限者拿「陪跑死 token」→ 子清单/
-        // 分片全 403）。即便闸门把那场挡进排队，冷启时若多场同时逼近 `Recording`，
-        // 排队者紧接着获准、再同时进入，仍会短时超上限产生头几秒 403 瞬态。故对
-        // fc2 额外抬高启动间隔，让各房像真实观战一样「一个一个」拉开进入录制。
-        if platform == "fc2" {
-            base_ms.max(vigilrec_sources::adapters::fc2_ws_keepalive::FC2_MIN_START_GAP_MS)
-        } else {
-            base_ms
-        }
+        // 平台特例统一由 `sources::behavior` 声明（FC2 并发 control WS 上限）。
+        vigilrec_sources::behavior::startup_gate_ms(platform, base_ms)
     }
 
     fn zero_fragment_end(&self, platform: &str) -> (&'static str, MediaEnd) {
-        // FC2 死 token 是**自愈型瞬时错误**：起录撞上并发 control WS 的陪跑死
-        // token，子清单/分片全 403，但退避后再起录通常就拿到活 token 成功。用独立码
-        // `fc2.dead_token` 走软失败通道（面板只显示 Backoff、只打 WARN、不写红字
-        // PermanentError、不触发 5 分钟离线冷却）。其它平台沿用 `no_media_live`。
-        if platform == "fc2" {
-            ("fc2.dead_token", MediaEnd::Transient)
-        } else {
-            ("no_media_live", MediaEnd::Fatal)
+        // 自愈型空片错误码由平台行为声明给出；默认 `no_media_live` 致命。
+        match vigilrec_sources::behavior::zero_fragment_transient_code(platform) {
+            Some(code) => (code, MediaEnd::Transient),
+            None => ("no_media_live", MediaEnd::Fatal),
         }
     }
 }

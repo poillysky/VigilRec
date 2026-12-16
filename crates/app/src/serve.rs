@@ -387,7 +387,11 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
                     _ = cancel.cancelled() => break,
                     _ = tick.tick() => {
                         let cfg = store.load_full();
+                        // `post.workers` 热更新：上限变化时重置信号量；关闭自适应时
+                        // 恢复配置值，避免之前被 AIMD 压低的许可永远不回升。
+                        post.set_max_permits(cfg.post.workers.max(1) as usize);
                         if !cfg.post.adaptive_concurrency {
+                            post.restore_configured_permits();
                             continue;
                         }
                         let snap = sampler.snapshot();
@@ -482,9 +486,10 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     });
 
     let mut app = build_router(wired.state.clone());
-    // 转推端点（L7-9）：只在 `relay.enabled` 时挂上，且**必须在鉴权层外**——
-    // 播放器 `<video src>` 与 ffplay 不能带自定义头。安全性由「只绑回环/内网」
-    // 保证（`validate_relay`），不是由 token 保证。
+    // 转推端点（L7-9）**必须在鉴权层外**——播放器 `<video src>`、ffplay 与
+    // Rex 模块不能带自定义登录头。路由常驻挂载，handler 内按当前配置热判断
+    // `relay.enabled`（关闭返回 503）；`relay.token` 非空时校验 query/header。
+    // 独立 `relay.bind` 监听仍在启动时按配置决定是否拉起。
     if cfg.relay.enabled {
         let bind = cfg.relay.effective_bind();
         match crate::relay::start_listener(wired.relay.clone(), &bind).await {
@@ -494,8 +499,8 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
                 tracing::warn!(bind = %bind, "转推端点绑定失败，转推不可用：{e}");
             }
         }
-        app = app.merge(crate::relay::stream_router(wired.relay.clone()));
     }
+    app = app.merge(crate::relay::stream_router(wired.relay.clone()));
     // 关闭信号通道：serve 等它，信号处理也等它。
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {

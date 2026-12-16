@@ -27,12 +27,15 @@
 //!   静默超阈 = ffmpeg 停摆（或停止消费 stdin 造成反压死锁）。刷新上游救不
 //!   回来，只能结束会话让客户端重连拉起新 worker。
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use parking_lot::{Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
@@ -305,7 +308,7 @@ pub struct RelayJob {
     pub room: String,
     /// 取流计划。
     pub plan: StreamPlan,
-    /// HTTP 客户端。
+    /// HTTP 客户端（按计划出口腿选）。
     pub http: Arc<dyn HttpClient>,
     /// ffmpeg 路径。
     pub ffmpeg: String,
@@ -313,6 +316,14 @@ pub struct RelayJob {
     pub session_id: u64,
     /// 停止信号。
     pub stop_rx: mpsc::Receiver<()>,
+    /// 当前配置快照。
+    pub config: Arc<vigilrec_config::Config>,
+    /// 取流计划提供方（断线重签 / Agora token 续期用）。
+    pub plans: Arc<dyn PlanProvider>,
+    /// 会话临时目录（FIFO 桥接文件等）。
+    pub work_dir: PathBuf,
+    /// 计划出口腿的代理 URL（RTMP/Native 用）。
+    pub proxy_url: Option<String>,
 }
 
 /// 转推结果。
@@ -335,10 +346,35 @@ impl RelayOutcome {
     }
 }
 
-/// 运行一次转推直到结束。
+/// 运行一次转推直到结束（按取流计划分派到对应协议链）。
 ///
 /// `manager` 只用来推预缓冲与更新状态；广播本身走 `tx`。
 pub async fn run(manager: Arc<RelayManager>, job: RelayJob, cancel: CancelFlag) -> RelayOutcome {
+    let room = job.room.clone();
+    let session_id = job.session_id;
+    let plan = job.plan.clone();
+    let out = match plan {
+        StreamPlan::Hls(_) | StreamPlan::Dash(_) => {
+            run_playlist(Arc::clone(&manager), job, cancel).await
+        }
+        StreamPlan::Flv(_) => run_flv(Arc::clone(&manager), job, cancel).await,
+        StreamPlan::Rtmp(_) => run_rtmp(Arc::clone(&manager), job, cancel).await,
+        StreamPlan::Direct(_) => run_direct(Arc::clone(&manager), job, cancel).await,
+        StreamPlan::WebRtc(_) => run_webrtc(Arc::clone(&manager), job, cancel).await,
+        StreamPlan::Native(_) => run_native(Arc::clone(&manager), job, cancel).await,
+        StreamPlan::NativeGuest(_) => run_native_guest(Arc::clone(&manager), job, cancel).await,
+    };
+    // worker 退出即摘会话：留着会让下一个订阅连上一个没有生产者的广播端。
+    manager.remove(&room, session_id);
+    out
+}
+
+/// 原有 HLS/DASH 分片链：拉清单 → 下载分片 → ffmpeg 转 FLV。
+async fn run_playlist(
+    manager: Arc<RelayManager>,
+    job: RelayJob,
+    cancel: CancelFlag,
+) -> RelayOutcome {
     let mut out = RelayOutcome::default();
     let RelayJob {
         room,
@@ -347,6 +383,10 @@ pub async fn run(manager: Arc<RelayManager>, job: RelayJob, cancel: CancelFlag) 
         ffmpeg,
         session_id,
         mut stop_rx,
+        plans: _,
+        config: _,
+        work_dir: _,
+        proxy_url: _,
     } = job;
 
     let (url, headers, variant, key_decoder) = match &plan {
@@ -510,9 +550,1135 @@ pub async fn run(manager: Arc<RelayManager>, job: RelayJob, cancel: CancelFlag) 
             out.bytes = bytes;
         }
     }
-    // worker 退出即摘会话：留着会让下一个订阅连上一个没有生产者的广播端。
-    manager.remove(&room, session_id);
     out
+}
+
+/// 房间名安全化（临时目录/FIFO 文件名用）。
+fn safe_room(room: &str) -> String {
+    room.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn session_dir(work_dir: &Path, room: &str, session_id: u64) -> PathBuf {
+    work_dir.join(format!("{}-{}", safe_room(room), session_id))
+}
+
+fn cleanup_session_dir(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 监听 stop_rx 与空闲超时，统一转成 CancelFlag 传给各协议驱动。
+fn spawn_stop_watch(
+    manager: Arc<RelayManager>,
+    room: String,
+    session_id: u64,
+    mut stop_rx: mpsc::Receiver<()>,
+) -> (CancelFlag, tokio::task::JoinHandle<()>) {
+    let cancel = CancelFlag::new();
+    let c = cancel.clone();
+    let handle = vigilrec_task::TaskSet::process_global().spawn("relay-stop-watch", async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.recv() => {
+                    c.cancel();
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if manager.is_idle(&room, session_id, IDLE_STOP_SECS) {
+                        c.cancel();
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    (cancel, handle)
+}
+
+/// 创建 Unix FIFO（用于把现有落盘驱动器的字节流旁路给转推 worker）。
+fn create_fifo(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let _ = std::fs::remove_file(path);
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .map_err(|e| format!("mkfifo 不可用：{e}"))?;
+    if !status.success() {
+        return Err(format!("mkfifo 失败：{}", path.display()));
+    }
+    Ok(())
+}
+
+/// 一个 FIFO 读取桥：后台线程读 FIFO 发到 channel，并持有一个 dummy writer
+/// 防止 driver 尚未打开写端时 reader 永久阻塞在 `open` 上。
+struct FifoPipe {
+    path: PathBuf,
+    rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
+    close_tx: Option<std::sync::mpsc::Sender<()>>,
+    dummy: Option<std::thread::JoinHandle<()>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FifoPipe {
+    fn create(path: PathBuf) -> Result<Self, String> {
+        create_fifo(&path)?;
+        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let read_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            let Ok(mut file) = std::fs::File::open(&read_path) else {
+                return;
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match std::io::Read::read(&mut file, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let dummy_path = path.clone();
+        let dummy = std::thread::spawn(move || {
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&dummy_path) {
+                let _ = close_rx.recv();
+                drop(file);
+            }
+        });
+        Ok(Self {
+            path,
+            rx: Some(rx),
+            close_tx: Some(close_tx),
+            dummy: Some(dummy),
+            reader: Some(reader),
+        })
+    }
+
+    fn take_rx(&mut self) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        self.rx.take().expect("FifoPipe rx")
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for FifoPipe {
+    fn drop(&mut self) {
+        self.rx.take();
+        if let Some(tx) = self.close_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.dummy.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// MPEG-TS 字节 → 常驻 ffmpeg 转 FLV（`-c copy`）→ FLV chunker 广播。
+#[derive(Default)]
+struct TsFlvSink {
+    converter: Option<Converter>,
+    chunker: Option<tokio::task::JoinHandle<(u64, u64)>>,
+}
+
+impl TsFlvSink {
+    async fn write(
+        &mut self,
+        manager: &Arc<RelayManager>,
+        room: &str,
+        session_id: u64,
+        ffmpeg: &str,
+        data: &[u8],
+    ) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.converter.is_none() {
+            let mut c = spawn_converter(ffmpeg, "mpegts")?;
+            self.chunker = Some(spawn_chunker_task(
+                Arc::clone(manager),
+                room.to_string(),
+                session_id,
+                c.stdout.take(),
+            ));
+            self.converter = Some(c);
+        }
+        let Some(c) = self.converter.as_mut() else {
+            return Ok(());
+        };
+        c.write(data)
+            .await
+            .map_err(|e| format!("converter_closed: {e}"))
+    }
+
+    async fn finish(&mut self) -> (u64, u64) {
+        if let Some(mut c) = self.converter.take() {
+            drop(c.stdin.take());
+            let _ = c.child.wait().await;
+        }
+        match self.chunker.take() {
+            Some(task) => task.await.unwrap_or((0, 0)),
+            None => (0, 0),
+        }
+    }
+}
+
+/// 跑一个「TS 字节源驱动 + TS→FLV 转发」的会话。
+async fn pump_ts_driver<F>(
+    manager: Arc<RelayManager>,
+    room: String,
+    session_id: u64,
+    ffmpeg: String,
+    driver: F,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    cancel: CancelFlag,
+) -> RelayOutcome
+where
+    F: Future<Output = Result<(), String>>,
+{
+    let mut feed = TsFlvSink::default();
+    let mut driver = Box::pin(driver);
+    let mut driver_done = false;
+    let reason: String;
+    loop {
+        tokio::select! {
+            res = &mut driver => {
+                driver_done = true;
+                match res {
+                    Ok(()) => reason = "driver_ended".to_string(),
+                    Err(e) => {
+                        manager.set_state(&room, session_id, RelayState::Offline);
+                        reason = e;
+                    }
+                }
+                break;
+            }
+            chunk = rx.recv() => {
+                match chunk {
+                    Some(data) => {
+                        if let Err(e) = feed.write(&manager, &room, session_id, &ffmpeg, &data).await {
+                            manager.set_state(&room, session_id, RelayState::Error(e.clone()));
+                            reason = e;
+                            cancel.cancel();
+                            break;
+                        }
+                    }
+                    None => {
+                        reason = "source_eof".to_string();
+                        cancel.cancel();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !driver_done {
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), &mut driver).await;
+    }
+    let (elements, bytes) = feed.finish().await;
+    RelayOutcome {
+        segments: 0,
+        elements,
+        bytes,
+        reason: if reason.is_empty() {
+            "stopped".to_string()
+        } else {
+            reason
+        },
+    }
+}
+
+/// FLV 直链：复用 FLV 录制驱动（断线重连/去重/时间戳续接）经 FIFO 广播。
+async fn run_flv(manager: Arc<RelayManager>, job: RelayJob, _cancel: CancelFlag) -> RelayOutcome {
+    let RelayJob {
+        room,
+        plan,
+        http,
+        ffmpeg: _,
+        session_id,
+        stop_rx,
+        config,
+        plans: _,
+        work_dir,
+        proxy_url: _,
+    } = job;
+    let StreamPlan::Flv(flv) = plan else {
+        return RelayOutcome::default().reason("plan_mismatch");
+    };
+    manager.set_state(&room, session_id, RelayState::Connecting);
+    let dir = session_dir(&work_dir, &room, session_id);
+    let mut pipe = match FifoPipe::create(dir.join("live.flv")) {
+        Ok(p) => p,
+        Err(e) => {
+            manager.set_state(&room, session_id, RelayState::Error(e.clone()));
+            return RelayOutcome::default().reason(e);
+        }
+    };
+    let mut rx = pipe.take_rx();
+    let (gate_cancel, watch) =
+        spawn_stop_watch(Arc::clone(&manager), room.clone(), session_id, stop_rx);
+    let media = pipe.path().to_path_buf();
+    let cancel_driver = gate_cancel.clone();
+    let driver = async move {
+        let job = vigilrec_capture::flv_driver::FlvJob {
+            client: http,
+            url: flv.url.clone(),
+            headers: flv.headers.clone(),
+            media,
+            max_duration_sec: 0,
+            max_size_mb: 0,
+            max_retries: config.recorder.max_retries,
+            rw_timeout_sec: config.recorder.flv.rw_timeout_sec,
+            buf_size_kb: config.recorder.flv.buf_size_kb,
+            reconnect_delay_max: config.recorder.flv.reconnect_delay_max,
+            started_ms: vigilrec_config::clock::wall_ms(),
+            on_part: None,
+            progress: None,
+            cancel: cancel_driver,
+        };
+        vigilrec_capture::flv_driver::record_flv(job)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("flv:{}:{}", e.code, e.message))
+    };
+    let mut driver = Box::pin(driver);
+    let mut driver_done = false;
+    let mut chunker = FlvChunker::new();
+    let mut elements = 0u64;
+    let mut bytes = 0u64;
+    let mut live_set = false;
+    let reason: String;
+    loop {
+        tokio::select! {
+            res = &mut driver => {
+                driver_done = true;
+                match res {
+                    Ok(()) => reason = "driver_ended".to_string(),
+                    Err(e) => {
+                        manager.set_state(&room, session_id, RelayState::Offline);
+                        reason = e;
+                    }
+                }
+                break;
+            }
+            chunk = rx.recv() => {
+                match chunk {
+                    Some(data) => {
+                        let parsed = chunker.push(&data);
+                        if !parsed.is_empty() && !live_set {
+                            live_set = true;
+                            manager.set_state(&room, session_id, RelayState::Live);
+                        }
+                        for (elem, key) in parsed {
+                            elements += 1;
+                            bytes += elem.len() as u64;
+                            manager.push(&room, session_id, Arc::new(elem), key);
+                        }
+                    }
+                    None => {
+                        reason = "source_eof".to_string();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !driver_done {
+        gate_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), &mut driver).await;
+    }
+    watch.abort();
+    drop(pipe);
+    cleanup_session_dir(&dir);
+    RelayOutcome {
+        segments: 0,
+        elements,
+        bytes,
+        reason: if reason.is_empty() {
+            "stopped".to_string()
+        } else {
+            reason
+        },
+    }
+}
+
+/// RTMP：复用 RTMP 驱动（ffmpeg 协议终结 + 代理隧道 + 断流重签）经 FIFO 转 FLV。
+async fn run_rtmp(manager: Arc<RelayManager>, job: RelayJob, _cancel: CancelFlag) -> RelayOutcome {
+    let RelayJob {
+        room,
+        plan,
+        http: _,
+        ffmpeg,
+        session_id,
+        stop_rx,
+        config,
+        plans,
+        work_dir,
+        proxy_url,
+    } = job;
+    let StreamPlan::Rtmp(rtmp) = plan else {
+        return RelayOutcome::default().reason("plan_mismatch");
+    };
+    manager.set_state(&room, session_id, RelayState::Connecting);
+    let dir = session_dir(&work_dir, &room, session_id);
+    let mut pipe = match FifoPipe::create(dir.join("live.ts")) {
+        Ok(p) => p,
+        Err(e) => {
+            manager.set_state(&room, session_id, RelayState::Error(e.clone()));
+            return RelayOutcome::default().reason(e);
+        }
+    };
+    let rx = pipe.take_rx();
+    let (gate_cancel, watch) =
+        spawn_stop_watch(Arc::clone(&manager), room.clone(), session_id, stop_rx);
+    let media = pipe.path().to_path_buf();
+    let room_refresh = room.clone();
+    let refresh: vigilrec_capture::rtmp_driver::RtmpRefresh = Arc::new(move || {
+        let plans = Arc::clone(&plans);
+        let room = room_refresh.clone();
+        let fut: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
+        > = Box::pin(async move {
+            match plans.plan_for(&room).await {
+                Ok(StreamPlan::Rtmp(p)) => Ok(p.url),
+                Ok(_) => Err("房间当前不是 RTMP 流".to_string()),
+                Err(e) => Err(e),
+            }
+        });
+        fut
+    });
+    let cancel_driver = gate_cancel.clone();
+    let driver_ffmpeg = ffmpeg.clone();
+    let driver = async move {
+        let job = vigilrec_capture::rtmp_driver::RtmpJob {
+            ffmpeg_path: driver_ffmpeg,
+            url: rtmp.url.clone(),
+            proxy: proxy_url.unwrap_or_default(),
+            media,
+            rw_timeout_sec: config.recorder.flv.rw_timeout_sec,
+            max_duration_sec: 0,
+            max_size_mb: 0,
+            started_ms: vigilrec_config::clock::wall_ms(),
+            on_part: None,
+            refresh: Some(refresh),
+            cancel: cancel_driver,
+        };
+        vigilrec_capture::rtmp_driver::record_rtmp(job)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("rtmp:{}:{}", e.code, e.message))
+    };
+    let out = pump_ts_driver(manager, room, session_id, ffmpeg, driver, rx, gate_cancel).await;
+    watch.abort();
+    drop(pipe);
+    cleanup_session_dir(&dir);
+    out
+}
+
+/// Direct 直链：HttpClient 流式读取（保持指纹/代理/请求头）→ FIFO → FLV。
+struct RelayChunkSink {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+#[async_trait::async_trait]
+impl vigilrec_net::ChunkSink for RelayChunkSink {
+    async fn chunk(&mut self, data: &[u8]) -> Result<(), vigilrec_net::NetError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(data.to_vec())
+            .map_err(|_| vigilrec_net::NetError::Request("relay channel closed".to_string()))
+    }
+}
+
+async fn run_direct(
+    manager: Arc<RelayManager>,
+    job: RelayJob,
+    _cancel: CancelFlag,
+) -> RelayOutcome {
+    let RelayJob {
+        room,
+        plan,
+        http,
+        ffmpeg,
+        session_id,
+        stop_rx,
+        config: _,
+        plans: _,
+        work_dir: _,
+        proxy_url: _,
+    } = job;
+    let StreamPlan::Direct(direct) = plan else {
+        return RelayOutcome::default().reason("plan_mismatch");
+    };
+    manager.set_state(&room, session_id, RelayState::Connecting);
+    let (gate_cancel, watch) =
+        spawn_stop_watch(Arc::clone(&manager), room.clone(), session_id, stop_rx);
+    let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let cancel_driver = gate_cancel.clone();
+    let url = direct.url.clone();
+    let headers = direct.headers.clone();
+    let container = direct.container;
+    let driver = async move {
+        let mut round = 0u32;
+        loop {
+            if cancel_driver.is_cancelled() {
+                return Ok(());
+            }
+            let mut sink = RelayChunkSink { tx: tx.clone() };
+            match http.get_stream(&url, &headers, &mut sink).await {
+                Ok(head) if head.status == 200 => {
+                    round = 0;
+                }
+                Ok(head) => {
+                    return Err(format!("direct HTTP {}", head.status));
+                }
+                Err(e) => {
+                    if cancel_driver.is_cancelled() {
+                        return Ok(());
+                    }
+                    round = round.saturating_add(1);
+                    if round >= 3 {
+                        return Err(format!("direct: {e}"));
+                    }
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = cancel_driver.cancelled() => return Ok(()),
+            }
+        }
+    };
+    // DirectPlan 只有 Ts/Mp4/Unknown；容器映射与录制路径一致。
+    let fmt = match container {
+        vigilrec_sources::Container::Ts => "mpegts",
+        _ => "mp4",
+    };
+    let mut feed = FeedWithFormat {
+        format: fmt,
+        inner: TsFlvSink::default(),
+    };
+    let mut driver = Box::pin(driver);
+    let mut driver_done = false;
+    let reason: String;
+    let mut rx = rx;
+    loop {
+        tokio::select! {
+            res = &mut driver => {
+                driver_done = true;
+                match res {
+                    Ok(()) => reason = "driver_ended".to_string(),
+                    Err(e) => {
+                        manager.set_state(&room, session_id, RelayState::Offline);
+                        reason = e;
+                    }
+                }
+                break;
+            }
+            chunk = rx.recv() => {
+                match chunk {
+                    Some(data) => {
+                        if let Err(e) = feed.write(&manager, &room, session_id, &ffmpeg, &data).await {
+                            manager.set_state(&room, session_id, RelayState::Error(e.clone()));
+                            reason = e;
+                            gate_cancel.cancel();
+                            break;
+                        }
+                    }
+                    None => {
+                        reason = "source_eof".to_string();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !driver_done {
+        gate_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut driver).await;
+    }
+    watch.abort();
+    let (elements, bytes) = feed.inner.finish().await;
+    RelayOutcome {
+        segments: 0,
+        elements,
+        bytes,
+        reason: if reason.is_empty() {
+            "stopped".to_string()
+        } else {
+            reason
+        },
+    }
+}
+
+/// 带指定输入封装名的 TS/MP4→FLV 缓冲。
+struct FeedWithFormat {
+    format: &'static str,
+    inner: TsFlvSink,
+}
+
+impl FeedWithFormat {
+    async fn write(
+        &mut self,
+        manager: &Arc<RelayManager>,
+        room: &str,
+        session_id: u64,
+        ffmpeg: &str,
+        data: &[u8],
+    ) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.inner.converter.is_none() {
+            let mut c = spawn_converter(ffmpeg, self.format)?;
+            self.inner.chunker = Some(spawn_chunker_task(
+                Arc::clone(manager),
+                room.to_string(),
+                session_id,
+                c.stdout.take(),
+            ));
+            self.inner.converter = Some(c);
+        }
+        let Some(c) = self.inner.converter.as_mut() else {
+            return Ok(());
+        };
+        c.write(data)
+            .await
+            .map_err(|e| format!("converter_closed: {e}"))
+    }
+}
+
+/// BIGO 原生 TCP（`Native`）：NatveTsMux 输出 MPEG-TS → FIFO → FLV。
+async fn run_native(
+    manager: Arc<RelayManager>,
+    job: RelayJob,
+    _cancel: CancelFlag,
+) -> RelayOutcome {
+    let RelayJob {
+        room,
+        plan,
+        http: _,
+        ffmpeg,
+        session_id,
+        stop_rx,
+        config,
+        plans,
+        work_dir,
+        proxy_url,
+    } = job;
+    let StreamPlan::Native(native) = plan else {
+        return RelayOutcome::default().reason("plan_mismatch");
+    };
+    manager.set_state(&room, session_id, RelayState::Connecting);
+    let dir = session_dir(&work_dir, &room, session_id);
+    let mut pipe = match FifoPipe::create(dir.join("live.ts")) {
+        Ok(p) => p,
+        Err(e) => {
+            manager.set_state(&room, session_id, RelayState::Error(e.clone()));
+            return RelayOutcome::default().reason(e);
+        }
+    };
+    let rx = pipe.take_rx();
+    let (gate_cancel, watch) =
+        spawn_stop_watch(Arc::clone(&manager), room.clone(), session_id, stop_rx);
+    let media = pipe.path().to_path_buf();
+    let refresh_sid = native.channel.sid;
+    let refresh_uid = native.owner_uid;
+    let room_refresh = room.clone();
+    let refresh: Option<vigilrec_bigo::native_driver::NativeRefresh> = {
+        let plans = plans;
+        Some(Arc::new(move || {
+            let plans = Arc::clone(&plans);
+            let room = room_refresh.clone();
+            let fut: std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = vigilrec_bigo::native_driver::NativeRefreshOutcome,
+                        > + Send,
+                >,
+            > = Box::pin(async move {
+                match plans.plan_for(&room).await {
+                    Ok(StreamPlan::Native(plan))
+                        if plan.channel.sid == refresh_sid && plan.owner_uid == refresh_uid =>
+                    {
+                        vigilrec_bigo::native_driver::NativeRefreshOutcome::Channel(plan.channel)
+                    }
+                    Ok(_) => vigilrec_bigo::native_driver::NativeRefreshOutcome::Ended,
+                    Err(e)
+                        if e.contains("room_offline")
+                            || e.contains("offline")
+                            || e.contains("room_not_found") =>
+                    {
+                        vigilrec_bigo::native_driver::NativeRefreshOutcome::Ended
+                    }
+                    Err(e) => vigilrec_bigo::native_driver::NativeRefreshOutcome::Failed(e),
+                }
+            });
+            fut
+        }))
+    };
+    let cancel_driver = gate_cancel.clone();
+    let driver = async move {
+        let job = vigilrec_bigo::native_driver::NativeJob {
+            channel: native.channel.clone(),
+            owner_uid: native.owner_uid,
+            media,
+            max_duration_sec: 0,
+            max_size_mb: 0,
+            max_retries: config.recorder.max_retries,
+            reconnect_delay_max: config.recorder.flv.reconnect_delay_max,
+            started_ms: vigilrec_config::clock::wall_ms(),
+            on_part: None,
+            progress: None,
+            refresh,
+            media_proxy: proxy_url,
+            cancel: cancel_driver,
+        };
+        vigilrec_bigo::native_driver::record_native(job)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("native:{}:{}", e.code, e.message))
+    };
+    let out = pump_ts_driver(manager, room, session_id, ffmpeg, driver, rx, gate_cancel).await;
+    watch.abort();
+    drop(pipe);
+    cleanup_session_dir(&dir);
+    out
+}
+
+/// BIGO 原生多嘉宾分轨：只转主播（owner）那一路，其余轨写入 discard FIFO 丢弃。
+async fn run_native_guest(
+    manager: Arc<RelayManager>,
+    job: RelayJob,
+    _cancel: CancelFlag,
+) -> RelayOutcome {
+    let RelayJob {
+        room,
+        plan,
+        http: _,
+        ffmpeg,
+        session_id,
+        stop_rx,
+        config: _,
+        plans,
+        work_dir,
+        proxy_url,
+    } = job;
+    let StreamPlan::NativeGuest(guest) = plan else {
+        return RelayOutcome::default().reason("plan_mismatch");
+    };
+    manager.set_state(&room, session_id, RelayState::Connecting);
+    let dir = session_dir(&work_dir, &room, session_id);
+    let mut host_pipe = match FifoPipe::create(dir.join("host.ts")) {
+        Ok(p) => p,
+        Err(e) => {
+            manager.set_state(&room, session_id, RelayState::Error(e.clone()));
+            return RelayOutcome::default().reason(e);
+        }
+    };
+    let mut discard_pipe = match FifoPipe::create(dir.join("discard.ts")) {
+        Ok(p) => p,
+        Err(e) => {
+            manager.set_state(&room, session_id, RelayState::Error(e.clone()));
+            return RelayOutcome::default().reason(e);
+        }
+    };
+    let rx = host_pipe.take_rx();
+    let mut discard_rx = discard_pipe.take_rx();
+    let drain = vigilrec_task::TaskSet::process_global().spawn("relay-guest-drain", async move {
+        while discard_rx.recv().await.is_some() {}
+    });
+    let (gate_cancel, watch) =
+        spawn_stop_watch(Arc::clone(&manager), room.clone(), session_id, stop_rx);
+    let host_path = host_pipe.path().to_path_buf();
+    let discard_path = discard_pipe.path().to_path_buf();
+    let owner_uid = guest.owner_uid;
+    let namer: vigilrec_bigo::GuestNamer = Arc::new(move |uid, _part_no, _started_ms| {
+        if uid == owner_uid {
+            host_path.clone()
+        } else {
+            discard_path.clone()
+        }
+    });
+    let refresh_sid = guest.channel.sid;
+    let refresh_uid = guest.owner_uid;
+    let refresh_kind = guest.kind;
+    let room_refresh = room.clone();
+    let refresh: Option<vigilrec_bigo::native_driver::NativeRefresh> = {
+        let plans = plans;
+        Some(Arc::new(move || {
+            let plans = Arc::clone(&plans);
+            let room = room_refresh.clone();
+            let fut: std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = vigilrec_bigo::native_driver::NativeRefreshOutcome,
+                        > + Send,
+                >,
+            > = Box::pin(async move {
+                match plans.plan_for(&room).await {
+                    Ok(StreamPlan::NativeGuest(plan))
+                        if plan.channel.sid == refresh_sid
+                            && plan.owner_uid == refresh_uid
+                            && plan.kind == refresh_kind =>
+                    {
+                        vigilrec_bigo::native_driver::NativeRefreshOutcome::Channel(plan.channel)
+                    }
+                    Ok(_) => vigilrec_bigo::native_driver::NativeRefreshOutcome::Ended,
+                    Err(e)
+                        if e.contains("room_offline")
+                            || e.contains("offline")
+                            || e.contains("room_not_found") =>
+                    {
+                        vigilrec_bigo::native_driver::NativeRefreshOutcome::Ended
+                    }
+                    Err(e) => vigilrec_bigo::native_driver::NativeRefreshOutcome::Failed(e),
+                }
+            });
+            fut
+        }))
+    };
+    let cancel_driver = gate_cancel.clone();
+    let driver = async move {
+        let job = vigilrec_bigo::GuestJob {
+            channel: guest.channel.clone(),
+            owner_uid: guest.owner_uid,
+            hybrid: matches!(guest.kind, vigilrec_sources::GuestKind::Hybrid),
+            namer,
+            max_duration_sec: 0,
+            max_size_mb: 0,
+            on_part: None,
+            on_track: None,
+            refresh,
+            media_proxy: proxy_url,
+            cancel: cancel_driver,
+        };
+        vigilrec_bigo::record_native_guest(job)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("native_guest:{}:{}", e.code, e.message))
+    };
+    let out = pump_ts_driver(manager, room, session_id, ffmpeg, driver, rx, gate_cancel).await;
+    watch.abort();
+    drain.abort();
+    drop(host_pipe);
+    drop(discard_pipe);
+    cleanup_session_dir(&dir);
+    out
+}
+
+/// Agora（WebRTC）：收流通道直发 H264/Ogg → ffmpeg 封装 FLV（音频 Opus 转 AAC）。
+async fn run_webrtc(
+    manager: Arc<RelayManager>,
+    job: RelayJob,
+    _cancel: CancelFlag,
+) -> RelayOutcome {
+    let RelayJob {
+        room,
+        plan,
+        http,
+        ffmpeg,
+        session_id,
+        stop_rx,
+        config,
+        plans,
+        work_dir,
+        proxy_url: _,
+    } = job;
+    let StreamPlan::WebRtc(rtc) = plan else {
+        return RelayOutcome::default().reason("plan_mismatch");
+    };
+    manager.set_state(&room, session_id, RelayState::Connecting);
+    let dir = session_dir(&work_dir, &room, session_id);
+    let _ = std::fs::create_dir_all(&dir);
+    let (gate_cancel, watch) =
+        spawn_stop_watch(Arc::clone(&manager), room.clone(), session_id, stop_rx);
+
+    let (video_tx, mut video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let fps_hint = Arc::new(AtomicU64::new(0));
+    let room_refresh = room.clone();
+    let plans_refresh = Arc::clone(&plans);
+    let refresh: vigilrec_agora::session::TokenRefresh = Arc::new(move || {
+        let plans = Arc::clone(&plans_refresh);
+        let room = room_refresh.clone();
+        let fut: std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<vigilrec_agora::session::SessionPlan, String>,
+                    > + Send,
+            >,
+        > = Box::pin(async move {
+            match plans.plan_for(&room).await {
+                Ok(StreamPlan::WebRtc(p)) => Ok(vigilrec_agora::session::SessionPlan {
+                    app_id: p.app_id,
+                    channel: p.channel,
+                    token: p.token,
+                    uid: p.uid,
+                    uid_str: p.uid_str,
+                    string_uid: p.string_uid,
+                }),
+                Ok(_) => Err("重新解析返回的不是 WebRTC 计划".to_string()),
+                Err(e) => Err(e),
+            }
+        });
+        fut
+    });
+    let agora_plan = vigilrec_agora::session::SessionPlan {
+        app_id: rtc.app_id.clone(),
+        channel: rtc.channel.clone(),
+        token: rtc.token.clone(),
+        uid: rtc.uid,
+        uid_str: rtc.uid_str.clone(),
+        string_uid: rtc.string_uid,
+    };
+    let cancel_driver = gate_cancel.clone();
+    let agora_job = vigilrec_agora::session::AgoraJob::new(agora_plan, &dir, safe_room(&room))
+        .with_audio_mode(vigilrec_agora::AudioMode::Copy)
+        .with_cloud_proxy(config.agora.cloud_proxy)
+        .with_segment_limits(0, 0)
+        .with_output(dir.join("relay.mp4"), vigilrec_config::clock::wall_ms())
+        .with_http(http)
+        .with_cancel(cancel_driver)
+        .with_tools(
+            config.recorder.ffmpeg_path.clone(),
+            config.recorder.ffprobe_path.clone(),
+        )
+        .with_token_refresh(refresh)
+        .with_live_output(video_tx, Arc::clone(&fps_hint));
+    let mut driver_handle =
+        vigilrec_task::TaskSet::process_global().spawn("relay-webrtc", async move {
+            vigilrec_agora::session::record(agora_job)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("agora:{}:{}", e.code, e.message))
+        });
+
+    // 先等出首批视频/音频字节（同时拿到实时帧率提示），再启动 ffmpeg。
+    // Agora 建连（选路→join→DTLS→首帧）常态 3~8 秒，不能按固定 3.5s 收口；
+    // 等待上限放宽到 45 秒，直到 driver 自己报错/取消。
+    let mut video_buf: Vec<u8> = Vec::new();
+    let mut driver_result: Option<Result<Result<(), String>, tokio::task::JoinError>> = None;
+    let collect_start = tokio::time::Instant::now();
+    let min_wait = collect_start + Duration::from_millis(1200);
+    let hard_deadline = collect_start + Duration::from_secs(45);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= min_wait && fps_hint.load(Ordering::Relaxed) > 0 && !video_buf.is_empty() {
+            break;
+        }
+        if now >= hard_deadline {
+            break;
+        }
+        let next_tick = if now < min_wait {
+            min_wait
+        } else {
+            hard_deadline
+        };
+        tokio::select! {
+            res = &mut driver_handle => {
+                driver_result = Some(res);
+                break;
+            }
+            chunk = video_rx.recv() => {
+                if let Some(d) = chunk {
+                    video_buf.extend_from_slice(&d);
+                }
+            }
+            _ = tokio::time::sleep_until(next_tick) => {}
+        }
+    }
+    if let Some(res) = &driver_result {
+        // 驱动在出流前就结束了。
+        let reason = match res {
+            Ok(Ok(())) => "driver_ended".to_string(),
+            Ok(Err(e)) => e.clone(),
+            Err(_) => "driver_panicked".to_string(),
+        };
+        manager.set_state(&room, session_id, RelayState::Offline);
+        watch.abort();
+        cleanup_session_dir(&dir);
+        return RelayOutcome::default().reason(reason);
+    }
+    if video_buf.is_empty() {
+        gate_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut driver_handle).await;
+        watch.abort();
+        cleanup_session_dir(&dir);
+        manager.set_state(&room, session_id, RelayState::Offline);
+        return RelayOutcome::default().reason("no_video_frame");
+    }
+    let _ = plans;
+
+    let fps_milli = fps_hint.load(Ordering::Relaxed);
+    let fps = if fps_milli > 0 {
+        (fps_milli as f64 / 1000.0).clamp(5.0, 60.0)
+    } else {
+        25.0
+    };
+    // 仅视频封装：Agora 的 Ogg 音频与实时视频混流会在 ffmpeg 侧因等待
+    // 交错/时间轴而缓冲不输出，先保证房间可播（纯视频 FLV）。
+    let mut cmd = tokio::process::Command::new(&ffmpeg);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        // 探测窗口要给到 32KB：`-probesize 32` 会让 raw h264 解析器给后续
+        // 所有帧同一个 DTS（FLV 时间戳卡死、播放器无法播）；32KB 既能正确
+        // 出时间戳，又只多等一帧级缓冲。
+        "-probesize",
+        "32768",
+        "-analyzeduration",
+        "0",
+        "-f",
+        "h264",
+        "-r",
+        &format!("{fps:.3}"),
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "copy",
+        "-an",
+        "-f",
+        "flv",
+        "pipe:1",
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(mut c) => {
+            if let Some(err) = c.stderr.take() {
+                vigilrec_task::TaskSet::process_global().spawn(
+                    "relay-webrtc-ffmpeg-stderr",
+                    async move {
+                        use tokio::io::AsyncBufReadExt;
+                        let mut reader = tokio::io::BufReader::new(err);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let s = line.trim();
+                                    if !s.is_empty() {
+                                        tracing::warn!(stderr = %s, "WebRTC 转推 ffmpeg");
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+            }
+            c
+        }
+        Err(e) => {
+            gate_cancel.cancel();
+            let _ = driver_handle.await;
+            watch.abort();
+            cleanup_session_dir(&dir);
+            manager.set_state(
+                &room,
+                session_id,
+                RelayState::Error(format!("ffmpeg spawn: {e}")),
+            );
+            return RelayOutcome::default().reason(format!("ffmpeg_spawn: {e}"));
+        }
+    };
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let chunker_task = spawn_chunker_task(Arc::clone(&manager), room.clone(), session_id, stdout);
+    let mut video_task =
+        vigilrec_task::TaskSet::process_global().spawn("relay-webrtc-video", async move {
+            let mut chunks = 0usize;
+            let mut bytes = 0usize;
+            let Some(mut stdin) = stdin else {
+                return;
+            };
+            if !video_buf.is_empty() {
+                bytes += video_buf.len();
+                if stdin.write_all(&video_buf).await.is_err() {
+                    tracing::warn!(bytes, "relay-webrtc-video 首块写入失败");
+                    return;
+                }
+            }
+            while let Some(chunk) = video_rx.recv().await {
+                chunks += 1;
+                bytes += chunk.len();
+                if stdin.write_all(&chunk).await.is_err() {
+                    tracing::warn!(chunks, bytes, "relay-webrtc-video 写入中止");
+                    break;
+                }
+            }
+            tracing::info!(chunks, bytes, "relay-webrtc-video 输入流结束");
+            let _ = stdin.shutdown().await;
+        });
+
+    let final_res = match driver_result {
+        Some(r) => r,
+        None => driver_handle.await,
+    };
+    let mut reason = match final_res {
+        Ok(Ok(())) => "driver_ended".to_string(),
+        Ok(Err(e)) => {
+            if e.contains("stream_ended")
+                || e.contains("no_publisher")
+                || e.contains("agora.empty")
+                || e.contains("no_media")
+            {
+                manager.set_state(&room, session_id, RelayState::Offline);
+            } else {
+                manager.set_state(&room, session_id, RelayState::Error(e.clone()));
+            }
+            e
+        }
+        Err(_) => "driver_panicked".to_string(),
+    };
+    if tokio::time::timeout(Duration::from_secs(3), &mut video_task)
+        .await
+        .is_err()
+    {
+        video_task.abort();
+    }
+    if tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+    let (elements, bytes) = chunker_task.await.unwrap_or((0, 0));
+    watch.abort();
+    cleanup_session_dir(&dir);
+    if reason.is_empty() {
+        reason = "stopped".to_string();
+    }
+    RelayOutcome {
+        segments: 0,
+        elements,
+        bytes,
+        reason,
+    }
 }
 
 /// 从首块字节判断 ffmpeg 的输入封装名。
@@ -541,12 +1707,18 @@ fn spawn_chunker_task(
         let mut chunker = FlvChunker::new();
         let mut elements = 0u64;
         let mut bytes = 0u64;
+        let mut live_set = false;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match stdout.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    for (elem, key) in chunker.push(&buf[..n]) {
+                    let parsed = chunker.push(&buf[..n]);
+                    if !parsed.is_empty() && !live_set {
+                        live_set = true;
+                        manager.set_state(&room, session_id, RelayState::Live);
+                    }
+                    for (elem, key) in parsed {
                         elements += 1;
                         bytes += elem.len() as u64;
                         let chunk: Chunk = Arc::new(elem);
@@ -650,30 +1822,61 @@ fn spawn_converter(ffmpeg: &str, input_format: &str) -> Result<Converter, String
 pub trait PlanProvider: Send + Sync {
     /// 取房间当前的取流计划。
     async fn plan_for(&self, room: &str) -> Result<StreamPlan, String>;
+
+    /// 当前 `relay` 配置（热生效；默认关闭，方便单测假实现）。
+    fn relay_config(&self) -> vigilrec_config::RelayConfig {
+        vigilrec_config::RelayConfig::default()
+    }
+
+    /// 当前整份配置快照（转推读取编解码/重连/工具路径等参数）。
+    fn config(&self) -> Arc<vigilrec_config::Config> {
+        Arc::new(vigilrec_config::Config::default())
+    }
+
+    /// 按计划声明的出口腿取 HTTP 客户端。
+    fn client_for(&self, _room: &str, _plan: &StreamPlan) -> Arc<dyn HttpClient> {
+        vigilrec_net::PlainClient::new()
+    }
+
+    /// 按计划声明的出口腿取代理 URL（RTMP/Native 裸协议用）。
+    fn proxy_for(&self, _room: &str, _plan: &StreamPlan) -> Option<String> {
+        None
+    }
 }
 
 /// 转推服务（HTTP 端点 + worker 生命周期）。
 pub struct RelayService {
     manager: Arc<RelayManager>,
     plans: Arc<dyn PlanProvider>,
-    http: Arc<dyn HttpClient>,
     guard: Arc<StartGuard>,
     ffmpeg: Mutex<String>,
     /// 实际监听端口（懒启动后回填）。
     port: AtomicU64,
+    /// 会话临时目录根（FIFO 桥接等）。
+    work_dir: RwLock<PathBuf>,
 }
 
 impl RelayService {
     /// 新建。
-    pub fn new(plans: Arc<dyn PlanProvider>, http: Arc<dyn HttpClient>) -> Arc<Self> {
+    pub fn new(plans: Arc<dyn PlanProvider>, _http: Arc<dyn HttpClient>) -> Arc<Self> {
         Arc::new(Self {
             manager: Arc::new(RelayManager::new()),
             plans,
-            http,
             guard: Arc::new(StartGuard::new()),
             ffmpeg: Mutex::new("ffmpeg".to_string()),
             port: AtomicU64::new(0),
+            work_dir: RwLock::new(std::env::temp_dir().join("vigilrec-relay")),
         })
+    }
+
+    /// 设置会话临时目录根（装配层传 `data/state/relay`）。
+    pub fn set_work_dir(&self, dir: PathBuf) {
+        *self.work_dir.write() = dir;
+    }
+
+    /// 当前会话临时目录根。
+    pub fn work_dir(&self) -> PathBuf {
+        self.work_dir.read().clone()
     }
 
     /// 会话管理器。
@@ -704,6 +1907,16 @@ impl RelayService {
     /// 停一个房间的转推。
     pub fn stop(&self, room: &str) -> bool {
         self.manager.stop(room)
+    }
+
+    /// 当前是否启用转推（热读取配置）。
+    pub fn enabled(&self) -> bool {
+        self.plans.relay_config().enabled
+    }
+
+    /// 当前转推访问令牌（空 = 不校验）。
+    pub fn token(&self) -> String {
+        self.plans.relay_config().token.trim().to_string()
     }
 
     /// 会话列表。
@@ -746,19 +1959,27 @@ impl RelayService {
                 let plan = match this.plans.plan_for(&room).await {
                     Ok(p) => p,
                     Err(e) => {
+                        tracing::warn!(room = %room, error = %e, "转推取流计划失败");
                         this.manager
                             .set_state(&room, session_id, RelayState::Error(e));
+                        this.manager.remove(&room, session_id);
                         this.guard.release(&room);
                         return;
                     }
                 };
+                let http = this.plans.client_for(&room, &plan);
+                let proxy_url = this.plans.proxy_for(&room, &plan);
                 let job = RelayJob {
                     room: room.clone(),
                     plan,
-                    http: Arc::clone(&this.http),
+                    http,
                     ffmpeg: this.ffmpeg_path(),
                     session_id,
                     stop_rx: new_worker.stop_rx,
+                    config: this.plans.config(),
+                    plans: Arc::clone(&this.plans),
+                    work_dir: this.work_dir(),
+                    proxy_url,
                 };
                 let out = run(Arc::clone(&this.manager), job, CancelFlag::new()).await;
                 tracing::info!(
@@ -803,9 +2024,28 @@ impl EnginePlans {
     }
 }
 
+/// 解析外站房间键 `ext:<platform>:<url>`（Rex 全平台房间直转用）。
+fn parse_ext_key(room: &str) -> Option<(&str, &str)> {
+    let rest = room.strip_prefix("ext:")?;
+    let (platform, url) = rest.split_once(':')?;
+    let platform = platform.trim();
+    let url = url.trim();
+    if platform.is_empty() || url.is_empty() {
+        return None;
+    }
+    Some((platform, url))
+}
+
 #[async_trait::async_trait]
 impl PlanProvider for EnginePlans {
     async fn plan_for(&self, room: &str) -> Result<StreamPlan, String> {
+        if let Some((platform, url)) = parse_ext_key(room) {
+            return self
+                .engine
+                .relay_plan_for_ext(platform, url)
+                .await
+                .map_err(|(code, msg)| format!("{code}: {msg}"));
+        }
         let room_id = self
             .engine
             .room_id_by_name(room)
@@ -814,6 +2054,34 @@ impl PlanProvider for EnginePlans {
             .plan_for(&room_id)
             .await
             .map_err(|(code, msg)| format!("{code}: {msg}"))
+    }
+
+    fn relay_config(&self) -> vigilrec_config::RelayConfig {
+        self.engine.store.load_full().relay.clone()
+    }
+
+    fn config(&self) -> Arc<vigilrec_config::Config> {
+        self.engine.store.load_full()
+    }
+
+    fn client_for(&self, room: &str, plan: &StreamPlan) -> Arc<dyn HttpClient> {
+        if let Some((platform, url)) = parse_ext_key(room) {
+            return self.engine.relay_http_for_ext(platform, url, plan);
+        }
+        match self.engine.room_id_by_name(room) {
+            Some(id) => self.engine.relay_http_for(&id, plan),
+            None => self.engine.relay_http_for(room, plan),
+        }
+    }
+
+    fn proxy_for(&self, room: &str, plan: &StreamPlan) -> Option<String> {
+        if let Some((platform, url)) = parse_ext_key(room) {
+            return self.engine.relay_proxy_for_ext(platform, url, plan);
+        }
+        match self.engine.room_id_by_name(room) {
+            Some(id) => self.engine.relay_proxy_for(&id, plan),
+            None => self.engine.relay_proxy_for(room, plan),
+        }
     }
 }
 
@@ -831,30 +2099,108 @@ pub fn stream_router(service: Arc<RelayService>) -> axum::Router {
     use axum::routing::{get, post};
     axum::Router::new()
         .route("/stream/{room}", get(stream_handler))
+        .route("/live", get(live_handler))
         .route("/api/relay/sessions", get(sessions_handler))
         .route("/api/relay/{room}/status", get(status_handler))
         .route("/api/relay/{room}/stop", post(stop_handler))
         .with_state(service)
 }
 
+/// 转推端点的公共前置检查：总开关（热生效）+ 可选访问令牌。
+///
+/// `/stream/{room}` 与 `/api/relay/*` 都在鉴权层外（播放器无法带自定义头），
+/// 安全性由「默认关闭 + 回环/内网绑定 + 可选令牌」保证。
+fn relay_guard(
+    service: &RelayService,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Option<Response> {
+    if !service.enabled() {
+        return Some((StatusCode::SERVICE_UNAVAILABLE, "relay disabled").into_response());
+    }
+    let token = service.token();
+    if token.is_empty() {
+        return None;
+    }
+    let from_header = headers
+        .get("x-auth-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| {
+                    v.strip_prefix("Bearer ")
+                        .or_else(|| v.strip_prefix("bearer "))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let provided = query.get("token").cloned().or(from_header);
+    match provided {
+        Some(t) if t == token => None,
+        _ => Some((StatusCode::UNAUTHORIZED, "invalid relay token").into_response()),
+    }
+}
+
 /// `GET /stream/{room}`：订阅并回放 FLV。
 async fn stream_handler(
     axum::extract::State(service): axum::extract::State<Arc<RelayService>>,
     axum::extract::Path(room): axum::extract::Path<String>,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(resp) = relay_guard(&service, &headers, &query) {
+        return resp;
+    }
     let sub = service.manager.subscribe(&room);
+    respond_flv(&service, &room, sub)
+}
+
+/// `GET /live?platform=&url=`：全平台房间直转（Rex 模块用，未加入配置的房间）。
+///
+/// 内部会话键是 `ext:<platform>:<url>`，`EnginePlans` 识别该前缀后用临时
+/// RoomConfig 走适配器探测+解析，不写配置/数据库。
+async fn live_handler(
+    axum::extract::State(service): axum::extract::State<Arc<RelayService>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(resp) = relay_guard(&service, &headers, &query) {
+        return resp;
+    }
+    let platform = query
+        .get("platform")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let url = query
+        .get("url")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if platform.is_empty() || url.is_empty() {
+        return (StatusCode::BAD_REQUEST, "missing platform or url").into_response();
+    }
+    let key = format!("ext:{platform}:{url}");
+    let sub = service.manager.subscribe(&key);
+    respond_flv(&service, &key, sub)
+}
+
+/// 把一次订阅变成 HTTP-FLV 响应体（`/stream/{room}` 与 `/live` 共用）。
+fn respond_flv(service: &Arc<RelayService>, room: &str, sub: Subscription) -> Response {
     let session_id = sub.session_id;
     if let Some(worker) = sub.new_worker {
-        service.spawn_worker(room.clone(), worker, session_id);
+        service.spawn_worker(room.to_string(), worker, session_id);
     }
 
     // 订阅计数必须随连接断开而减：不实现 Drop 守卫的话，客户端断开后
     // `connections` 永远不归零，`is_idle` 永远为假，worker 永不退出。
     let guard = UnsubscribeGuard {
         manager: Arc::clone(service.manager()),
-        room: room.clone(),
+        room: room.to_string(),
         session_id,
     };
 
@@ -907,11 +2253,17 @@ impl Drop for UnsubscribeGuard {
 /// `GET /api/relay/sessions`。
 async fn sessions_handler(
     axum::extract::State(service): axum::extract::State<Arc<RelayService>>,
-) -> axum::Json<serde_json::Value> {
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(resp) = relay_guard(&service, &headers, &query) {
+        return resp;
+    }
     axum::Json(serde_json::json!({
         "port": service.port(),
         "sessions": service.sessions(),
     }))
+    .into_response()
 }
 
 /// `GET /api/relay/{room}/status`（对齐参考 `/api/relay/{key}/status`）。
@@ -920,27 +2272,38 @@ async fn sessions_handler(
 async fn status_handler(
     axum::extract::State(service): axum::extract::State<Arc<RelayService>>,
     axum::extract::Path(room): axum::extract::Path<String>,
-) -> axum::Json<serde_json::Value> {
-    match service.manager.state(&room) {
-        Some(state) => axum::Json(serde_json::json!({
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(resp) = relay_guard(&service, &headers, &query) {
+        return resp;
+    }
+    let body = match service.manager.state(&room) {
+        Some(state) => serde_json::json!({
             "found": true,
             "room": room,
             "state": state.as_str(),
             "connections": service.connection_count(&room),
-        })),
-        None => axum::Json(serde_json::json!({
+        }),
+        None => serde_json::json!({
             "found": false,
             "room": room,
-        })),
-    }
+        }),
+    };
+    axum::Json(body).into_response()
 }
 
 /// `POST /api/relay/{room}/stop`。
 async fn stop_handler(
     axum::extract::State(service): axum::extract::State<Arc<RelayService>>,
     axum::extract::Path(room): axum::extract::Path<String>,
-) -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({ "ok": service.stop(&room) }))
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(resp) = relay_guard(&service, &headers, &query) {
+        return resp;
+    }
+    axum::Json(serde_json::json!({ "ok": service.stop(&room) })).into_response()
 }
 
 /// 懒启动监听：第一个订阅到来之前不绑端口。

@@ -36,8 +36,9 @@ import { ConfigFields } from './ConfigFields'
 import { ArchiveSection, PipelineSection, RecordSection, SystemSection } from './sections'
 import { PlatformEditor, PlatformSection, ProxyPanel } from './PlatformSection'
 import { AlertSection, CacheSection } from './AlertCacheSection'
+import { RelaySection } from './RelaySection'
 import { TopologyDetail, TopologySection } from './TopologySection'
-import type { PlatformCategoryKey } from '@/lib/platformCategory'
+import type { PlatformCategoryKey } from '@/lib/platformMeta'
 
 const SETTINGS_TAB: TabRoute = '/settings'
 const SETTINGS_ROOT_HREF = makeHref(SETTINGS_TAB)
@@ -48,6 +49,7 @@ type SectionId =
   | 'platform'
   | 'record'
   | 'archive'
+  | 'relay'
   | 'pipeline'
   | 'network'
   | 'system'
@@ -68,10 +70,11 @@ const SECTIONS: Array<{ id: SectionId; label: string; icon: typeof Radio }> = [
   { id: 'overview', label: '系统概览', icon: HardDrive },
   { id: 'topology', label: '运行拓扑', icon: Radio },
   { id: 'platform', label: '平台管理', icon: KeyRound },
-  { id: 'record', label: '录制参数', icon: MonitorCog },
-  { id: 'archive', label: '归档与水位', icon: ListOrdered },
+  { id: 'record', label: '取流协议', icon: MonitorCog },
+  { id: 'archive', label: '切分与归档', icon: ListOrdered },
   { id: 'pipeline', label: '后处理管道', icon: Radio },
   { id: 'network', label: '网络与代理', icon: Wifi },
+  { id: 'relay', label: '直播转发', icon: Radio },
   { id: 'system', label: '系统与观测', icon: MonitorCog },
   { id: 'alert', label: '告警', icon: BellRing },
   { id: 'cache', label: '缓存清理', icon: Trash2 },
@@ -150,6 +153,7 @@ export function SettingsScreen() {
         )}
         {stack.id === 'record' && <RecordSection />}
         {stack.id === 'archive' && <ArchiveSection />}
+        {stack.id === 'relay' && <RelaySection />}
         {stack.id === 'pipeline' && <PipelineSection />}
         {stack.id === 'network' && <NetworkSection />}
         {stack.id === 'system' && <SystemSection />}

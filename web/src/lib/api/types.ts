@@ -98,11 +98,116 @@ export interface RoomBatchOutcome {
   errors: Array<{ index: number; code: string; message: string }>
 }
 
+/** 统一添加模型（`GET /api/platforms/{id}/add-model`）。 */
+export interface SelectorOption {
+  value: string
+  label: string
+  hint?: string
+  parent?: string
+}
+
+export type SelectorOptions =
+  | { type: 'static'; options: SelectorOption[] }
+  | { type: 'dynamic'; source: string }
+
+export interface SelectorSpec {
+  key: string
+  label: string
+  group_label?: string
+  kind: 'select' | 'cascade' | 'tri_state'
+  options: SelectorOptions
+  default: string
+  required: boolean
+  /** 维度语义说明（如排序「仅按规则排序，不过滤房间」）。 */
+  hint?: string
+}
+
+export interface CandidateSpec {
+  search: boolean
+  paging: 'offset' | 'none'
+  dynamic_options: boolean
+  selectors: SelectorSpec[]
+}
+
+/** 方式一（文本框搜索添加）声明：全平台可用，单行输入。 */
+export interface SearchSpec {
+  enabled: boolean
+  single_line: boolean
+  hint: string
+  resolve_only: boolean
+}
+
+export interface AddModel {
+  platform: string
+  search: SearchSpec
+  candidate: CandidateSpec | null
+}
+
+export interface CandidateBadge {
+  kind: string
+  label: string
+  tone: string
+}
+
+/** 统一候选卡片（`GET /api/platforms/{id}/candidates`）。 */
+export interface CandidateRoom {
+  key: string
+  platform: string
+  url: string
+  name: string
+  title: string
+  cover: string | null
+  online: boolean
+  viewers: number
+  adult: boolean
+  promoted: boolean
+  badges: CandidateBadge[]
+}
+
+export interface CandidatePage {
+  items: CandidateRoom[]
+  total: number
+  next_offset: number | null
+  has_more: boolean
+}
+
+export interface AddOptionsReply {
+  options: SelectorOption[]
+}
+
+/** `GET /api/platforms/{id}/account`：统一登录态快照（替代各平台私有 state）。 */
+export interface PlatformAccountSnapshot {
+  state_supported: boolean
+  login_supported: boolean
+  guest_supported: boolean
+  credential_login: boolean
+  is_login: boolean
+  kind: string
+  label: string
+  detail: string
+  net_fail: boolean
+}
+
+/** 登录 / 游客操作结果。 */
+export interface PlatformLoginOutcome {
+  ok: boolean
+  message: string
+}
+
 export interface PlatformField {
   key: string
   type: string
   options?: string[]
   default: string
+  /** 统一模板中文标签（后端声明，前端不再维护 key→label 字典）。 */
+  label?: string
+  /** 统一模板分组：account / playback / connection / extension。 */
+  section?: string
+  /** 敏感字段（遮挡 + 眼睛回读）。 */
+  secret?: boolean
+  placeholder?: string
+  /** 选项统一中文标签（values → label），前端不再维护选项字典。 */
+  option_labels?: Record<string, string>
 }
 
 /** `GET /api/platforms` 的一项：能力矩阵 + 本机配置态。 */
@@ -124,6 +229,8 @@ export interface Platform {
    * 所以不进「平台管理」卡片网格，改渲染到「取流协议 → WebRTC 通道」。
    */
   kind?: 'platform' | 'transport'
+  /** 是否聚合平台（一个入口聚合多个子平台，如鲍鱼/多彩）。 */
+  aggregator?: boolean
   /** 协议形态枚举（flv / private_hls / webrtc / direct）。 */
   form?: string
   /** 协议形态中文名，后端下发。 */
@@ -144,6 +251,20 @@ export interface Platform {
     candidate_search: boolean
     extra_modal: boolean
     login: boolean
+  }
+  /** 前端配置页的声明式附加面板（如 `sub_proxy`）。 */
+  ui_features?: string[]
+  /** 平台房间类型（如鲍鱼：免费大厅/门票/计时/密码/等级）。 */
+  room_types?: Array<{ value: number; label: string; tone: string }>
+  /** 平台实际会产出的直播状态（仅该适配器真实枚举，非全局词表）。 */
+  live_statuses?: Array<{ value: string; label: string; color: string }>
+  /** 统一登录能力描述：mode=account/cookie/guest/none + 能力位。 */
+  auth?: {
+    mode: string
+    state: boolean
+    login: boolean
+    guest: boolean
+    credential: boolean
   }
   /** 在线列表分类（后端下发；空/缺省表示无分类筛选）。 */
   room_tabs?: Array<{ value: string; label: string }>
@@ -334,6 +455,10 @@ export interface DirListing {
   parent: string | null
   entries: DirEntry[]
   roots: string[]
+  /** 归档根（绝对路径）；文件页切「归档」用，不再靠目录名后缀猜。 */
+  archive_root?: string
+  /** 暂存根列表（绝对路径，首元素为默认 staging）。 */
+  staging_roots?: string[]
 }
 
 export interface ProbeResult {
@@ -646,217 +771,4 @@ export interface MouflonKey {
 export interface MouflonSyncReply {
   added: number
   total: number
-}
-
-/** 鲍鱼盒子聚合平台下的子平台（一个子平台是一批主播的集合）。 */
-interface BaoyuSubPlatform {
-  id: number
-  name: string
-  /** 子平台英文代号，如 `XNM`（小妲己）、`fanqie`（番茄）。 */
-  channel: string
-  cover: string
-  room_count: number
-}
-
-/** 子平台下的房间。`room_id` 用于拼房间链接 `子平台ID/房间ID`。 */
-interface BaoyuRoom {
-  id: number
-  room_id: number
-  name: string
-  title: string
-  cover: string
-  online: boolean
-  viewers: number
-  /** 房间类型（App 原生枚举）：0 免费（大厅）/ 1 门票 / 2 计时 / 3 密码 / 4 等级。 */
-  room_type: number
-  /** 是否付费房（多彩 livePayType != 0）。 */
-  paid: boolean
-  /** 付费类型：0 免费 / 2 按场 / 4 按分钟。 */
-  pay_type: number
-  /** 展示价（多彩 = liveFee / 2）。 */
-  price: number
-  /** 计价单位：`session`（鑽/场）/ `minute`（鑽/分钟）/ 空。 */
-  pay_unit: string
-  /** 是否正在 PK（多彩 battleId != 0）。 */
-  in_pk: boolean
-  /** PK 场次 id：同一场 PK 的两间房共享。 */
-  pk_id: number
-  /** 命中的频道名（多彩「全部（去重）」视图里可能多个；单频道为空）。 */
-  channels?: string[]
-  /** 是否真人直播房（多彩 f28==2）；搜索结果里未开播/非真人房为 false。 */
-  live?: boolean
-  /** 所属频道 id（多彩 menu_id；合并视图拼房间 URL 用）。 */
-  menu?: number
-  /** 城市（多彩 f5，如「杭州市」）。 */
-  city?: string
-  /** 第二张图（多彩 f31 竖版封面/侧脸），主封面缺失时兜底。 */
-  cover2?: string
-}
-
-export interface BaoyuPlatformsReply {
-  platforms: BaoyuSubPlatform[]
-  /** 会员账号是否已填（未填只能看游客池）。 */
-  member: boolean
-}
-
-export interface BaoyuRoomsReply {
-  plat: number
-  rooms: BaoyuRoom[]
-}
-
-/** BIGO 官网在线房间。`room_id` 是公开房间号，用于拼 `https://www.bigo.tv/<room_id>`。 */
-interface BigoRoom {
-  room_id: number
-  name: string
-  title: string
-  cover: string
-  online: boolean
-  viewers: number
-  /** 是否上锁房间（付费/密码房）。 */
-  locked: boolean
-}
-
-export interface BigoRoomsReply {
-  tab: string
-  rooms: BigoRoom[]
-}
-
-/** Stripchat 在线房间。`url` 可直接用于建房间。 */
-interface StripchatRoom {
-  username: string
-  model_id: number
-  url: string
-  online: boolean
-  status: string
-  viewers: number
-  /** 卡片封面：实时快照优先，缺字段回退静态图。 */
-  cover: string
-  /** 主播头像。 */
-  avatar: string
-  country: string
-  gender: string
-  gender_group: string
-  is_new: boolean
-  is_hd: boolean
-  is_vr: boolean
-  is_mobile: boolean
-  is_non_nude: boolean
-  /** 互动玩具（上游 isLovense 或 isKiiroo）。 */
-  has_toy: boolean
-}
-
-export interface StripchatRoomsReply {
-  tab: string
-  offset: number
-  /** 上游 filteredCount，用于「加载更多」。 */
-  total: number
-  rooms: StripchatRoom[]
-}
-
-/** FC2 在线房间。`url` 可直接用于建房间。 */
-interface Fc2Room {
-  id: string
-  name: string
-  title: string
-  url: string
-  cover: string
-  online: boolean
-  viewers: number
-  start: string
-  paid: boolean
-  login_required: boolean
-  adult: boolean
-  gender: string
-  language: string
-}
-
-export interface Fc2RoomsReply {
-  tab: string
-  offset: number
-  /** 上游全量房间数（后端本地分页），用于「加载更多」。 */
-  total: number
-  rooms: Fc2Room[]
-}
-
-/** 通用在线房间（Chaturbate / Cam4 等有列表接口的平台）。 */
-interface NsfwRoom {
-  /** 平台内稳定 id（主播名）。 */
-  id: string
-  name: string
-  title: string
-  /** 封面原图；上游未提供时为空。 */
-  cover: string | null
-  /** 可直接用于建房间的规范 URL。 */
-  url: string
-  viewers: number
-  /** 平台原始状态（public / private / …），表达可录性而非在线与否。 */
-  status: string
-  /** 主播是否在线。列表接口只返回在线房间，故恒为 `true`。 */
-  online: boolean
-  /** 分级（成人）房间，前端在封面右上角打 19+ 角标。 */
-  adult: boolean
-  /** 服务端置顶推广位（pandatv `promotionYN=Y`），前端打「推广」标签。 */
-  promoted?: boolean
-}
-
-export interface NsfwRoomsReply {
-  platform: string
-  offset: number
-  total: number
-  rooms: NsfwRoom[]
-}
-
-export interface BaoyuLoginReply {
-  ok: boolean
-  message: string
-}
-
-/** 鲍鱼登录态：会员槽与游客槽互不覆盖，`active` 是当前生效的那个。 */
-export interface BaoyuTokenState {
-  member: boolean
-  guest: boolean
-  active: 'member' | 'guest' | 'none'
-  expires_at_ms: number
-}
-
-/** Pandatv 登录态三态：`net_fail` 是网络/风控失败，≠未登录（不据此清登录缓存）。 */
-export interface PandatvStateReply {
-  is_login: boolean
-  is_adult: boolean
-  idx: number | null
-  net_fail: boolean
-}
-
-/** SOOP 登录态两态+网络位（get_private_info.php，判据 LOGIN_ID 非空）。 */
-export interface SoopStateReply {
-  is_login: boolean
-  login_id: string
-  nick: string
-  net_fail: boolean
-}
-
-/** SOOP 叶子分类（`category_no` 用于拉房间列表）。 */
-interface SoopCategoryNode {
-  id: string
-  name: string
-  /** 在线观众数（`categoryList` 的 `view_cnt`）。 */
-  view_cnt?: number
-}
-
-/** SOOP 大类下的小类分组（App 分类页的卡片组，如 IRL 的 Talk/Cam、Music）。 */
-interface SoopCategorySection {
-  id: string
-  name: string
-  /** 分组在线观众数（组内叶子之和）。 */
-  view_cnt?: number
-  categories?: SoopCategoryNode[]
-}
-
-/** SOOP 分类大类（App 首页 Games/IRL/Sports），接口动态下发，不硬编码。 */
-export interface SoopCategoryTheme {
-  id: string
-  name: string
-  /** 大类在线观众数（对应 App 的「所有游戏/观看全部」卡片）。 */
-  view_cnt?: number
-  groups?: SoopCategorySection[]
 }

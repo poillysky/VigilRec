@@ -79,10 +79,10 @@ fn atv_headers(ctx: &AdapterCtx) -> Vec<(String, String)> {
     h
 }
 
-/// `extra.preferred_resolution`：`0`/未填 = 不限（取最高档）。
+/// `extra.quality`：`0`/未填 = 不限（取最高档）。
 fn preferred_resolution(ctx: &AdapterCtx) -> Option<u32> {
     ctx.platform_cfg()
-        .and_then(|c| c.extra.get("preferred_resolution"))
+        .and_then(|c| c.extra.get("quality"))
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|h| *h > 0)
 }

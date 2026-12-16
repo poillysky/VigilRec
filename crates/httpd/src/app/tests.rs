@@ -237,7 +237,10 @@ fn noop_control_reports_unavailable() {
 fn masked_payload_is_detected_recursively() {
     let v = json!({ "a": { "b": [ { "c": "***" } ] } });
     assert!(contains_mask(&v));
-    assert!(!contains_mask(&json!({ "a": "**" })));
+    // 等长密码掩码同样是纯星号串（如 2 位密码 → `**`）。
+    assert!(contains_mask(&json!({ "a": "**" })));
+    // 含星号的真实密码不能被误判成掩码。
+    assert!(!contains_mask(&json!({ "a": "p***w0rd!" })));
     assert!(!contains_mask(&json!({ "a": 1 })));
 }
 

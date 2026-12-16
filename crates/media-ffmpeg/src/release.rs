@@ -35,11 +35,14 @@ pub const MARKER_FILE_NAME: &str = "ffmpeg-build.json";
 /// 受管二进制三件套。
 pub const MANAGED_BINARIES: [&str; 3] = ["ffmpeg", "ffprobe", "ffplay"];
 
-/// FFmpeg-Builds-Full 的构建变体后缀。
+/// FFmpeg-Builds 构建变体后缀（平台标识之后到扩展名之前的部分）。
 ///
-/// `""` 静态（默认）、`-shared` 共享库旁位自解析、`-debug` 全符号、
-/// `-shared-debug` 两形态叠加。linux 的 `-legacy` 是**平台轨**而不是变体。
-pub const VARIANT_SUFFIXES: [&str; 4] = ["", "-shared", "-debug", "-shared-debug"];
+/// 上游资产命名：`ffmpeg-master-latest-{linux64|linuxarm64|win64|winarm64}-{gpl|lgpl}[-shared].{tar.xz|zip}`。
+/// 默认 `-gpl` 静态构建；`-shared` 是共享库旁位形态。
+pub const VARIANT_SUFFIXES: [&str; 4] = ["-gpl", "-gpl-shared", "-lgpl", "-lgpl-shared"];
+
+/// 上游单一校验文件名（含全部资产条目）。
+pub const CHECKSUMS_NAME: &str = "checksums.sha256";
 
 /// 默认发布源（GitHub release）。
 ///
@@ -132,17 +135,14 @@ fn io_err(path: &Path, e: impl std::fmt::Display) -> ReleaseError {
 
 /// 宿主平台 → `(FFmpeg-Builds 平台标识, 压缩包扩展名)`。
 ///
-/// **纯函数**，`os`/`arch` 由调用方传入，便于把所有平台组合都测一遍
-/// （`std::env::consts` 在测试机上只有一个值）。
+/// 对齐上游 release 实际资产：`linux64/linuxarm64`（tar.xz）、
+/// `win64/winarm64`（zip）。上游没有 macOS 产物，直接报不支持。
 pub fn platform_pair(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
     match (os, arch) {
-        ("windows", "x86_64") => Some(("windows-x86_64", "7z")),
-        ("windows", "aarch64") => Some(("windows-arm64", "7z")),
-        ("linux", "x86_64") => Some(("linux-x86_64", "tar.xz")),
-        ("linux", "aarch64") => Some(("linux-arm64", "tar.xz")),
-        ("macos", "aarch64") => Some(("macos-arm64", "tar.xz")),
-        // macOS x86_64 官方 FFmpeg-Builds 没有产物：Rosetta 下跑 arm64 版会
-        // 与「自动挑一个能用的」这个承诺不符，宁可报不支持让用户手装。
+        ("windows", "x86_64") => Some(("win64", "zip")),
+        ("windows", "aarch64") => Some(("winarm64", "zip")),
+        ("linux", "x86_64") => Some(("linux64", "tar.xz")),
+        ("linux", "aarch64") => Some(("linuxarm64", "tar.xz")),
         _ => None,
     }
 }
@@ -153,16 +153,12 @@ pub fn build_platform() -> Option<(&'static str, &'static str)> {
 }
 
 /// 当前宿主可选平台轨（首元素 = 宿主默认轨）。
-///
-/// linux 有默认 / `-legacy` 双轨：老内核（CentOS 7 的 glibc 2.17）跑不了新
-/// 构建，用户需要能选兼容轨。
 pub fn available_platforms() -> Option<Vec<&'static str>> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some(vec!["windows-x86_64"]),
-        ("windows", "aarch64") => Some(vec!["windows-arm64"]),
-        ("linux", "x86_64") => Some(vec!["linux-x86_64", "linux-x86_64-legacy"]),
-        ("linux", "aarch64") => Some(vec!["linux-arm64", "linux-arm64-legacy"]),
-        ("macos", "aarch64") => Some(vec!["macos-arm64"]),
+        ("windows", "x86_64") => Some(vec!["win64"]),
+        ("windows", "aarch64") => Some(vec!["winarm64"]),
+        ("linux", "x86_64") => Some(vec!["linux64"]),
+        ("linux", "aarch64") => Some(vec!["linuxarm64"]),
         _ => None,
     }
 }
@@ -176,17 +172,17 @@ pub struct AssetSpec {
 }
 
 impl AssetSpec {
-    /// 远端压缩包文件名 `ffmpeg-latest-{platform}{variant}.{ext}`。
+    /// 远端压缩包文件名 `ffmpeg-master-latest-{platform}{variant}.{ext}`。
     pub fn archive_name(&self) -> String {
         format!(
-            "ffmpeg-latest-{}{}.{}",
+            "ffmpeg-master-latest-{}{}.{}",
             self.platform, self.variant, self.ext
         )
     }
 
-    /// 校验文件名字（FFmpeg-Builds 提供 `<archive>.sha256`）。
+    /// 校验文件名（上游 release 里是单一 `checksums.sha256`）。
     pub fn checksum_name(&self) -> String {
-        format!("{}.sha256", self.archive_name())
+        CHECKSUMS_NAME.to_string()
     }
 
     /// 完整下载 URL（含镜像前缀）。
@@ -245,7 +241,7 @@ pub fn resolve_asset(
             .map(|m| m.variant.as_str())
             .filter(|v| VARIANT_SUFFIXES.contains(v))
             .map(str::to_string)
-            .unwrap_or_default(),
+            .unwrap_or_else(|| VARIANT_SUFFIXES[0].to_string()),
     };
     Ok(AssetSpec {
         platform,
@@ -346,6 +342,59 @@ pub fn parse_sha256_file(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 从上游单一 `checksums.sha256` 里提取**指定资产**的摘要。
+///
+/// 支持 `sha256sum` 格式（`<hex>  <name>` / `<hex> *<name>`）、BSD 格式
+/// （`SHA256 (<name>) = <hex>`）、以及只有裸 hex 的旧式单文件。  
+/// 文件有具名条目但找不到目标资产时返回 `None`（绝不回落到第一条别的资产）。
+pub fn parse_checksum_for_asset(text: &str, asset: &str) -> Option<String> {
+    let mut bare: Option<String> = None;
+    let mut saw_named = false;
+    let asset_bare = asset.rsplit(['/', '\\']).next().unwrap_or(asset);
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // BSD 格式：SHA256 (name) = hash
+        if let Some(rest) = line.strip_prefix("SHA256 (") {
+            if let Some((name, hash_part)) = rest.split_once(") = ") {
+                saw_named = true;
+                let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                if name == asset_bare {
+                    let h = hash_part.trim().to_ascii_lowercase();
+                    if h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Some(h);
+                    }
+                }
+                continue;
+            }
+        }
+        let mut parts = line.split_whitespace();
+        let first = parts.next().unwrap_or("");
+        if first.len() == 64 && first.chars().all(|c| c.is_ascii_hexdigit()) {
+            match parts.next() {
+                None => {
+                    bare = Some(first.to_ascii_lowercase());
+                }
+                Some(name) => {
+                    saw_named = true;
+                    let name = name.trim_start_matches('*');
+                    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                    if name == asset_bare {
+                        return Some(first.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    if saw_named {
+        None
+    } else {
+        bare
+    }
 }
 
 /// 计算文件 sha256（流式，不整文件读进内存）。
@@ -734,27 +783,21 @@ mod tests {
 
     #[test]
     fn platform_pairs_match_upstream_assets() {
-        assert_eq!(
-            platform_pair("windows", "x86_64"),
-            Some(("windows-x86_64", "7z"))
-        );
+        assert_eq!(platform_pair("windows", "x86_64"), Some(("win64", "zip")));
         assert_eq!(
             platform_pair("windows", "aarch64"),
-            Some(("windows-arm64", "7z"))
+            Some(("winarm64", "zip"))
         );
         assert_eq!(
             platform_pair("linux", "x86_64"),
-            Some(("linux-x86_64", "tar.xz"))
+            Some(("linux64", "tar.xz"))
         );
         assert_eq!(
             platform_pair("linux", "aarch64"),
-            Some(("linux-arm64", "tar.xz"))
+            Some(("linuxarm64", "tar.xz"))
         );
-        assert_eq!(
-            platform_pair("macos", "aarch64"),
-            Some(("macos-arm64", "tar.xz"))
-        );
-        // macOS Intel 没有官方产物 → 不猜。
+        // 上游 FFmpeg-Builds 没有 macOS 产物 → 不猜。
+        assert_eq!(platform_pair("macos", "aarch64"), None);
         assert_eq!(platform_pair("macos", "x86_64"), None);
         assert_eq!(platform_pair("freebsd", "x86_64"), None);
     }
@@ -762,47 +805,53 @@ mod tests {
     #[test]
     fn archive_names_match_upstream() {
         let spec = AssetSpec {
-            platform: "linux-x86_64".to_string(),
-            variant: String::new(),
+            platform: "linux64".to_string(),
+            variant: "-gpl".to_string(),
             ext: "tar.xz",
         };
-        assert_eq!(spec.archive_name(), "ffmpeg-latest-linux-x86_64.tar.xz");
         assert_eq!(
-            spec.checksum_name(),
-            "ffmpeg-latest-linux-x86_64.tar.xz.sha256"
+            spec.archive_name(),
+            "ffmpeg-master-latest-linux64-gpl.tar.xz"
         );
+        assert_eq!(spec.checksum_name(), CHECKSUMS_NAME);
 
         let shared = AssetSpec {
-            platform: "linux-x86_64-legacy".to_string(),
-            variant: "-shared".to_string(),
+            platform: "linuxarm64".to_string(),
+            variant: "-lgpl-shared".to_string(),
             ext: "tar.xz",
         };
         assert_eq!(
             shared.archive_name(),
-            "ffmpeg-latest-linux-x86_64-legacy-shared.tar.xz"
+            "ffmpeg-master-latest-linuxarm64-lgpl-shared.tar.xz"
         );
     }
 
     #[test]
     fn mirror_prefix_joins_cleanly() {
         let spec = AssetSpec {
-            platform: "linux-x86_64".to_string(),
-            variant: String::new(),
+            platform: "linux64".to_string(),
+            variant: "-gpl".to_string(),
             ext: "tar.xz",
         };
         assert_eq!(
             spec.archive_url(""),
-            format!("{RELEASE_BASE}/ffmpeg-latest-linux-x86_64.tar.xz")
+            format!("{RELEASE_BASE}/ffmpeg-master-latest-linux64-gpl.tar.xz")
         );
         assert_eq!(
             spec.archive_url("https://ghproxy.example/"),
-            format!("https://ghproxy.example/{RELEASE_BASE}/ffmpeg-latest-linux-x86_64.tar.xz")
+            format!(
+                "https://ghproxy.example/{RELEASE_BASE}/ffmpeg-master-latest-linux64-gpl.tar.xz"
+            )
         );
         // 尾部多余斜杠要被 trim 掉（前缀语义是 `<mirror>/<url>`，URL 自身的
         // `https://` 保留，所以只断言拼接处不出现 `//`）。
         assert!(spec
             .archive_url("https://m.example//")
             .starts_with("https://m.example/https://github.com/"));
+        assert_eq!(
+            spec.checksum_url(""),
+            format!("{RELEASE_BASE}/{CHECKSUMS_NAME}")
+        );
     }
 
     #[test]
@@ -812,8 +861,11 @@ mod tests {
             return;
         }
         let default = available_platforms().unwrap()[0];
-        let spec = resolve_asset(Some(default), Some("-shared"), None).unwrap();
-        assert_eq!(spec.variant, "-shared");
+        let spec = resolve_asset(Some(default), Some("-gpl-shared"), None).unwrap();
+        assert_eq!(spec.variant, "-gpl-shared");
+        // 缺省变体默认 gpl 静态。
+        let spec = resolve_asset(Some(default), None, None).unwrap();
+        assert_eq!(spec.variant, "-gpl");
         // 非法轨/变体要报错而不是静默回落。
         assert!(matches!(
             resolve_asset(Some("plan9-x86_64"), None, None),
@@ -831,25 +883,25 @@ mod tests {
             return;
         }
         let avail = available_platforms().unwrap();
-        // 构造一个「上次装在 legacy 轨 + shared 变体」的标记。
+        // 构造一个「上次装在 gpl-shared 变体」的标记。
         let marker = BuildMarker {
             archive_sha256: "a".repeat(64),
             platform: avail.last().unwrap().to_string(),
-            variant: "-shared".to_string(),
+            variant: "-gpl-shared".to_string(),
             files: vec!["ffmpeg".to_string()],
             version: "ffmpeg version 7.0".to_string(),
             installed_at: "2026-01-01T00:00:00Z".to_string(),
         };
         let spec = resolve_asset(None, None, Some(&marker)).unwrap();
         assert_eq!(spec.platform, *avail.last().unwrap());
-        assert_eq!(spec.variant, "-shared");
+        assert_eq!(spec.variant, "-gpl-shared");
     }
 
     #[test]
     fn marker_needs_update_compares_hex_case_insensitively() {
         let spec = AssetSpec {
-            platform: "linux-x86_64".to_string(),
-            variant: String::new(),
+            platform: "linux64".to_string(),
+            variant: "-gpl".to_string(),
             ext: "tar.xz",
         };
         let m = BuildMarker::new("abc123", &spec, "ffmpeg version 7.0");
@@ -862,8 +914,8 @@ mod tests {
     fn marker_roundtrip_and_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let spec = AssetSpec {
-            platform: "linux-x86_64".to_string(),
-            variant: String::new(),
+            platform: "linux64".to_string(),
+            variant: "-gpl".to_string(),
             ext: "tar.xz",
         };
         let m = BuildMarker::new("d".repeat(64), &spec, "ffmpeg version 7.0");
@@ -891,7 +943,7 @@ mod tests {
     fn checksum_parsing_accepts_both_shapes() {
         let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         assert_eq!(
-            parse_sha256_file(&format!("{hex}  ffmpeg-latest-linux-x86_64.tar.xz\n")),
+            parse_sha256_file(&format!("{hex}  ffmpeg-master-latest-linux64-gpl.tar.xz\n")),
             Some(hex.to_string())
         );
         assert_eq!(parse_sha256_file(hex), Some(hex.to_string()));
@@ -908,6 +960,36 @@ mod tests {
         assert_eq!(parse_sha256_file("deadbeef  a.tar.xz"), None);
         assert_eq!(parse_sha256_file(""), None);
         assert_eq!(parse_sha256_file("zz".repeat(32).as_str()), None);
+    }
+
+    #[test]
+    fn checksum_for_asset_picks_matching_entry_only() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let text = format!(
+            "# checksums\n{a}  ffmpeg-master-latest-linux64-gpl.tar.xz\n{b} *ffmpeg-master-latest-win64-gpl.zip\n"
+        );
+        assert_eq!(
+            parse_checksum_for_asset(&text, "ffmpeg-master-latest-linux64-gpl.tar.xz"),
+            Some(a.clone())
+        );
+        assert_eq!(
+            parse_checksum_for_asset(&text, "ffmpeg-master-latest-win64-gpl.zip"),
+            Some(b.clone())
+        );
+        // 未列出的资产不能回落成第一条。
+        assert_eq!(
+            parse_checksum_for_asset(&text, "ffmpeg-master-latest-linuxarm64-gpl.tar.xz"),
+            None
+        );
+        // BSD 风格。
+        let bsd = format!("SHA256 (ffmpeg-master-latest-linux64-gpl.tar.xz) = {a}\n");
+        assert_eq!(
+            parse_checksum_for_asset(&bsd, "ffmpeg-master-latest-linux64-gpl.tar.xz"),
+            Some(a)
+        );
+        // 裸摘要文件仍接受。
+        assert_eq!(parse_checksum_for_asset(&b, "anything"), Some(b));
     }
 
     #[test]

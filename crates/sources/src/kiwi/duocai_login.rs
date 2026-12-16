@@ -1,7 +1,8 @@
 //! 多彩（duocai）**自建**游客登录 —— 纯 Rust 移植 `pure_guest_login.py`。
 //!
 //! 多彩是独立平台：除了「房间列表」借鲍鱼聚合网关（游客号）之外，登录 / JWT /
-//! Agora 签发 / 收流全部走多彩自己的 `162.14.199.148:9875`，**不碰鲍鱼会员任何一环**。
+//! 登录走多彩旧网关 `config.kiwi.legacy_host:legacy_port`（默认 162.14.199.148:9875），
+//! Agora 签发优先主网关、旧网关兜底；**不碰鲍鱼会员任何一环**。
 //!
 //! 复用的只是 `super` 里已移植好的密码学原语（Rabbit / AES-CFB / encrypt_path /
 //! KCP），协议常量与字节结构**完全照多彩实测抓包**，与鲍鱼的业务登录是两条路：
@@ -28,10 +29,6 @@ use super::crypto::{
 use super::rabbit::Rabbit;
 use super::route::{build_route_now, ROUTE_ID_KIWI_GO};
 use super::KiwiError;
-
-/// 多彩 9875 登录入口（与 WS 同机同端口，但走 HTTP-over-KCP 而非 WS 升级）。
-const HOST: &str = "162.14.199.148";
-const PORT: u16 = 9875;
 
 /// 多彩包名。
 const PACKAGE: &str = "com.dwdedmq.glvcbdiwubby";
@@ -180,7 +177,8 @@ fn parse_segs(pt: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
 
 /// 凭空游客登录，返回自签身份（jwt/apns/user_id）。
 ///
-/// 全程只打多彩 `162.14.199.148:9875`，**不借鲍鱼会员任何环节**。
+/// 全程只打多彩旧网关（`config.kiwi.legacy_host/legacy_port`，默认 9875），
+/// **不借鲍鱼会员任何环节**。
 pub fn guest_login(timeout: Duration) -> Result<DuocaiIdentity, KiwiError> {
     let body = build_body(DEVICE_UUID);
     let raw = login_exchange("/login/quick", &body, timeout)?;
@@ -501,8 +499,9 @@ fn login_exchange(path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>,
     let mut wire = salt.clone();
     wire.extend_from_slice(&enc);
 
+    let net = super::net();
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    sock.connect((HOST, PORT))?;
+    sock.connect((net.legacy_host.as_str(), net.legacy_port))?;
     sock.set_read_timeout(Some(Duration::from_millis(1000)))?;
     sock.send(&wire)?;
 

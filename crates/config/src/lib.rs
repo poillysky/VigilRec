@@ -578,6 +578,45 @@ mod relay_tests {
         cfg.relay.bind = "0.0.0.0:1".to_string();
         assert!(cfg.validate().is_ok(), "关掉就不校验");
     }
+
+    #[test]
+    fn relay_public_url_accepts_origin_and_trims_slash() {
+        for (raw, want) in [
+            ("https://vigil.example.com", "https://vigil.example.com"),
+            ("https://vigil.example.com/", "https://vigil.example.com"),
+            ("  http://192.168.2.38:18080/ ", "http://192.168.2.38:18080"),
+            ("https://[::1]:8443", "https://[::1]:8443"),
+        ] {
+            let mut cfg = Config::default();
+            cfg.relay.public_url = raw.to_string();
+            cfg.normalize();
+            assert_eq!(cfg.relay.public_url, want);
+            assert!(cfg.validate().is_ok(), "{raw} 应被接受");
+        }
+    }
+
+    #[test]
+    fn relay_public_url_rejects_non_origin_even_when_disabled() {
+        for bad in [
+            "ftp://example.com",
+            "example.com",
+            "https://",
+            "https://example.com/sub",
+            "https://example.com?x=1",
+            "https://user@example.com",
+            "https://exa mple.com",
+        ] {
+            let mut cfg = Config::default();
+            cfg.relay.enabled = false;
+            cfg.relay.public_url = bad.to_string();
+            cfg.normalize();
+            let err = cfg.validate().expect_err(bad);
+            assert!(
+                err.to_string().contains("relay.public_url"),
+                "错误应指向 relay.public_url：{err}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

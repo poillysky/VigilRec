@@ -33,10 +33,18 @@ use crate::types::{
 /// FC2 适配器。
 pub struct Fc2;
 
-/// 站点根（写进 referer/origin；接口域名固定，不随配置漂移）。
-const HOST: &str = "https://live.fc2.com";
-const MEMBER_API: &str = "https://live.fc2.com/api/memberApi.php";
-const CONTROL_API: &str = "https://live.fc2.com/api/getControlServer.php";
+/// 站点内置根域：配置 `host` 为空时回落本值。
+pub const HOST_DEFAULT: &str = "https://live.fc2.com";
+
+/// 当前生效的接口域名：配置了 `platforms_cfg.fc2.host` 用配置值（去尾斜杠），
+/// 未配置时回落内置 [`HOST_DEFAULT`]。
+pub(crate) fn host_for(ctx: &AdapterCtx) -> String {
+    ctx.platform_cfg()
+        .and_then(|c| c.extra.get("host"))
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| HOST_DEFAULT.to_string())
+}
 
 /// 对齐 fc2-live-dl-go `api_client.go`：`2.2.1` 与 `[1]` 之间是**两个空格**。
 pub(crate) const CLIENT_VERSION: &str = "2.2.1  [1]";
@@ -113,9 +121,10 @@ fn form_encode(params: &[(&str, &str)]) -> Vec<u8> {
 
 /// 请求头：referer/origin + 可选登录 Cookie（FC2 成人内容需登录态）。
 fn fc2_headers(ctx: &AdapterCtx) -> Vec<(String, String)> {
+    let host = host_for(ctx);
     let mut h = vec![
-        ("referer".into(), format!("{HOST}/")),
-        ("origin".into(), HOST.into()),
+        ("referer".into(), format!("{host}/")),
+        ("origin".into(), host),
         (
             "accept".into(),
             "application/json, text/javascript, */*; q=0.01".into(),
@@ -135,8 +144,6 @@ fn fc2_headers(ctx: &AdapterCtx) -> Vec<(String, String)> {
 // 把响应里的 `Set-Cookie` 合并回来。参考实现每 24h 做一次；我们在探测到
 // 在线时按同一周期触发，并在 WS 回 4507 时立即补做一次。
 
-/// 登录入口（Cookie 续期用）。
-const FC2_LOGIN_URL: &str = "https://live.fc2.com/login/";
 /// 续期周期：24h（对齐参考 `cookiesRefreshDuration: 24h`）。
 const SESSION_REFRESH_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 
@@ -173,7 +180,10 @@ async fn check_login(ctx: &AdapterCtx) -> Option<bool> {
         "accept".into(),
         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into(),
     ));
-    let resp = http.get(&format!("{HOST}/"), &headers).await.ok()?;
+    let resp = http
+        .get(&format!("{}/", host_for(ctx)), &headers)
+        .await
+        .ok()?;
     if !resp.is_success() {
         return None;
     }
@@ -277,7 +287,8 @@ async fn refresh_session(ctx: &AdapterCtx) -> bool {
         "accept".into(),
         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into(),
     ));
-    match http.get(FC2_LOGIN_URL, &headers).await {
+    let login_url = format!("{}/login/", host_for(ctx));
+    match http.get(&login_url, &headers).await {
         Ok(resp) => {
             let (cookie, changed) = merge_set_cookie(&effective_cookie(ctx), &resp.headers);
             if changed {
@@ -525,7 +536,8 @@ async fn fetch_channel(
         ("user", "1"),
         ("streamid", id),
     ]);
-    let resp = http.post(MEMBER_API, &headers, body).await?;
+    let member_api = format!("{}/api/memberApi.php", host_for(ctx));
+    let resp = http.post(&member_api, &headers, body).await?;
     if resp.status == 503 {
         return Err(SourceError::RateLimited {
             message: "fc2 memberApi 503".into(),
@@ -570,10 +582,11 @@ pub(crate) async fn fetch_channel_version(
     http: &dyn vigilrec_net::HttpClient,
     cookie: &str,
     id: &str,
+    host: &str,
 ) -> Option<String> {
     let mut headers = vec![
-        ("referer".to_string(), format!("{HOST}/")),
-        ("origin".to_string(), HOST.to_string()),
+        ("referer".to_string(), format!("{host}/")),
+        ("origin".to_string(), host.to_string()),
         (
             "accept".to_string(),
             "application/json, text/javascript, */*; q=0.01".to_string(),
@@ -592,7 +605,8 @@ pub(crate) async fn fetch_channel_version(
         ("user", "1"),
         ("streamid", id),
     ]);
-    let resp = http.post(MEMBER_API, &headers, body).await.ok()?;
+    let member_api = format!("{host}/api/memberApi.php");
+    let resp = http.post(&member_api, &headers, body).await.ok()?;
     if !resp.is_success() {
         return None;
     }
@@ -822,7 +836,8 @@ async fn fetch_playlist_once(
     ));
     let orz = orz_from_cookie(ctx);
     let body = control_form(channel_id, version, &orz);
-    let resp = http.post(CONTROL_API, &headers, body).await?;
+    let control_api = format!("{}/api/getControlServer.php", host_for(ctx));
+    let resp = http.post(&control_api, &headers, body).await?;
     if !resp.is_success() {
         return Err(Fc2Attempt::Fatal(SourceError::Upstream(format!(
             "fc2 getControlServer HTTP {}",
@@ -928,6 +943,11 @@ impl SourceAdapter for Fc2 {
                 tracing::debug!(error = %msg, "fc2 探测无法判定，落 unknown");
                 return Ok(Probe::offline(id.clone(), LiveStatus::Unknown));
             }
+            // 503 限流是平台明确返回的风控态（对齐 refs ErrRateLimit 退避）：
+            // 落成 RateLimited 状态而不是普通探测错误，面板能显示「限流中」。
+            Err(SourceError::RateLimited { .. }) => {
+                return Ok(Probe::offline(id.clone(), LiveStatus::RateLimited));
+            }
             Err(e) => return Err(e),
         };
 
@@ -945,7 +965,7 @@ impl SourceAdapter for Fc2 {
             } else if image.starts_with("http://") || image.starts_with("https://") {
                 Some(image.to_string())
             } else {
-                Some(format!("{HOST}{image}"))
+                Some(format!("{}{image}", host_for(ctx)))
             }
         };
 
@@ -994,7 +1014,11 @@ impl SourceAdapter for Fc2 {
             // 比报「门票」更可操作（用户该做的是换 Cookie，不是买票）。
             LiveStatus::AuthRequired
         } else if paid {
-            LiveStatus::Ticket
+            if is_point_room(&channel) {
+                LiveStatus::Point
+            } else {
+                LiveStatus::Ticket
+            }
         } else if stalled {
             LiveStatus::Stalled
         } else {
@@ -1085,8 +1109,8 @@ impl SourceAdapter for Fc2 {
             // referer/origin，**不放 cookie**。master/子清单本身靠 URL 里的 c/d token
             // 鉴权，也不需要 cookie（子清单不带 cookie 也能 200）。
             headers: vec![
-                ("referer".into(), format!("{HOST}/")),
-                ("origin".into(), HOST.into()),
+                ("referer".into(), format!("{}/", host_for(ctx))),
+                ("origin".into(), host_for(ctx)),
             ],
             // 清单/分片与控制接口同属 FC2 域，沿用 api 腿出口（日本代理通常只需一条）。
             proxy: ProxyLeg::Api,
@@ -1123,9 +1147,6 @@ pub const FC2_ROOM_TABS: &[&str] = &["adult", "all"];
 
 /// 单页上限（上游一次返回全量，本地分页）。
 pub const FC2_ROOM_LIMIT_MAX: u32 = 120;
-
-const ADULT_LIST_API: &str = "https://live.fc2.com/adult/contents/allchannellist.php";
-const ALL_LIST_API: &str = "https://live.fc2.com/contents/allchannellist.php";
 
 #[derive(Debug, Deserialize)]
 struct ChannelListResponse {
@@ -1195,9 +1216,10 @@ impl Fc2 {
         offset: u32,
     ) -> Result<(Vec<Fc2Room>, u64), SourceError> {
         let tab = tab.trim().to_ascii_lowercase();
+        let base = host_for(ctx);
         let (api, adult) = match tab.as_str() {
-            "adult" => (ADULT_LIST_API, true),
-            "all" => (ALL_LIST_API, false),
+            "adult" => (format!("{base}/adult/contents/allchannellist.php"), true),
+            "all" => (format!("{base}/contents/allchannellist.php"), false),
             _ => {
                 return Err(SourceError::Unsupported(format!(
                     "未知 FC2 分区: {tab}（可用: adult/all）"
@@ -1211,7 +1233,7 @@ impl Fc2 {
         };
         // 统一缓存：整份列表按分区缓存 60s；过期必回源（准），失败才退旧快照（快）。
         let all = list_cache()
-            .get_or_load(&tab, || fetch_all_rooms(ctx, api, adult))
+            .get_or_load(&tab, || fetch_all_rooms(ctx, &api, adult))
             .await?;
         let total = all.len() as u64;
         let start = (offset as usize).min(all.len());
@@ -1254,6 +1276,7 @@ async fn fetch_all_rooms(
     let parsed: ChannelListResponse = serde_json::from_slice(&resp.body)
         .map_err(|e| SourceError::Upstream(format!("fc2 列表解析失败: {e}")))?;
     let adult = adult || loose_i64(&parsed.is_adult) > 0;
+    let base = host_for(ctx);
     let mut rooms: Vec<Fc2Room> = parsed
         .channel
         .into_iter()
@@ -1265,7 +1288,7 @@ async fn fetch_all_rooms(
                 format!("/{}/", c.id)
             };
             Fc2Room {
-                url: format!("{HOST}{path}"),
+                url: format!("{base}{path}"),
                 title: crate::htmlx::unescape(&c.title),
                 name: crate::htmlx::unescape(&c.name),
                 cover: c.image.trim().to_string(),

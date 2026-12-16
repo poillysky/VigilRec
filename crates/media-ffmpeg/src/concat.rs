@@ -189,6 +189,11 @@ fn normalize_args_with_movflags(
         "+genpts".into(),
         "-movflags".into(),
         movflags.into(),
+        // HLS 的 staging 分片常是 MPEG-TS 字节（ADTS AAC）却以 `.mp4` 命名；
+        // ffmpeg 5.1 的 mp4 muxer 对 `-c copy` 直接报 “Malformed AAC bitstream…
+        // use aac_adtstoasc”。这是纯码流头转换，不触碰编码，补上后仍是零转码直拼。
+        "-bsf:a".into(),
+        "aac_adtstoasc".into(),
         output.to_string_lossy().into_owned(),
     ];
     if let Some(tag) = video_tag {
@@ -378,6 +383,9 @@ pub fn remux_args(input: &Path, output: &Path) -> Vec<String> {
         "1".into(),
         "-video_track_timescale".into(),
         VIDEO_TIMESCALE.to_string(),
+        // 同 normalize：TS/ADTS AAC 源 `-c copy` 进 mp4 必须转成 ASC 头。
+        "-bsf:a".into(),
+        "aac_adtstoasc".into(),
     ];
     // **必须显式钉 muxer**：只写 `-movflags +faststart` 时 ffmpeg 按**输入流**
     // 选封装，FLV 进 → FLV 出（`remux.mp4` 里装的还是 `FLV\x01`，播放器按 mp4
@@ -906,6 +914,12 @@ mod tests {
             !contains_pair(&args, "-map", "0"),
             "不应再用 -map 0 全轨道（会致 concat 失败）"
         );
+        // MPEG-TS（ADTS AAC）分片 copy 进 mp4 必须带 aac_adtstoasc，
+        // 否则 ffmpeg 5.1 直接报 Malformed AAC bitstream 并触发重编码保底。
+        assert!(
+            contains_pair(&args, "-bsf:a", "aac_adtstoasc"),
+            "归一化 copy 必须带 aac_adtstoasc：{args:?}"
+        );
     }
 
     /// 输入侧 `-fflags +genpts` 必须出现在 `-i` 之前（对齐 girlscam
@@ -1033,6 +1047,10 @@ mod tests {
         assert!(contains_pair(&args, "-c", "copy"), "换封装不能转码");
         assert!(contains_pair(&args, "-avoid_negative_ts", "make_zero"));
         assert!(contains_pair(&args, "-reset_timestamps", "1"));
+        assert!(
+            contains_pair(&args, "-bsf:a", "aac_adtstoasc"),
+            "TS/ADTS 换封装必须带 aac_adtstoasc：{args:?}"
+        );
         assert!(!args.iter().any(|a| a == "libx264"), "换封装绝不能带编码器");
         let mov = remux_args(Path::new("in.flv"), Path::new("out.mov"));
         assert!(contains_pair(&mov, "-f", "mov"), "{mov:?}");

@@ -1,8 +1,9 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Pause, Play, Trash2 } from 'lucide-react'
 import { useAppStore } from '@/lib/stores/app'
+import { AppCenterModal } from '@/components/ui/AppCenterModal'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { useOverlay } from '@/components/overlay/OverlayContext'
 import { notifyMessageKey } from '@/lib/i18n/notify'
@@ -69,6 +70,10 @@ function eventDetail(e: BusEvent, roomNames: Map<string, string>): string {
   } else {
     text = d.detail || d.message || ''
   }
+  const repeat = Number(d.repeat)
+  if (Number.isFinite(repeat) && repeat > 1) {
+    text = text ? `${text} · 重复 ${repeat} 次` : `重复 ${repeat} 次`
+  }
   const name = e.room ? roomNames.get(e.room) : undefined
   if (name && text.startsWith(name)) {
     text = text.slice(name.length).replace(/^\s*[·:：-]\s*/, '').trim()
@@ -85,12 +90,22 @@ export function LogsScreen() {
   const clearEvents = useAppStore((s) => s.clearEvents)
   const clearNotifications = useAppStore((s) => s.clearNotifications)
   const markAllRead = useAppStore((s) => s.markAllRead)
+  const refreshEvents = useAppStore((s) => s.refreshEvents)
+  const refreshNotifications = useAppStore((s) => s.refreshNotifications)
   const { toast } = useOverlay()
   const [filter, setFilter] = useState<Filter>('all')
   /** 暂停时冻结当前列表，方便翻看旧日志（后端仍在推，恢复后回到最新） */
   const [unreadOnly, setUnreadOnly] = useState(false)
   const [paused, setPaused] = useState(false)
   const [frozen, setFrozen] = useState<typeof events>([])
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [clearing, setClearing] = useState(false)
+
+  // 首屏快照只有最近 50 条；进日志页时补齐服务端历史（最多 500）与通知。
+  useEffect(() => {
+    void refreshEvents(500).catch(() => undefined)
+    void refreshNotifications().catch(() => undefined)
+  }, [refreshEvents, refreshNotifications])
 
   const roomName = useMemo(() => {
     const map = new Map<string, string>()
@@ -117,7 +132,7 @@ export function LogsScreen() {
   }, [frozen, filter])
 
   const unreadSeq = useMemo(
-    () => new Set(notifications.filter((n) => !n.read).map((n) => n.event.seq)),
+    () => new Set(notifications.filter((n) => !n.read && !n.silent).map((n) => n.event.seq)),
     [notifications],
   )
   const baseList = paused ? frozenList : liveList
@@ -129,12 +144,17 @@ export function LogsScreen() {
   }
 
   async function clearAll(): Promise<void> {
+    if (clearing) return
+    setClearing(true)
     try {
       await Promise.all([clearEvents(), clearNotifications()])
       setFrozen([])
+      setConfirmClear(false)
       toast('已清空', 'success')
     } catch (e) {
       toast((e as Error).message, 'error')
+    } finally {
+      setClearing(false)
     }
   }
 
@@ -153,7 +173,12 @@ export function LogsScreen() {
             >
               {paused ? <Play size={19} /> : <Pause size={19} />}
             </button>
-            <button type="button" className="header-icon-btn" aria-label="清空日志" onClick={() => void clearAll()}>
+            <button
+              type="button"
+              className="header-icon-btn"
+              aria-label="清空日志"
+              onClick={() => setConfirmClear(true)}
+            >
               <Trash2 size={19} />
             </button>
           </div>
@@ -195,7 +220,9 @@ export function LogsScreen() {
             <button
               type="button"
               className="shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-[12px] font-medium text-[var(--brand)] active:bg-[var(--ios-fill)]"
-              onClick={() => void markAllRead().catch(() => undefined)}
+              onClick={() =>
+                void markAllRead().catch((e) => toast((e as Error).message, 'error'))
+              }
             >
               全部已读
             </button>
@@ -275,6 +302,38 @@ export function LogsScreen() {
           </div>
         )}
       </div>
+
+      <AppCenterModal
+        open={confirmClear}
+        title="清空日志"
+        onClose={() => {
+          if (!clearing) setConfirmClear(false)
+        }}
+        footer={
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={clearing}
+              className="h-11 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[16px] font-medium text-[var(--ink)] disabled:opacity-50"
+              onClick={() => setConfirmClear(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={clearing}
+              className="h-11 flex-1 rounded-[10px] bg-red-500 text-[16px] font-semibold text-white disabled:opacity-50"
+              onClick={() => void clearAll()}
+            >
+              {clearing ? '清空中…' : '清空'}
+            </button>
+          </div>
+        }
+      >
+        <p className="text-[15px] text-[var(--ink)]">
+          将清空全部事件日志、错误通知与未读计数，不可恢复。确定清空？
+        </p>
+      </AppCenterModal>
     </div>
   )
 }

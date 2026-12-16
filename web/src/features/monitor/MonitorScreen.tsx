@@ -1,10 +1,24 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import { AlertTriangle, ArrowDown, ExternalLink, Plus, Star, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api/client'
 import { coverUrl } from '@/lib/api/cover'
-import type { Room, SoopCategoryTheme } from '@/lib/api/types'
+import type {
+  AddModel,
+  CandidateRoom,
+  Room,
+  SelectorOption,
+  SelectorSpec,
+} from '@/lib/api/types'
 import { useAppStore } from '@/lib/stores/app'
 import { AppPush } from '@/components/ui/AppPush'
 import { AppCenterModal } from '@/components/ui/AppCenterModal'
@@ -22,10 +36,10 @@ import {
   platformCategoryOf,
   platformRank,
   type PlatformCategoryKey,
-} from '@/lib/platformCategory'
-import { CandidatePickerPage, type CandItem, type CandKind } from './CandidatePicker'
+} from '@/lib/platformMeta'
+import { CandidatePickerPage, type PickerMode } from './CandidatePicker'
+import { errLabel } from '@/lib/errorMeta'
 import {
-  errLabel,
   fmtBytesShort,
   fmtSpeedShort,
   monitorPillClass,
@@ -40,21 +54,10 @@ import {
   useRoomRuntime,
 } from './useRoomRuntime'
 import { cn } from '@/lib/utils'
-import { isFullBleedLogo, platformLogo, platformLogoWidth } from '@/lib/platformLogo'
+import { isFullBleedLogo, platformLogo, platformLogoWidth } from '@/lib/platformMeta'
 
 const MONITOR_TAB: TabRoute = '/monitor'
 const MONITOR_ROOT_HREF = makeHref(MONITOR_TAB)
-
-/** SOOP 成人叶子分类号：服务端把它挂在三棵大类树里，前端单列成一个独立大类项。 */
-const SOOP_ADULT_CATE = '00300000'
-const SOOP_ADULT_THEME = '__adult__'
-
-/** 分级筛选：仅 pandatv 下发 `adult` 字段，前端本地过滤 */
-const ADULT_OPTIONS = [
-  { value: 'all', label: '全部' },
-  { value: 'normal', label: '普通' },
-  { value: 'adult', label: '19+' },
-]
 
 type Stack = { kind: 'hub' } | { kind: 'add' } | { kind: 'edit'; roomId: string | null }
 
@@ -120,6 +123,8 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
   const [liveMeta, setLiveMeta] = useState<Record<string, LiveMeta>>({})
   const [filterPlatform, setFilterPlatform] = useState('')
   const [delTarget, setDelTarget] = useState<Room | null>(null)
+  const [delBusy, setDelBusy] = useState(false)
+  const [starBusyId, setStarBusyId] = useState('')
   const [swipedId, setSwipedId] = useState<string | null>(null)
   const swipeRef = useRef<{ id: string; x: number; y: number; dragged: boolean } | null>(null)
   const skipClickRef = useRef(false)
@@ -166,7 +171,9 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
    */
   useEffect(() => {
     const id = window.setInterval(() => {
-      void refreshRooms().catch(() => undefined)
+      // 带上当前 SSE 帧水位：请求期间若已收到更新帧，这份旧 REST 快照会被丢弃，
+      // 避免 15s 兜底把刚到的实时进度盖回去。
+      void refreshRooms(useAppStore.getState().sseFrameVersion).catch(() => undefined)
     }, 15000)
     return () => window.clearInterval(id)
   }, [refreshRooms])
@@ -177,15 +184,24 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
     for (const r of rooms) seen.add(r.platform)
     return [
       { value: '', label: '全部平台' },
-      ...[...seen].map((id) => ({
-        value: id,
-        label: platforms.find((p) => p.id === id)?.name || id,
-      })),
+      ...[...seen]
+        .sort((a, b) => platformRank(a) - platformRank(b))
+        .map((id) => ({
+          value: id,
+          label: platforms.find((p) => p.id === id)?.name || id,
+        })),
     ]
   }, [rooms, platforms])
 
   /** 选中的平台被删空后自动回到「全部平台」，避免筛出空列表 */
   const activeFilter = filterOptions.some((o) => o.value === filterPlatform) ? filterPlatform : ''
+
+  useEffect(() => {
+    if (filterPlatform && !filterOptions.some((o) => o.value === filterPlatform)) {
+      /* eslint-disable-next-line react-hooks/set-state-in-effect */
+      setFilterPlatform('')
+    }
+  }, [filterPlatform, filterOptions])
 
   const filtered = useMemo(
     () => (activeFilter ? rooms.filter((r) => r.platform === activeFilter) : rooms),
@@ -228,7 +244,10 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
                 value={activeFilter}
                 options={filterOptions}
                 title="筛选平台"
-                onChange={setFilterPlatform}
+                onChange={(v) => {
+                  setFilterPlatform(v)
+                  setSwipedId(null)
+                }}
                 className="w-auto min-h-[28px] gap-1 rounded-full px-2 text-[11.5px]"
               />
             </div>
@@ -244,14 +263,13 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
             <EmptyState
               art="tv"
               title={rooms.length ? '该平台下暂无房间' : '还没有直播间'}
-              hint={rooms.length ? '换个平台筛选看看' : '点右下角「+」添加直播间，支持批量粘贴'}
+              hint={rooms.length ? '换个平台筛选看看' : '点右下角「+」添加直播间'}
             />
           </div>
         ) : (
           <div className="card divide-y divide-[var(--hairline)]">
             {filtered.map((room) => {
               const r = rt.runtimeOf(room.id)
-              rt.reconcileOverride(room.id)
               const ov = rt.overrideOf(room.id)
               const monitored = isMonitored(r)
               const rec = r.state === 'Recording'
@@ -330,7 +348,7 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
                     <span
                       className={cn(
                         'absolute inset-x-0 bottom-0 truncate rounded-b-[12px] px-0.5 text-center text-[9px] font-medium leading-[13px]',
-                        statusPillClass(r, ov),
+                        tb ? tb.cls : statusPillClass(r, ov),
                       )}
                       title={st}
                     >
@@ -343,7 +361,14 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
                         room.important ? 'text-amber-400' : 'text-[var(--mute)]',
                       )}
                       aria-label={room.important ? '取消重要' : '标记重要'}
-                      onClick={() => void guard(() => patchRoom(room.id, { important: !room.important }))}
+                      disabled={starBusyId === room.id}
+                      onClick={() => {
+                        if (starBusyId === room.id) return
+                        setStarBusyId(room.id)
+                        void guard(
+                          () => patchRoom(room.id, { important: !room.important }),
+                        ).finally(() => setStarBusyId(''))
+                      }}
                     >
                       <Star size={11} className={room.important ? 'fill-amber-400' : ''} />
                     </button>
@@ -377,7 +402,14 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
                       >
                         {mt}
                       </span>
-                      {err && <span className="shrink-0 text-[10px] text-red-500">{err}</span>}
+                      {err && (
+                        <span
+                          className="shrink-0 text-[10px] text-red-500"
+                          title={r.last_error ? `${r.last_error.code}${r.last_error.message ? ` · ${r.last_error.message}` : ''}` : undefined}
+                        >
+                          {err}
+                        </span>
+                      )}
                     </div>
 
                     {/* 第二行：直播间标题 */}
@@ -413,7 +445,7 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
                       type="button"
                       className="list-icon-btn"
                       aria-label={monitored ? '停止监控' : '开启监控'}
-                      disabled={!room.enabled}
+                      disabled={!room.enabled || ov === 'starting' || ov === 'stopping'}
                       onClick={() =>
                         void guard(async () => {
                           if (monitored) {
@@ -468,28 +500,34 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
       <AppCenterModal
         open={delTarget !== null}
         title="删除房间"
-        onClose={() => setDelTarget(null)}
+        onClose={() => {
+          if (!delBusy) setDelTarget(null)
+        }}
         footer={
           <div className="flex gap-2">
             <button
               type="button"
-              className="h-11 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[16px] font-medium text-[var(--ink)]"
+              disabled={delBusy}
+              className="h-11 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[16px] font-medium text-[var(--ink)] disabled:opacity-50"
               onClick={() => setDelTarget(null)}
             >
               取消
             </button>
             <button
               type="button"
-              className="h-11 flex-1 rounded-[10px] bg-red-500 text-[16px] font-semibold text-white"
-              onClick={() =>
+              disabled={delBusy}
+              className="h-11 flex-1 rounded-[10px] bg-red-500 text-[16px] font-semibold text-white disabled:opacity-50"
+              onClick={() => {
+                if (!delTarget || delBusy) return
+                const target = delTarget
+                setDelBusy(true)
                 void guard(async () => {
-                  if (!delTarget) return
-                  await deleteRoom(delTarget.id)
+                  await deleteRoom(target.id)
                   setDelTarget(null)
-                }, '已删除')
-              }
+                }, '已删除').finally(() => setDelBusy(false))
+              }}
             >
-              删除
+              {delBusy ? '删除中…' : '删除'}
             </button>
           </div>
         }
@@ -502,13 +540,9 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
   )
 }
 
-function splitLines(text: string): string[] {
-  return [...new Set(text.split(/[\n,]/).map((l) => l.trim()).filter(Boolean))]
-}
-
 /* ───────────────────────────────────────────────────── 添加直播间 ── */
 
-/** 从顶栏「+」进入的添加页：选平台 → 拉候选 / 粘贴批量 → 建房间。 */
+/** 从顶栏「+」进入的添加页：平台/筛选能力全部由后端 add-model 下发。 */
 function AddRoomScreen({ onBack }: { onBack: () => void }) {
   const platforms = useAppStore((s) => s.platforms)
   const refreshRooms = useAppStore((s) => s.refreshRooms)
@@ -517,136 +551,75 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
   const [category, setCategory] = useState<PlatformCategoryKey>('domestic')
   /** 平台选择：空 = 跟随默认（国内第一个），避免用 effect 回填 */
   const [platformPick, setPlatformPick] = useState('')
-  const [subPlatform, setSubPlatform] = useState('')
-  /** 分类 / 地区：null = 跟随当前平台默认值 */
-  const [tabPick, setTabPick] = useState<string | null>(null)
-  const [regionPick, setRegionPick] = useState<string | null>(null)
-  /** BIGO 两级分类的第一级（大洲） */
-  const [tabGroupPick, setTabGroupPick] = useState('')
-  /** SOOP 大类（subTheme，或成人独立项） */
-  const [soopThemePick, setSoopThemePick] = useState('')
-  const [adult, setAdult] = useState('all')
-  const [urlText, setUrlText] = useState('')
+  const [addModel, setAddModel] = useState<AddModel | null>(null)
+  const [selectorValues, setSelectorValues] = useState<Record<string, string>>({})
+  const [dynamicOptions, setDynamicOptions] = useState<Record<string, SelectorOption[]>>({})
+  const [modelLoading, setModelLoading] = useState(false)
+  /** 方式一：单行输入（一次只加一行） */
+  const [line, setLine] = useState('')
   const [creating, setCreating] = useState(false)
-  const [subPlatforms, setSubPlatforms] = useState<
-    Array<{ id: number; name: string; channel: string; room_count: number }>
-  >([])
-  const [soopThemes, setSoopThemes] = useState<SoopCategoryTheme[]>([])
-
-  // 候选弹窗
-  const [picker, setPicker] = useState<{ kind: CandKind; subPlatform?: number; lines?: string[] } | null>(
-    null,
-  )
+  const [picker, setPicker] = useState<{ mode: PickerMode; query: string } | null>(null)
 
   const platform = useMemo(() => {
     if (platformPick) return platformPick
     return platforms.find((p) => p.kind !== 'transport' && platformCategoryOf(p) === 'domestic')?.id ?? ''
   }, [platformPick, platforms])
 
-  const current = useMemo(() => platforms.find((p) => p.id === platform) ?? null, [platform, platforms])
-  const isAggregator = platform === 'baoyu' || platform === 'duocai'
-  const isSoop = platform === 'soop'
-  const listable = Boolean(current?.capabilities?.room_list)
-
-  /** BIGO：大洲 → 地区两级（后端 room_tab_groups 下发） */
-  const tabGroups = useMemo(() => current?.room_tab_groups ?? [], [current])
-  const tabGroup = tabGroupPick || tabGroups[0]?.value || ''
-
-  /** SOOP 成人分类展示名（服务端下发，如「成人（19+）」，去掉括号里的分级标记） */
-  const soopAdultLabel = useMemo(() => {
-    for (const t of soopThemes) {
-      for (const sec of t.groups ?? []) {
-        for (const c of sec.categories ?? []) {
-          if (c.id === SOOP_ADULT_CATE) {
-            const name = c.name || c.id
-            return name.replace(/[（(][^（()）]*[)）]/g, '').trim() || name
-          }
-        }
-      }
-    }
-    return ''
-  }, [soopThemes])
-
-  /** SOOP 大类：服务端下发的三棵大类树 + 成人独立项 */
-  const soopThemeOptions = useMemo(() => {
-    const opts = soopThemes.map((t) => ({ value: t.id, label: t.name || t.id }))
-    if (soopAdultLabel) opts.push({ value: SOOP_ADULT_THEME, label: soopAdultLabel })
-    return opts.length ? opts : [{ value: '', label: '暂无分类' }]
-  }, [soopThemes, soopAdultLabel])
-
-  const soopTheme = soopThemeOptions.some((o) => o.value === soopThemePick)
-    ? soopThemePick
-    : soopThemeOptions[0]?.value ?? ''
-
-  /**
-   * 分类下拉内容按平台能力矩阵走（对齐旧版 newPlatformTabs）：
-   * - SOOP：大类树下的叶子分类，成人单列 `00300000`
-   * - BIGO：当前大洲分组下的地区
-   * - 其它：`room_tabs`，但剔除 `order:` 前缀的纯排序项
-   */
-  const platformTabs = useMemo(() => {
-    if (isSoop) {
-      if (soopTheme === SOOP_ADULT_THEME) return [{ value: SOOP_ADULT_CATE, label: '19+' }]
-      const theme = soopThemes.find((t) => t.id === soopTheme) ?? soopThemes[0]
-      const list: Array<{ value: string; label: string }> = []
-      for (const sec of theme?.groups ?? []) {
-        for (const c of sec.categories ?? []) {
-          if (c.id === SOOP_ADULT_CATE) continue
-          const base = c.name || c.id
-          list.push({
-            value: c.id,
-            label: c.view_cnt ? `${base} ${c.view_cnt.toLocaleString('zh-CN')}` : base,
-          })
-        }
-      }
-      return list
-    }
-    if (tabGroups.length) {
-      const g = tabGroups.find((x) => x.value === tabGroup) ?? tabGroups[0]
-      return g?.tabs ?? []
-    }
-    return (current?.room_tabs ?? []).filter((t) => !t.value.startsWith('order:'))
-  }, [isSoop, soopTheme, soopThemes, tabGroups, tabGroup, current])
-
-  const tab = tabPick && platformTabs.some((t) => t.value === tabPick) ? tabPick : platformTabs[0]?.value ?? 'all'
-  const region = regionPick ?? current?.room_regions?.[0]?.value ?? ''
-  /** 分级只有 pandatv 有；SOOP 的成人已在大类里单列，不再重复 */
-  const showAdult = platform === 'pandatv'
-
-  // 子平台（鲍鱼/多彩）：异步加载后回填下拉，属于订阅外部数据源
+  // 选平台 → 拉统一添加模型，动态选项源随后加载
   useEffect(() => {
-    if (!isAggregator) {
+    if (!platform) {
       /* eslint-disable-next-line react-hooks/set-state-in-effect */
-      setSubPlatforms([])
-      setSubPlatform('')
+      setAddModel(null)
+      setSelectorValues({})
+      setDynamicOptions({})
       return
     }
     let cancelled = false
+    setModelLoading(true)
+    setAddModel(null)
+    setDynamicOptions({})
+    setSelectorValues({})
     void (async () => {
       try {
-        const r = platform === 'duocai' ? await api.duocaiPlatforms() : await api.baoyuPlatforms()
+        const model = await api.getAddModel(platform)
         if (cancelled) return
-        setSubPlatforms(
-          r.platforms as unknown as Array<{ id: number; name: string; channel: string; room_count: number }>,
-        )
-        setSubPlatform(String(r.platforms[0]?.id ?? ''))
+        setAddModel(model)
+        const init: Record<string, string> = {}
+        for (const s of model.candidate?.selectors ?? []) init[s.key] = s.default
+        setSelectorValues(init)
+        for (const s of model.candidate?.selectors ?? []) {
+          if (s.options.type !== 'dynamic') continue
+          const source = s.options.source
+          try {
+            const r = await api.getAddOptions(platform, source)
+            if (cancelled) return
+            setDynamicOptions((prev) => ({ ...prev, [source]: r.options }))
+            // 动态选项没有静态默认值：必选项补齐首个可用值（级联取第一个叶子）。
+            setSelectorValues((prev) => {
+              if (prev[s.key]) return prev
+              let nextVal = ''
+              if (s.kind === 'cascade') {
+                const leaf = r.options.find((o) => o.parent) ?? r.options[0]
+                nextVal = leaf?.value ?? ''
+              } else if (s.required) {
+                nextVal = r.options[0]?.value ?? ''
+              }
+              return nextVal ? { ...prev, [s.key]: nextVal } : prev
+            })
+          } catch (e) {
+            if (!cancelled) toast((e as Error).message, 'error')
+          }
+        }
       } catch (e) {
         if (!cancelled) toast((e as Error).message, 'error')
+      } finally {
+        if (!cancelled) setModelLoading(false)
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [isAggregator, platform, toast])
-
-  // SOOP 分类树
-  useEffect(() => {
-    if (!isSoop || soopThemes.length) return
-    void api
-      .soopCategories()
-      .then(setSoopThemes)
-      .catch(() => undefined)
-  }, [isSoop, soopThemes.length])
+  }, [platform, toast])
 
   const platformOptions = useMemo(
     () =>
@@ -657,61 +630,49 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
     [platforms, category],
   )
 
-  const regionOptions = useMemo(
-    () => [{ value: '', label: '全部地区' }, ...(current?.room_regions ?? [])],
-    [current],
+  // 排序在候选列表页展示；添加页只保留筛选维度，避免在列表外选排序。
+  const selectors = useMemo(
+    () => (addModel?.candidate?.selectors ?? []).filter((s) => s.key !== 'sort'),
+    [addModel],
   )
 
-  const tabGroupOptions = useMemo(
-    () => tabGroups.map((g) => ({ value: g.value, label: g.label })),
-    [tabGroups],
-  )
+  function optionsOf(s: SelectorSpec): SelectorOption[] {
+    if (s.options.type === 'static') return s.options.options
+    return dynamicOptions[s.options.source] ?? []
+  }
 
-  /** 点「添加」：按平台能力决定进入哪个候选页。 */
-  function openPicker(): void {
-    if (isAggregator) {
-      if (!subPlatform) {
-        toast('请先选择子平台或频道', 'warn')
-        return
-      }
-      setPicker({ kind: platform === 'duocai' ? 'duocai' : 'baoyu', subPlatform: Number(subPlatform) })
+  const missingRequired = selectors.some((s) => s.required && !(selectorValues[s.key] ?? ''))
+
+  function openSearch(): void {
+    const q = line.trim()
+    if (!q) {
+      toast('请输入主播 ID 或主播名字', 'warn')
       return
     }
-    if (platform === 'bigo') {
-      setPicker({ kind: 'bigo' })
+    if (!addModel || missingRequired) {
+      toast('请先选择完整筛选条件', 'warn')
       return
     }
-    if (platform === 'stripchat') {
-      setPicker({ kind: 'stripchat', lines: splitLines(urlText) })
+    setPicker({ mode: 'search', query: q })
+  }
+
+  function openBrowse(): void {
+    if (!addModel?.candidate) return
+    if (missingRequired) {
+      toast('请先选择完整筛选条件', 'warn')
       return
     }
-    if (platform === 'fc2') {
-      setPicker({ kind: 'fc2', lines: splitLines(urlText) })
-      return
-    }
-    if (!urlText.trim()) {
-      if (listable) {
-        setPicker({ kind: 'nsfw' })
-        return
-      }
-      toast('请输入主播或房间 ID', 'warn')
-      return
-    }
-    if (listable) {
-      setPicker({ kind: 'nsfw' })
-      return
-    }
-    setPicker({ kind: 'raw', lines: splitLines(urlText) })
+    setPicker({ mode: 'browse', query: '' })
   }
 
   /** 候选确认 → 一次批量建房间（整批只落盘一次 config）。 */
   const addSelected = useCallback(
-    async (items: CandItem[]): Promise<void> => {
+    async (items: CandidateRoom[]): Promise<void> => {
       setCreating(true)
       try {
         const out = await api.createRoomsBatch(
           items.map((it) => ({
-            platform: platform || undefined,
+            platform: it.platform || platform || undefined,
             url: it.url,
             name: undefined,
             cover: it.cover ?? undefined,
@@ -724,7 +685,7 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
         const fail = out.errors.length
         setCreating(false)
         setPicker(null)
-        setUrlText('')
+        setLine('')
         if (ok && !fail) toast(`已添加 ${ok} 个房间`, 'success')
         else if (ok && fail) toast(`成功 ${ok} 个，失败 ${fail} 个：${out.errors[0].message}`, 'warn')
         else if (fail) toast(`添加失败：${out.errors[0].message}`, 'error')
@@ -739,26 +700,83 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
     [platform, refreshRooms, toast, onBack],
   )
 
-  const lineCount = splitLines(urlText).length
-
   function closePicker(): void {
     markBack()
     setPicker(null)
   }
 
-  if (picker) {
+  if (picker && addModel) {
+    const activePlatform = platforms.find((p) => p.id === platform)
     return (
       <CandidatePickerPage
-        kind={picker.kind}
         platform={platform}
-        subPlatform={picker.subPlatform}
-        tab={tab}
-        region={region}
-        adult={adult}
-        initialLines={picker.lines ?? splitLines(urlText)}
+        addModel={addModel}
+        selectors={selectorValues}
+        roomTypes={activePlatform?.room_types ?? []}
+        mode={picker.mode}
+        initialQuery={picker.query}
         onBack={closePicker}
         onConfirm={addSelected}
       />
+    )
+  }
+
+  function renderSelector(s: SelectorSpec) {
+    const opts = optionsOf(s)
+    if (s.kind === 'cascade') {
+      const groupOpts = opts.filter((o) => !o.parent)
+      const leafAll = opts.filter((o) => !!o.parent)
+      const currentLeaf = selectorValues[s.key] ?? ''
+      const currentGroup =
+        groupOpts.find((g) => leafAll.some((l) => l.parent === g.value && l.value === currentLeaf))?.value ??
+        groupOpts.find((g) => leafAll.some((l) => l.parent === g.value))?.value ??
+        groupOpts[0]?.value ??
+        ''
+      const leaves = leafAll
+        .filter((l) => l.parent === currentGroup)
+        .map((l) => ({ value: l.value, label: l.label, hint: l.hint }))
+      return (
+        <Fragment key={s.key}>
+          <div className="add-room-field min-w-0">
+            <span className="add-room-field__label">{s.group_label ?? '分组'}</span>
+            <SelectField
+              value={currentGroup}
+              options={groupOpts.map((o) => ({ value: o.value, label: o.label }))}
+              title={s.group_label ?? s.label}
+              className="add-room-select"
+              disabled={modelLoading}
+              onChange={(v) => {
+                const first = leafAll.find((l) => l.parent === v)
+                setSelectorValues((prev) => ({ ...prev, [s.key]: first?.value ?? '' }))
+              }}
+            />
+          </div>
+          <div className="add-room-field min-w-0">
+            <span className="add-room-field__label">{s.label}</span>
+            <SelectField
+              value={currentLeaf}
+              options={leaves}
+              title={s.label}
+              className="add-room-select"
+              disabled={modelLoading}
+              onChange={(v) => setSelectorValues((prev) => ({ ...prev, [s.key]: v }))}
+            />
+          </div>
+        </Fragment>
+      )
+    }
+    return (
+      <div key={s.key} className="add-room-field min-w-0" title={s.hint ?? s.label}>
+        <span className="add-room-field__label">{s.label}</span>
+        <SelectField
+          value={selectorValues[s.key] ?? s.default}
+          options={opts.map((o) => ({ value: o.value, label: o.label, hint: o.hint }))}
+          title={s.hint ? `${s.label} · ${s.hint}` : s.label}
+          className="add-room-select"
+          disabled={modelLoading}
+          onChange={(v) => setSelectorValues((prev) => ({ ...prev, [s.key]: v }))}
+        />
+      </div>
     )
   }
 
@@ -766,192 +784,84 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
     <AppPush title="添加直播间" onBack={onBack} scrollMode="top">
       <div className="flex flex-col gap-5 pb-8 pt-1">
         <Group title="平台">
-              <div className="flex gap-3 px-4">
-                <div className="add-room-field min-w-0 flex-1">
-                  <span className="add-room-field__label">平台类别</span>
-                  <SelectField
-                    value={category}
-                    options={PLATFORM_CATEGORY_ORDER.map((c) => ({
-                      value: c,
-                      label: PLATFORM_CATEGORY_LABELS[c],
-                    }))}
-                    title="平台类别"
-                    className="add-room-select"
-                    onChange={(v) => {
-                      setCategory(v as PlatformCategoryKey)
-                      // 切换平台类别：后面的下拉一律重置
-                      setPlatformPick('')
-                      setSubPlatform('')
-                      setTabPick(null)
-                      setRegionPick(null)
-                      setTabGroupPick('')
-                      setSoopThemePick('')
-                      setAdult('all')
-                    }}
-                  />
-                </div>
-                <div className="add-room-field min-w-0 flex-1">
-                  <span className="add-room-field__label">平台</span>
-                  <SelectField
-                    value={platform}
-                    options={platformOptions}
-                    title="选择平台"
-                    placeholder="选择平台"
-                    className="add-room-select"
-                    onChange={(v) => {
-                      setPlatformPick(v)
-                      // 切换平台：后面的下拉一律重置
-                      setSubPlatform('')
-                      setTabPick(null)
-                      setRegionPick(null)
-                      setTabGroupPick('')
-                      setSoopThemePick('')
-                      setAdult('all')
-                    }}
-                  />
-                </div>
-              </div>
-
-              {isAggregator && (
-                <>
-                  <Divider />
-                  <div className="grid grid-cols-2 gap-x-3 px-4">
-                    <div className="add-room-field min-w-0">
-                      <span className="add-room-field__label">子平台</span>
-                      <SelectField
-                        value={subPlatform}
-                        options={subPlatforms.map((p) => ({
-                          value: String(p.id),
-                          label: p.name || p.channel || String(p.id),
-                          hint: p.room_count ? `${p.room_count} 个房间` : undefined,
-                        }))}
-                        title="选择子平台/频道"
-                        placeholder="选择子平台/频道"
-                        className="add-room-select"
-                        onChange={setSubPlatform}
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {!isAggregator &&
-                (tabGroups.length > 0 ||
-                  isSoop ||
-                  platformTabs.length > 1 ||
-                  showAdult) && (
-                  <>
-                    <Divider />
-                    <div className="grid grid-cols-2 gap-x-3 px-4">
-                      {/* BIGO：大洲 → 地区两级 */}
-                      {tabGroups.length > 0 && (
-                        <div className="add-room-field min-w-0">
-                          <span className="add-room-field__label">大洲</span>
-                          <SelectField
-                            value={tabGroup}
-                            options={tabGroupOptions}
-                            title="大洲"
-                            className="add-room-select"
-                            onChange={(v) => {
-                              setTabGroupPick(v)
-                              setTabPick(null)
-                            }}
-                          />
-                        </div>
-                      )}
-                      {/* SOOP：大类（含成人独立项） */}
-                      {isSoop && (
-                        <div className="add-room-field min-w-0">
-                          <span className="add-room-field__label">大类</span>
-                          <SelectField
-                            value={soopTheme}
-                            options={soopThemeOptions}
-                            title="大类"
-                            className="add-room-select"
-                            onChange={(v) => {
-                              setSoopThemePick(v)
-                              setTabPick(null)
-                            }}
-                          />
-                        </div>
-                      )}
-                      {/* 分类：SOOP 为大类下的叶子，BIGO 为大洲下的地区 */}
-                      {platformTabs.length > 1 && (
-                        <div className="add-room-field min-w-0">
-                          <span className="add-room-field__label">分类</span>
-                          <SelectField
-                            value={tab}
-                            options={platformTabs}
-                            title="分类"
-                            className="add-room-select"
-                            onChange={setTabPick}
-                          />
-                        </div>
-                      )}
-                      {/* 分级：仅 pandatv（SOOP 的 19+ 在大类里） */}
-                      {showAdult && (
-                        <div className="add-room-field min-w-0">
-                          <span className="add-room-field__label">分级</span>
-                          <SelectField
-                            value={adult}
-                            options={ADULT_OPTIONS}
-                            title="分级"
-                            className="add-room-select"
-                            onChange={setAdult}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  </>
-                )}
-
-              {!isAggregator && (current?.room_regions?.length ?? 0) > 0 && (
-                <>
-                  <Divider />
-                  <div className="grid grid-cols-2 gap-x-3 px-4">
-                    <div className="add-room-field min-w-0">
-                      <span className="add-room-field__label">地区</span>
-                      <SelectField
-                        value={region}
-                        options={regionOptions}
-                        title="地区"
-                        className="add-room-select"
-                        onChange={setRegionPick}
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-            </Group>
-
-          <Group title="房间">
-            <div className="px-4 pb-1 pt-2">
-              <textarea
-                value={urlText}
-                onChange={(e) => setUrlText(e.target.value)}
-                rows={3}
-                placeholder={
-                  isAggregator
-                    ? '可留空，进入后挑选房间；也可填房间 ID / 主播名，每行一个'
-                    : listable
-                      ? '可留空，进入后挑选在线房间；也可填主播 ID，每行一个'
-                      : '输入主播 ID 或直播间链接，每行一个，支持批量'
-                }
-                className="add-room-textarea"
+          <div className="flex gap-3 px-4">
+            <div className="add-room-field min-w-0 flex-1">
+              <span className="add-room-field__label">平台类别</span>
+              <SelectField
+                value={category}
+                options={PLATFORM_CATEGORY_ORDER.map((c) => ({
+                  value: c,
+                  label: PLATFORM_CATEGORY_LABELS[c],
+                }))}
+                title="平台类别"
+                className="add-room-select"
+                onChange={(v) => {
+                  setCategory(v as PlatformCategoryKey)
+                  setPlatformPick('')
+                }}
               />
             </div>
-            {lineCount > 0 && (
-              <div className="mx-4 flex justify-end border-t border-[var(--hairline)] pb-3 pt-2 text-[12px] text-[var(--mute)]">
-                <span className="tabular-nums">已输入 {lineCount} 行</span>
-              </div>
-            )}
-          </Group>
+            <div className="add-room-field min-w-0 flex-1">
+              <span className="add-room-field__label">平台</span>
+              <SelectField
+                value={platform}
+                options={platformOptions}
+                title="选择平台"
+                placeholder="选择平台"
+                className="add-room-select"
+                onChange={setPlatformPick}
+              />
+            </div>
+          </div>
 
-          <button type="button" disabled={creating} onClick={openPicker} className="add-room-submit">
+          {selectors.length > 0 && (
+            <>
+              <Divider />
+              <div className="grid grid-cols-2 gap-x-3 px-4">
+                {selectors.map((s) => renderSelector(s))}
+              </div>
+            </>
+          )}
+        </Group>
+
+        <Group title="房间">
+          <div className="px-4 py-3">
+            <textarea
+              value={line}
+              onChange={(e) => setLine(e.target.value.replace(/[\r\n]+/g, ' '))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  openSearch()
+                }
+              }}
+              rows={2}
+              placeholder={addModel?.search.hint ?? '输入主播 ID 或主播名字'}
+              className="add-room-textarea"
+            />
+          </div>
+        </Group>
+
+        <div className="flex gap-2">
+          <button
+            type="button"
+            disabled={creating || modelLoading || !addModel || !line.trim()}
+            onClick={openSearch}
+            className="add-room-submit flex-1"
+          >
             {creating ? '添加中…' : '添加'}
           </button>
+          <button
+            type="button"
+            disabled={creating || modelLoading || !addModel?.candidate}
+            onClick={openBrowse}
+            className="add-room-submit add-room-submit--ghost flex-1"
+          >
+            查看列表
+          </button>
         </div>
-      </AppPush>
+      </div>
+    </AppPush>
   )
 }
 
@@ -1000,7 +910,7 @@ function RoomEditor({ room, onBack }: { room: Room | null; onBack: () => void })
     try {
       if (room) {
         await patchRoom(room.id, {
-          live_url: url.trim(),
+          url: url.trim(),
           name,
           important,
           enabled,

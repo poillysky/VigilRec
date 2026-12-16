@@ -20,20 +20,17 @@ impl Engine {
         self.repo.sessions_of_run(run_id).ok()
     }
 
-    /// 本 run 尚未合并、已封口的 part 数（只查台账，不跑 ffprobe）。
-    pub(crate) fn run_part_count(
+    /// 本 run 的 part 总数（含已归档/已合并的历史片；只查台账，不跑 ffprobe）。
+    ///
+    /// 单片转移模式下 part0 可能已被立即转移消费，不能用 `paths.media` 是否
+    /// 还存在判断是否发生过切分。
+    pub(crate) fn run_total_part_count(
         &self,
         room_id: &str,
         paths: &vigilrec_state::SessionPaths,
     ) -> usize {
         match self.run_sessions(room_id, paths) {
-            Some(recs) => recs
-                .iter()
-                .filter(|s| {
-                    s.merged_into.is_none()
-                        && !matches!(s.status, SessionStatus::Recording | SessionStatus::Failed)
-                })
-                .count(),
+            Some(recs) => recs.len(),
             None => collect_run_parts(&paths.media).len(),
         }
     }
@@ -170,7 +167,8 @@ impl Engine {
         out
     }
 
-    /// 录制中滚动合并：某个 part 封口后异步把**已满组**产出成品。
+    /// 录制中分片转移：`archive_merge_enabled=true` 时把已满组滚动合并产出成品；
+    /// 关闭时（单片转移模式）把刚封口的 part 立即各自归档转移。
     ///
     /// 与 run 结束合并共用房间级 `merge_gate`；`sealed_only=true` 保证末尾
     /// 未满组留给后续 part。运行时已关闭时 spawn 失败只丢一次合并机会，
@@ -362,9 +360,10 @@ impl Engine {
                 ),
             }
         }
-        // 3. 只合并已封口的片。分轨（`native_guest`）**恒不合并**：不同发言人的
-        //    时间轴互相穿插，拼起来既不能播也毁掉「只留某个人」的用途（docs/03 §6）。
-        if cfg.output.archive_merge_enabled && protocol != "native_guest" {
+        // 3. 只处理已封口的片：合并模式凑满组滚动合并；单片转移模式每片封口即转移。
+        //    分轨（`native_guest`）**恒不合并**：不同发言人的时间轴互相穿插，拼起来
+        //    既不能播也毁掉「只留某个人」的用途（docs/03 §6）。
+        if protocol != "native_guest" {
             self.spawn_rolling_merge(cfg, room, host, room_id, layout, part0_media);
         }
     }

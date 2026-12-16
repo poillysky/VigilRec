@@ -326,12 +326,13 @@ fn map_status(status: &str) -> LiveStatus {
             &[
                 ("public", LiveStatus::Public),
                 ("private", LiveStatus::Private),
-                ("virtualprivate", LiveStatus::Private),
+                ("virtualprivate", LiveStatus::VirtualPrivate),
+                ("virtual_private", LiveStatus::VirtualPrivate),
                 ("p2p", LiveStatus::P2P),
                 ("p2pvoice", LiveStatus::P2P),
                 ("groupshow", LiveStatus::GroupShow),
                 ("off", LiveStatus::Offline),
-                ("idle", LiveStatus::Offline),
+                ("idle", LiveStatus::Idle),
                 ("", LiveStatus::Offline),
             ],
             // 未知状态串不兜底成离线（docs/04 §5 规则 4）：一次上游改词表就
@@ -361,11 +362,14 @@ fn resolve_status(base: LiveStatus, deleted: bool, cam_unavailable: bool) -> Liv
     status
 }
 
-/// 群秀细分：`cam.show.mode == groupShow` 且 `details.groupShow.type` 非空时，
-/// 把 `GroupShow` 细分为 `Ticket`（门票/按分钟扣点），否则保持 `GroupShow`。
+/// 群秀/秀类型细分：按 `refs/StripchatRecorder` 的 `get_group_show_detail` 逐项区分：
+/// - `groupShow:ticket` → 票务秀（Ticket）
+/// - `groupShow:perMinute` → 计时秀（PerMinute）
+/// - `private` → 私密秀（Private）；`virtualPrivate` → 虚拟私密（VirtualPrivate）
+/// - `p2p`/`p2pVoice` → P2P
+/// - 空/未知 type → 保持群秀（GroupShow）
 ///
-/// 对齐 `refs/StripchatRecorder/backend/src/platform/stripchat/api.rs::get_group_show_detail`
-/// （docs/04 §4 stripchat 行）。只改基础态；封禁/删号仍由 [`resolve_status`] 决定。
+/// 只改基础态；封禁/删号仍由 [`resolve_status`] 决定。
 fn refine_group_show(base: LiveStatus, cam: Option<&CamInfo>) -> LiveStatus {
     if base != LiveStatus::GroupShow {
         return base;
@@ -373,19 +377,23 @@ fn refine_group_show(base: LiveStatus, cam: Option<&CamInfo>) -> LiveStatus {
     let Some(show) = cam.and_then(|c| c.show.as_ref()) else {
         return base;
     };
-    // `cam.show.mode` 才是权威形态：群秀模式下才看 `details.groupShow.type`。
-    // refs `get_group_show_detail` 对 private / p2pVoice|p2p / virtualPrivate
-    // 分别落「私密秀 / P2P / 虚拟私密」，这里映射到同一套 `LiveStatus`。
     match show.mode.trim().to_ascii_lowercase().as_str() {
         "groupshow" => {
-            if show.details.group_show.kind.trim().is_empty() {
-                base
-            } else {
-                // `ticket`（门票）与 `perMinute`（计时）都是付费场，统一落 Ticket。
-                LiveStatus::Ticket
+            match show
+                .details
+                .group_show
+                .kind
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "ticket" => LiveStatus::Ticket,
+                "perminute" | "per_minute" => LiveStatus::PerMinute,
+                _ => base,
             }
         }
-        "private" | "virtualprivate" | "virtual_private" => LiveStatus::Private,
+        "private" => LiveStatus::Private,
+        "virtualprivate" | "virtual_private" => LiveStatus::VirtualPrivate,
         "p2p" | "p2pvoice" | "p2p_voice" => LiveStatus::P2P,
         _ => base,
     }
@@ -536,8 +544,16 @@ impl SourceAdapter for Stripchat {
             .as_deref()
             .and_then(|s| s.trim().parse::<i64>().ok());
         let item = match known_id {
-            Some(id) => fetch_broadcast_by_id(ctx, id).await?,
-            None => fetch_broadcast(ctx, &username).await?,
+            Some(id) => fetch_broadcast_by_id(ctx, id).await,
+            None => fetch_broadcast(ctx, &username).await,
+        };
+        let item = match item {
+            Ok(v) => v,
+            // 429 是平台明确限流：落成状态（「限流中」）而不是探测错误，面板可见并走限流退避。
+            Err(SourceError::RateLimited { .. }) => {
+                return Ok(Probe::offline(username, LiveStatus::RateLimited));
+            }
+            Err(e) => return Err(e),
         };
         // 404/410 或精确错误体 = 账号不存在/已删号 → `NotFound`（终态）：编排层会摘掉该
         // 房间并停止轮询，不再把它当「上游协议/结构变化」每轮报红。
@@ -573,6 +589,9 @@ impl SourceAdapter for Stripchat {
                 Ok(c) => Some(c),
                 Err(e) => {
                     if item.is_live {
+                        if matches!(e, SourceError::RateLimited { .. }) {
+                            return Ok(Probe::offline(username, LiveStatus::RateLimited));
+                        }
                         // 在线房拿不到 cam 就没有 token/封禁/地区标志：硬报在线只会
                         // 每轮开录必败，本轮判未知等下一轮。
                         tracing::warn!(error = %e, "stripchat 在线房 cam 接口失败，本轮判未知");
@@ -711,7 +730,7 @@ impl SourceAdapter for Stripchat {
             .filter(|s| !s.is_empty())
             .and_then(|s| normalize_codec(&s));
         let preferred_resolution = pc
-            .and_then(|c| c.extra.get("preferred_resolution"))
+            .and_then(|c| c.extra.get("quality"))
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
         // 默认 `false` 对齐 refs（`platform/stripchat.rs:258`）：未显式配置时
@@ -885,7 +904,13 @@ async fn fetch_cam(ctx: &AdapterCtx, uid: i64) -> Result<CamResp, SourceError> {
         .await
         .map_err(SourceError::Network)?;
     if !resp.is_success() {
-        return Err(SourceError::Upstream(format!("cam {}", resp.status)));
+        return match resp.status {
+            429 => Err(SourceError::RateLimited {
+                message: "stripchat cam 限流".into(),
+                retry_after: None,
+            }),
+            _ => Err(SourceError::Upstream(format!("cam {}", resp.status))),
+        };
     }
     serde_json::from_slice(&resp.body).map_err(|e| SourceError::Upstream(format!("cam 解析: {e}")))
 }
@@ -1597,6 +1622,14 @@ mod tests {
             refine_group_show(LiveStatus::GroupShow, Some(&ticket)),
             LiveStatus::Ticket
         );
+        let per_minute: CamInfo = serde_json::from_str(
+            r#"{"isCamAvailable":true,"show":{"mode":"groupShow","details":{"groupShow":{"type":"perMinute"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            refine_group_show(LiveStatus::GroupShow, Some(&per_minute)),
+            LiveStatus::PerMinute
+        );
         let plain: CamInfo = serde_json::from_str(
             r#"{"isCamAvailable":true,"show":{"mode":"groupShow","details":{"groupShow":{}}}}"#,
         )
@@ -1622,14 +1655,16 @@ mod tests {
     #[test]
     fn group_show_mode_refines_to_private_and_p2p() {
         let cam = |json: &str| -> CamInfo { serde_json::from_str(json).unwrap() };
-        for mode in ["private", "virtualPrivate"] {
-            let c = cam(&format!(r#"{{"show":{{"mode":"{mode}"}}}}"#));
-            assert_eq!(
-                refine_group_show(LiveStatus::GroupShow, Some(&c)),
-                LiveStatus::Private,
-                "{mode}"
-            );
-        }
+        let private = cam(r#"{"show":{"mode":"private"}}"#);
+        assert_eq!(
+            refine_group_show(LiveStatus::GroupShow, Some(&private)),
+            LiveStatus::Private
+        );
+        let virtual_private = cam(r#"{"show":{"mode":"virtualPrivate"}}"#);
+        assert_eq!(
+            refine_group_show(LiveStatus::GroupShow, Some(&virtual_private)),
+            LiveStatus::VirtualPrivate
+        );
         for mode in ["p2p", "p2pVoice"] {
             let c = cam(&format!(r#"{{"show":{{"mode":"{mode}"}}}}"#));
             assert_eq!(
@@ -1733,11 +1768,12 @@ mod tests {
     #[test]
     fn status_mapping() {
         assert_eq!(map_status("public"), LiveStatus::Public);
-        assert_eq!(map_status("virtualPrivate"), LiveStatus::Private);
+        assert_eq!(map_status("virtualPrivate"), LiveStatus::VirtualPrivate);
+        assert_eq!(map_status("idle"), LiveStatus::Idle);
         assert_eq!(map_status("p2pVoice"), LiveStatus::P2P);
         assert_eq!(map_status("groupShow"), LiveStatus::GroupShow);
         assert_eq!(map_status("off"), LiveStatus::Offline);
-        assert_eq!(map_status("idle"), LiveStatus::Offline);
+        assert_eq!(map_status("private"), LiveStatus::Private);
         // 未知串落 Unknown，不再误判离线。
         assert_eq!(map_status("something_new"), LiveStatus::Unknown);
     }

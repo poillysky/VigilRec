@@ -656,6 +656,35 @@ pub fn next_part_media_path(current: &Path, started_ms: i64, part_no: u32) -> Pa
     dir.join(format!("{stem}-P{:02}.{ext}", part_no.saturating_add(1)))
 }
 
+/// 关闭合并（part0 未带 `-P` 后缀）首次切分时，把 part0 的媒体与同名 `.idx`
+/// 就地改名为 `-P01`，避免首个续片出现 `-P02` 空档。
+///
+/// 返回改名后的 `(media, index)`；已带 `-P<nn>` 或改名失败时原样返回（调用方
+/// 保留原路径继续运行，不因改名失败中断录制）。
+#[must_use]
+pub fn promote_part0_files(media: &Path, index: &Path) -> (PathBuf, PathBuf) {
+    let raw = media.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if raw.is_empty() || strip_part_suffix(raw) != raw {
+        return (media.to_path_buf(), index.to_path_buf());
+    }
+    let dir = media.parent().unwrap_or_else(|| Path::new(""));
+    let ext = media.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let promoted = dir.join(format!("{raw}-P01.{ext}"));
+    if let Err(e) = std::fs::rename(media, &promoted) {
+        tracing::warn!(
+            error = %e,
+            path = %media.display(),
+            "part0 改名 -P01 失败，首个续片编号仍从 P02 起"
+        );
+        return (media.to_path_buf(), index.to_path_buf());
+    }
+    let promoted_index = index_path(&promoted);
+    if index.exists() {
+        let _ = std::fs::rename(index, &promoted_index);
+    }
+    (promoted, promoted_index)
+}
+
 /// 归一容器名（小写，只认 `mp4` / `flv` / `ts`，其它回落 `mp4`）。
 ///
 /// 只认这三种：录制产物就这三种形态，多一个取值意味着某处漏了换封装。
@@ -1238,5 +1267,22 @@ mod tests {
         );
         // 没有时间戳 → 交给调用方回落。
         assert!(restamp_stem("alice_live", ms).is_none());
+    }
+
+    #[test]
+    fn promote_part0_renames_media_and_index_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("alice_20260101_120000.ts");
+        let index = media.with_extension("idx");
+        std::fs::write(&media, b"x").unwrap();
+        std::fs::write(&index, b"i").unwrap();
+        let (m, i) = promote_part0_files(&media, &index);
+        assert_eq!(m, dir.path().join("alice_20260101_120000-P01.ts"));
+        assert_eq!(i, m.with_extension("idx"));
+        assert!(m.exists() && i.exists());
+        assert!(!media.exists() && !index.exists());
+        // 已经是 -P01 → 原样返回，不再加后缀。
+        let (m2, i2) = promote_part0_files(&m, &i);
+        assert_eq!((m2, i2), (m.clone(), i.clone()));
     }
 }
