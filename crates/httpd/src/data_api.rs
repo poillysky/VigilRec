@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::io::SeekFrom;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -361,6 +362,9 @@ fn content_type_for(container: &str) -> &'static str {
 
 /// 缩略图生成并发上限：列表页一屏可能触发多张，不能无限拉 ffmpeg。
 static THUMB_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// 缩略图临时文件序号：同一成品被并发请求时 tmp 名必须唯一，避免
+/// rename 互相踩踏导致一方返回 500、前端缩略图永久空白。
+static THUMB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `GET /api/artifacts/{id}/stream`
 ///
@@ -515,13 +519,18 @@ async fn thumb_artifact(
                 .acquire()
                 .await
                 .map_err(|e| ApiError::internal(format!("缩略图队列不可用：{e}")))?;
-            let ffmpeg = st.config.store().load_full().recorder.ffmpeg_path.clone();
-            let src = path.clone();
-            let dst = cache_path.clone();
-            tokio::task::spawn_blocking(move || make_thumb(&ffmpeg, &src, &dst))
-                .await
-                .map_err(|e| ApiError::internal(format!("缩略图任务失败：{e}")))?
-                .map_err(ApiError::internal)?
+            // 等许可期间可能有并发请求已经把缩略图生成好；拿到许可后再读一次缓存。
+            if let Ok(b) = tokio::fs::read(&cache_path).await {
+                b
+            } else {
+                let ffmpeg = st.config.store().load_full().recorder.ffmpeg_path.clone();
+                let src = path.clone();
+                let dst = cache_path.clone();
+                tokio::task::spawn_blocking(move || make_thumb(&ffmpeg, &src, &dst))
+                    .await
+                    .map_err(|e| ApiError::internal(format!("缩略图任务失败：{e}")))?
+                    .map_err(ApiError::internal)?
+            }
         }
     };
     let mut resp = Body::from(bytes).into_response();
@@ -545,7 +554,10 @@ fn make_thumb(
     if let Some(dir) = dst.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建缩略图目录失败：{e}"))?;
     }
-    let tmp = dst.with_extension("jpg.tmp");
+    let tmp = dst.with_extension(format!(
+        "jpg.tmp-{}",
+        THUMB_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-loglevel")
@@ -570,10 +582,13 @@ fn make_thumb(
         .no_window();
     run_with_timeout(cmd, std::time::Duration::from_secs(15))
         .map_err(|e| format!("ffmpeg 抽帧失败：{e}"))?;
-    std::fs::rename(&tmp, dst).map_err(|e| {
+    if let Err(e) = std::fs::rename(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
-        format!("缩略图落位失败：{e}")
-    })?;
+        // 另一个并发请求可能已经先落位成功：只要目标存在就直接复用它。
+        if !dst.is_file() {
+            return Err(format!("缩略图落位失败：{e}"));
+        }
+    }
     std::fs::read(dst).map_err(|e| format!("读取缩略图失败：{e}"))
 }
 

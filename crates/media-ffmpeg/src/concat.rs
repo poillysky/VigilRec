@@ -150,6 +150,23 @@ pub fn normalize_args_with_tag(
     normalize_args_with_movflags(input, output, video_tag, "+faststart")
 }
 
+/// 判断输入文件是不是 MPEG-TS 字节流（按魔数而不是扩展名）。
+///
+/// HLS staging 里常有「扩展名写成 `.mp4`、实际字节是 MPEG-TS」的分片；
+/// 只有这种 ADTS AAC 才需要 `-bsf:a aac_adtstoasc`。反过来，WebRTC/Baoyu
+/// 产物是真正的 MP4 + Opus，强行套 AAC bsf 会让 ffmpeg 直接报
+/// `Codec 'opus' is not supported by the bitstream filter 'aac_adtstoasc'`，
+/// 触发整段重编码甚至超时。TS 包固定 188 字节、同步字节 `0x47`。
+fn looks_like_mpegts(path: &Path) -> bool {
+    use std::io::Read;
+    let mut buf = [0u8; 188 * 3];
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let n = f.read(&mut buf).unwrap_or(0);
+    n >= 188 && buf[0] == 0x47 && (n < 376 || buf[188] == 0x47) && (n < 564 || buf[376] == 0x47)
+}
+
 /// 归零参数的可变部分只有 `-movflags`：`compressed` 口径要 `+faststart`（普通 mp4），
 /// `preserved` 口径要自初始化 fMP4（`frag_keyframe+empty_moov+default_base_moof`，
 /// 每片自带 moov + 多个 `moof/traf/tfdt`，供 [`normalize_all_frag`] 做 tfdt 平移）。
@@ -158,6 +175,17 @@ fn normalize_args_with_movflags(
     output: &Path,
     video_tag: Option<&str>,
     movflags: &str,
+) -> Vec<String> {
+    normalize_args_with_movflags_bsf(input, output, video_tag, movflags, looks_like_mpegts(input))
+}
+
+/// 纯参数版本，`audio_bsf` 显式传入便于单测覆盖 TS / MP4+Opus 两种输入。
+fn normalize_args_with_movflags_bsf(
+    input: &Path,
+    output: &Path,
+    video_tag: Option<&str>,
+    movflags: &str,
+    audio_bsf: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -189,13 +217,15 @@ fn normalize_args_with_movflags(
         "+genpts".into(),
         "-movflags".into(),
         movflags.into(),
+    ];
+    if audio_bsf {
         // HLS 的 staging 分片常是 MPEG-TS 字节（ADTS AAC）却以 `.mp4` 命名；
         // ffmpeg 5.1 的 mp4 muxer 对 `-c copy` 直接报 “Malformed AAC bitstream…
         // use aac_adtstoasc”。这是纯码流头转换，不触碰编码，补上后仍是零转码直拼。
-        "-bsf:a".into(),
-        "aac_adtstoasc".into(),
-        output.to_string_lossy().into_owned(),
-    ];
+        // 仅 TS 输入加：MP4+Opus 等非 AAC 音轨加它会直接失败。
+        args.extend(["-bsf:a".into(), "aac_adtstoasc".into()]);
+    }
+    args.push(output.to_string_lossy().into_owned());
     if let Some(tag) = video_tag {
         // 放在输出路径之前；`-tag:v` 只改 sample entry 四字符码，不触碰码流。
         let out = args.pop().expect("输出路径必须在最后");
@@ -383,10 +413,11 @@ pub fn remux_args(input: &Path, output: &Path) -> Vec<String> {
         "1".into(),
         "-video_track_timescale".into(),
         VIDEO_TIMESCALE.to_string(),
-        // 同 normalize：TS/ADTS AAC 源 `-c copy` 进 mp4 必须转成 ASC 头。
-        "-bsf:a".into(),
-        "aac_adtstoasc".into(),
     ];
+    if looks_like_mpegts(input) {
+        // 同 normalize：仅 TS/ADTS AAC 源 `-c copy` 进 mp4 需要转 ASC 头。
+        args.extend(["-bsf:a".into(), "aac_adtstoasc".into()]);
+    }
     // **必须显式钉 muxer**：只写 `-movflags +faststart` 时 ffmpeg 按**输入流**
     // 选封装，FLV 进 → FLV 出（`remux.mp4` 里装的还是 `FLV\x01`，播放器按 mp4
     // 解析直接打不开），`movflags` 也被静默忽略。扩名对，字节不对，等于没换封装。
@@ -827,6 +858,24 @@ mod tests {
         args.windows(2).any(|w| w[0] == a && w[1] == b)
     }
 
+    /// 写一个只有 MPEG-TS 同步字节的假输入文件，供参数判定测试使用。
+    fn ts_stub(dir: &Path) -> PathBuf {
+        let p = dir.join("stub.ts");
+        let mut bytes = vec![0u8; 188 * 3];
+        bytes[0] = 0x47;
+        bytes[188] = 0x47;
+        bytes[376] = 0x47;
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    /// 写一个 MP4 头（ftyp）的假输入，模拟 WebRTC/Baoyu 的 MP4+Opus 分片。
+    fn mp4_stub(dir: &Path) -> PathBuf {
+        let p = dir.join("stub.mp4");
+        std::fs::write(&p, b"\0\0\0\x18ftypisom\0\0\0\0isom").unwrap();
+        p
+    }
+
     #[test]
     fn trim_args_cut_by_explicit_duration() {
         // `-shortest` 在 `-c copy` 下剪不干净，必须显式 `-t`。
@@ -891,7 +940,9 @@ mod tests {
 
     #[test]
     fn normalize_args_zeroes_timestamps() {
-        let args = normalize_args(Path::new("in.flv"), Path::new("out.mp4"));
+        let dir = tempfile::tempdir().unwrap();
+        let ts = ts_stub(dir.path());
+        let args = normalize_args(&ts, Path::new("out.mp4"));
         assert!(contains_pair(&args, "-avoid_negative_ts", "make_zero"));
         assert!(contains_pair(&args, "-reset_timestamps", "1"));
         assert!(contains_pair(
@@ -918,7 +969,19 @@ mod tests {
         // 否则 ffmpeg 5.1 直接报 Malformed AAC bitstream 并触发重编码保底。
         assert!(
             contains_pair(&args, "-bsf:a", "aac_adtstoasc"),
-            "归一化 copy 必须带 aac_adtstoasc：{args:?}"
+            "TS（ADTS AAC）归一化 copy 必须带 aac_adtstoasc：{args:?}"
+        );
+    }
+
+    /// MP4+Opus（WebRTC/Baoyu）不能套 `aac_adtstoasc`，否则 ffmpeg 直接失败。
+    #[test]
+    fn normalize_args_skip_aac_bsf_for_non_ts_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = mp4_stub(dir.path());
+        let args = normalize_args(&mp4, Path::new("out.mp4"));
+        assert!(
+            !contains_pair(&args, "-bsf:a", "aac_adtstoasc"),
+            "MP4/Opus 归一化不能带 AAC bsf：{args:?}"
         );
     }
 
@@ -1041,7 +1104,9 @@ mod tests {
 
     #[test]
     fn remux_args_pin_output_muxer() {
-        let args = remux_args(Path::new("in.flv"), Path::new("out.mp4"));
+        let dir = tempfile::tempdir().unwrap();
+        let ts = ts_stub(dir.path());
+        let args = remux_args(&ts, Path::new("out.mp4"));
         // 不钉 muxer 就会「扩名对、字节还是 FLV」——这是 archive 不是 mp4 的根因。
         assert!(contains_pair(&args, "-f", "mp4"), "{args:?}");
         assert!(contains_pair(&args, "-c", "copy"), "换封装不能转码");
@@ -1050,6 +1115,12 @@ mod tests {
         assert!(
             contains_pair(&args, "-bsf:a", "aac_adtstoasc"),
             "TS/ADTS 换封装必须带 aac_adtstoasc：{args:?}"
+        );
+        let mp4 = mp4_stub(dir.path());
+        let args_mp4 = remux_args(&mp4, Path::new("out.mp4"));
+        assert!(
+            !contains_pair(&args_mp4, "-bsf:a", "aac_adtstoasc"),
+            "非 TS 输入不强制 AAC bsf：{args_mp4:?}"
         );
         assert!(!args.iter().any(|a| a == "libx264"), "换封装绝不能带编码器");
         let mov = remux_args(Path::new("in.flv"), Path::new("out.mov"));

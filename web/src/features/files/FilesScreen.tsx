@@ -860,15 +860,41 @@ function Divider() {
 }
 
 function FileThumb({ artifactId }: { artifactId?: string }) {
+  const [attempt, setAttempt] = useState(0)
   const [failed, setFailed] = useState(false)
+  const retryTimer = useRef<number | null>(null)
+
+  useEffect(
+    () => () => {
+      if (retryTimer.current != null) window.clearTimeout(retryTimer.current)
+    },
+    [],
+  )
+
   if (!artifactId || failed) return <FileVideo size={23} strokeWidth={1.9} />
+
+  const base = api.artifactThumbUrl(artifactId)
+  const src = attempt === 0 ? base : `${base}${base.includes('?') ? '&' : '?'}_r=${attempt}`
   return (
     <img
-      src={api.artifactThumbUrl(artifactId)}
+      // 缩略图首次由后端 ffmpeg 抽帧，列表一屏并发/短暂失败时不要永久留白：
+      // 自动退避重试两次（带 _r 防止浏览器缓存失败响应），仍失败再回落图标。
+      key={src}
+      src={src}
       alt=""
       loading="lazy"
       className="h-full w-full object-cover"
-      onError={() => setFailed(true)}
+      onError={() => {
+        if (attempt >= 2) {
+          setFailed(true)
+          return
+        }
+        const next = attempt + 1
+        retryTimer.current = window.setTimeout(
+          () => setAttempt(next),
+          next === 1 ? 250 : 800,
+        )
+      }}
     />
   )
 }

@@ -17,22 +17,18 @@ use super::recv::{AudioSink, PartStat, SessionStat};
 ///
 /// 流式模式下必须在“封口时”就算出路径，且与之后登记台账用的路径完全相同，
 /// 否则 `record_part_boundary` 找不到已打开的会话行。
-pub(super) fn part_dest(job: &AgoraJob, part_no: u32) -> PathBuf {
+pub(super) fn part_dest(job: &AgoraJob, part_no: u32, started_ms: i64) -> PathBuf {
     if part_no == 0 || job.part0.as_os_str().is_empty() {
         return job.part0.clone();
     }
-    let offset_ms = i64::from(part_no)
-        .saturating_mul(i64::try_from(job.max_segment_sec).unwrap_or(0))
-        .saturating_mul(1000);
-    next_part_media_path(
-        &job.part0,
-        job.started_ms.saturating_add(offset_ms),
-        part_no,
-    )
+    // 文件名必须用这一片**真实开始时刻**，不能用 `part_no * max_segment_sec`
+    // 推算：录制中断/长 GOP 等会让每片实际时长偏离阈值，推算出的时间会与
+    // 真实录制时间越漂越远（实测偏移 40+ 分钟），按时间找文件/排序全乱。
+    next_part_media_path(&job.part0, started_ms, part_no)
 }
 
 pub(super) fn part_ref(job: &AgoraJob, part_no: u32, started_ms: i64) -> PartRef {
-    let media_path = part_dest(job, part_no);
+    let media_path = part_dest(job, part_no, started_ms);
     let index_path = media_path.with_extension("idx");
     PartRef {
         run_id: 0,
@@ -73,7 +69,7 @@ pub(super) fn emit_ready_parts(
             }
             usable
         });
-        let mut dest = part_dest(job, raw.part_no);
+        let mut dest = part_dest(job, raw.part_no, raw.started_ms);
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -180,7 +176,7 @@ pub(super) fn place_segments(
             .saturating_mul(i64::try_from(job.max_segment_sec).unwrap_or(i64::MAX))
             .saturating_mul(1000);
         let started = job.started_ms.saturating_add(offset_ms);
-        let mut dest = part_dest(job, part_no);
+        let mut dest = part_dest(job, part_no, started);
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
