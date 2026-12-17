@@ -1249,7 +1249,7 @@ impl Engine {
             // 缺片守卫放行了这一组（warn）：成品照常入库，但缺片必须作为独立事件
             // 可见——否则用户只会看到「一集时长偏短」，无法区分断流丢片。
             let missing_frags: u64 = slice.iter().map(|p| p.missing_frags).sum();
-            if missing_frags > 0 {
+            if missing_frags >= crate::engine::GAP_ALERT_MIN_MISSING {
                 self.push_event(
                     EventLevel::Warn,
                     NotifyCategory::Storage,

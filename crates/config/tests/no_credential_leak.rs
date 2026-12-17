@@ -136,6 +136,31 @@ fn redact_line_hides_json_quoted_key_value() {
 }
 
 #[test]
+fn redact_line_hides_secrets_nested_inside_json_string_values() {
+    // 日志里的 error/url 字段值本身可能是带 query 的 URL；顶层键不敏感，
+    // 但值里的 control_token / token 必须脱敏（否则 FC2 JWT 会落盘）。
+    let line = r#"{"fields":{"error":"WS 握手失败: https://us-west-1-media-worker.live.fc2.com/control/channels/1?control_token=JWT_SECRET_ABC&x=1","url":"https://h/p.m3u8?token=URL_SECRET_XYZ&a=1"}}"#;
+    let out = redact_line(line);
+    assert!(!out.contains("JWT_SECRET_ABC"), "{out}");
+    assert!(!out.contains("URL_SECRET_XYZ"), "{out}");
+    assert!(out.contains("control_token=***"), "{out}");
+    assert!(out.contains("token=***"), "{out}");
+    assert!(
+        out.contains("x=1") && out.contains("a=1"),
+        "非敏感参数不能误伤: {out}"
+    );
+}
+
+#[test]
+fn redact_line_hides_url_query_secrets_in_console_values() {
+    let line = "INFO connect error=请求失败: https://h/c?token=CONSOLE_SECRET_123&room=x";
+    let out = redact_line(line);
+    assert!(!out.contains("CONSOLE_SECRET_123"), "{out}");
+    assert!(out.contains("token=***"), "{out}");
+    assert!(out.contains("room=x"), "非敏感参数不能误伤: {out}");
+}
+
+#[test]
 fn redact_userinfo_hides_proxy_credentials_in_plain_text() {
     let line = "connect http://user:SUPERSECRETPROXYPASS@proxy.example:8080 failed";
     let out = redact_userinfo(line);

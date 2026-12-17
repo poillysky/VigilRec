@@ -74,6 +74,12 @@ pub(crate) const START_HANDOFF_TIMEOUT_MS: u64 = 60_000;
 /// 瞬时 403（并发控制 WS 抢 token 的已知瞬态）自愈的余地，又不至于拖太久。
 pub(crate) const AUTH_FAIL_PAUSE_STREAK: u32 = 3;
 
+/// 缺口类告警的最小缺片数：低于该值的零星跳号只记 WARN 日志，不推
+/// `recording_gaps_growing` / `artifact.missing`，避免网络抖动丢 1~3 片时
+/// 同时弹两条「录像分片缺失/录制缺口持续增长」制造噪声；真正成片丢失
+/// （≥5 片）仍完整告警，且缺口仍会按清单时间轴补齐后照常归档。
+pub(crate) const GAP_ALERT_MIN_MISSING: u64 = 5;
+
 /// 按平台**启用的房间数**分配全局并发份额。
 ///
 /// 例：`max=20`，平台 A 有 1 个启用房间、平台 B 有 19 个 → A 份额 1、B 份额

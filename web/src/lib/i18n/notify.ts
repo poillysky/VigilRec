@@ -47,7 +47,7 @@ const NOTIFY_MESSAGES: Record<string, string> = {
   'artifact.created': '录像已生成',
   'artifact.merged': '分片已合并',
   'artifact.remuxed': '已转为 MP4',
-  'artifact.missing': '录像分片缺失',
+  'artifact.missing': '录像存在缺口',
   'artifact.suspect_small': '录像文件偏小，疑似不完整',
   'artifact.suspect_unplayable': '录像文件无法播放',
   'mouflon.keys_updated': 'MOUFLON 密钥已更新',

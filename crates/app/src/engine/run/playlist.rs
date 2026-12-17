@@ -640,7 +640,7 @@ impl Engine {
                 room_id,
             );
         }
-        if total_gaps > 0 {
+        if total_missing >= crate::engine::GAP_ALERT_MIN_MISSING {
             self.alert(
                 AlertKind::RecordingGapsGrowing,
                 room_id,

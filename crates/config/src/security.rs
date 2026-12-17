@@ -340,7 +340,16 @@ pub fn redact_line(line: &str) -> String {
                 while v < bytes.len()
                     && !matches!(
                         bytes[v],
-                        b' ' | b'\t' | b',' | b';' | b'}' | b')' | b'"' | b'\'' | 0x1b
+                        b' ' | b'\t'
+                            | b','
+                            | b';'
+                            | b'}'
+                            | b')'
+                            | b']'
+                            | b'&'
+                            | b'"'
+                            | b'\''
+                            | 0x1b
                     )
                 {
                     v += 1;
@@ -359,7 +368,10 @@ pub fn redact_line(line: &str) -> String {
                 if is_sensitive_key(key) && !value.is_empty() {
                     out.push_str(REDACTED);
                 } else {
-                    out.push_str(value);
+                    // JSON 字段值整段被引号包着时，上层只按「字段名」判断是否敏感；
+                    // `"error":"...?control_token=JWT"` / `"url":"...?token=..."` 的
+                    // 值里仍嵌着敏感键值，必须再做一次内联扫描，否则凭据会原样落日志。
+                    out.push_str(&redact_inline_secrets(value));
                 }
                 i = v;
                 continue;
@@ -380,6 +392,92 @@ pub fn redact_line(line: &str) -> String {
         }
         // 非标识符字符，原样输出（按 char 边界推进，避免切坏 UTF-8）。
         let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 在一段文本里全局脱敏敏感键值（含 JSON 字符串值里的 URL query / 嵌套文本）。
+///
+/// 顶层 `redact_line` 只看外层键值对；`"error":"...?control_token=JWT..."` 这种
+/// 引号包着的值会被整段跳过。这里不依赖外层结构逐字符扫 `key=value` / `key: value`，
+/// 命中敏感键替换值；非敏感键只输出键本身并继续扫描其值，这样才能发现 URL 参数里
+/// 的 `?token=` / `&control_token=`。`scheme://` 单独跳过，避免把 `https:` 当键值。
+fn redact_inline_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            let end = ansi_sequence_end(bytes, i);
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        let prev_is_key = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'-');
+        let cur_is_key = bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-';
+        if cur_is_key && !prev_is_key {
+            let start = i;
+            let mut j = i;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+            {
+                j += 1;
+            }
+            let key = &input[start..j];
+            let mut after_key = j;
+            // JSON 引号键：`"control_token":"..."` 在键后先有闭合引号。
+            if matches!(bytes.get(after_key), Some(b'"') | Some(b'\'')) {
+                after_key += 1;
+            }
+            let s = skip_blank_and_ansi(bytes, after_key);
+            let sep = bytes.get(s).copied();
+            let url_scheme = sep == Some(b':')
+                && bytes.get(s + 1) == Some(&b'/')
+                && bytes.get(s + 2) == Some(&b'/');
+            if matches!(sep, Some(b'=') | Some(b':')) && !url_scheme {
+                let mut v = skip_blank_and_ansi(bytes, s + 1);
+                if matches!(bytes.get(v), Some(b'"') | Some(b'\'')) {
+                    v += 1;
+                }
+                let vstart = v;
+                while v < bytes.len()
+                    && !matches!(
+                        bytes[v],
+                        b' ' | b'\t'
+                            | b','
+                            | b';'
+                            | b'}'
+                            | b')'
+                            | b']'
+                            | b'&'
+                            | b'"'
+                            | b'\''
+                            | 0x1b
+                    )
+                {
+                    v += 1;
+                }
+                if v > vstart && is_sensitive_key(key) {
+                    out.push_str(&input[start..vstart]);
+                    out.push_str(REDACTED);
+                    i = v;
+                    continue;
+                }
+                // 非敏感 / 空值：只输出键，值继续逐字符扫描（找嵌套敏感参数）。
+                out.push_str(&input[start..j]);
+                i = j;
+                continue;
+            }
+            out.push_str(&input[start..j]);
+            i = j;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
         out.push(ch);
         i += ch.len_utf8();
     }
