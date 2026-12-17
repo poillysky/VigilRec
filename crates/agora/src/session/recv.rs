@@ -1092,6 +1092,7 @@ where
             }
         } else if ty == Some("on_add_audio_stream") {
             tracing::info!(uid = uid_v, ?stream_id, ssrc, "首轮音频 on_add");
+            crate::signal::remember_audio_ssrc(ssrc);
             if is_host {
                 adds.audio.get_or_insert((stream_id, ssrc));
             } else {

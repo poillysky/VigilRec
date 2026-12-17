@@ -1001,6 +1001,10 @@ pub(super) struct LiveSession {
     pub(super) video_track: Option<Arc<dyn TrackRemote>>,
     pub(super) media_ssrc: u32,
     pub(super) last_video_stream: Option<StreamId>,
+    /// 最近一次已知的音频订阅 stream_id（解除静音时补订阅用）。
+    pub(super) last_audio_stream: Option<StreamId>,
+    /// 音频 ssrc 是否为预置兜底（首轮缺 `on_add_audio_stream` 时填的默认值）。
+    pub(super) audio_preset: bool,
     /// 频道名推出的主播 uid（on_add 过滤用）。
     pub(super) host_uid: Option<u64>,
 }
@@ -1195,14 +1199,36 @@ pub(super) async fn establish_session(
     .map_err(|e| super::signal_error_end(&e))?;
     let server = parse_server_ortc(&server_ortc_json)?;
     // 先收首轮 on_add_*：answer 里要带真实 SSRC，否则 webrtc-rs 无法把 RTP
-    // 绑到 receiver track（见 collect_initial_adds 注释）。
+    // 绑到 receiver track（见 collect_initial_adds 注释）。首轮缺音频 on_add
+    // （主播音频 muted，网关只发 mute_audio）时下面会预置音频 ssrc 兜底。
     let host_uid = host_uid_from_channel(&plan.channel);
-    let adds = collect_initial_adds(&mut ws, host_uid, cancel).await?;
+    let mut adds = collect_initial_adds(&mut ws, host_uid, cancel).await?;
+    // 主播音频 muted 时网关不下发 `on_add_audio_stream`，只发 `mute_audio`。
+    // 此时不能放弃音频：用最近观测到的音频 ssrc（默认 20000）预置 answer 的
+    // `a=ssrc` 并照常订阅，否则 rtc 0.21 多 m= 段下音频 RTP 全部被丢、整场无音轨。
+    let audio_preset = adds.audio.as_ref().is_none_or(|(_, ssrc)| *ssrc == 0);
+    let audio_ssrc = if audio_preset {
+        let ssrc = crate::signal::last_audio_ssrc().unwrap_or(crate::signal::DEFAULT_AUDIO_SSRC);
+        let stream_id = adds.audio.as_ref().map_or_else(
+            || host_uid.map_or(StreamId::Num(0), StreamId::Num),
+            |(stream_id, _)| stream_id.clone(),
+        );
+        tracing::warn!(
+            ssrc,
+            ?stream_id,
+            "首轮缺有效音频 on_add（主播音频 muted），预置音频 ssrc 与订阅"
+        );
+        adds.audio = Some((stream_id, ssrc));
+        ssrc
+    } else {
+        adds.audio.as_ref().map(|(_, s)| *s).unwrap_or(0)
+    };
     tracing::debug!(
         local_ufrag = %ufrag,
         remote_ufrag = %server.ufrag,
         video_ssrc = ?adds.video.as_ref().map(|(_, s)| *s),
         audio_ssrc = ?adds.audio.as_ref().map(|(_, s)| *s),
+        audio_preset,
         cname = ?adds.cname,
         "ICE 凭据与首轮 SSRC"
     );
@@ -1210,7 +1236,7 @@ pub(super) async fn establish_session(
         &pc,
         &server,
         &offer_sdp,
-        adds.audio.as_ref().map(|(_, s)| *s).filter(|s| *s != 0),
+        Some(audio_ssrc),
         adds.video.as_ref().map(|(_, s)| *s).filter(|s| *s != 0),
         adds.cname.as_deref().unwrap_or(""),
     )
@@ -1278,6 +1304,7 @@ pub(super) async fn establish_session(
         }
         last_video_stream = Some(stream_id);
     }
+    let mut last_audio_stream = None;
     if let Some((stream_id, ssrc)) = adds.audio.clone() {
         let sub = SubscribeRequest::audio(stream_id.clone(), u64::from(ssrc)).to_json();
         tracing::debug!(payload = %sub, "发送音频订阅");
@@ -1285,20 +1312,21 @@ pub(super) async fn establish_session(
             StreamEnd::infra(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
         })?;
         if let StreamId::Num(n) = &stream_id {
-            if *n != 0 {
-                for alt in [StreamId::Num(0), StreamId::Text(String::new())] {
-                    let sub = SubscribeRequest::audio(alt, u64::from(ssrc)).to_json();
-                    tracing::debug!(payload = %sub, "发送音频订阅（空 uid 兜底）");
-                    send_text(&mut ws, &sub).await.map_err(|e| {
-                        StreamEnd::infra(
-                            MediaEnd::Transient,
-                            "agora.ws",
-                            format!("WS 发送失败：{e}"),
-                        )
-                    })?;
-                }
+            // `Num(0)` 是预置兜底时的「未知 uid」：数字 0 与空串两种表达都发一次。
+            let alts: Vec<StreamId> = if *n != 0 {
+                vec![StreamId::Num(0), StreamId::Text(String::new())]
+            } else {
+                vec![StreamId::Text(String::new())]
+            };
+            for alt in alts {
+                let sub = SubscribeRequest::audio(alt, u64::from(ssrc)).to_json();
+                tracing::debug!(payload = %sub, "发送音频订阅（空 uid 兜底）");
+                send_text(&mut ws, &sub).await.map_err(|e| {
+                    StreamEnd::infra(MediaEnd::Transient, "agora.ws", format!("WS 发送失败：{e}"))
+                })?;
             }
         }
+        last_audio_stream = Some(stream_id);
     }
 
     Ok(LiveSession {
@@ -1317,6 +1345,8 @@ pub(super) async fn establish_session(
         video_track: None,
         media_ssrc: 0,
         last_video_stream,
+        last_audio_stream,
+        audio_preset,
         host_uid,
     })
 }
@@ -1419,7 +1449,15 @@ pub(super) async fn warm_pump(
             }
             text = sess.ws.next_text() => {
                 match text {
-                    Ok(Some(t)) => warm_handle_signal(&mut sess, &t).await,
+                    Ok(Some(t)) => {
+                        if !warm_handle_signal(&mut sess, &t).await {
+                            return Err(StreamEnd::infra(
+                                MediaEnd::Transient,
+                                "agora.warm_ssrc",
+                                "热备连接音频 ssrc 与预置不一致，丢弃后重建".to_string(),
+                            ));
+                        }
+                    }
                     Ok(None) => {
                         return Err(StreamEnd::infra(MediaEnd::Transient, "agora.ws", "热备连接被 edge 关闭".to_string()));
                     }
@@ -1478,7 +1516,10 @@ pub(super) async fn warm_pump(
 }
 
 /// 热备连接上后续的 `on_add_*`：补发订阅（与主循环同一套过滤规则）。
-pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) {
+///
+/// 返回 `false` 表示这条热备连接已不可用（预置音频 ssrc 与真实 ssrc 不一致，
+/// 协商后无法重绑），调用方应丢弃它、让旧连接继续。
+pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) -> bool {
     match parse_signal(text) {
         SignalEvent::AddVideo {
             uid,
@@ -1487,12 +1528,12 @@ pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) {
         } => {
             if let Some(want) = sess.host_uid {
                 if uid != want && sess.current_video_ssrc.is_some() {
-                    return;
+                    return true;
                 }
             }
             let ssrc32 = u32::try_from(ssrc_id).unwrap_or(0);
             if ssrc32 != 0 && sess.current_video_ssrc == Some(ssrc32) {
-                return;
+                return true;
             }
             let _ = send_text(
                 &mut sess.ws,
@@ -1512,22 +1553,60 @@ pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) {
         } => {
             if let Some(want) = sess.host_uid {
                 if uid != want && sess.current_audio_ssrc.is_some() {
-                    return;
+                    return true;
                 }
             }
             let ssrc32 = u32::try_from(ssrc_id).unwrap_or(0);
             if ssrc32 != 0 && sess.current_audio_ssrc == Some(ssrc32) {
-                return;
+                if sess.audio_preset {
+                    sess.audio_preset = false;
+                    sess.last_audio_stream = Some(stream_id.clone());
+                    let _ = send_text(
+                        &mut sess.ws,
+                        &SubscribeRequest::audio(stream_id, ssrc_id).to_json(),
+                    )
+                    .await;
+                }
+                return true;
+            }
+            if sess.audio_preset && ssrc32 != 0 {
+                crate::signal::remember_audio_ssrc(ssrc32);
+                tracing::warn!(
+                    preset = ?sess.current_audio_ssrc,
+                    real = ssrc32,
+                    "热备连接真实音频 ssrc 与预置不一致，丢弃该热备连接"
+                );
+                return false;
             }
             let _ = send_text(
                 &mut sess.ws,
-                &SubscribeRequest::audio(stream_id, ssrc_id).to_json(),
+                &SubscribeRequest::audio(stream_id.clone(), ssrc_id).to_json(),
             )
             .await;
-            if ssrc32 != 0 && sess.current_audio_ssrc.is_none() {
-                sess.current_audio_ssrc = Some(ssrc32);
+            sess.last_audio_stream = Some(stream_id);
+            if ssrc32 != 0 {
+                crate::signal::remember_audio_ssrc(ssrc32);
+                sess.audio_preset = false;
+                if sess.current_audio_ssrc.is_none() {
+                    sess.current_audio_ssrc = Some(ssrc32);
+                }
             }
+        }
+        SignalEvent::UnmuteAudio { uid } if sess.host_uid.is_none_or(|want| uid == want) => {
+            let stream_id = sess
+                .last_audio_stream
+                .clone()
+                .or_else(|| sess.host_uid.map(StreamId::Num))
+                .unwrap_or(StreamId::Num(0));
+            let ssrc = sess.current_audio_ssrc.unwrap_or(0);
+            let _ = send_text(
+                &mut sess.ws,
+                &SubscribeRequest::audio(stream_id.clone(), u64::from(ssrc)).to_json(),
+            )
+            .await;
+            sess.last_audio_stream = Some(stream_id);
         }
         _ => {}
     }
+    true
 }

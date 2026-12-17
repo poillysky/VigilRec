@@ -185,6 +185,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
             // establish 里已经发出首轮订阅；outbox 只留给后续要补发的报文。
             let mut outbox: std::collections::VecDeque<String> = std::collections::VecDeque::new();
             let mut last_video_stream: Option<StreamId> = sess.last_video_stream.clone();
+            let mut last_audio_stream: Option<StreamId> = sess.last_audio_stream.clone();
+            let mut audio_preset = sess.audio_preset;
             let mut last_signal_at = tokio::time::Instant::now();
             let mut read_deadline_at = signal_read_deadline(last_signal_at);
 
@@ -415,8 +417,32 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 }
                                 let ssrc32 = u32::try_from(ssrc_id).unwrap_or(0);
                                 if ssrc32 != 0 && current_audio_ssrc == Some(ssrc32) {
+                                    if audio_preset {
+                                        // 预置兜底命中了真实 ssrc：绑定已成立，
+                                        // 但订阅 stream_id 当时是猜的，按真实值补发一次。
+                                        audio_preset = false;
+                                        last_audio_stream = Some(stream_id.clone());
+                                        outbox.push_back(
+                                            SubscribeRequest::audio(stream_id, ssrc_id).to_json(),
+                                        );
+                                    }
                                     continue;
                                 }
+                                if audio_preset && ssrc32 != 0 {
+                                    // answer 里预置的是兜底 ssrc，真实 ssrc 不同就
+                                    // 无法重绑（rtc 0.21 协商后无 API 追加 ssrc），
+                                    // 只能重进房让 answer 写入真实 ssrc。先记住真实
+                                    // ssrc，下一轮预置就能直接命中，避免反复重进。
+                                    crate::signal::remember_audio_ssrc(ssrc32);
+                                    tracing::warn!(
+                                        preset = ?current_audio_ssrc,
+                                        real = ssrc32,
+                                        "真实音频 ssrc 与预置不一致，重进房重建 answer"
+                                    );
+                                    break Ok(RoundEnd::Rejoin);
+                                }
+                                crate::signal::remember_audio_ssrc(ssrc32);
+                                last_audio_stream = Some(stream_id.clone());
                                 outbox.push_back(
                                     SubscribeRequest::audio(stream_id.clone(), ssrc_id).to_json(),
                                 );
@@ -436,6 +462,40 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     audio_change_at =
                                         Some(tokio::time::Instant::now() + Duration::from_secs(3));
                                 }
+                            }
+                            SignalEvent::UnmuteAudio { uid }
+                                if sess.host_uid.is_none_or(|want| uid == want) =>
+                            {
+                                let stream_id = last_audio_stream
+                                    .clone()
+                                    .or_else(|| sess.host_uid.map(StreamId::Num))
+                                    .unwrap_or(StreamId::Num(0));
+                                let ssrc = current_audio_ssrc.unwrap_or(0);
+                                tracing::info!(
+                                    uid,
+                                    ?stream_id,
+                                    ssrc,
+                                    "主播音频解除静音，补发音频订阅"
+                                );
+                                last_audio_stream = Some(stream_id.clone());
+                                outbox.push_back(
+                                    SubscribeRequest::audio(stream_id, u64::from(ssrc)).to_json(),
+                                );
+                            }
+                            SignalEvent::MuteAudio { uid }
+                                if sess.host_uid.is_none_or(|want| uid == want) =>
+                            {
+                                tracing::info!(uid, "主播音频静音（等待 unmute 或新 ssrc）");
+                            }
+                            SignalEvent::MuteVideo { uid }
+                                if sess.host_uid.is_none_or(|want| uid == want) =>
+                            {
+                                tracing::info!(uid, "主播视频静音");
+                            }
+                            SignalEvent::UnmuteVideo { uid }
+                                if sess.host_uid.is_none_or(|want| uid == want) =>
+                            {
+                                tracing::info!(uid, "主播视频解除静音");
                             }
                             SignalEvent::TokenWillExpire => {
                                 // 平台 token 有效期约 60s：先向平台换一枚**新签发**
@@ -480,6 +540,11 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 ));
                             }
                             SignalEvent::Joined { .. } | SignalEvent::Other => {}
+                            // 上面带 uid 守卫的静音事件：非主播的忽略。
+                            SignalEvent::UnmuteAudio { .. }
+                            | SignalEvent::MuteAudio { .. }
+                            | SignalEvent::MuteVideo { .. }
+                            | SignalEvent::UnmuteVideo { .. } => {}
                         }
                     }
                     Ev::Refresh(Some(Ok(p))) => {
@@ -670,6 +735,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 video_track = sess.video_track.clone();
                                 media_ssrc = sess.media_ssrc;
                                 last_video_stream = sess.last_video_stream.clone();
+                                last_audio_stream = sess.last_audio_stream.clone();
+                                audio_preset = sess.audio_preset;
 
                                 let mut emit_err: Option<DriveError> = None;
                                 let mut split_seen = false;

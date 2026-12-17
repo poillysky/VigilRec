@@ -810,6 +810,26 @@ pub enum SignalEvent {
         /// SSRC。
         ssrc_id: u64,
     },
+    /// 音频被静音（`mute_audio`，只带 `uid`，无 `ssrcId`）。
+    MuteAudio {
+        /// 发布者 uid。
+        uid: u64,
+    },
+    /// 音频解除静音（`unmute_audio`）。
+    UnmuteAudio {
+        /// 发布者 uid。
+        uid: u64,
+    },
+    /// 视频被静音（`mute_video`）。
+    MuteVideo {
+        /// 发布者 uid。
+        uid: u64,
+    },
+    /// 视频解除静音（`unmute_video`）。
+    UnmuteVideo {
+        /// 发布者 uid。
+        uid: u64,
+    },
     /// 用户被封（`error_code=14`）。
     UserBanned {
         /// 错误码。
@@ -890,6 +910,26 @@ pub fn parse_signal(text: &str) -> SignalEvent {
         let ortc = extract_json_field(text, "ortc").unwrap_or_else(|| "{}".to_string());
         return SignalEvent::Joined { ortc };
     }
+    // 音频/视频静音状态：网关在发布者音频 muted 时不下发 `on_add_audio_stream`，
+    // 只发 `mute_audio`（只带 uid，无 ssrcId）。必须显式识别，否则被吞成 `Other`
+    // 导致解除静音后也不补订阅、整场无音轨。
+    let event_uid = || {
+        extract_json_number(text, "uint_id")
+            .or_else(|| extract_json_number(text, "uid"))
+            .unwrap_or(0)
+    };
+    if text.contains("\"unmute_audio\"") {
+        return SignalEvent::UnmuteAudio { uid: event_uid() };
+    }
+    if text.contains("\"mute_audio\"") {
+        return SignalEvent::MuteAudio { uid: event_uid() };
+    }
+    if text.contains("\"unmute_video\"") {
+        return SignalEvent::UnmuteVideo { uid: event_uid() };
+    }
+    if text.contains("\"mute_video\"") {
+        return SignalEvent::MuteVideo { uid: event_uid() };
+    }
     if text.contains("on_add_video_stream") {
         // 真实报文没有 `stream_id` 字段，网关的流 id 就是发布者的 uid 原值。
         // Swag 的 `uid` 是字符串 UUID（另有数字 `uint_id` 仅用于过滤/展示）；
@@ -945,6 +985,30 @@ pub fn parse_signal(text: &str) -> SignalEvent {
         };
     }
     SignalEvent::Other
+}
+
+/// 网关给主播音频分配的默认 SSRC（实测同一角色恒为 20000，17/17 次一致）。
+///
+/// 首轮缺 `on_add_audio_stream`（主播音频 muted）时只能靠它预置 answer 的
+/// `a=ssrc`，否则 rtc 0.21 多 m= 段下音频 RTP 全部被丢（见 `docs/04`）。
+pub const DEFAULT_AUDIO_SSRC: u32 = 20000;
+
+/// 进程内最近一次观测到的音频 SSRC（跨连接记忆，供预置兜底用）。
+static LAST_AUDIO_SSRC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 记录一次真实 `on_add_audio_stream` 的音频 SSRC。
+pub fn remember_audio_ssrc(ssrc: u32) {
+    if ssrc != 0 {
+        LAST_AUDIO_SSRC.store(ssrc, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 最近一次观测到的音频 SSRC（未观测过返回 `None`）。
+pub fn last_audio_ssrc() -> Option<u32> {
+    match LAST_AUDIO_SSRC.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        ssrc => Some(ssrc),
+    }
 }
 
 /// 从 JSON 文本里取数字字段（够用的最小实现，不引 serde 到解析热路径）。
@@ -1930,6 +1994,28 @@ mod tests {
             }
         );
         assert_eq!(parse_signal("{\"_type\":\"whatever\"}"), SignalEvent::Other);
+    }
+
+    #[test]
+    fn mute_and_unmute_events_are_parsed() {
+        assert_eq!(
+            parse_signal("{\"_type\":\"mute_audio\",\"_message\":{\"uid\":1006656015}}"),
+            SignalEvent::MuteAudio { uid: 1006656015 }
+        );
+        assert_eq!(
+            parse_signal("{\"_type\":\"unmute_audio\",\"_message\":{\"uid\":\"42\"}}"),
+            SignalEvent::UnmuteAudio { uid: 42 }
+        );
+        assert_eq!(
+            parse_signal("{\"_type\":\"mute_video\",\"_message\":{\"uid\":7}}"),
+            SignalEvent::MuteVideo { uid: 7 }
+        );
+        assert_eq!(
+            parse_signal("{\"_type\":\"unmute_video\",\"_message\":{\"uint_id\":8}}"),
+            SignalEvent::UnmuteVideo { uid: 8 }
+        );
+        remember_audio_ssrc(20000);
+        assert_eq!(last_audio_ssrc(), Some(20000));
     }
 
     #[test]
