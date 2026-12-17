@@ -84,9 +84,22 @@ impl FlvResolver for AdapterFlvResolver {
                     Err(e) => FlvRefresh::Failed(e.to_string()),
                 }
             }
-            Ok(p) => FlvRefresh::NotRecordable(p.status.as_str().to_string()),
+            Ok(p) => refresh_from_unavailable_probe(&p),
             Err(e) => FlvRefresh::Failed(e.to_string()),
         }
+    }
+}
+
+/// 探测结果非在播时决定刷新动作：`unknown` / `rate_limited` 属于暂时判不了
+/// （网络抖动、风控限流），只能让 FLV 驱动继续用旧地址在预算内重试，不能当成
+/// 「平台确认不可播」把正在录的流直接结束；只有明确离线/受限/需登录等才是
+/// 真正的 `NotRecordable`。
+fn refresh_from_unavailable_probe(p: &vigilrec_sources::Probe) -> FlvRefresh {
+    match p.status {
+        vigilrec_sources::LiveStatus::Unknown | vigilrec_sources::LiveStatus::RateLimited => {
+            FlvRefresh::Failed(format!("平台状态暂不可判定：{}", p.status.as_str()))
+        }
+        _ => FlvRefresh::NotRecordable(p.status.as_str().to_string()),
     }
 }
 
@@ -850,5 +863,29 @@ impl Engine {
                 .unwrap_or_else(|| c.paths.media.clone()),
             guest_files: files,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_and_rate_limited_probe_stay_retryable() {
+        for status in [
+            vigilrec_sources::LiveStatus::Unknown,
+            vigilrec_sources::LiveStatus::RateLimited,
+        ] {
+            let p = vigilrec_sources::Probe::offline("x", status);
+            assert!(
+                matches!(refresh_from_unavailable_probe(&p), FlvRefresh::Failed(_)),
+                "status={status:?} 必须按可重试刷新失败处理，不能提前结束录制"
+            );
+        }
+        let offline = vigilrec_sources::Probe::offline("x", vigilrec_sources::LiveStatus::Offline);
+        assert!(matches!(
+            refresh_from_unavailable_probe(&offline),
+            FlvRefresh::NotRecordable(_)
+        ));
     }
 }

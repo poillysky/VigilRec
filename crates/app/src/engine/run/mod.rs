@@ -440,6 +440,9 @@ impl Engine {
         };
         self.remember_source_id(room_id, &probe);
         self.hooks.on_probe(room_id, &probe);
+        // 探测已成功（含复用调度器缓存）：清掉上一轮残留的旧错误快照，避免
+        // 进入解析/录制时面板还挂着「网络异常」等过期红字。
+        self.clear_error(room_id);
         // 手动开录不要把「探测离线」直接写回面板：平台状态可能滞后，真实结论
         // 交给下面的解析/进房。自动开录（force=false）仍按探测状态即时显示。
         if !force || probe.live() {

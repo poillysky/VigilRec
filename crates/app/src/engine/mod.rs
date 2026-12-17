@@ -438,6 +438,10 @@ impl Engine {
             // 离开录制态就撤掉实时进度，避免前端在收尾/退避时还显示「正在录制」。
             if phase != RoomPhase::Recording {
                 v.recorder = None;
+            } else {
+                // 进入录制态必须清掉上一轮探测/解析残留的错误快照：否则
+                // 面板会同时显示「正在录制 + 网络异常/旧错误码」，明明已经恢复。
+                v.last_error = None;
             }
         });
         self.push_event(
