@@ -70,11 +70,11 @@ const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// 封面是异步 `img`，慢一点不影响页面渲染，取不到才影响观感。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// 静态封面/头像的正缓存有效期。
+/// 静态封面/头像的正缓存有效期（30 天）。
 ///
 /// 头像、子平台 logo、主播资料图这类 URL 基本不变（变也是换新 URL），命中后可以
-/// 长期复用。7 天只是给「CDN 换图但没换 URL」这种不规范情况留个出口。
-const POSITIVE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+/// 长期复用。30 天只是给「CDN 换图但没换 URL」这种不规范情况留个出口。
+const POSITIVE_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// 实时快照类封面的正缓存有效期（30 分钟）。
 ///
@@ -109,12 +109,29 @@ const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 /// 淘汰目标水位：超限后删到上限的 80%，避免「写一张触发一次清理」的抖动。
 const EVICT_TARGET_BYTES: u64 = MAX_CACHE_BYTES / 5 * 4;
 
+/// 实时快照类封面的独立磁盘上限（256 MiB）。
+///
+/// Stripchat / FC2 的快照 URL 每 10 分钟分桶换新，若不单独限额会持续制造新
+/// blob 并挤掉长期静态封面。单独给快照设 256 MiB 上限，并主动清掉超过
+/// [`SNAPSHOT_TTL`] 的过期快照文件（过期后本来也不再被读取）。
+const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
+/// 快照超限后的淘汰目标水位（上限的 80%）。
+const SNAPSHOT_EVICT_TARGET_BYTES: u64 = MAX_SNAPSHOT_BYTES / 5 * 4;
+/// 快照过期清理的最小间隔：避免每写一张快照就扫描一次封面目录。
+const SNAPSHOT_SWEEP_INTERVAL_MS: i64 = 5 * 60 * 1000;
+/// 快照标记文件后缀：`<key>.snap` 存在表示该 blob 属实时快照档。
+const SNAP_SUFFIX: &str = "snap";
+
 /// 已知磁盘占用（首次写入时扫描一次，之后按写入累加）。
 static COVER_DISK_BYTES: AtomicU64 = AtomicU64::new(0);
+/// 已知实时快照占用（单独限额，不与静态封面混算）。
+static COVER_SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// 是否已扫描过目录（懒执行：启动路径不扫几千个文件）。
 static COVER_DIR_SCANNED: AtomicBool = AtomicBool::new(false);
 /// 淘汰任务是否在飞（防并发重复清理）。
 static COVER_EVICTING: AtomicBool = AtomicBool::new(false);
+/// 上次快照过期清理时刻（ms），用于限频。
+static LAST_SNAPSHOT_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 
 /// 多彩私有封面伪 URL 前缀：`duocai-img://<size><f20>`。
 ///
@@ -906,7 +923,7 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str) -> CoverOutcome {
                     };
                 };
                 let bytes = body.len() as u64;
-                if let Err(e) = write_blob(st, &key, &mime, &body).await {
+                if let Err(e) = write_blob(st, &key, &mime, &body, false).await {
                     tracing::warn!(key = %key, error = %e, "多彩封面落盘失败，本次仍返回图片");
                 } else {
                     cache.put_hit(&key, mime.clone(), bytes, ttl);
@@ -1047,7 +1064,8 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str) -> CoverOutcome {
 
     // 4) 落盘。写失败不影响本次返回——图已经在内存里了，下次再试。
     let bytes = resp.body.len() as u64;
-    if let Err(e) = write_blob(st, &key, &mime, &resp.body).await {
+    let snapshot = is_live_snapshot(url);
+    if let Err(e) = write_blob(st, &key, &mime, &resp.body, snapshot).await {
         tracing::warn!(key = %key, error = %e, "封面落盘失败，本次仍返回图片");
     } else {
         cache.put_hit(&key, mime.clone(), bytes, ttl);
@@ -1268,7 +1286,13 @@ async fn load_blob(dir: &Path, key: &str, max_age: Duration) -> Option<(String, 
     Some((mime, bytes))
 }
 
-async fn write_blob(st: &AppState, key: &str, mime: &str, body: &[u8]) -> std::io::Result<()> {
+async fn write_blob(
+    st: &AppState,
+    key: &str,
+    mime: &str,
+    body: &[u8],
+    snapshot: bool,
+) -> std::io::Result<()> {
     let dir = cache_dir(st);
     tokio::fs::create_dir_all(&dir).await?;
     // 先写临时文件再 rename：中途失败不会留下半张图，而半张图会让 `<img>`
@@ -1277,56 +1301,115 @@ async fn write_blob(st: &AppState, key: &str, mime: &str, body: &[u8]) -> std::i
     tokio::fs::write(&tmp, body).await?;
     tokio::fs::rename(&tmp, blob_path(st, key)).await?;
     tokio::fs::write(meta_path(st, key), mime.as_bytes()).await?;
-    note_blob_written(&dir, body.len() as u64);
+    // 快照档写标记 sidecar：淘汰时按标记单独限额/清理过期快照，不挤占静态封面。
+    let marker = dir.join(format!("{key}.{SNAP_SUFFIX}"));
+    if snapshot {
+        let _ = tokio::fs::write(&marker, b"").await;
+    } else {
+        let _ = tokio::fs::remove_file(&marker).await;
+    }
+    note_blob_written(&dir, body.len() as u64, snapshot);
     Ok(())
 }
 
-/// 记一次落盘并（异步、单飞）确保缓存目录不超 [`MAX_CACHE_BYTES`]。
+/// 记一次落盘并（异步、单飞）确保缓存目录不超总上限 / 快照上限。
 ///
 /// 首次调用会先扫一遍目录建立基线（懒执行：启动路径不扫几千个文件），
-/// 之后按写入字节累加；超上限时后台线程按「最后落盘时间」从旧到新淘汰。
-fn note_blob_written(dir: &Path, bytes: u64) {
+/// 之后按写入字节累加；快照写入额外每 5 分钟触发一次过期快照清理，超上限时
+/// 后台线程按「最后落盘时间」从旧到新淘汰。
+fn note_blob_written(dir: &Path, bytes: u64, snapshot: bool) {
     COVER_DISK_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    if snapshot {
+        COVER_SNAPSHOT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
     let scanned = COVER_DIR_SCANNED.load(Ordering::Relaxed);
-    let over = COVER_DISK_BYTES.load(Ordering::Relaxed) > MAX_CACHE_BYTES;
-    if scanned && !over {
+    let over_total = COVER_DISK_BYTES.load(Ordering::Relaxed) > MAX_CACHE_BYTES;
+    let over_snapshot = COVER_SNAPSHOT_BYTES.load(Ordering::Relaxed) > MAX_SNAPSHOT_BYTES;
+    let now = u64::try_from(now_ms().max(0)).unwrap_or(0);
+    let sweep_due = snapshot
+        && now.saturating_sub(LAST_SNAPSHOT_SWEEP_MS.load(Ordering::Relaxed))
+            >= SNAPSHOT_SWEEP_INTERVAL_MS as u64;
+    if scanned && !over_total && !over_snapshot && !sweep_due {
         return;
     }
     if COVER_EVICTING.swap(true, Ordering::AcqRel) {
         return;
     }
+    if sweep_due {
+        LAST_SNAPSHOT_SWEEP_MS.store(now, Ordering::Relaxed);
+    }
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let total = evict_covers(&dir);
+        let (total, snap_total) = evict_covers(&dir);
         COVER_DISK_BYTES.store(total, Ordering::Relaxed);
+        COVER_SNAPSHOT_BYTES.store(snap_total, Ordering::Relaxed);
         COVER_DIR_SCANNED.store(true, Ordering::Relaxed);
         COVER_EVICTING.store(false, Ordering::Release);
     });
 }
 
-/// 扫描封面目录并（必要时）删最旧的文件，返回剩余总字节。
+/// 扫描封面目录：清理过期快照、按快照/总上限淘汰，返回 `(剩余总字节, 剩余快照字节)`。
 ///
-/// 只删图片本体与它的 `.mime`；按 `mtime` 升序（最后落盘时间）淘汰最旧的，删到
-/// [`EVICT_TARGET_BYTES`] 为止。内存索引不清：`obtain_cover` 命中索引后读盘失败
-/// 会回源重建，天然自愈。
-fn evict_covers(dir: &Path) -> u64 {
-    evict_covers_with(dir, MAX_CACHE_BYTES, EVICT_TARGET_BYTES)
+/// 只删图片本体与其 `.mime` / `.snap` sidecar；内存索引不清，`obtain_cover`
+/// 命中索引后读盘失败会回源重建，天然自愈。
+fn evict_covers(dir: &Path) -> (u64, u64) {
+    evict_covers_full(
+        dir,
+        MAX_CACHE_BYTES,
+        EVICT_TARGET_BYTES,
+        MAX_SNAPSHOT_BYTES,
+        SNAPSHOT_EVICT_TARGET_BYTES,
+        SNAPSHOT_TTL,
+    )
 }
 
-/// [`evict_covers`] 的可注入阈值版本（单测用）。
-fn evict_covers_with(dir: &Path, max: u64, target: u64) -> u64 {
+/// 删除一个 blob 本体与全部 sidecar。
+fn remove_blob_and_meta(path: &Path) -> bool {
+    if std::fs::remove_file(path).is_err() {
+        return false;
+    }
+    let key = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let _ = std::fs::remove_file(path.with_file_name(format!("{key}.mime")));
+    let _ = std::fs::remove_file(path.with_file_name(format!("{key}.{SNAP_SUFFIX}")));
+    true
+}
+
+/// 全参数版淘汰器（单测可注入阈值/时长）。
+///
+/// 顺序：① 过期快照（mtime 超过 `snapshot_ttl`）直接删；② 快照超 `max_snapshot`
+/// 按 mtime 从旧到新删到 `snapshot_target`；③ 总量超 `max_total` 再把剩余文件按
+/// mtime 从旧到新删到 `total_target`。
+fn evict_covers_full(
+    dir: &Path,
+    max_total: u64,
+    total_target: u64,
+    max_snapshot: u64,
+    snapshot_target: u64,
+    snapshot_ttl: Duration,
+) -> (u64, u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        return (0, 0);
     };
-    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let now = UNIX_EPOCH + Duration::from_millis(vigilrec_config::clock::wall_ms().max(0) as u64);
+    let mut files: Vec<(SystemTime, u64, PathBuf, bool)> = Vec::new();
     let mut total = 0u64;
+    let mut snap_total = 0u64;
+    let mut removed = 0usize;
+    let mut freed = 0u64;
     for e in entries.flatten() {
         let path = e.path();
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        if name.ends_with(".mime") || name.ends_with(".tmp") {
+        if name.ends_with(".mime")
+            || name.ends_with(".tmp")
+            || name.ends_with(&format!(".{SNAP_SUFFIX}"))
+        {
             continue;
         }
         let Ok(meta) = e.metadata() else {
@@ -1335,30 +1418,64 @@ fn evict_covers_with(dir: &Path, max: u64, target: u64) -> u64 {
         if !meta.is_file() {
             continue;
         }
+        let snapshot = path
+            .with_file_name(format!("{name}.{SNAP_SUFFIX}"))
+            .exists();
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
         let size = meta.len();
-        total += size;
-        files.push((meta.modified().unwrap_or(UNIX_EPOCH), size, path));
-    }
-    if total <= max {
-        return total;
-    }
-    files.sort_by_key(|(t, _, _)| *t);
-    let mut removed = 0usize;
-    let mut freed = 0u64;
-    for (_, size, path) in files {
-        if total <= target {
-            break;
+        if snapshot {
+            let expired = now
+                .duration_since(mtime)
+                .map(|age| age > snapshot_ttl)
+                .unwrap_or(false);
+            if expired && remove_blob_and_meta(&path) {
+                removed += 1;
+                freed += size;
+                continue;
+            }
+            snap_total += size;
         }
-        if std::fs::remove_file(&path).is_ok() {
-            let key = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string();
-            let _ = std::fs::remove_file(path.with_file_name(format!("{key}.mime")));
-            total = total.saturating_sub(size);
-            freed += size;
-            removed += 1;
+        total += size;
+        files.push((mtime, size, path, snapshot));
+    }
+    // ② 快照独立限额：只淘汰快照，不挤占静态封面。
+    if snap_total > max_snapshot {
+        let mut snaps: Vec<(SystemTime, u64, PathBuf)> = files
+            .iter()
+            .filter(|(_, _, _, s)| *s)
+            .map(|(t, size, path, _)| (*t, *size, path.clone()))
+            .collect();
+        snaps.sort_by_key(|(t, _, _)| *t);
+        let mut removed_keys = std::collections::HashSet::new();
+        for (_, size, path) in snaps {
+            if snap_total <= snapshot_target {
+                break;
+            }
+            if remove_blob_and_meta(&path) {
+                removed_keys.insert(path);
+                total = total.saturating_sub(size);
+                snap_total = snap_total.saturating_sub(size);
+                freed += size;
+                removed += 1;
+            }
+        }
+        files.retain(|(_, _, p, s)| !(*s && removed_keys.contains(p)));
+    }
+    // ③ 总量限额（含静态封面）。
+    if total > max_total {
+        files.sort_by_key(|(t, _, _, _)| *t);
+        for (_, size, path, snapshot) in files {
+            if total <= total_target {
+                break;
+            }
+            if remove_blob_and_meta(&path) {
+                total = total.saturating_sub(size);
+                if snapshot {
+                    snap_total = snap_total.saturating_sub(size);
+                }
+                freed += size;
+                removed += 1;
+            }
         }
     }
     if removed > 0 {
@@ -1366,10 +1483,17 @@ fn evict_covers_with(dir: &Path, max: u64, target: u64) -> u64 {
             removed,
             freed_mb = freed / (1024 * 1024),
             remain_mb = total / (1024 * 1024),
-            "封面缓存超上限，已淘汰最旧的文件"
+            snapshot_mb = snap_total / (1024 * 1024),
+            "封面缓存清理完成"
         );
     }
-    total
+    (total, snap_total)
+}
+
+/// 旧签名兼容（单测用）：只看总量、不清理快照/过期。
+#[cfg(test)]
+fn evict_covers_with(dir: &Path, max: u64, target: u64) -> u64 {
+    evict_covers_full(dir, max, target, u64::MAX, 0, Duration::MAX).0
 }
 
 fn image_response(mime: String, body: Vec<u8>, from_cache: bool) -> Response {
@@ -1446,7 +1570,7 @@ fn cover_stat_snapshot(st: &AppState) -> CoverStat {
             let p = e.path();
             // `.mime` 是元数据、`.tmp` 是写盘中间态，都不算图片。
             let ext = p.extension().and_then(|s| s.to_str());
-            if matches!(ext, Some("mime" | "tmp")) {
+            if matches!(ext, Some("mime" | "tmp" | "snap")) {
                 continue;
             }
             if let Ok(m) = e.metadata() {
@@ -1495,6 +1619,8 @@ async fn clear_covers(State(st): State<Arc<AppState>>) -> ApiResult<Json<CoverSt
     let _ = tokio::fs::remove_file(st.state_dir.join(NAME_INDEX_FILE)).await;
     // 容量基线一并归零（目录已空），下次写入不必再扫一遍。
     COVER_DISK_BYTES.store(0, Ordering::Relaxed);
+    COVER_SNAPSHOT_BYTES.store(0, Ordering::Relaxed);
+    LAST_SNAPSHOT_SWEEP_MS.store(0, Ordering::Relaxed);
     COVER_DIR_SCANNED.store(true, Ordering::Relaxed);
     tracing::info!(removed, "封面缓存（含名字索引）已清空");
     Ok(Json(CoverStat {
@@ -1745,6 +1871,60 @@ mod tests {
         let remain2 = evict_covers_with(dir.path(), 1000, 800);
         assert_eq!(remain2, 80);
         assert!(dir.path().join("k2").exists());
+    }
+
+    /// 实时快照单独清理：过期快照直接删、快照超上限只淘汰快照，静态封面不动。
+    #[test]
+    fn snapshot_cache_is_pruned_and_capped_without_hurting_static_covers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::now();
+        let write = |name: &str, snapshot: bool, age: Duration| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, vec![0u8; 40]).expect("写图");
+            std::fs::write(dir.path().join(format!("{name}.mime")), b"image/jpeg")
+                .expect("写 mime");
+            if snapshot {
+                std::fs::write(dir.path().join(format!("{name}.{SNAP_SUFFIX}")), b"")
+                    .expect("写快照标记");
+            }
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .expect("打开");
+            f.set_modified(now - age).expect("设 mtime");
+        };
+        write("static", false, Duration::from_secs(3600));
+        write("snap_expired", true, Duration::from_secs(2 * 3600));
+        write("snap_old", true, Duration::from_secs(20 * 60));
+        write("snap_new", true, Duration::from_secs(60));
+
+        // 1) 只清过期快照：静态图和未过期快照都保留。
+        let (total, snap) =
+            evict_covers_full(dir.path(), 10_000, 8_000, 10_000, 8_000, SNAPSHOT_TTL);
+        assert!(
+            !dir.path().join("snap_expired").exists(),
+            "过期快照应被删除"
+        );
+        assert!(!dir
+            .path()
+            .join(format!("snap_expired.{SNAP_SUFFIX}"))
+            .exists());
+        assert!(dir.path().join("static").exists());
+        assert!(dir.path().join("snap_old").exists());
+        assert!(dir.path().join("snap_new").exists());
+        assert_eq!(total, 120);
+        assert_eq!(snap, 80);
+
+        // 2) 快照超独立上限：只淘汰最旧快照，静态封面保留。
+        let (total, snap) = evict_covers_full(dir.path(), 10_000, 8_000, 60, 40, SNAPSHOT_TTL);
+        assert!(!dir.path().join("snap_old").exists(), "最旧快照应被淘汰");
+        assert!(dir.path().join("snap_new").exists());
+        assert!(
+            dir.path().join("static").exists(),
+            "静态封面不能被快照限额误伤"
+        );
+        assert_eq!(snap, 40);
+        assert_eq!(total, 80);
     }
 
     /// 重启后索引是空的，但盘上的图还在 —— `load_blob` 必须能把它们读回来。

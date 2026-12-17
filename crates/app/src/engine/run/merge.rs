@@ -182,6 +182,13 @@ impl Engine {
         layout: &vigilrec_state::Layout,
         part0_media: &std::path::Path,
     ) {
+        // 进程正在关闭时不再拉起新的滚动合并 worker：此时录制收尾还会触发
+        // 分片边界回调，继续 spawn 会在任务集关闭后启动任务并刷告警，残留合并
+        // 交给下次启动的补合并处理。
+        if TaskSet::process_global().is_stopping() {
+            tracing::debug!(room = %room_id, "进程正在关闭，跳过滚动合并调度");
+            return;
+        }
         let job = MergeJob {
             cfg: cfg.clone(),
             room: room.clone(),

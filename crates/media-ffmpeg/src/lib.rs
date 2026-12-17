@@ -42,12 +42,13 @@ pub use proc::{
     ProcError, ProcOutput, DEFAULT_PROC_TIMEOUT_SECS, STDERR_TAIL_LINES,
 };
 pub use quality::{
-    count_frames, detect_black, detect_silence, inspect, judge_audio, judge_black,
-    judge_frame_rate, judge_silence, judge_structure, measured_frame_rate, parse_blackdetect,
-    parse_frame_count, parse_silencedetect, BlackSpan, CheckVerdict, QualityConfig, QualityError,
-    QualityReport, SilenceSpan, BLACK_MIN_DURATION_SECS, BLACK_PIXEL_THRESHOLD,
-    FRAME_RATE_DRIFT_TOLERANCE, MIN_DURATION_FOR_DRIFT, QUALITY_TIMEOUT_SECS,
-    SILENCE_MIN_DURATION_SECS, SILENCE_NOISE_DB,
+    count_frames, count_packets, detect_black, detect_silence, inspect, judge_audio, judge_black,
+    judge_frame_rate, judge_silence, judge_structure, measured_frame_rate, needs_fast_path,
+    parse_blackdetect, parse_frame_count, parse_silencedetect, sample_windows, BlackSpan,
+    CheckVerdict, QualityConfig, QualityError, QualityReport, SilenceSpan, BLACK_MIN_DURATION_SECS,
+    BLACK_PIXEL_THRESHOLD, FRAME_RATE_DRIFT_TOLERANCE, FULL_DECODE_MAX_BYTES, FULL_DECODE_MAX_SECS,
+    MIN_DURATION_FOR_DRIFT, QUALITY_TIMEOUT_SECS, SAMPLE_WINDOW_SECS, SILENCE_MIN_DURATION_SECS,
+    SILENCE_NOISE_DB,
 };
 pub use release::{
     build_platform, community_proxy_url, extract_command, hex_encode, is_local_target,

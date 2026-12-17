@@ -37,6 +37,17 @@ pub const MIN_DURATION_FOR_DRIFT: f64 = 5.0;
 /// 单次质量检查的 ffmpeg/ffprobe 超时。
 pub const QUALITY_TIMEOUT_SECS: u64 = 120;
 
+/// 大文件快检阈值：时长/体积超过任一上限改走轻量抽检，不做全量解码。
+///
+/// 全量 `-count_frames` + `blackdetect` + `silencedetect` 会把 1GB 级成品反复解码
+/// 数分钟、占满单核；大成品改用「包数统计 + 首/中/尾短窗解码抽检」，保留坏流
+/// 检测能力但 CPU 降到秒级。
+pub const FULL_DECODE_MAX_SECS: f64 = 120.0;
+/// 大文件快检体积阈值（字节）。
+pub const FULL_DECODE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// 大文件抽检窗口长度（秒）。
+pub const SAMPLE_WINDOW_SECS: f64 = 2.0;
+
 /// 黑屏判定阈值（秒）：连续黑屏超过它告警。
 pub const BLACK_MIN_DURATION_SECS: f64 = 10.0;
 
@@ -401,6 +412,101 @@ pub fn count_frames(ffprobe: &str, path: &Path, timeout: Duration) -> Result<u64
         .ok_or_else(|| QualityError::BadOutput(format!("无法解析帧数：{text:?}")))
 }
 
+/// 快速统计视频包数（`-count_packets`：只解复用不解码，秒级完成）。
+///
+/// 大文件快检用它替代 `-count_frames` 判断包数/掉帧率；H264/HEVC 等 MP4 视频
+/// 通常一包一帧，足以发现整段缺失/空流。
+pub fn count_packets(ffprobe: &str, path: &Path, timeout: Duration) -> Result<u64, QualityError> {
+    let mut cmd = std::process::Command::new(ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-count_packets",
+        "-show_entries",
+        "stream=nb_read_packets",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(path);
+    let out = run_with_timeout(cmd, timeout)?;
+    let text = out.stdout.as_str();
+    parse_frame_count(text)
+        .ok_or_else(|| QualityError::BadOutput(format!("无法解析包数：{text:?}")))
+}
+
+/// 是否需要走大文件轻量抽检（时长或体积超阈值）。
+///
+/// 时长未知但体积已超限也走快检；两者都无法判断（极小的损坏文件）走全量路径。
+pub fn needs_fast_path(duration_sec: Option<f64>, size_bytes: u64) -> bool {
+    duration_sec.is_some_and(|d| d > FULL_DECODE_MAX_SECS) || size_bytes > FULL_DECODE_MAX_BYTES
+}
+
+/// 大文件解码抽检窗口：`(起始秒, 窗口时长)`，覆盖首/中/尾三段。
+///
+/// 时长不足三段时不重复采样；调用方对短文件本来会走全量 `-count_frames`，这里
+/// 主要保证纯函数可测与边界安全。
+pub fn sample_windows(duration_sec: f64) -> Vec<(f64, f64)> {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return Vec::new();
+    }
+    let win = SAMPLE_WINDOW_SECS.min(duration_sec).max(0.0);
+    let last = (duration_sec - win).max(0.0);
+    let mid = ((duration_sec - win) / 2.0).max(0.0);
+    let mut out = vec![(0.0, win)];
+    for start in [mid, last] {
+        if out.iter().all(|(s, _)| (s - start).abs() > 0.001) {
+            out.push((start, win));
+        }
+    }
+    out
+}
+
+/// 对首/中/尾窗口各解 2 秒，快速验证码流是否可解码（比全量解码省一个数量级）。
+fn sample_decode_check(
+    ffmpeg: &str,
+    path: &Path,
+    duration_sec: f64,
+    timeout: Duration,
+) -> CheckVerdict {
+    let windows = sample_windows(duration_sec);
+    if windows.is_empty() {
+        return CheckVerdict::Unknown("时长未知，无法确定解码抽检窗口".into());
+    }
+    for (start, win) in windows {
+        let mut cmd = std::process::Command::new(ffmpeg);
+        cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-ss"])
+            .arg(format!("{start:.3}"))
+            .arg("-i")
+            .arg(path)
+            .args([
+                "-t",
+                &format!("{win:.3}"),
+                "-map",
+                "0:v:0",
+                "-an",
+                "-f",
+                "null",
+                "-",
+            ]);
+        match run_with_timeout(cmd, timeout) {
+            Ok(_) => {}
+            Err(ProcError::NotFound(p)) => {
+                return CheckVerdict::Unknown(format!("解码抽检工具缺失：{p}"));
+            }
+            Err(ProcError::Timeout { secs }) => {
+                return CheckVerdict::Unknown(format!("解码抽检超时（{secs}s）"));
+            }
+            Err(e @ ProcError::Exit { .. }) => {
+                return CheckVerdict::Suspect(format!("解码抽检失败（{start:.1}s 起）：{e}"));
+            }
+            Err(e) => return CheckVerdict::Unknown(format!("解码抽检异常：{e}")),
+        }
+    }
+    CheckVerdict::Pass
+}
+
 /// 跑 `blackdetect`。
 pub fn detect_black(
     ffmpeg: &str,
@@ -576,49 +682,82 @@ pub fn inspect(
     }
 
     // 3) 可解码抽检 + 4) 掉帧率
-    match count_frames(&cfg.ffprobe, path, cfg.timeout) {
-        Ok(frames) => {
-            report.frame_count = Some(frames);
-            report.decodable = if frames == 0 {
-                CheckVerdict::Suspect("解出 0 帧".into())
-            } else {
-                CheckVerdict::Pass
-            };
-            // 用视频流自身时长算实测帧率：容器时长可能被更长的音频轨拉长，
-            // 拿容器时长算会把正常 VFR 视频误判成掉帧 20%+。
-            let timed_secs = probe
-                .as_ref()
-                .and_then(|p| p.video_duration())
-                .or(report.duration_sec)
-                .unwrap_or(0.0);
-            let measured = measured_frame_rate(frames, timed_secs);
-            let declared = probe.as_ref().and_then(|p| p.frame_rate());
-            report.frame_rate = judge_frame_rate(declared, measured, report.duration_sec);
-        }
-        Err(e) => {
-            report.decodable = CheckVerdict::Unknown(format!("无法解码抽检：{e}"));
-            report.frame_rate = CheckVerdict::Unknown("缺少实测帧数".into());
+    // 大成品走轻量快检（包数 + 首/中/尾短窗解码），小成品保留全量 count_frames。
+    let timed_secs = probe
+        .as_ref()
+        .and_then(|p| p.video_duration())
+        .or(report.duration_sec)
+        .unwrap_or(0.0);
+    let declared = probe.as_ref().and_then(|p| p.frame_rate());
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let fast_path = needs_fast_path(report.duration_sec, size_bytes);
+    if fast_path {
+        let packets = count_packets(&cfg.ffprobe, path, cfg.timeout);
+        let sampled = sample_decode_check(
+            &cfg.ffmpeg,
+            path,
+            report.duration_sec.unwrap_or(0.0),
+            cfg.timeout,
+        );
+        report.frame_count = packets.as_ref().ok().copied();
+        report.decodable = match (&sampled, &packets) {
+            (CheckVerdict::Suspect(r), _) => CheckVerdict::Suspect(r.clone()),
+            (_, Ok(0)) => CheckVerdict::Suspect("解出 0 个视频包".into()),
+            (CheckVerdict::Pass, Ok(_)) => CheckVerdict::Pass,
+            (CheckVerdict::Unknown(r), Ok(_)) => CheckVerdict::Unknown(r.clone()),
+            (_, Err(e)) => CheckVerdict::Unknown(format!("无法统计视频包数：{e}")),
+        };
+        report.frame_rate = match packets.as_ref().ok().copied() {
+            Some(n) if n > 0 => {
+                let measured = measured_frame_rate(n, timed_secs);
+                judge_frame_rate(declared, measured, report.duration_sec)
+            }
+            _ => CheckVerdict::Unknown("缺少视频包数".into()),
+        };
+    } else {
+        match count_frames(&cfg.ffprobe, path, cfg.timeout) {
+            Ok(frames) => {
+                report.frame_count = Some(frames);
+                report.decodable = if frames == 0 {
+                    CheckVerdict::Suspect("解出 0 帧".into())
+                } else {
+                    CheckVerdict::Pass
+                };
+                let measured = measured_frame_rate(frames, timed_secs);
+                report.frame_rate = judge_frame_rate(declared, measured, report.duration_sec);
+            }
+            Err(e) => {
+                report.decodable = CheckVerdict::Unknown(format!("无法解码抽检：{e}"));
+                report.frame_rate = CheckVerdict::Unknown("缺少实测帧数".into());
+            }
         }
     }
 
     // 5) 黑屏 / 静音（告警级，不进 suspect）
     if cfg.check_black_silence {
-        report.black = match detect_black(&cfg.ffmpeg, path, cfg.timeout) {
-            Ok(spans) => judge_black(&spans),
-            Err(e) => CheckVerdict::Unknown(format!("黑屏检测失败：{e}")),
-        };
-        // Agora 等音视频分轨源可能整组无音频：此时 silencedetect 没有音频输入，
-        // ffmpeg 会报 `Output file does not contain any stream`（退出码 234）。
-        // 无音频不是「静音检测失败」，直接跳过，由 audio 检查给出 warning。
-        let has_audio = probe.as_ref().map(|p| p.audio().is_some()).unwrap_or(true);
-        report.silence = if has_audio {
-            match detect_silence(&cfg.ffmpeg, path, cfg.timeout) {
-                Ok(spans) => judge_silence(&spans),
-                Err(e) => CheckVerdict::Unknown(format!("静音检测失败：{e}")),
-            }
+        if fast_path {
+            // 大文件不跑两遍全量解码扫黑屏/静音：保留为 Unknown 便于诊断，
+            // 不把「没扫」冒充为通过。
+            report.black = CheckVerdict::Unknown("大文件快检跳过全量黑屏检测".into());
+            report.silence = CheckVerdict::Unknown("大文件快检跳过全量静音检测".into());
         } else {
-            CheckVerdict::Unknown("无音频轨，跳过静音检测".into())
-        };
+            report.black = match detect_black(&cfg.ffmpeg, path, cfg.timeout) {
+                Ok(spans) => judge_black(&spans),
+                Err(e) => CheckVerdict::Unknown(format!("黑屏检测失败：{e}")),
+            };
+            // Agora 等音视频分轨源可能整组无音频：此时 silencedetect 没有音频输入，
+            // ffmpeg 会报 `Output file does not contain any stream`（退出码 234）。
+            // 无音频不是「静音检测失败」，直接跳过，由 audio 检查给出 warning。
+            let has_audio = probe.as_ref().map(|p| p.audio().is_some()).unwrap_or(true);
+            report.silence = if has_audio {
+                match detect_silence(&cfg.ffmpeg, path, cfg.timeout) {
+                    Ok(spans) => judge_silence(&spans),
+                    Err(e) => CheckVerdict::Unknown(format!("静音检测失败：{e}")),
+                }
+            } else {
+                CheckVerdict::Unknown("无音频轨，跳过静音检测".into())
+            };
+        }
     }
 
     report
@@ -827,6 +966,25 @@ mod tests {
             ..Default::default()
         };
         assert!(report.is_suspect(), "帧率降级必须进 suspect 判定");
+    }
+
+    #[test]
+    fn fast_path_selection_and_sampling_windows() {
+        assert!(!needs_fast_path(Some(60.0), 10 * 1024 * 1024));
+        assert!(needs_fast_path(Some(121.0), 10 * 1024 * 1024));
+        assert!(needs_fast_path(Some(10.0), FULL_DECODE_MAX_BYTES + 1));
+        assert!(!needs_fast_path(None, 10 * 1024 * 1024));
+
+        let w = sample_windows(600.0);
+        assert_eq!(w.len(), 3, "首/中/尾三段");
+        assert_eq!(w[0], (0.0, SAMPLE_WINDOW_SECS));
+        assert!(w[1].0 > 200.0 && w[1].0 < 400.0);
+        assert!(w[2].0 > 590.0);
+        for (start, win) in &w {
+            assert!(*start >= 0.0 && *start + *win <= 600.0 + 1e-6);
+        }
+        assert_eq!(sample_windows(1.0), vec![(0.0, 1.0)]);
+        assert!(sample_windows(0.0).is_empty());
     }
 
     #[test]

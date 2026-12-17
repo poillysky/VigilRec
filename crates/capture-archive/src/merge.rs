@@ -1052,10 +1052,51 @@ fn build_plan(kept: &[PartFile], probed_secs: &[Option<f64>]) -> Option<Preserve
         }
     }
     // 2) 墙钟跨度；3) 墙钟也不可用时 `plan_preserved` 内部退化为按片时长累加。
-    let starts: Vec<Option<i64>> = kept
+    let media_ms = |i: usize| -> i64 {
+        probed_secs
+            .get(i)
+            .and_then(|v| *v)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 1000.0).round() as i64)
+            .unwrap_or(0)
+    };
+    let mut starts: Vec<Option<i64>> = kept
         .iter()
         .map(|p| (p.started_ms > 0).then_some(p.started_ms))
         .collect();
+    // 旧台账/恢复记录可能只缺起点但有结束时刻：先用 `ended_ms - 本片时长` 反推，
+    // 避免整组掉进「按片时长累加」退化口径把真实空洞压掉。
+    for (i, p) in kept.iter().enumerate() {
+        if starts[i].is_none() {
+            if let Some(end) = p.ended_ms.filter(|e| *e > 0) {
+                let dur = media_ms(i);
+                if dur > 0 {
+                    starts[i] = Some(end.saturating_sub(dur));
+                }
+            }
+        }
+    }
+    // 仍缺起点（既无起点又无结束时刻）时，用相邻已知起点的分片按媒体时长补齐。
+    for i in (0..kept.len()).rev() {
+        if starts[i].is_none() {
+            if let Some(next) = starts.get(i + 1).copied().flatten() {
+                let dur = media_ms(i);
+                if dur > 0 {
+                    starts[i] = Some(next.saturating_sub(dur));
+                }
+            }
+        }
+    }
+    for i in 1..kept.len() {
+        if starts[i].is_none() {
+            if let Some(prev) = starts[i - 1] {
+                let dur = media_ms(i - 1);
+                if dur > 0 {
+                    starts[i] = Some(prev.saturating_add(dur));
+                }
+            }
+        }
+    }
     let plan = plan_preserved(&starts, probed_secs);
     if plan.degraded > 0 {
         tracing::warn!(
@@ -2470,6 +2511,28 @@ mod tests {
         let plan = build_plan(&accum, &durs).expect("退化口径仍应给出计划");
         assert_eq!(plan.offsets_ms, vec![0, 2_000], "末路退化：按片时长累加");
         assert_eq!(plan.degraded, 1, "退化必须记账（调用方据此 WARN）");
+    }
+
+    #[test]
+    fn build_plan_derives_missing_wall_clock_from_ended_or_neighbor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |n: &str| dir.path().join(n);
+        let durs = [Some(2.0f64), Some(2.0)];
+
+        // 第二片缺起点、但有 ended_ms：反推起点，不再退化。
+        let mut second = part(2, 0, 2.0, &path("b.mp4"));
+        second.ended_ms = Some(9_000);
+        let plan =
+            build_plan(&[part(1, 4_000, 2.0, &path("a.mp4")), second], &durs).expect("应给出计划");
+        assert_eq!(plan.offsets_ms, vec![0, 3_000]);
+        assert_eq!(plan.degraded, 0, "ended_ms 反推成功不应再判退化");
+
+        // 首片缺起止、下一片起点已知：用下一片起点倒推。
+        let first = part(1, 0, 2.0, &path("c.mp4"));
+        let plan =
+            build_plan(&[first, part(2, 4_000, 2.0, &path("d.mp4"))], &durs).expect("应给出计划");
+        assert_eq!(plan.offsets_ms, vec![0, 2_000]);
+        assert_eq!(plan.degraded, 0, "邻居倒推成功不应再判退化");
     }
 
     /// 清单回退（人为插入不单调值）→ 整组回落墙钟口径，绝不产出倒退时间轴。

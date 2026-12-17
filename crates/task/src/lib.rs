@@ -183,6 +183,14 @@ impl TaskSet {
         self.inner.cancel.is_cancelled()
     }
 
+    /// 任务集是否已进入停止阶段（已取消或已完成关闭）。
+    ///
+    /// 关闭收尾期间仍可能有任务在跑（如录制收尾触发滚动合并），新任务应先查
+    /// 这里再决定是否 `spawn`，避免关闭后仍启动后台任务并刷告警。
+    pub fn is_stopping(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst) || self.inner.cancel.is_cancelled()
+    }
+
     /// 等该组被取消（供 `select!` 使用）。
     pub async fn cancelled(&self) {
         self.inner.cancel.wait().await;

@@ -28,15 +28,28 @@ export function SmartCover({
   className?: string
   referrerPolicy?: 'no-referrer' | 'origin'
 }) {
-  const [times, setTimes] = useState(0)
-  const [failed, setFailed] = useState(false)
+  const [state, setState] = useState<{ src: string; times: number; failed: boolean }>({
+    src,
+    times: 0,
+    failed: false,
+  })
   const timer = useRef<number | null>(null)
 
+  // 用「状态里记住 src」派生重置，避免 src 变化时 setState 触发级联渲染或靠换
+  // key 重挂载（重挂载会让 <img> 先空一帧再加载，封面刷新就闪烁）。
+  const same = state.src === src
+  const times = same ? state.times : 0
+  const failed = same ? state.failed : false
+
+  // src 变化或卸载时清理旧的重试定时器（不在这里 setState）。
   useEffect(() => {
     return () => {
-      if (timer.current !== null) window.clearTimeout(timer.current)
+      if (timer.current !== null) {
+        window.clearTimeout(timer.current)
+        timer.current = null
+      }
     }
-  }, [])
+  }, [src])
 
   const url = times > 0 ? `${src}${src.includes('?') ? '&' : '?'}_r=${times}` : src
 
@@ -48,10 +61,12 @@ export function SmartCover({
       if (timer.current !== null) return
       timer.current = window.setTimeout(() => {
         timer.current = null
-        setTimes((n) => n + 1)
+        setState((prev) =>
+          prev.src === src ? { ...prev, times: prev.times + 1 } : { src, times: 0, failed: false },
+        )
       }, RETRY_DELAYS[times])
     },
-    [times],
+    [src, times],
   )
 
   if (failed) {
@@ -69,7 +84,9 @@ export function SmartCover({
       referrerPolicy={referrerPolicy}
       className={className}
       onLoad={onLoad}
-      onError={() => setFailed(true)}
+      onError={() =>
+        setState((prev) => (prev.src === src ? { ...prev, failed: true } : prev))
+      }
     />
   )
 }

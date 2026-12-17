@@ -272,7 +272,7 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
             tokio::pin!(stream);
             tokio::select! {
                 r = &mut stream => r,
-                _ = wait_for_idle(activity.clone(), stall_ms, give_up_ms) => Err(
+                _ = wait_for_idle(activity.clone(), stall_ms, give_up_ms, idle_rounds < 2) => Err(
                     NetError::Timeout(format!("FLV 连续 {rw_sec} 秒没有收到数据"))
                 ),
             }
@@ -326,12 +326,51 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
                 ));
             }
             Err(e) => {
+                // `FlvSink::on_head` 会把非 200 响应转成 `NetError::Status` 抛出，
+                // 所以 404/410 实际走到这里而不是上面的 `Ok(head)` 分支。必须按
+                // 状态码处理：下播返回 404 不是网络抖动，不能反复重连 30 轮刷 WARN。
+                if let NetError::Status { status, .. } = &e {
+                    let status = *status;
+                    sink.end_connection();
+                    if matches!(status, 404 | 410) {
+                        not_found_rounds += 1;
+                        idle_rounds = 0;
+                        if not_found_rounds >= NOT_FOUND_LIMIT {
+                            let (bytes, fragments) = sink.close();
+                            return Err(StreamEnd::protocol(
+                                MediaEnd::StreamEnded,
+                                "stream_ended",
+                                format!(
+                                    "连续 {not_found_rounds} 次 HTTP {status}，流已撤下（已落盘 {bytes} 字节 / {fragments} 片）"
+                                ),
+                            )
+                            .with_retryable(false));
+                        }
+                        tokio::time::sleep(Duration::from_millis(backoff)).await;
+                        backoff = (backoff * 2).min(max_backoff_ms);
+                        continue;
+                    }
+                    sink.close();
+                    return Err(StreamEnd::infra(
+                        MediaEnd::Fatal,
+                        "flv_http_error",
+                        format!("FLV 取流返回 {status}"),
+                    ));
+                }
                 not_found_rounds = 0;
                 if job.cancel.is_cancelled() {
                     break;
                 }
                 idle_rounds += 1;
-                tracing::warn!(error = %e, rounds = idle_rounds, "FLV 连接中断，准备重连");
+                if idle_rounds <= 2 {
+                    tracing::warn!(error = %e, rounds = idle_rounds, "FLV 连接中断，准备重连");
+                } else {
+                    tracing::debug!(
+                        error = %e,
+                        rounds = idle_rounds,
+                        "FLV 连接中断，准备重连（后续轮次降为 debug）"
+                    );
+                }
                 // 错误中断同样必须复位拼接器：否则 header_sent 仍为 true、splicing 仍为
                 // false，下条连接会被当成「同一连接的续接」直接从断点继续 next_tag，
                 // 而缓冲头部残留的是断连瞬间的半个 tag → next_tag 读到垃圾 tag 长度，
@@ -371,7 +410,7 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
 }
 
 /// 等到读流闲置超过 `give_up_ms` 才返回；越过 `stall_ms` 先记一次告警。
-async fn wait_for_idle(activity: Arc<AtomicI64>, stall_ms: u64, give_up_ms: u64) {
+async fn wait_for_idle(activity: Arc<AtomicI64>, stall_ms: u64, give_up_ms: u64, warn: bool) {
     let mut warned = false;
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -382,7 +421,11 @@ async fn wait_for_idle(activity: Arc<AtomicI64>, stall_ms: u64, give_up_ms: u64)
         }
         if !warned && idle_ms >= stall_ms {
             warned = true;
-            tracing::warn!(idle_ms, "FLV 读流停滞，超过告警阈值");
+            if warn {
+                tracing::warn!(idle_ms, "FLV 读流停滞，超过告警阈值");
+            } else {
+                tracing::debug!(idle_ms, "FLV 读流停滞（重试轮次较多，降为 debug）");
+            }
         }
     }
 }

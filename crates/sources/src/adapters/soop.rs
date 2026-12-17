@@ -656,16 +656,29 @@ fn unescape_js(s: &str) -> String {
 }
 
 /// 在播截图归一：`//liveimg...` 补 `https:`；下播占位图（blind_background）不用。
+///
+/// 链接末尾的 `?<随机数字>` 是上游每次探测都变的缓存破坏参数，同一张图会
+/// 变成不同 URL：保留它会让房间封面每次探测都变，前端封面 key 变化后重挂载
+/// 闪烁，还会打穿 `/api/cover` 的按 URL 缓存。统一去掉 query/fragment。
 fn normalize_thumb(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() || raw.contains("blind_background") {
         return None;
     }
-    Some(
-        raw.strip_prefix("//")
-            .map(|r| format!("https://{r}"))
-            .unwrap_or_else(|| raw.to_string()),
-    )
+    let full = raw
+        .strip_prefix("//")
+        .map(|r| format!("https://{r}"))
+        .unwrap_or_else(|| raw.to_string());
+    let clean = full
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(full.as_str())
+        .trim_end_matches('/');
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
 }
 
 /// 页面口径合并：页面 `nBroadNo` 优先，缺失才回退路径场次号。
@@ -2029,7 +2042,12 @@ mod tests {
         assert_eq!(parse_window_string(body, "szBjNick"), "sook's nick");
         assert_eq!(
             normalize_thumb(&parse_window_string(body, "szBroadThumPath")).unwrap(),
-            "https://liveimg.sooplive.com/m/297557133?x=1"
+            "https://liveimg.sooplive.com/m/297557133"
+        );
+        // 上游随机 query 每次探测都会变：归一后必须得到同一个稳定封面 URL。
+        assert_eq!(
+            normalize_thumb("//liveimg.sooplive.com/m/299370083?269").unwrap(),
+            normalize_thumb("//liveimg.sooplive.com/m/299370083?493").unwrap()
         );
         // 下播占位图不用。
         assert_eq!(

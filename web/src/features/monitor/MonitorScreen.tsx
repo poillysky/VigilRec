@@ -332,7 +332,6 @@ function MonitorHub({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: ()
                   <span className="relative shrink-0">
                     {cover ? (
                       <SmartCover
-                        key={cover}
                         src={cover}
                         referrerPolicy="no-referrer"
                         className={cn(

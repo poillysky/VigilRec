@@ -314,7 +314,7 @@ export function CandidatePickerPage({
               >
                 <div className="relative aspect-[4/3] w-full bg-[var(--ios-fill)]">
                   {src ? (
-                    <SmartCover key={src} src={src} className="h-full w-full object-cover" />
+                    <SmartCover src={src} className="h-full w-full object-cover" />
                   ) : (
                     <span className="flex h-full w-full items-center justify-center opacity-30">
                       <Video size={20} strokeWidth={1.6} />
