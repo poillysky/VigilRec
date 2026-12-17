@@ -32,7 +32,8 @@ impl Default for LogConfig {
 
 /// 初始化 tracing 全局 subscriber（幂等：重复调用直接返回 false）。
 ///
-/// - 控制台 layer：跟随 `RUST_LOG`（默认 info），带本地毫秒时间。
+/// - 控制台 layer（Docker `docker logs` 看到的那一路）：跟随 `RUST_LOG`（默认 info），
+///   使用 [`ConsoleFormat`] 输出中文级别、本地可读时间与紧凑源码位置。
 /// - 文件 layer（`dir` 非空时）：固定 INFO 级、JSON 格式、带 `file:line`，便于滚动采集。
 /// - 两个 layer 的输出都过 [`RedactingWriter`]：日志里不得出现 Cookie / Token / 密码 / 代理凭据
 ///   （20-执行与运维 §5、22-代理与网络穿透 §7）。
@@ -44,15 +45,12 @@ pub fn init_logging(cfg: &LogConfig) -> bool {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-    // 控制台 layer（本地时间毫秒 + 文件名:行号）。关 ANSI：颜色码会把
-    // `\x1b[3mpassword\x1b[0m=` 拆开，值里的凭据扫不出来；终端可读性换安全。
+    // 控制台 layer：布局与配色由 ConsoleFormat 自己负责（中文级别/时间/位置），
+    // 关闭 fmt 自带 ANSI 只影响字段值内部的转义清理，不会关掉自定义配色。
     let console = tracing_subscriber::fmt::layer()
+        .event_format(ConsoleFormat::from_env())
         .with_ansi(false)
-        .with_writer(RedactingMakeWriter(std::io::stderr))
-        .with_timer(LocalTimer)
-        .with_file(true)
-        .with_line_number(true)
-        .with_target(false);
+        .with_writer(RedactingMakeWriter(std::io::stderr));
 
     if cfg.dir.is_empty() {
         let reg = tracing_subscriber::registry()
@@ -77,6 +75,141 @@ pub fn init_logging(cfg: &LogConfig) -> bool {
         .with(console)
         .with(file_layer);
     tracing::subscriber::set_global_default(reg).is_ok()
+}
+
+/// 控制台日志格式：`2026-12-17 11:00:00.123 │ 信息 │ 消息 key=value  app/lib.rs:42`
+///
+/// 面向 `docker logs` 人工排查：
+/// - 时间用本地 `YYYY-MM-DD HH:MM:SS.mmm`（不带 T/时区后缀），一眼能读；
+/// - 级别用中文徽标 + ANSI 配色（错误红 / 警告黄 / 信息绿 / 调试蓝 / 追踪紫）；
+/// - 源码位置缩写为 `<crate>/<file>:<line>`，放行尾灰色，不打断正文；
+/// - 设置 `NO_COLOR` 或 `TERM=dumb` 时输出纯文本，方便重定向与采集。
+///
+/// 颜色码只包在时间/级别/位置等整段外侧，正文保持连续，[`RedactingWriter`]
+/// 仍能按 `key=value` 识别并脱敏凭据。
+#[derive(Clone, Copy, Debug)]
+pub struct ConsoleFormat {
+    color: bool,
+}
+
+impl ConsoleFormat {
+    /// 按运行环境决定是否着色。
+    pub fn from_env() -> Self {
+        let no_color = std::env::var_os("NO_COLOR").is_some();
+        let dumb_term = std::env::var("TERM").is_ok_and(|t| t.eq_ignore_ascii_case("dumb"));
+        Self {
+            color: !no_color && !dumb_term,
+        }
+    }
+
+    /// 显式指定是否着色（测试与嵌入场景用）。
+    pub fn with_color(color: bool) -> Self {
+        Self { color }
+    }
+}
+
+const ANSI_RESET: &str = "\x1b[0m";
+const ANSI_DIM: &str = "\x1b[2m";
+const ANSI_TIME: &str = "\x1b[2;36m";
+
+/// 中文级别徽标（统一两字宽，列对齐）。
+fn console_level_label(level: &tracing::Level) -> &'static str {
+    if *level == tracing::Level::ERROR {
+        "错误"
+    } else if *level == tracing::Level::WARN {
+        "警告"
+    } else if *level == tracing::Level::INFO {
+        "信息"
+    } else if *level == tracing::Level::DEBUG {
+        "调试"
+    } else {
+        "追踪"
+    }
+}
+
+/// 级别对应的 ANSI 颜色。
+fn console_level_color(level: &tracing::Level) -> &'static str {
+    if *level == tracing::Level::ERROR {
+        "\x1b[1;31m"
+    } else if *level == tracing::Level::WARN {
+        "\x1b[1;33m"
+    } else if *level == tracing::Level::INFO {
+        "\x1b[1;32m"
+    } else if *level == tracing::Level::DEBUG {
+        "\x1b[1;34m"
+    } else {
+        "\x1b[1;35m"
+    }
+}
+
+/// 控制台时间戳：本地 `YYYY-MM-DD HH:MM:SS.mmm`。
+pub fn console_timestamp(ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(ms).single() {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        None => format!("{ms}ms"),
+    }
+}
+
+/// 把源码路径缩成 `<crate>/<file>:<line>`，避免长路径挤占日志正文。
+fn short_source(file: &str, line: Option<u32>) -> String {
+    let mut out = if let Some(rest) = file.strip_prefix("crates/") {
+        match rest.split_once("/src/") {
+            Some((krate, path)) => format!("{krate}/{path}"),
+            None => rest.to_string(),
+        }
+    } else {
+        file.to_string()
+    };
+    if let Some(line) = line {
+        out.push_str(&format!(":{line}"));
+    }
+    out
+}
+
+impl<S, N> tracing_subscriber::fmt::format::FormatEvent<S, N> for ConsoleFormat
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::format::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        use tracing_subscriber::fmt::format::FormatFields as _;
+
+        let meta = event.metadata();
+        let paint = |code: &'static str| if self.color { code } else { "" };
+
+        write!(writer, "{}", paint(ANSI_TIME))?;
+        writer.write_str(&console_timestamp(crate::clock::wall_ms()))?;
+        write!(writer, "{}", paint(ANSI_RESET))?;
+
+        write!(writer, "{} │ {}", paint(ANSI_DIM), paint(ANSI_RESET))?;
+        write!(
+            writer,
+            "{}{}{}",
+            paint(console_level_color(meta.level())),
+            console_level_label(meta.level()),
+            paint(ANSI_RESET)
+        )?;
+        write!(writer, "{} │ {}", paint(ANSI_DIM), paint(ANSI_RESET))?;
+
+        ctx.format_fields(writer.by_ref(), event)?;
+
+        if let Some(file) = meta.file() {
+            write!(
+                writer,
+                "{}  {}{}",
+                paint(ANSI_DIM),
+                short_source(file, meta.line()),
+                paint(ANSI_RESET)
+            )?;
+        }
+        writeln!(writer)
+    }
 }
 
 /// 按行缓冲并脱敏的 writer 工厂。
@@ -407,6 +540,68 @@ mod tests {
     #[test]
     fn local_timestamp_never_panics_on_out_of_range() {
         assert_eq!(format_local_ms(i64::MAX), format!("{}ms", i64::MAX));
+    }
+
+    #[test]
+    fn console_labels_are_chinese_and_timestamp_is_readable() {
+        assert_eq!(console_level_label(&tracing::Level::ERROR), "错误");
+        assert_eq!(console_level_label(&tracing::Level::WARN), "警告");
+        assert_eq!(console_level_label(&tracing::Level::INFO), "信息");
+        assert_eq!(console_level_label(&tracing::Level::DEBUG), "调试");
+        assert_eq!(console_level_label(&tracing::Level::TRACE), "追踪");
+        let ts = console_timestamp(1_796_509_020_123);
+        assert!(ts.len() >= 23, "应带完整日期毫秒：{ts}");
+        assert!(!ts.contains('T'), "控制台时间不用 ISO 的 T：{ts}");
+        assert_eq!(
+            short_source("crates/app/src/engine/run.rs", Some(42)),
+            "app/engine/run.rs:42"
+        );
+        assert_eq!(
+            short_source("bins/vigilrecd/src/main.rs", None),
+            "bins/vigilrecd/src/main.rs"
+        );
+    }
+
+    #[test]
+    fn console_format_paints_level_and_scrubs_secrets() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::prelude::*;
+
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        struct SinkWriter(Arc<Mutex<Vec<u8>>>);
+        impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for Sink {
+            type Writer = SinkWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                SinkWriter(self.0.clone())
+            }
+        }
+        impl Write for SinkWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .event_format(ConsoleFormat::with_color(true))
+                .with_ansi(false)
+                .with_writer(RedactingMakeWriter(sink.clone())),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(room = "abc", password = "PLAINTEXTPASSWORD123", "测试消息");
+        });
+        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("信息"), "应输出中文级别：{out}");
+        assert!(out.contains("测试消息"), "应保留中文消息：{out}");
+        assert!(out.contains("room"), "应保留普通字段：{out}");
+        assert!(!out.contains("PLAINTEXTPASSWORD123"), "凭据必须脱敏：{out}");
     }
 
     #[test]
