@@ -195,9 +195,10 @@ impl Engine {
             if let Err(end) = result {
                 match lifecycle::decide(end.kind, None) {
                     lifecycle::Action::LiveNoMedia => {
-                        // 平台在播但拿不到视频：第一场报错 + 告警，后续只留 WARN
-                        // 和错误快照（供调度器 5 分钟冷却）。主播下播后平台状态
-                        // 常滞后，不能把这种不一致无限刷成 PermanentError。
+                        // 平台在播但暂时拿不到视频：这是**可恢复**状态（旧地址过期、
+                        // 平台状态滞后、CDN 抖动），不能报 PermanentError（「不可恢复
+                        // 错误」）。保留错误快照与 WARN 日志 + 轻量退避告警，由调度器
+                        // 冷却后自动重探恢复。
                         engine.rooms.note_no_media(&id);
                         let streak = engine.rooms.bump_no_media(&id);
                         if streak == 1 {
@@ -206,9 +207,12 @@ impl Engine {
                             let host = engine.runtime.get(&id).host_name;
                             engine
                                 .alert(
-                                    AlertKind::PermanentError,
+                                    AlertKind::RoomBackoff,
                                     &id,
-                                    &format!("{host} 在线但取不到视频流：{}", end.message),
+                                    &format!(
+                                        "{host} 在线但暂未取到视频流，自动重试：{}",
+                                        end.message
+                                    ),
                                 )
                                 .await;
                         } else {
@@ -674,7 +678,10 @@ impl Engine {
             }
             StreamPlan::Dash(dash) => self.record_dash(&run_ctx, dash).await,
             StreamPlan::Direct(direct) => self.record_direct(&run_ctx, direct).await,
-            StreamPlan::Flv(flv) => self.record_flv(&run_ctx, flv).await,
+            StreamPlan::Flv(flv) => {
+                let resolver = drivers::adapter_flv_resolver(&adapter, &ctx, &room, &probe);
+                self.record_flv(&run_ctx, flv, Some(resolver)).await
+            }
             StreamPlan::Rtmp(rtmp) => self.record_rtmp(&run_ctx, rtmp, &profile).await,
             StreamPlan::Native(native) => self.record_native(&run_ctx, native, &profile).await,
             // 分轨驱动按 uid 分多路落盘（docs/04 §4）；绝不能拿网页混流顶替，

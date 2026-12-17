@@ -101,6 +101,11 @@ pub struct FlvJob {
     pub client: Arc<dyn HttpClient>,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// 重连前重新解析取流地址的刷新器（HLS `PlaylistResolver` 的 FLV 对等物）。
+    ///
+    /// 抖音等平台 FLV 直链带时效、会随 CDN 轮换；没有它时长录断线后只能拿
+    /// 旧地址重试到判死。`None` 表示不刷新（只用于不支持重解析的调用方）。
+    pub resolver: Option<Arc<dyn FlvResolver>>,
     pub media: PathBuf,
     pub max_duration_sec: i64,
     pub max_size_mb: i64,
@@ -129,6 +134,29 @@ pub struct FlvJob {
     /// 当前分片写线程的进度账本槽（UI 实时字节用）；`None` 时退化为文件大小。
     pub progress: Option<ProgressSlot>,
     pub cancel: CancelFlag,
+}
+
+/// 重连时重新解析 FLV 取流地址的结果（与 HLS `PlaylistRefresh` 对齐）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlvRefresh {
+    /// 拿到新的取流地址与请求头。
+    Swapped {
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+    /// 平台确认当前不可播（下播/私密/限流等）：本场按正常结束收尾。
+    NotRecordable(String),
+    /// 平台可播但没有返回 FLV 地址（例如降级到 HLS）：继续旧地址重试。
+    NoUrl(String),
+    /// 重新解析本身失败（探测/网络错误）：继续旧地址重试。
+    Failed(String),
+}
+
+/// FLV 取流地址刷新器（由引擎注入，capture-core 不依赖平台适配层）。
+#[async_trait::async_trait]
+pub trait FlvResolver: Send + Sync {
+    /// 重新探活并解析 FLV 地址。
+    async fn re_resolve(&self) -> FlvRefresh;
 }
 
 /// part 边界回调：驱动所在线程同步调用，**不能阻塞**（实现方只做一次库写入）。
@@ -258,6 +286,11 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
     let mut idle_rounds = 0u32;
     let mut not_found_rounds = 0u32;
     let idle_limit = idle_reconnect_limit(job.max_retries);
+    let resolver = job.resolver.clone();
+    // 重连期间地址可被 resolver 替换；headers 只在刷新返回非空时一起更新。
+    let mut active_url = job.url.clone();
+    let mut active_headers = job.headers.clone();
+    let mut last_error = String::new();
 
     loop {
         if job.cancel.is_cancelled() || sink.finished {
@@ -268,7 +301,9 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
         // 用 select 包住流式下载而不是给整条流设总超时——总超时会把正常直播
         // 在固定秒数后掐断。
         let outcome = {
-            let stream = job.client.get_stream(&job.url, &job.headers, &mut sink);
+            let stream = job
+                .client
+                .get_stream(&active_url, &active_headers, &mut sink);
             tokio::pin!(stream);
             tokio::select! {
                 r = &mut stream => r,
@@ -287,98 +322,155 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
                 format!("FLV 收尾余量解析失败：{e}"),
             ));
         }
+
+        // 单一口径的三类计数：
+        // - idle_rounds：所有「本轮没有写出任何新媒体」的失败都累加（退出依据）；
+        // - not_found_rounds：仅连续 404/410 累加，其余结果清零（快速收尾快路径）；
+        // - backoff：写出过数据的连接成功后复位，避免长录断线后卡在最大退避。
+        let mut should_refresh = false;
         match outcome {
             Ok(head) if head.status == 200 => {
                 not_found_rounds = 0;
                 // 正常收尾（服务器关闭连接）：直播流只有下播才会走到这里。
                 if sink.written_this_connection == 0 {
                     idle_rounds += 1;
+                    last_error = "连接正常关闭但没有新媒体数据".to_string();
                 } else {
                     idle_rounds = 0;
+                    backoff = RECONNECT_BACKOFF_MIN_MS.min(max_backoff_ms);
                 }
                 sink.end_connection();
             }
             Ok(head) if matches!(head.status, 404 | 410) => {
                 // CDN 明确回答「没有这个流」= 主播下播/流已被撤下（抖音下播后
-                // 原 FLV 地址立刻回 404）。这是**正常结束**而不是错误，也不该
-                // 刷 WARN 重连：连续 [`NOT_FOUND_LIMIT`] 次仍是 404 就按流结束
-                // 收尾，交给编排层重探一次定性（[`is_no_media_end`]）。
+                // 原 FLV 地址立刻回 404），也可能是旧直链过期。先尝试刷新地址，
+                // 刷新出新地址就把连续 404 计数归零；刷新无效则到达阈值快速收尾。
                 sink.end_connection();
                 not_found_rounds += 1;
-                if not_found_rounds >= NOT_FOUND_LIMIT {
+                idle_rounds += 1;
+                last_error = format!("HTTP {}", head.status);
+                should_refresh = true;
+            }
+            Ok(head) => {
+                // 403/429/5xx 等非 200：可能只是直链 token 过期或 CDN 抖动，
+                // 不再立即判死；先刷新地址，按统一重试预算收敛。
+                sink.end_connection();
+                not_found_rounds = 0;
+                idle_rounds += 1;
+                last_error = format!("HTTP {}", head.status);
+                should_refresh = idle_rounds == 1 || idle_rounds.is_multiple_of(3);
+                if idle_rounds <= 2 {
+                    tracing::warn!(
+                        status = head.status,
+                        rounds = idle_rounds,
+                        "FLV 取流返回非 200，刷新地址后重试"
+                    );
+                } else {
+                    tracing::debug!(
+                        status = head.status,
+                        rounds = idle_rounds,
+                        "FLV 取流返回非 200，继续重试"
+                    );
+                }
+            }
+            Err(e) => {
+                // `FlvSink::on_head` 会把非 200 响应转成 `NetError::Status` 抛出，
+                // 所以 404/410 实际走到这里而不是上面的 `Ok(head)` 分支。
+                if let NetError::Status { status, .. } = &e {
+                    let status = *status;
+                    sink.end_connection();
+                    idle_rounds += 1;
+                    last_error = format!("HTTP {status}");
+                    if matches!(status, 404 | 410) {
+                        not_found_rounds += 1;
+                        should_refresh = true;
+                    } else {
+                        not_found_rounds = 0;
+                        should_refresh = idle_rounds == 1 || idle_rounds.is_multiple_of(3);
+                        if idle_rounds <= 2 {
+                            tracing::warn!(
+                                status,
+                                rounds = idle_rounds,
+                                "FLV 取流返回非 200，刷新地址后重试"
+                            );
+                        } else {
+                            tracing::debug!(
+                                status,
+                                rounds = idle_rounds,
+                                "FLV 取流返回非 200，继续重试"
+                            );
+                        }
+                    }
+                } else {
+                    not_found_rounds = 0;
+                    if job.cancel.is_cancelled() {
+                        break;
+                    }
+                    idle_rounds += 1;
+                    last_error = e.to_string();
+                    if idle_rounds <= 2 {
+                        tracing::warn!(error = %e, rounds = idle_rounds, "FLV 连接中断，准备重连");
+                    } else {
+                        tracing::debug!(
+                            error = %e,
+                            rounds = idle_rounds,
+                            "FLV 连接中断，准备重连（后续轮次降为 debug）"
+                        );
+                    }
+                    // 普通断流/超时：第 1 轮立即刷新（直链可能已过期），之后每
+                    // 3 轮刷新一次，既保证快速恢复又避免探测风暴。
+                    should_refresh = idle_rounds == 1 || idle_rounds.is_multiple_of(3);
+                    // 错误中断同样必须复位拼接器：否则 header_sent 仍为 true、splicing 仍为
+                    // false，下条连接会被当成「同一连接的续接」直接从断点继续 next_tag，
+                    // 而缓冲头部残留的是断连瞬间的半个 tag → next_tag 读到垃圾 tag 长度，
+                    // 从此永久错位（日志里那个恒定不变的 14600983）。begin_reconnect 会
+                    // 清 splicer.pending、重置 header_sent=false / drop_header=true，让下条
+                    // 连接重新吞文件头并对齐到 tag 边界。残留的半个 tag 本就无法补全，丢弃。
+                    sink.end_connection();
+                }
+            }
+        }
+
+        // 重连前刷新取流地址：成功换到新地址只清连续 404 计数（给新地址
+        // 机会），总零数据预算不清零，保证任何「刷新成功但新地址仍不可用」
+        // 组合都能在有限轮内收敛。
+        if should_refresh && !job.cancel.is_cancelled() {
+            match refresh_flv_source(
+                resolver.as_deref(),
+                &mut active_url,
+                &mut active_headers,
+                idle_rounds,
+            )
+            .await
+            {
+                RefreshOutcome::Swapped => {
+                    not_found_rounds = 0;
+                }
+                RefreshOutcome::NotRecordable(status) => {
                     let (bytes, fragments) = sink.close();
                     return Err(StreamEnd::protocol(
                         MediaEnd::StreamEnded,
                         "stream_ended",
                         format!(
-                            "连续 {not_found_rounds} 次 HTTP 404，流已撤下（已落盘 {bytes} 字节 / {fragments} 片）"
+                            "平台确认当前不可播（{status}），结束本次录制（已落盘 {bytes} 字节 / {fragments} 片）"
                         ),
                     )
                     .with_retryable(false));
                 }
+                RefreshOutcome::Same | RefreshOutcome::Unavailable => {}
             }
-            Ok(head) => {
-                sink.close();
-                return Err(StreamEnd::infra(
-                    MediaEnd::Fatal,
-                    "flv_http_error",
-                    format!("FLV 取流返回 {}", head.status),
-                ));
-            }
-            Err(e) => {
-                // `FlvSink::on_head` 会把非 200 响应转成 `NetError::Status` 抛出，
-                // 所以 404/410 实际走到这里而不是上面的 `Ok(head)` 分支。必须按
-                // 状态码处理：下播返回 404 不是网络抖动，不能反复重连 30 轮刷 WARN。
-                if let NetError::Status { status, .. } = &e {
-                    let status = *status;
-                    sink.end_connection();
-                    if matches!(status, 404 | 410) {
-                        not_found_rounds += 1;
-                        idle_rounds = 0;
-                        if not_found_rounds >= NOT_FOUND_LIMIT {
-                            let (bytes, fragments) = sink.close();
-                            return Err(StreamEnd::protocol(
-                                MediaEnd::StreamEnded,
-                                "stream_ended",
-                                format!(
-                                    "连续 {not_found_rounds} 次 HTTP {status}，流已撤下（已落盘 {bytes} 字节 / {fragments} 片）"
-                                ),
-                            )
-                            .with_retryable(false));
-                        }
-                        tokio::time::sleep(Duration::from_millis(backoff)).await;
-                        backoff = (backoff * 2).min(max_backoff_ms);
-                        continue;
-                    }
-                    sink.close();
-                    return Err(StreamEnd::infra(
-                        MediaEnd::Fatal,
-                        "flv_http_error",
-                        format!("FLV 取流返回 {status}"),
-                    ));
-                }
-                not_found_rounds = 0;
-                if job.cancel.is_cancelled() {
-                    break;
-                }
-                idle_rounds += 1;
-                if idle_rounds <= 2 {
-                    tracing::warn!(error = %e, rounds = idle_rounds, "FLV 连接中断，准备重连");
-                } else {
-                    tracing::debug!(
-                        error = %e,
-                        rounds = idle_rounds,
-                        "FLV 连接中断，准备重连（后续轮次降为 debug）"
-                    );
-                }
-                // 错误中断同样必须复位拼接器：否则 header_sent 仍为 true、splicing 仍为
-                // false，下条连接会被当成「同一连接的续接」直接从断点继续 next_tag，
-                // 而缓冲头部残留的是断连瞬间的半个 tag → next_tag 读到垃圾 tag 长度，
-                // 从此永久错位（日志里那个恒定不变的 14600983）。begin_reconnect 会
-                // 清 splicer.pending、重置 header_sent=false / drop_header=true，让下条
-                // 连接重新吞文件头并对齐到 tag 边界。残留的半个 tag 本就无法补全，丢弃。
-                sink.end_connection();
-            }
+        }
+
+        if not_found_rounds >= NOT_FOUND_LIMIT {
+            let (bytes, fragments) = sink.close();
+            return Err(StreamEnd::protocol(
+                MediaEnd::StreamEnded,
+                "stream_ended",
+                format!(
+                    "连续 {not_found_rounds} 次 HTTP 404/410，流已撤下（已落盘 {bytes} 字节 / {fragments} 片）"
+                ),
+            )
+            .with_retryable(false));
         }
         if idle_rounds >= idle_limit {
             let (bytes, fragments) = sink.close();
@@ -389,10 +481,13 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
                 MediaEnd::StreamEnded,
                 "stream_ended",
                 format!(
-                    "连续 {idle_rounds} 次重连都没有数据，判定流已结束（已落盘 {bytes} 字节 / {fragments} 片）"
+                    "连续 {idle_rounds} 次重连都没有数据，判定流已结束（最近错误：{last_error}；已落盘 {bytes} 字节 / {fragments} 片）"
                 ),
             )
             .with_retryable(false));
+        }
+        if job.cancel.is_cancelled() {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(backoff)).await;
         backoff = (backoff * 2).min(max_backoff_ms);
@@ -407,6 +502,69 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
         fragments,
         parts: sink.part_list.clone(),
     })
+}
+
+enum RefreshOutcome {
+    Swapped,
+    Same,
+    NotRecordable(String),
+    Unavailable,
+}
+
+/// 调 resolver 刷新 FLV 地址；拿到不同地址才替换 active_url。
+async fn refresh_flv_source(
+    resolver: Option<&dyn FlvResolver>,
+    active_url: &mut String,
+    active_headers: &mut Vec<(String, String)>,
+    rounds: u32,
+) -> RefreshOutcome {
+    let Some(resolver) = resolver else {
+        return RefreshOutcome::Unavailable;
+    };
+    match resolver.re_resolve().await {
+        FlvRefresh::Swapped { url, headers } => {
+            let url = url.trim().to_string();
+            if url.is_empty() {
+                tracing::debug!(rounds, "FLV 刷新返回空地址，继续旧地址重试");
+                return RefreshOutcome::Unavailable;
+            }
+            if url == *active_url {
+                tracing::debug!(
+                    rounds,
+                    url = %crate::hls::short_url(&url),
+                    "FLV 刷新仍返回同一地址"
+                );
+                return RefreshOutcome::Same;
+            }
+            tracing::info!(
+                rounds,
+                old = %crate::hls::short_url(active_url),
+                new = %crate::hls::short_url(&url),
+                "FLV 重连刷新：取流地址已换新"
+            );
+            *active_url = url;
+            if !headers.is_empty() {
+                *active_headers = headers;
+            }
+            RefreshOutcome::Swapped
+        }
+        FlvRefresh::NotRecordable(status) => {
+            tracing::warn!(rounds, status = %status, "FLV 刷新：平台确认当前不可播，结束本场");
+            RefreshOutcome::NotRecordable(status)
+        }
+        FlvRefresh::NoUrl(status) => {
+            tracing::debug!(
+                rounds,
+                status = %status,
+                "FLV 刷新：平台可播但未返回 FLV 地址，继续旧地址重试"
+            );
+            RefreshOutcome::Unavailable
+        }
+        FlvRefresh::Failed(error) => {
+            tracing::debug!(rounds, error = %error, "FLV 刷新失败，继续旧地址重试");
+            RefreshOutcome::Unavailable
+        }
+    }
 }
 
 /// 等到读流闲置超过 `give_up_ms` 才返回；越过 `stall_ms` 先记一次告警。
@@ -1053,6 +1211,7 @@ mod tests {
             client: Arc::new(HangingClient),
             url: "http://127.0.0.1/stream.flv".into(),
             headers: Vec::new(),
+            resolver: None,
             media: dir.path().join("idle.flv"),
             max_duration_sec: 0,
             max_size_mb: 0,
@@ -1121,6 +1280,7 @@ mod tests {
             client: Arc::new(GoneClient),
             url: "http://127.0.0.1/stream.flv".into(),
             headers: Vec::new(),
+            resolver: None,
             media: dir.path().join("gone.flv"),
             max_duration_sec: 0,
             max_size_mb: 0,
@@ -1136,5 +1296,199 @@ mod tests {
         let end = record_flv(job).await.unwrap_err();
         assert_eq!(end.code, "stream_ended");
         assert!(end.message.contains("404"), "{}", end.message);
+    }
+
+    /// 按调用序号返回预设失败的客户端（用于验证重试计数与地址刷新）。
+    enum Reply {
+        NotFound,
+        Timeout,
+    }
+
+    struct ScriptedClient {
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+        replies: Vec<Reply>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for ScriptedClient {
+        async fn get(
+            &self,
+            _url: &str,
+            _headers: &vigilrec_net::Headers,
+        ) -> Result<vigilrec_net::HttpResponse, NetError> {
+            Err(NetError::Request("测试未实现".into()))
+        }
+
+        async fn post(
+            &self,
+            _url: &str,
+            _headers: &vigilrec_net::Headers,
+            _body: Vec<u8>,
+        ) -> Result<vigilrec_net::HttpResponse, NetError> {
+            Err(NetError::Request("测试未实现".into()))
+        }
+
+        async fn head(
+            &self,
+            _url: &str,
+            _headers: &vigilrec_net::Headers,
+        ) -> Result<u16, NetError> {
+            Ok(0)
+        }
+
+        async fn get_stream(
+            &self,
+            url: &str,
+            _headers: &vigilrec_net::Headers,
+            _sink: &mut (dyn ChunkSink + Send),
+        ) -> Result<StreamHead, NetError> {
+            let idx = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(url.to_string());
+                calls.len() - 1
+            };
+            match self.replies.get(idx) {
+                Some(Reply::NotFound) => Err(NetError::Status {
+                    status: 404,
+                    url: String::new(),
+                }),
+                Some(Reply::Timeout) => Err(NetError::Timeout("测试超时".into())),
+                None => Err(NetError::Request("脚本已耗尽".into())),
+            }
+        }
+    }
+
+    struct FixedResolver {
+        reply: FlvRefresh,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl FlvResolver for FixedResolver {
+        async fn re_resolve(&self) -> FlvRefresh {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.reply.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_404_and_timeout_still_hits_idle_budget() {
+        // 404 与超时交替时，两个计数不能互相抵消导致无限重连：总零数据预算
+        // 必须照常累加并在 max_retries 后收敛。
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = ScriptedClient {
+            calls: calls.clone(),
+            replies: vec![
+                Reply::NotFound,
+                Reply::Timeout,
+                Reply::NotFound,
+                Reply::Timeout,
+            ],
+        };
+        let job = FlvJob {
+            client: Arc::new(client),
+            url: "http://127.0.0.1/old.flv".into(),
+            headers: Vec::new(),
+            resolver: None,
+            media: dir.path().join("mixed.flv"),
+            max_duration_sec: 0,
+            max_size_mb: 0,
+            max_retries: 4,
+            rw_timeout_sec: 1,
+            buf_size_kb: 0,
+            reconnect_delay_max: 1,
+            started_ms: 0,
+            on_part: None,
+            progress: None,
+            cancel: CancelFlag::new(),
+        };
+        let end = record_flv(job).await.unwrap_err();
+        assert_eq!(end.code, "stream_ended");
+        assert!(end.message.contains("连续 4 次"), "{}", end.message);
+        assert_eq!(calls.lock().unwrap().len(), 4, "不能继续重试或死循环");
+    }
+
+    #[tokio::test]
+    async fn reconnect_swaps_to_fresh_url_from_resolver() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = ScriptedClient {
+            calls: calls.clone(),
+            replies: vec![Reply::NotFound, Reply::Timeout],
+        };
+        let job = FlvJob {
+            client: Arc::new(client),
+            url: "http://127.0.0.1/old.flv".into(),
+            headers: Vec::new(),
+            resolver: Some(Arc::new(FixedResolver {
+                reply: FlvRefresh::Swapped {
+                    url: "http://127.0.0.1/new.flv".into(),
+                    headers: vec![("x-test".into(), "1".into())],
+                },
+                calls: resolver_calls.clone(),
+            })),
+            media: dir.path().join("swap.flv"),
+            max_duration_sec: 0,
+            max_size_mb: 0,
+            max_retries: 2,
+            rw_timeout_sec: 1,
+            buf_size_kb: 0,
+            reconnect_delay_max: 1,
+            started_ms: 0,
+            on_part: None,
+            progress: None,
+            cancel: CancelFlag::new(),
+        };
+        let end = record_flv(job).await.unwrap_err();
+        assert_eq!(end.code, "stream_ended");
+        let urls = calls.lock().unwrap().clone();
+        assert_eq!(
+            urls,
+            vec![
+                "http://127.0.0.1/old.flv".to_string(),
+                "http://127.0.0.1/new.flv".to_string(),
+            ],
+            "404 后必须用刷新出的新地址继续重连"
+        );
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn not_recordable_refresh_ends_as_stream_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resolver_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = ScriptedClient {
+            calls: calls.clone(),
+            replies: vec![Reply::NotFound],
+        };
+        let job = FlvJob {
+            client: Arc::new(client),
+            url: "http://127.0.0.1/old.flv".into(),
+            headers: Vec::new(),
+            resolver: Some(Arc::new(FixedResolver {
+                reply: FlvRefresh::NotRecordable("offline".into()),
+                calls: resolver_calls.clone(),
+            })),
+            media: dir.path().join("offline.flv"),
+            max_duration_sec: 0,
+            max_size_mb: 0,
+            max_retries: 30,
+            rw_timeout_sec: 1,
+            buf_size_kb: 0,
+            reconnect_delay_max: 1,
+            started_ms: 0,
+            on_part: None,
+            progress: None,
+            cancel: CancelFlag::new(),
+        };
+        let end = record_flv(job).await.unwrap_err();
+        assert_eq!(end.code, "stream_ended");
+        assert!(end.message.contains("不可播"), "{}", end.message);
+        assert_eq!(calls.lock().unwrap().len(), 1, "平台确认不可播后应立刻收尾");
+        assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

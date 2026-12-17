@@ -564,6 +564,17 @@ impl Engine {
                 context = %err.context,
                 "主播未出流（离线/未推流）"
             );
+        } else if matches!(
+            end.metric_code.as_str(),
+            "no_media_live" | "agora.no_media_live"
+        ) {
+            tracing::warn!(
+                layer = err.layer.as_str(),
+                code = err.code,
+                retryable = err.retryable,
+                context = %err.context,
+                "平台报在播但暂未取到流，按可恢复状态冷却重试"
+            );
         } else {
             tracing::error!(
                 layer = err.layer.as_str(),

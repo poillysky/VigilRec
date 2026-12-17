@@ -7,12 +7,96 @@ use super::super::helpers::*;
 use super::super::*;
 use super::RunCtx;
 
+use vigilrec_capture::flv_driver::{FlvRefresh, FlvResolver};
+
+/// 构造 FLV 重连地址刷新器（与 HLS `adapter_resolver` 同一路径）。
+///
+/// FLV 直链有时效/会换 CDN，长录断线后不能拿旧地址硬重试：
+/// 1. 快路径 `refresh_stream()` 直接换址（平台支持时）；
+/// 2. 慢路径 `probe()` → `resolve()` 重新拿 `StreamPlan::Flv`；
+/// 3. 平台确认不可播 → `NotRecordable`，交给驱动正常收尾。
+pub(super) fn adapter_flv_resolver(
+    adapter: &Arc<dyn SourceAdapter>,
+    ctx: &AdapterCtx,
+    room: &vigilrec_config::RoomConfig,
+    probe: &vigilrec_sources::Probe,
+) -> Arc<dyn FlvResolver> {
+    Arc::new(AdapterFlvResolver {
+        adapter: adapter.clone(),
+        ctx: ctx.clone(),
+        platform: room.platform.clone(),
+        url: room.url.clone(),
+        name: room.name.clone(),
+        room_id: probe
+            .opaque
+            .as_ref()
+            .and_then(|d| d.0.get("room_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    })
+}
+
+struct AdapterFlvResolver {
+    adapter: Arc<dyn SourceAdapter>,
+    ctx: AdapterCtx,
+    platform: String,
+    url: String,
+    name: String,
+    /// 本次录制开始时的直播房间号（BIGO `roomId`）；用于检测主播换场。
+    room_id: Option<String>,
+}
+
+#[async_trait]
+impl FlvResolver for AdapterFlvResolver {
+    async fn re_resolve(&self) -> FlvRefresh {
+        let roomref = RoomRef {
+            platform: &self.platform,
+            url: &self.url,
+            name: &self.name,
+        };
+        if let Some(plan) = self.adapter.refresh_stream(&self.ctx, &roomref).await {
+            return match plan {
+                StreamPlan::Flv(f) => FlvRefresh::Swapped {
+                    url: f.url,
+                    headers: f.headers,
+                },
+                other => FlvRefresh::NoUrl(other.protocol().to_string()),
+            };
+        }
+        match self.adapter.probe(&self.ctx, &roomref).await {
+            Ok(p) if p.live() => {
+                let current_room = p
+                    .opaque
+                    .as_ref()
+                    .and_then(|d| d.0.get("room_id"))
+                    .and_then(|v| v.as_str());
+                if let (Some(old), Some(new)) = (self.room_id.as_deref(), current_room) {
+                    if old != new {
+                        return FlvRefresh::NotRecordable("主播已换场次".to_string());
+                    }
+                }
+                match self.adapter.resolve(&self.ctx, &p).await {
+                    Ok(StreamPlan::Flv(f)) => FlvRefresh::Swapped {
+                        url: f.url,
+                        headers: f.headers,
+                    },
+                    Ok(other) => FlvRefresh::NoUrl(other.protocol().to_string()),
+                    Err(e) => FlvRefresh::Failed(e.to_string()),
+                }
+            }
+            Ok(p) => FlvRefresh::NotRecordable(p.status.as_str().to_string()),
+            Err(e) => FlvRefresh::Failed(e.to_string()),
+        }
+    }
+}
+
 impl Engine {
     /// FLV 直拉（HTTP-FLV）：驱动内部按 `max_duration`/`max_size_mb` 轮转切分。
     pub(super) async fn record_flv(
         self: &Arc<Self>,
         c: &RunCtx<'_>,
         flv: &vigilrec_sources::FlvPlan,
+        resolver: Option<Arc<dyn FlvResolver>>,
     ) -> Result<Recorded, StreamEnd> {
         // FLV 没有分片表，但会话记账的形状要与 HLS 一致，
         // 否则 `finalize_and_post` 得维护两套。
@@ -83,6 +167,7 @@ impl Engine {
                     client: c.client.clone(),
                     url: flv.url.clone(),
                     headers: flv.headers.clone(),
+                    resolver,
                     media: c.paths.media.clone(),
                     max_duration_sec: c.cfg.recorder.max_duration,
                     max_size_mb: c.cfg.recorder.max_size_mb,
