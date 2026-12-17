@@ -136,8 +136,18 @@ impl Engine {
 
         let mut merged = 0usize;
         for ((room_id, run_id), mut recs) in groups {
-            if self.is_running(&room_id) {
-                tracing::debug!(room_id, run_id, "房间在录，跳过启动补合并");
+            // 只跳过「这个 run 仍在录制」的组：同一房间可能已经在另一个新 run
+            // 里继续直播，旧 run 的已收尾分片若不补合并会一直压在 staging（实测
+            // 重启后旧 run 留着 1.2GB+ 分片等主播下播才动）。新 run 的 part 仍
+            // 在追加时其会话行还是 Recording / 无 ended_at，必须留给滚动合并。
+            let still_recording = self
+                .repo
+                .sessions_of_run(run_id)
+                .unwrap_or_default()
+                .iter()
+                .any(|s| s.status == vigilrec_state::models::SessionStatus::Recording);
+            if still_recording {
+                tracing::debug!(room_id, run_id, "run 仍在录，跳过启动补合并");
                 continue;
             }
             recs.sort_by_key(|s| (s.part_no, s.id));
