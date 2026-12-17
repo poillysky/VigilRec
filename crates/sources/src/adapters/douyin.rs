@@ -772,6 +772,12 @@ impl Douyin {
             Err(SourceError::RateLimited { .. }) => {
                 return Ok(Probe::offline("", crate::types::LiveStatus::RateLimited))
             }
+            // 上游业务码异常/解析失败属于「无法判定」：落 unknown 保留上次状态，
+            // 不挂面板红字、不计平台熔断；传输层错误仍按错误退避。
+            Err(SourceError::Upstream(msg)) => {
+                tracing::debug!(error = %msg, "抖音 web 探测无法判定，落 unknown");
+                return Ok(Probe::offline("", crate::types::LiveStatus::Unknown));
+            }
             Err(e) => return Err(e),
         };
         let r = &resp.data.data[0];
@@ -821,12 +827,13 @@ impl Douyin {
         room_id: &str,
         sec_uid: &str,
     ) -> Result<Probe, SourceError> {
-        let room = self
-            .app_room(ctx, "", room_id, sec_uid)
-            .await
-            .ok_or_else(|| {
-                SourceError::Upstream(format!("抖音 APP 通道未返回房间信息: room_id={room_id}"))
-            })?;
+        let Some(room) = self.app_room(ctx, "", room_id, sec_uid).await else {
+            tracing::debug!(
+                room_id,
+                "抖音 APP 通道未返回房间信息，探测无法判定，落 unknown"
+            );
+            return Ok(Probe::offline("", crate::types::LiveStatus::Unknown));
+        };
         let status = room_status(room.status, room.stream_url.has_any_pull(), false);
         Ok(Probe {
             status,

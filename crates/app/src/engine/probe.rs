@@ -71,11 +71,6 @@ impl Engine {
             .await
             .map_err(|e| (source_error_code(&e), e.to_string()))?;
         self.remember_source_id(room_id, &probe);
-        let host = if probe.streamer.is_empty() {
-            room.name.clone()
-        } else {
-            probe.streamer.clone()
-        };
         // 对齐参考 `actor.rs:650 refresh_probe`：录制中周期探测发现标题/主播变更时
         // 发 `title_changed` 事件（可观测性）。先取旧值再写，避免 update 闭包里再锁。
         let prev = self.runtime.get(room_id);
@@ -89,7 +84,10 @@ impl Engine {
             // `szBjNick` 回频道号、标题回「主播当前离线。」），覆盖会把记住的主播
             // 名顶成英文 ID。
             if live {
-                v.host_name = host;
+                // 探测未给出主播名时保留已记住的值，不用配置房间名/占位符覆盖。
+                if !probe.streamer.is_empty() {
+                    v.host_name = probe.streamer.clone();
+                }
                 if !display_title.is_empty() {
                     v.room_name = display_title;
                 }
@@ -453,7 +451,12 @@ impl Engine {
             ))),
         };
         let probe = match probe_result {
-            Ok(p) => p,
+            Ok(p) => {
+                // 记录短缓存：调度器确认在播后通常几百毫秒内就会调 run_room 开录，
+                // 复用这份结果可省掉同房间的一次重复探测请求。
+                self.stash_probe(room_id, &p);
+                p
+            }
             // 区分「我们的网络坏了」与「这个房间/账号没了」：房间级接口传输失败
             // （超时/连接重置/EOF）时再打一次平台根域；根域能拿到任意 HTTP 响应
             // 就说明网络是通的，失败只可能是该房间不存在（删号后旧接口被

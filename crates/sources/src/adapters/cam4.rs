@@ -102,6 +102,55 @@ fn private_stream(v: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+/// 资料接口里的展示名（`displayName`/`nickName`，或与 slug 不同的 `username`）。
+fn pick_display_name(j: &serde_json::Value, slug: &str) -> Option<String> {
+    for key in [
+        "displayName",
+        "display_name",
+        "nickName",
+        "nickname",
+        "username",
+    ] {
+        let Some(s) = j
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !s.eq_ignore_ascii_case(slug) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// 平台内部稳定 ID（`userId` 优先，其次 `id`）。
+fn source_id_of(j: &serde_json::Value) -> Option<String> {
+    for key in ["userId", "user_id", "id"] {
+        match j.get(key) {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                return Some(s.trim().to_string())
+            }
+            Some(serde_json::Value::Number(n)) => return Some(n.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 展示名优先级：资料接口真实名 > 已记住展示名 > slug（slug 是登录/URL 唯一标识，不主动覆盖真名）。
+fn resolve_streamer(slug: &str, resp: Option<&str>, known: Option<&str>) -> String {
+    for cand in [resp, known].into_iter().flatten() {
+        let t = cand.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    slug.to_string()
+}
+
 /// 档位策略：`extra.quality` 非 0 时取最接近该短边的变体，
 /// 否则最高带宽（对齐 StreaMonitor `WANTED_RESOLUTION` / streamget `OD`）。
 fn variant_policy(ctx: &AdapterCtx) -> VariantPolicy {
@@ -143,6 +192,14 @@ struct DirectoryPage {
 struct DirectoryUser {
     #[serde(default)]
     username: String,
+    /// 目录/资料接口若下发独立展示名则优先展示，缺失回落用户名。
+    #[serde(
+        default,
+        rename = "displayName",
+        alias = "display_name",
+        alias = "nickName"
+    )]
+    display_name: String,
     #[serde(default, rename = "profileImageLink")]
     profile_image: String,
     #[serde(default, rename = "snapshotImageLink")]
@@ -261,9 +318,14 @@ impl Cam4 {
                     .into_iter()
                     .find(|s| !s.is_empty())
                     .map(ToString::to_string);
+                let display_name = u.display_name.trim();
                 out.push(RoomSummary {
                     id: username.to_string(),
-                    name: username.to_string(),
+                    name: if display_name.is_empty() {
+                        username.to_string()
+                    } else {
+                        display_name.to_string()
+                    },
                     title: u.status_message,
                     cover,
                     url: format!("{base}/{username}"),
@@ -311,26 +373,46 @@ impl SourceAdapter for Cam4 {
             403 => {
                 let mut flags = ProbeFlags::NONE;
                 flags.insert(ProbeFlags::RESTRICTED);
+                let streamer = resolve_streamer(&slug, None, ctx.known_host_name.as_deref());
                 return Ok(Probe {
                     status: LiveStatus::Restricted,
                     raw_status: Some("403".into()),
                     flags,
                     title: String::new(),
-                    streamer: slug,
+                    streamer,
                     cover: None,
                     opaque: None,
                 });
             }
             404 | 410 => return Ok(Probe::offline(slug, LiveStatus::NotFound)),
             s if !(200..300).contains(&s) => {
-                return Err(SourceError::Upstream(format!("cam4 info HTTP {s}")))
+                tracing::debug!(status = s, "cam4 info 非 2xx，探测无法判定，落 unknown");
+                return Ok(Probe::offline(slug, LiveStatus::Unknown));
             }
             _ => {}
         }
-        let info_json: serde_json::Value = serde_json::from_slice(&info.body)
-            .map_err(|e| SourceError::Upstream(format!("cam4 info 解析失败: {e}")))?;
+        let info_json: serde_json::Value = match serde_json::from_slice(&info.body) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, "cam4 info 解析失败，落 unknown");
+                return Ok(Probe::offline(slug, LiveStatus::Unknown));
+            }
+        };
+        let resp_name = pick_display_name(&info_json, &slug);
+        let streamer =
+            resolve_streamer(&slug, resp_name.as_deref(), ctx.known_host_name.as_deref());
+        let source_id = source_id_of(&info_json);
+        let with_profile = |mut p: Probe| -> Probe {
+            if !streamer.is_empty() {
+                p.streamer = streamer.clone();
+            }
+            if let Some(id) = source_id.as_deref() {
+                p.set_source_id(id);
+            }
+            p
+        };
         if !is_online(&info_json) {
-            return Ok(Probe::offline(slug, LiveStatus::Offline));
+            return Ok(with_profile(Probe::offline(slug, LiveStatus::Offline)));
         }
 
         // 在线后再问私密，最后取流地址。
@@ -341,12 +423,17 @@ impl SourceAdapter for Cam4 {
             )
             .await?;
         if !(200..300).contains(&access.status) {
-            return Ok(Probe::offline(slug, LiveStatus::Unknown));
+            return Ok(with_profile(Probe::offline(slug, LiveStatus::Unknown)));
         }
-        let access_json: serde_json::Value = serde_json::from_slice(&access.body)
-            .map_err(|e| SourceError::Upstream(format!("cam4 requestAccess 解析失败: {e}")))?;
+        let access_json: serde_json::Value = match serde_json::from_slice(&access.body) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, "cam4 requestAccess 解析失败，落 unknown");
+                return Ok(with_profile(Probe::offline(slug, LiveStatus::Unknown)));
+            }
+        };
         if private_stream(&access_json) {
-            return Ok(Probe::offline(slug, LiveStatus::Private));
+            return Ok(with_profile(Probe::offline(slug, LiveStatus::Private)));
         }
 
         let stream = http
@@ -356,10 +443,15 @@ impl SourceAdapter for Cam4 {
             )
             .await?;
         match stream.status {
-            204 => Ok(Probe::offline(slug, LiveStatus::Offline)),
+            204 => Ok(with_profile(Probe::offline(slug, LiveStatus::Offline))),
             200 => {
-                let json: serde_json::Value = serde_json::from_slice(&stream.body)
-                    .map_err(|e| SourceError::Upstream(format!("cam4 streamInfo 解析失败: {e}")))?;
+                let json: serde_json::Value = match serde_json::from_slice(&stream.body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "cam4 streamInfo 解析失败，落 unknown");
+                        return Ok(with_profile(Probe::offline(slug, LiveStatus::Unknown)));
+                    }
+                };
                 let cdn = json
                     .get("cdnURL")
                     .and_then(|v| v.as_str())
@@ -372,19 +464,19 @@ impl SourceAdapter for Cam4 {
                 } else {
                     LiveStatus::Public
                 };
-                Ok(Probe {
+                Ok(with_profile(Probe {
                     status,
                     raw_status: Some("streamInfo=200".into()),
                     flags: ProbeFlags::NONE,
                     title: String::new(),
-                    streamer: slug.clone(),
+                    streamer: streamer.clone(),
                     cover: None,
                     opaque: Some(ProbeData(
                         serde_json::json!({ "slug": slug, "cdn_url": cdn }),
                     )),
-                })
+                }))
             }
-            _ => Ok(Probe::offline(slug, LiveStatus::Unknown)),
+            _ => Ok(with_profile(Probe::offline(slug, LiveStatus::Unknown))),
         }
     }
 
@@ -434,5 +526,22 @@ mod tests {
             "alice"
         );
         assert!(room_slug("https://hu.cam4.com/").is_err());
+    }
+
+    #[test]
+    fn extracts_display_name_and_user_id() {
+        let j = serde_json::json!({
+            "username": "alice",
+            "displayName": "Alice ❤",
+            "userId": 18254589,
+            "online": true
+        });
+        assert_eq!(pick_display_name(&j, "alice").as_deref(), Some("Alice ❤"));
+        assert_eq!(source_id_of(&j).as_deref(), Some("18254589"));
+        // 只有 slug 本身时不算真实展示名，交给已知名/回落。
+        let j2 = serde_json::json!({ "username": "alice", "online": false });
+        assert_eq!(pick_display_name(&j2, "alice"), None);
+        assert_eq!(resolve_streamer("alice", None, Some("Alice ❤")), "Alice ❤");
+        assert_eq!(resolve_streamer("alice", None, None), "alice");
     }
 }

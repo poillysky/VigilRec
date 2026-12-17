@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Loader2, Search, Video, X } from 'lucide-react'
+import { ChevronDown, Loader2, Search, Video, X } from 'lucide-react'
 import { api } from '@/lib/api/client'
 import { coverUrl } from '@/lib/api/cover'
 import type { AddModel, CandidateRoom } from '@/lib/api/types'
@@ -81,6 +81,11 @@ export function CandidatePickerPage({
   const [roomTag, setRoomTag] = useState(initialTag)
   const seq = useRef(0)
   const nextOffsetRef = useRef<number | null>(null)
+  const sentinelRef = useRef<HTMLDivElement>(null)
+  /** 防止 IntersectionObserver 在 loadingMore 状态生效前重复触发翻页。 */
+  const moreGuardRef = useRef(false)
+  /** 自动加载失败后暂停，避免哨兵仍可见时连续重试刷提示；手动点按钮或换查询恢复。 */
+  const moreFailedRef = useRef(false)
 
   const sortSpec = useMemo(
     () => addModel.candidate?.selectors.find((s) => s.key === 'sort') ?? null,
@@ -108,10 +113,15 @@ export function CandidatePickerPage({
 
   const load = useCallback(
     async (append: boolean, keyword: string): Promise<void> => {
+      if (append && moreGuardRef.current) return
       const mySeq = ++seq.current
       if (append) {
+        moreGuardRef.current = true
         setLoadingMore(true)
       } else {
+        moreGuardRef.current = false
+        moreFailedRef.current = false
+        setLoadingMore(false)
         setLoading(true)
         setItems([])
         setSelected(new Set())
@@ -137,9 +147,13 @@ export function CandidatePickerPage({
         setTotal(out.total)
         setHasMore(out.has_more && out.next_offset !== null)
       } catch (e) {
-        if (seq.current === mySeq) toast((e as Error).message, 'error')
+        if (seq.current === mySeq) {
+          if (append) moreFailedRef.current = true
+          toast((e as Error).message, 'error')
+        }
       } finally {
         if (seq.current === mySeq) {
+          if (append) moreGuardRef.current = false
           setLoading(false)
           setLoadingMore(false)
         }
@@ -147,6 +161,28 @@ export function CandidatePickerPage({
     },
     [platform, selectorsJson, toast, initialTag],
   )
+
+  // 页面自动加载：哨兵滚动进可视区（提前 240px）即加载下一页。
+  useEffect(() => {
+    if (!paged || !hasMore || loading || loadingMore || moreFailedRef.current) return
+    const sentinel = sentinelRef.current
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return
+    const root = sentinel.closest<HTMLElement>('.app-push__body')
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (
+          entries.some((e) => e.isIntersecting) &&
+          !moreGuardRef.current &&
+          !moreFailedRef.current
+        ) {
+          void load(true, q)
+        }
+      },
+      { root, rootMargin: '240px 0px' },
+    )
+    io.observe(sentinel)
+    return () => io.disconnect()
+  }, [paged, hasMore, loading, loadingMore, load, q])
 
   // 搜索输入防抖（含首屏）：q 变化即重查，分页由「加载更多」自己驱动。
   useEffect(() => {
@@ -334,15 +370,29 @@ export function CandidatePickerPage({
         </div>
       )}
 
+      {paged && items.length > 0 && (
+        <div ref={sentinelRef} className="cand-page__sentinel" aria-hidden />
+      )}
+
       {paged && hasMore && (
-        <button
-          type="button"
-          disabled={loadingMore}
-          className="mb-2 mt-2 h-10 w-full rounded-[10px] bg-[var(--ios-fill)] text-[14px] font-medium text-[var(--brand)] disabled:opacity-50"
-          onClick={() => void load(true, q)}
-        >
-          {loadingMore ? '加载中…' : '加载更多'}
-        </button>
+        <div className="cand-page__more-wrap">
+          <button
+            type="button"
+            disabled={loadingMore}
+            className="cand-page__more"
+            onClick={() => {
+              moreFailedRef.current = false
+              void load(true, q)
+            }}
+          >
+            {loadingMore ? (
+              <Loader2 size={15} className="animate-spin" />
+            ) : (
+              <ChevronDown size={15} strokeWidth={2.2} />
+            )}
+            <span>{loadingMore ? '加载中…' : '加载更多'}</span>
+          </button>
+        </div>
       )}
 
       {!loading && (

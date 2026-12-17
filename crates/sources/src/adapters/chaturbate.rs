@@ -110,6 +110,54 @@ struct EdgeResp {
     url: String,
     #[serde(default)]
     cmaf_edge: serde_json::Value,
+    /// 部分账号/接口会附带展示名；缺失时后面会回落列表缓存/已知展示名。
+    #[serde(default, alias = "displayName")]
+    display_name: String,
+}
+
+/// 展示名优先级：探测响应 > 列表缓存（v1/v2 的 `display_name`）> 已记住的真实名 > URL slug。
+///
+/// chaturbate 用户名（URL slug）官方不可修改，但展示名可变；只用 slug 会导致
+/// 昵称改名永远检测不到。
+fn pick_streamer(slug: &str, resp_name: &str, cached: Option<&str>, known: Option<&str>) -> String {
+    for cand in [Some(resp_name), cached, known].into_iter().flatten() {
+        let t = cand.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case(slug) {
+            return t.to_string();
+        }
+    }
+    for cand in [Some(resp_name), cached, known].into_iter().flatten() {
+        let t = cand.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    slug.to_string()
+}
+
+/// 从 v1/v2 列表缓存里按 slug 找当前展示名（只读已缓存页面，不额外打上游）。
+async fn cached_display_name(slug: &str) -> Option<String> {
+    for page in list_cache().snapshot().await.into_values() {
+        for r in page {
+            if r.room.id.eq_ignore_ascii_case(slug) {
+                let name = r.room.name.trim();
+                if !name.is_empty() && !name.eq_ignore_ascii_case(slug) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    for page in v2_cache().snapshot().await.into_values() {
+        for r in page.rooms {
+            if r.id.eq_ignore_ascii_case(slug) {
+                let name = r.name.trim();
+                if !name.is_empty() && !name.eq_ignore_ascii_case(slug) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// `room_status` → 语义态。认不出的串落 `Unknown`，不兜底成离线（docs/04 §5 规则 4）。
@@ -548,12 +596,24 @@ impl SourceAdapter for Chaturbate {
             Err(SourceError::RateLimited { .. }) => {
                 return Ok(Probe::offline(slug, LiveStatus::RateLimited));
             }
+            // 上游 5xx / 解析失败属于「无法判定」：落 unknown 保留上次状态，
+            // 不挂面板红字、不计平台熔断；传输层错误仍按错误退避。
+            Err(SourceError::Upstream(msg)) => {
+                tracing::debug!(error = %msg, "chaturbate 探测无法判定，落 unknown");
+                return Ok(Probe::offline(slug, LiveStatus::Unknown));
+            }
             Err(e) => return Err(e),
         };
 
+        let streamer = pick_streamer(
+            &slug,
+            &resp.display_name,
+            cached_display_name(&slug).await.as_deref(),
+            ctx.known_host_name.as_deref(),
+        );
         let mut status = map_status(&resp.room_status);
         let mut flags = ProbeFlags::NONE;
-        // 平台报 public 却没有播放地址：在线但本机拉不到流（地区/风控）。
+        // 平台报 public 却没有播放地址：在线但本机拿不到流（地区/风控）。
         if status == LiveStatus::Public && resp.url.trim().is_empty() {
             status = LiveStatus::Restricted;
             flags.insert(ProbeFlags::RESTRICTED);
@@ -569,7 +629,7 @@ impl SourceAdapter for Chaturbate {
             raw_status: Some(resp.room_status),
             flags,
             title: String::new(),
-            streamer: slug.clone(),
+            streamer,
             cover: None,
             opaque: Some(opaque),
         })
@@ -663,6 +723,16 @@ mod tests {
         assert_eq!(v2_gender("all"), None);
         assert_eq!(v2_gender("new"), None);
         assert_eq!(v2_gender("hd"), None);
+    }
+
+    /// 展示名优先级：响应/列表缓存/已记住 > slug，且不把 slug 当改名结果。
+    #[test]
+    fn picks_real_streamer_name_before_slug() {
+        assert_eq!(pick_streamer("alice", "Alice ❤", None, None), "Alice ❤");
+        assert_eq!(pick_streamer("alice", "", Some("Alice"), None), "Alice");
+        assert_eq!(pick_streamer("alice", "", None, Some("已知名")), "已知名");
+        assert_eq!(pick_streamer("alice", "", Some("alice"), None), "alice");
+        assert_eq!(pick_streamer("alice", "", None, None), "alice");
     }
 
     /// 地区筛选：国家码 → 大区，空码不归任何具体地区，未知归 other。

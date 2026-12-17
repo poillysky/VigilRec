@@ -78,6 +78,118 @@ fn non_empty_array(v: &serde_json::Value) -> bool {
     v.as_array().is_some_and(|a| !a.is_empty())
 }
 
+fn text_field(j: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        j.get(*k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+/// 从探测响应里取真实展示名（根字段或常见用户对象；缺失时返回 `None`）。
+fn pick_display_name(j: &serde_json::Value, slug: &str) -> Option<String> {
+    let nested = [
+        j.get("user"),
+        j.get("model"),
+        j.get("performer"),
+        j.get("broadcaster"),
+    ];
+    for obj in std::iter::once(j).chain(nested.into_iter().flatten()) {
+        if let Some(s) = text_field(
+            obj,
+            &["displayName", "display_name", "nickName", "nickname"],
+        ) {
+            return Some(s);
+        }
+    }
+    let username = text_field(j, &["username"])?;
+    (!username.eq_ignore_ascii_case(slug)).then_some(username)
+}
+
+fn id_value(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// 平台内部稳定 ID（`userId` 优先，嵌套用户对象可回落 `id`/`modelId`）。
+fn source_id_of(j: &serde_json::Value) -> Option<String> {
+    for key in ["userId", "user_id"] {
+        if let Some(id) = j.get(key).and_then(id_value) {
+            return Some(id);
+        }
+    }
+    let nested = [
+        j.get("user"),
+        j.get("model"),
+        j.get("performer"),
+        j.get("broadcaster"),
+    ];
+    for obj in nested.into_iter().flatten() {
+        for key in ["userId", "user_id", "modelId", "id"] {
+            if let Some(id) = obj.get(key).and_then(id_value) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// 从已缓存的 `browse/react` 原始页里按 username 找 `(displayName, userId)`。
+async fn cached_profile(slug: &str) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut id = None;
+    for page in raw_cache().snapshot().await.into_values() {
+        let Some(list) = page.get("userList").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for cam in list {
+            let Some(username) = cam.get("username").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !username.eq_ignore_ascii_case(slug) {
+                continue;
+            }
+            if let Some(s) = cam
+                .get("displayName")
+                .or_else(|| cam.get("display_name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(slug))
+            {
+                name = Some(s.to_string());
+            }
+            if id.is_none() {
+                id = cam
+                    .get("userId")
+                    .or_else(|| cam.get("user_id"))
+                    .and_then(id_value);
+            }
+        }
+    }
+    (name, id)
+}
+
+/// 展示名优先级：探测响应 > 列表缓存 > 已记住展示名 > slug。
+fn resolve_streamer(
+    slug: &str,
+    resp: Option<&str>,
+    cached: Option<&str>,
+    known: Option<&str>,
+) -> String {
+    for cand in [resp, cached, known].into_iter().flatten() {
+        let t = cand.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case(slug) {
+            return t.to_string();
+        }
+    }
+    slug.to_string()
+}
+
 /// 档位策略：`extra.quality` 非 0 时取最接近该短边的变体，
 /// 否则最高带宽（对齐 StreaMonitor `WANTED_RESOLUTION` / streamget `OD`）。
 fn variant_policy(ctx: &AdapterCtx) -> VariantPolicy {
@@ -369,14 +481,37 @@ impl SourceAdapter for CamSoda {
         if !(200..300).contains(&resp.status) {
             return Ok(Probe::offline(slug, LiveStatus::Unknown));
         }
-        let json: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| SourceError::Upstream(format!("camsoda 解析失败: {e}")))?;
+        let json: serde_json::Value = match serde_json::from_slice(&resp.body) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, "camsoda 探测无法判定，落 unknown");
+                return Ok(Probe::offline(slug, LiveStatus::Unknown));
+            }
+        };
 
         if json.get("error").and_then(|v| v.as_str()) == Some("No username found.") {
             return Ok(Probe::offline(slug, LiveStatus::NotFound));
         }
+        let (cached_name, cached_id) = cached_profile(&slug).await;
+        let resp_name = pick_display_name(&json, &slug);
+        let streamer = resolve_streamer(
+            &slug,
+            resp_name.as_deref(),
+            cached_name.as_deref(),
+            ctx.known_host_name.as_deref(),
+        );
+        let source_id = source_id_of(&json).or(cached_id);
+        let with_profile = |mut p: Probe| -> Probe {
+            if !streamer.is_empty() {
+                p.streamer = streamer.clone();
+            }
+            if let Some(id) = source_id.as_deref() {
+                p.set_source_id(id);
+            }
+            p
+        };
         let Some(stream) = json.get("stream") else {
-            return Ok(Probe::offline(slug, LiveStatus::Unknown));
+            return Ok(with_profile(Probe::offline(slug, LiveStatus::Unknown)));
         };
         if non_empty_array(
             stream
@@ -392,31 +527,31 @@ impl SourceAdapter for CamSoda {
                 .get("token")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
-            return Ok(Probe {
+            return Ok(with_profile(Probe {
                 status: LiveStatus::Public,
                 raw_status: Some("edge_servers".into()),
                 flags: ProbeFlags::NONE,
                 title: String::new(),
-                streamer: slug,
+                streamer: streamer.clone(),
                 cover: None,
                 opaque: Some(ProbeData(serde_json::json!({
                     "server": server,
                     "stream_name": name,
                     "token": token,
                 }))),
-            });
+            }));
         }
         if non_empty_array(
             stream
                 .get("private_servers")
                 .unwrap_or(&serde_json::Value::Null),
         ) {
-            return Ok(Probe::offline(slug, LiveStatus::Private));
+            return Ok(with_profile(Probe::offline(slug, LiveStatus::Private)));
         }
         if stream.get("token").is_some() {
-            return Ok(Probe::offline(slug, LiveStatus::Offline));
+            return Ok(with_profile(Probe::offline(slug, LiveStatus::Offline)));
         }
-        Ok(Probe::offline(slug, LiveStatus::Unknown))
+        Ok(with_profile(Probe::offline(slug, LiveStatus::Unknown)))
     }
 
     async fn resolve(&self, ctx: &AdapterCtx, probe: &Probe) -> Result<StreamPlan, SourceError> {
@@ -505,6 +640,26 @@ mod tests {
         assert_eq!(rooms[0].viewers, 12);
         assert_eq!(rooms[1].name, "bob");
         assert_eq!(rooms[1].status, "public");
+    }
+
+    #[test]
+    fn extracts_display_name_and_user_id() {
+        let slug = "alice";
+        let j = serde_json::json!({
+            "user": { "displayName": "Alice ❤", "userId": 12345 },
+            "stream": { "edge_servers": ["e1"], "stream_name": "alice", "token": "t" }
+        });
+        assert_eq!(pick_display_name(&j, slug).as_deref(), Some("Alice ❤"));
+        assert_eq!(source_id_of(&j).as_deref(), Some("12345"));
+        assert_eq!(
+            resolve_streamer(slug, None, Some("缓存名"), Some("已知名")),
+            "缓存名"
+        );
+        assert_eq!(resolve_streamer(slug, None, None, Some("已知名")), "已知名");
+        assert_eq!(resolve_streamer(slug, None, Some("alice"), None), "alice");
+        // 顶层的 username 与 slug 不同时视为改名后的真实用户名。
+        let j2 = serde_json::json!({ "username": "alice_new", "stream": {} });
+        assert_eq!(pick_display_name(&j2, slug).as_deref(), Some("alice_new"));
     }
 
     #[test]

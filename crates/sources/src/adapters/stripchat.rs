@@ -553,6 +553,12 @@ impl SourceAdapter for Stripchat {
             Err(SourceError::RateLimited { .. }) => {
                 return Ok(Probe::offline(username, LiveStatus::RateLimited));
             }
+            // 上游 5xx / 解析失败属于「无法判定」：落 unknown 保留上次状态，
+            // 不挂面板红字、不计平台熔断；传输层错误仍按错误退避。
+            Err(SourceError::Upstream(msg)) | Err(SourceError::Unknown(msg)) => {
+                tracing::debug!(error = %msg, "stripchat 探测无法判定，落 unknown");
+                return Ok(Probe::offline(username, LiveStatus::Unknown));
+            }
             Err(e) => return Err(e),
         };
         // 404/410 或精确错误体 = 账号不存在/已删号 → `NotFound`（终态）：编排层会摘掉该

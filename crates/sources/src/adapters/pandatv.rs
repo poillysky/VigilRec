@@ -1059,8 +1059,13 @@ impl SourceAdapter for PandaTv {
         if !(200..300).contains(&info.status) {
             return Ok(Probe::offline(id, LiveStatus::Unknown));
         }
-        let info_json: serde_json::Value = serde_json::from_slice(&info.body)
-            .map_err(|e| SourceError::Upstream(format!("pandatv member/bj 解析失败: {e}")))?;
+        let info_json: serde_json::Value = match serde_json::from_slice(&info.body) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, "pandatv member/bj 解析失败，落 unknown");
+                return Ok(Probe::offline(id, LiveStatus::Unknown));
+            }
+        };
         let Some(bj) = info_json.get("bjInfo") else {
             // 精确业务失败：`{"result":false,"message":"유저 정보가 없습니다."}`。
             // 别的失败（无 result 字段）仍落 unknown，避免网络抽风误删房间。
@@ -1116,8 +1121,13 @@ impl SourceAdapter for PandaTv {
         if !(200..300).contains(&play.status) && play.status != 400 {
             return Ok(Probe::offline(id, LiveStatus::Unknown));
         }
-        let play_json: serde_json::Value = serde_json::from_slice(&play.body)
-            .map_err(|e| SourceError::Upstream(format!("pandatv live/play 解析失败: {e}")))?;
+        let play_json: serde_json::Value = match serde_json::from_slice(&play.body) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, "pandatv live/play 解析失败，落 unknown");
+                return Ok(Probe::offline(id, LiveStatus::Unknown));
+            }
+        };
         if let Some(err) = play_json.get("errorData") {
             let code = err.get("code").and_then(|v| v.as_str()).unwrap_or("");
             // `needLogin` 说明会话过期：清掉缓存，下一轮用 username/password 重登。

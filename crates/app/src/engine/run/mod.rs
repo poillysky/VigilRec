@@ -280,13 +280,27 @@ impl Engine {
                         );
                     }
                     lifecycle::Action::Fail => {
-                        // HLS 起录 0 分片走 Fatal 且码为 `no_media_live`：同样纳入
-                        // 5 分钟重开冷却，避免无流房间每 30 秒重开/重复告警。
-                        if end.code == "no_media_live" || end.code == "agora.no_media_live" {
+                        // 权限拒绝（鲍鱼游客 1003 换号后仍 1003 / 非普通房）：短重试只会
+                        // 反复烧游客号，解除武装并进入 5 分钟重开冷却；面板错误只写一次。
+                        if end.code == "permission_denied" {
+                            engine.set_armed(&id, false);
                             engine.rooms.note_no_media(&id);
+                            let streak = engine.rooms.bump_no_media(&id);
+                            if streak == 1 {
+                                engine.set_error(&id, &end.code, &end.message);
+                            } else {
+                                engine.set_error_quiet(&id, &end.code, &end.message);
+                            }
+                            engine.record_layer_failure(&end);
+                        } else {
+                            // HLS 起录 0 分片走 Fatal 且码为 `no_media_live`：同样纳入
+                            // 5 分钟重开冷却，避免无流房间每 30 秒重开/重复告警。
+                            if end.code == "no_media_live" || end.code == "agora.no_media_live" {
+                                engine.rooms.note_no_media(&id);
+                            }
+                            engine.set_error(&id, &end.code, &end.message);
+                            engine.record_layer_failure(&end);
                         }
-                        engine.set_error(&id, &end.code, &end.message);
-                        engine.record_layer_failure(&end);
                     }
                     // `run_room` 已把这两种动作转成 `Ok`（正常收尾），这里不会命中；
                     // 留分支是为了让「所有动作都有归属」在类型层成立。
@@ -407,11 +421,18 @@ impl Engine {
         let _probe_guard = self.hooks.before_probe(&ctx, &room.url).await;
 
         self.set_state(room_id, RoomPhase::Probing);
-        let probe = match adapter.probe(&ctx, &roomref).await {
-            Ok(p) => p,
-            Err(e) => {
-                return Err(source_error_end(&e, format!("探测失败：{e}")));
+        // 复用调度器刚刚拿到的探测结果（5 秒内一次性）；没有则现探。
+        let probe = match self.take_cached_probe(room_id) {
+            Some(p) => {
+                tracing::debug!(room_id, "复用最近一次调度探测结果");
+                p
             }
+            None => match adapter.probe(&ctx, &roomref).await {
+                Ok(p) => p,
+                Err(e) => {
+                    return Err(source_error_end(&e, format!("探测失败：{e}")));
+                }
+            },
         };
         self.remember_source_id(room_id, &probe);
         self.hooks.on_probe(room_id, &probe);

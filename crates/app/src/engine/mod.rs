@@ -181,6 +181,9 @@ pub struct EngineParts {
     pub ech: vigilrec_net::EchPool,
 }
 
+/// 调度探测结果复用的有效窗口（毫秒）。
+pub(crate) const PROBE_REUSE_TTL_MS: i64 = 5_000;
+
 /// 录制引擎。
 pub struct Engine {
     pub(crate) store: Arc<ConfigStore>,
@@ -228,6 +231,11 @@ pub struct Engine {
     next_job_id: std::sync::atomic::AtomicU64,
     /// 阶段 Hook（平台差异注入点）。主链只调 Hook，不认平台名。
     pub(super) hooks: Arc<dyn StageHooks>,
+    /// 调度探测结果的短期复用缓存（房间 id → (时刻 ms, Probe)）。
+    ///
+    /// 调度器刚用 `probe_status` 确认在播后开始录制，`run_room` 会立刻再探一次；
+    /// 5 秒内的一次性复用能省掉每个房间每次开录的重复请求（尤其含缓存的平台）。
+    probe_cache: Mutex<std::collections::BTreeMap<String, (i64, vigilrec_sources::Probe)>>,
 }
 
 impl Engine {
@@ -270,6 +278,7 @@ impl Engine {
             me,
             next_job_id: std::sync::atomic::AtomicU64::new(1),
             hooks: Arc::new(hooks::DefaultStageHooks),
+            probe_cache: Mutex::new(std::collections::BTreeMap::new()),
         });
         // 登记失败只可能是「已登记过」，`new` 里不可能发生，但也不值得 panic。
         let _ = engine.me.set(Arc::downgrade(&engine));
@@ -297,6 +306,22 @@ impl Engine {
     /// 开播规律学习器（未挂载时 `None`）。
     pub fn schedule_learning(&self) -> Option<&Arc<vigilrec_capture::ModelSchedule>> {
         self.schedule.get()
+    }
+
+    /// 缓存一次成功的调度探测结果，供即将开始的录制复用（一次性、5 秒有效）。
+    pub(crate) fn stash_probe(&self, room_id: &str, probe: &vigilrec_sources::Probe) {
+        let now = Self::ts_ms();
+        let mut map = self.probe_cache.lock();
+        map.retain(|_, (at, _)| now.saturating_sub(*at) < PROBE_REUSE_TTL_MS);
+        map.insert(room_id.to_string(), (now, probe.clone()));
+    }
+
+    /// 取出最近缓存的探测结果（取出即删除，过期返回 `None`）。
+    pub(crate) fn take_cached_probe(&self, room_id: &str) -> Option<vigilrec_sources::Probe> {
+        let now = Self::ts_ms();
+        let mut map = self.probe_cache.lock();
+        let (at, probe) = map.remove(room_id)?;
+        (now.saturating_sub(at) < PROBE_REUSE_TTL_MS).then_some(probe)
     }
 
     /// 把自己升级成 `Arc`（`RoomControl::start` 需要）。
@@ -689,7 +714,31 @@ impl Engine {
         key: &str,
         room_id: &str,
     ) {
-        let ev = BusEvent::new(level, category, key, Self::ts_ms()).with_room(room_id);
+        self.push_event_detail(level, category, key, room_id, &[]);
+    }
+
+    /// 带结构化 `detail` 的事件（给排障留原因码与脱敏后的可读消息）。
+    pub(crate) fn push_event_detail(
+        &self,
+        level: EventLevel,
+        category: NotifyCategory,
+        key: &str,
+        room_id: &str,
+        detail: &[(&str, &str)],
+    ) {
+        let mut ev = BusEvent::new(level, category, key, Self::ts_ms()).with_room(room_id);
+        for (k, v) in detail {
+            // 事件会落盘并透出到前端，统一在入口脱敏并限制长度一次。
+            let clean = vigilrec_config::redact_text(v);
+            let clean = if clean.chars().count() > 300 {
+                let mut s: String = clean.chars().take(300).collect();
+                s.push('…');
+                s
+            } else {
+                clean
+            };
+            ev = ev.with_detail(k, &clean);
+        }
         self.bus.lock().publish(ev);
     }
 
@@ -1005,6 +1054,9 @@ impl Engine {
             // 平台内部 ID 来自运行态（首次探测回填、落 redb `rooms` 表）：
             // 有它适配器就走按 ID 查询的主路径（docs/04 §4）。
             known_source_id: self.runtime.get(&room_id_for(&room.url)).source_model_id,
+            // 已记住的主播展示名：探测拿不到真实昵称的平台用它兜底，防止 slug 覆盖。
+            known_host_name: Some(self.runtime.get(&room_id_for(&room.url)).host_name)
+                .filter(|s| !s.trim().is_empty()),
             // CDN 竞速的兜底腿：与录制层的 `CdnRacer` 共用同一份按腿 ECH 池
             // （各取 `for_leg(Cdn)`），否则 master 直连被 CF 拦时会退化成
             // 「所有 TLD 都失败」。每次现取当前快照：热重载后下一次探测即用新池。

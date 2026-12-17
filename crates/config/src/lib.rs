@@ -50,10 +50,10 @@ pub use profile::{
 };
 pub use security::{
     is_allowed_scheme, is_safe_file_name, is_sensitive_key, looks_like_secret, redact_line,
-    resolve_within, restrict_permissions, safe_url_for_log, sanitize_file_name, scheme_of,
-    sensitive_keys, strip_userinfo, userinfo_password, validate_concurrency, validate_outbound_url,
-    SecurityError, ALLOWED_SCHEMES, DIR_MODE_PRIVATE, FILE_MODE_SECRET, REDACTED,
-    SENSITIVE_KEY_HINTS, SENSITIVE_VALUE_PREFIXES,
+    redact_text, resolve_within, restrict_permissions, safe_url_for_log, sanitize_file_name,
+    scheme_of, sensitive_keys, strip_userinfo, userinfo_password, validate_concurrency,
+    validate_outbound_url, SecurityError, ALLOWED_SCHEMES, DIR_MODE_PRIVATE, FILE_MODE_SECRET,
+    REDACTED, SENSITIVE_KEY_HINTS, SENSITIVE_VALUE_PREFIXES,
 };
 pub use status::{
     HealthReport, Liveness, ProbeOutcome, Reachability, Readiness, DB_PROBE_TIMEOUT,

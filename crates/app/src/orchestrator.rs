@@ -206,6 +206,30 @@ pub const TRAIN_INTERVAL_MS: i64 = 30 * 60 * 1_000;
 pub const BREAKER_FAIL_THRESHOLD: u32 = 5;
 /// 熔断冷却时长（毫秒）：冷却结束后只放行一个半开探针。
 pub const BREAKER_OPEN_MS: i64 = 60_000;
+/// 熔断冷却上限（毫秒）：连续半开失败按 2 倍递增至此。
+pub const BREAKER_MAX_OPEN_MS: i64 = 300_000;
+/// 触发平台熔断所需的最少失败房间数（单房间故障走房间级退避，不连坐平台）。
+pub const BREAKER_MIN_ROOMS: usize = 2;
+/// 同一房间同一告警键的推送去重窗口（毫秒）。
+pub const ALERT_DEDUPE_MS: i64 = 30 * 60 * 1_000;
+/// 告警去重表条目的最大保留时长（毫秒）。
+const ALERT_DEDUPE_KEEP_MS: i64 = 24 * 60 * 60 * 1_000;
+/// 探测错误退避上限（毫秒）。
+pub const ERROR_RETRY_MAX_MS: i64 = 5 * 60 * 1_000;
+
+/// 探测错误退避：`ERROR_RETRY_MS` 起步按连续失败次数翻倍，封顶 5 分钟；
+/// 若房间处于高错误率降载态，再取降载间隔（300s 级）。
+pub fn probe_retry_delay_ms(consecutive_failures: u32, degraded_secs: Option<u64>) -> i64 {
+    let shifts = consecutive_failures.saturating_sub(1).min(20);
+    let exp = ERROR_RETRY_MS
+        .saturating_mul(1_i64 << shifts)
+        .min(ERROR_RETRY_MAX_MS);
+    let degraded_ms = degraded_secs
+        .and_then(|s| i64::try_from(s).ok())
+        .and_then(|s| s.checked_mul(1_000))
+        .unwrap_or(0);
+    exp.max(degraded_ms)
+}
 
 /// 给跨层阶段加总超时；超时折成稳定错误码 `stage_timeout`。
 ///
@@ -239,10 +263,16 @@ enum BreakerState {
 }
 
 /// 平台级熔断器。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PlatformBreaker {
     state: BreakerState,
     consecutive_failures: u32,
+    /// 本轮连续失败中涉及的房间集合：单房间故障不允许拉整个平台陪葬。
+    failing_rooms: BTreeSet<String>,
+    /// 同一次熔断周期内的半开失败次数（决定冷却递增）。
+    reopens: u32,
+    /// 当前冷却时长（毫秒），半开失败后翻倍。
+    cooldown_ms: i64,
 }
 
 impl Default for PlatformBreaker {
@@ -250,6 +280,9 @@ impl Default for PlatformBreaker {
         Self {
             state: BreakerState::Closed,
             consecutive_failures: 0,
+            failing_rooms: BTreeSet::new(),
+            reopens: 0,
+            cooldown_ms: BREAKER_OPEN_MS,
         }
     }
 }
@@ -271,7 +304,7 @@ impl PlatformBreaker {
             BreakerState::HalfOpen { since_ms } => {
                 // 半开探针可能因预算排不上/任务丢失而迟迟无结果。超过一个冷却
                 // 周期就再放行一次，避免熔断器永久卡死。
-                if now.saturating_sub(since_ms) >= BREAKER_OPEN_MS {
+                if now.saturating_sub(since_ms) >= self.cooldown_ms {
                     self.state = BreakerState::HalfOpen { since_ms: now };
                     true
                 } else {
@@ -281,27 +314,45 @@ impl PlatformBreaker {
         }
     }
 
-    /// 记录一次成功：立即闭合。
+    /// 记录一次成功：立即闭合并复位冷却升级。
     fn record_success(&mut self) {
         self.state = BreakerState::Closed;
         self.consecutive_failures = 0;
+        self.failing_rooms.clear();
+        self.reopens = 0;
+        self.cooldown_ms = BREAKER_OPEN_MS;
     }
 
-    /// 记录一次失败。返回 `true` 表示**本次刚刚打开**（用于只告警一次）。
-    fn record_failure(&mut self, now: i64) -> bool {
+    /// 记录一次失败。返回 `true` 表示**本次刚刚打开/重新打开**（供调用方记日志）。
+    fn record_failure(&mut self, room_id: &str, now: i64) -> bool {
+        // Open 期间的迟到结果不改状态，避免反复顺延冷却。
+        if matches!(self.state, BreakerState::Open { .. }) {
+            return false;
+        }
         let was_closed = matches!(self.state, BreakerState::Closed);
         let was_half_open = matches!(self.state, BreakerState::HalfOpen { .. });
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if was_half_open || self.consecutive_failures >= BREAKER_FAIL_THRESHOLD {
+        self.failing_rooms.insert(room_id.to_string());
+        if was_half_open {
+            // 半开失败 = 恢复尝试失败：冷却时间翻倍，封顶 5 分钟，只通知一次由外层去重。
+            self.reopens = self.reopens.saturating_add(1);
+            self.cooldown_ms = self.cooldown_ms.saturating_mul(2).min(BREAKER_MAX_OPEN_MS);
             self.state = BreakerState::Open {
-                until_ms: now.saturating_add(BREAKER_OPEN_MS),
+                until_ms: now.saturating_add(self.cooldown_ms),
             };
-            // 半开失败是「恢复尝试失败」，也要重新告警；Closure→Open 只在跨阈值
-            // 那一次告警，之后 Open 期间的迟到结果不重复刷。
-            was_half_open || was_closed
-        } else {
-            false
+            return true;
         }
+        if was_closed
+            && self.consecutive_failures >= BREAKER_FAIL_THRESHOLD
+            && self.failing_rooms.len() >= BREAKER_MIN_ROOMS
+        {
+            self.cooldown_ms = BREAKER_OPEN_MS;
+            self.state = BreakerState::Open {
+                until_ms: now.saturating_add(self.cooldown_ms),
+            };
+            return true;
+        }
+        false
     }
 
     #[cfg(test)]
@@ -563,6 +614,26 @@ fn next_poll_due_at(now_ms: i64, secs: u64) -> i64 {
     now_ms.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// 启动首次探测的错峰延迟（毫秒）：按房间 id 稳定哈希摊到 `0..15s`。
+///
+/// 上限同时不超过房间轮询基数的一半（基数很小时不至于等超过一轮）。
+fn initial_probe_jitter_ms(room_id: &str, base_secs: u64) -> i64 {
+    let spread = base_secs
+        .saturating_mul(1_000)
+        .checked_div(2)
+        .unwrap_or(15_000)
+        .min(15_000);
+    if spread == 0 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in room_id.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    i64::try_from(hash % spread).unwrap_or(0)
+}
+
 /// 第 `failures` 次连续启动失败后的重试间隔（毫秒）。
 ///
 /// `failures` 从 0 起：0 → [`START_RETRY_MS`]，1 → 2×，2 → 4×……封顶
@@ -681,6 +752,8 @@ pub struct Scheduler {
     breakers: Mutex<BTreeMap<String, PlatformBreaker>>,
     /// 代理降级告警去重表：`leg|reason` → 上次发布时刻（ms）。
     proxy_dedupe: Mutex<BTreeMap<String, i64>>,
+    /// 房间告警去重表：`key|room` → 上次发布时刻（ms）。
+    alert_dedupe: Mutex<BTreeMap<String, i64>>,
     /// 累计轮次。
     rounds: AtomicU64,
     /// 存活心跳：主循环每轮打一次，卡死时 `/healthz` 自动转 503。
@@ -720,7 +793,7 @@ impl Scheduler {
                 engine.set_armed(&rec.id, true);
             }
         }
-        let rooms = list
+        let mut rooms: BTreeMap<String, RoomState> = list
             .into_iter()
             .filter_map(|r| {
                 r.terminal_at.map(|at| {
@@ -734,6 +807,20 @@ impl Scheduler {
                 })
             })
             .collect();
+        // 启动首次探测错峰：所有房间同一瞬间到期会让重启/批量启用变成请求尖峰，
+        // 容易撞平台 429 与代理超时。按房间 id 稳定哈希摊到 0..15s（确定性，
+        // 便于复现），终态恢复项不受影响。
+        for r in &cfg.rooms {
+            if !r.is_enabled() {
+                continue;
+            }
+            let id = room_id_for(&r.url);
+            let base = room_base_secs(cfg, &id);
+            rooms.entry(id.clone()).or_insert_with(|| RoomState {
+                next_due_ms: now.saturating_add(initial_probe_jitter_ms(&id, base)),
+                ..RoomState::default()
+            });
+        }
         let seen_enabled = cfg
             .rooms
             .iter()
@@ -755,6 +842,7 @@ impl Scheduler {
             start_retries: Mutex::new(StartRetryTracker::default()),
             breakers: Mutex::new(BTreeMap::new()),
             proxy_dedupe: Mutex::new(BTreeMap::new()),
+            alert_dedupe: Mutex::new(BTreeMap::new()),
             rounds: AtomicU64::new(0),
             liveness,
         })
@@ -833,13 +921,35 @@ impl Scheduler {
             .record_success();
     }
 
-    /// 记录平台探测失败；返回 `true` 表示本次刚刚打开熔断。
-    fn breaker_failure(&self, platform: &str, now: i64) -> bool {
+    /// 记录平台探测失败；返回 `true` 表示本次刚刚打开/重新打开熔断。
+    fn breaker_failure(&self, platform: &str, room_id: &str, now: i64) -> bool {
         self.breakers
             .lock()
             .entry(platform.to_string())
             .or_default()
-            .record_failure(now)
+            .record_failure(room_id, now)
+    }
+
+    /// 该平台是否配置了足够多的启用房间来启用平台级熔断。
+    fn platform_has_peers(cfg: &Config, platform: &str) -> bool {
+        cfg.rooms
+            .iter()
+            .filter(|r| r.platform == platform && r.is_enabled())
+            .count()
+            >= BREAKER_MIN_ROOMS
+    }
+
+    /// 告警事件去重：同键（含房间）在 `ALERT_DEDUPE_MS` 内只放行一次。
+    fn alert_allowed(&self, key: &str, now: i64) -> bool {
+        let mut map = self.alert_dedupe.lock();
+        map.retain(|_, at| now.saturating_sub(*at) < ALERT_DEDUPE_KEEP_MS);
+        if let Some(at) = map.get(key) {
+            if now.saturating_sub(*at) < ALERT_DEDUPE_MS {
+                return false;
+            }
+        }
+        map.insert(key.to_string(), now);
+        true
     }
 
     /// 主循环。取消后立即返回。
@@ -1113,22 +1223,32 @@ impl Scheduler {
                     // 探测失败也要落到运行态：首次探测就失败时不能一直停在空
                     // live_status；已有已知状态时 set_live(Unknown) 会保留上次值。
                     self.engine.set_live(&room_id, LiveStatus::Unknown, false);
-                    // 平台级熔断：只统计「重试可能自愈」的瞬时错误，避免一个房间的
-                    // 配置问题把同平台其它房间一起停掉。
+                    // 平台级熔断：只统计「重试可能自愈」的瞬时错误；单房间故障只走
+                    // 房间退避，至少两个不同房间连续失败才让整平台熔断。
                     if let Some(platform) = platform_of(&cfg, &room_id) {
-                        if counts_toward_breaker(&end) && self.breaker_failure(platform, now) {
+                        if counts_toward_breaker(&end)
+                            && Self::platform_has_peers(&cfg, platform)
+                            && self.breaker_failure(platform, &room_id, now)
+                        {
                             tracing::warn!(
                                 platform = %platform,
                                 room = %room_id,
                                 code = %end.code,
                                 "平台连续探测失败，熔断打开"
                             );
-                            self.engine.push_event(
-                                vigilrec_httpd::EventLevel::Warn,
-                                vigilrec_httpd::NotifyCategory::Platform,
-                                "platform.breaker_open",
-                                &room_id,
-                            );
+                            if self.alert_allowed(&format!("breaker|{platform}"), now) {
+                                self.engine.push_event_detail(
+                                    vigilrec_httpd::EventLevel::Warn,
+                                    vigilrec_httpd::NotifyCategory::Platform,
+                                    "platform.breaker_open",
+                                    &room_id,
+                                    &[
+                                        ("platform", platform),
+                                        ("code", "platform_breaker"),
+                                        ("message", "平台连续探测失败，已熔断暂停该平台探测"),
+                                    ],
+                                );
+                            }
                         }
                     }
                     // 按产生点给出的恢复策略分派（对齐参考 classify→Policy）：不再是
@@ -1137,7 +1257,11 @@ impl Scheduler {
                     match classify_start_error(&end) {
                         ErrPolicy::Retry => {
                             state.cool.on_failure(now);
-                            state.next_due_ms = now.saturating_add(ERROR_RETRY_MS);
+                            let wait = probe_retry_delay_ms(
+                                state.cool.consecutive_failures(),
+                                state.cool.degraded_interval_secs(),
+                            );
+                            state.next_due_ms = now.saturating_add(wait);
                             self.rooms.lock().insert(room_id, state);
                         }
                         ErrPolicy::RetryAfter(secs) => {
@@ -1148,7 +1272,10 @@ impl Scheduler {
                                     .and_then(|s| s.checked_mul(1_000))
                                     .unwrap_or(ERROR_RETRY_MS)
                             } else {
-                                ERROR_RETRY_MS
+                                probe_retry_delay_ms(
+                                    state.cool.consecutive_failures(),
+                                    state.cool.degraded_interval_secs(),
+                                )
                             };
                             state.next_due_ms = now.saturating_add(wait);
                             self.rooms.lock().insert(room_id, state);
@@ -1157,42 +1284,63 @@ impl Scheduler {
                             state.cool.on_failure(now);
                             state.next_due_ms = now.saturating_add(PAUSE_COOKIE_MS);
                             self.rooms.lock().insert(room_id.clone(), state);
-                            self.engine.push_event(
-                                vigilrec_httpd::EventLevel::Warn,
-                                vigilrec_httpd::NotifyCategory::Platform,
-                                vigilrec_config::errcode::alert_key::COOKIE_INVALID,
-                                &room_id,
-                            );
+                            if self.alert_allowed(&format!("cookie|{room_id}"), now) {
+                                self.engine.push_event_detail(
+                                    vigilrec_httpd::EventLevel::Warn,
+                                    vigilrec_httpd::NotifyCategory::Platform,
+                                    vigilrec_config::errcode::alert_key::COOKIE_INVALID,
+                                    &room_id,
+                                    &[
+                                        ("code", end.code.as_str()),
+                                        ("message", end.message.as_str()),
+                                    ],
+                                );
+                            }
                         }
                         ErrPolicy::PausePermanent => {
                             state.cool.on_failure(now);
                             state.next_due_ms = now.saturating_add(PAUSE_PERMANENT_MS);
                             self.rooms.lock().insert(room_id.clone(), state);
-                            self.engine.push_event(
-                                vigilrec_httpd::EventLevel::Warn,
-                                vigilrec_httpd::NotifyCategory::Platform,
-                                vigilrec_config::errcode::alert_key::PERMANENT_ERROR,
-                                &room_id,
-                            );
+                            if self.alert_allowed(&format!("permanent|{room_id}"), now) {
+                                self.engine.push_event_detail(
+                                    vigilrec_httpd::EventLevel::Warn,
+                                    vigilrec_httpd::NotifyCategory::Platform,
+                                    vigilrec_config::errcode::alert_key::PERMANENT_ERROR,
+                                    &room_id,
+                                    &[
+                                        ("code", end.code.as_str()),
+                                        ("message", end.message.as_str()),
+                                    ],
+                                );
+                            }
                         }
                         ErrPolicy::Stop => {
-                            // 本场停止：解除武装、移出待办。
+                            // 本场停止：解除武装并进入长暂停。**保留调度状态**——
+                            // 直接 remove 会让下一轮 `collect_due` 用默认状态重建并
+                            // 立即重探，形成每轮重复告警的死循环。
+                            self.engine.set_armed(&room_id, false);
+                            state.cool.on_failure(now);
+                            state.next_due_ms = now.saturating_add(PAUSE_PERMANENT_MS);
+                            self.rooms.lock().insert(room_id.clone(), state);
                             // 告警键按码区分：`permission_denied`（鲍鱼游客 1003
                             // 换号后仍 1003）→ permanent_error；解密材料损坏 → decrypt_failed。
-                            report.dropped += 1;
-                            self.engine.set_armed(&room_id, false);
-                            self.rooms.lock().remove(&room_id);
                             let key = if end.code == "permission_denied" {
                                 vigilrec_config::errcode::alert_key::PERMANENT_ERROR
                             } else {
                                 vigilrec_config::errcode::alert_key::DECRYPT_FAILED
                             };
-                            self.engine.push_event(
-                                vigilrec_httpd::EventLevel::Warn,
-                                vigilrec_httpd::NotifyCategory::Platform,
-                                key,
-                                &room_id,
-                            );
+                            if self.alert_allowed(&format!("stop|{}|{room_id}", end.code), now) {
+                                self.engine.push_event_detail(
+                                    vigilrec_httpd::EventLevel::Warn,
+                                    vigilrec_httpd::NotifyCategory::Platform,
+                                    key,
+                                    &room_id,
+                                    &[
+                                        ("code", end.code.as_str()),
+                                        ("message", end.message.as_str()),
+                                    ],
+                                );
+                            }
                         }
                     }
                 }
@@ -1404,7 +1552,10 @@ impl Scheduler {
             }
             // 平台熔断：冷却期内整平台不探测；冷却结束只放行一个半开探针。
             // 房间的 `next_due_ms` 保持原值，熔断一恢复就能立刻回到探测队列。
-            if !self.breaker_allow(&room.platform, now) {
+            // 单房间平台不启用平台熔断（房间级退避已足够，熔断只会自锁）。
+            if Self::platform_has_peers(cfg, &room.platform)
+                && !self.breaker_allow(&room.platform, now)
+            {
                 continue;
             }
             out.push((room_id, room.platform.clone()));
@@ -1978,15 +2129,17 @@ mod tests {
     }
 
     #[test]
-    fn breaker_opens_after_threshold_and_closes_on_success() {
+    fn breaker_requires_multiple_rooms_and_closes_on_success() {
         let mut b = PlatformBreaker::default();
         let now = 1_000_000;
-        for i in 1..BREAKER_FAIL_THRESHOLD {
+        // 单个房间连续失败到阈值也不得打开平台熔断。
+        for i in 1..=BREAKER_FAIL_THRESHOLD {
             assert!(b.allow(now), "第 {i} 次失败前仍应放行");
-            assert!(!b.record_failure(now), "未到阈值不应打开");
+            assert!(!b.record_failure("room-a", now), "单房间不应打开熔断");
         }
-        assert!(b.allow(now));
-        assert!(b.record_failure(now), "跨过阈值必须打开");
+        assert!(!b.is_open());
+        // 第二个房间也失败后，失败计数与房间数同时满足阈值才打开。
+        assert!(b.record_failure("room-b", now), "多样本跨阈值必须打开");
         assert!(b.is_open());
         assert!(!b.allow(now), "打开后冷却期内不放行");
 
@@ -1994,25 +2147,34 @@ mod tests {
         let later = now + BREAKER_OPEN_MS;
         assert!(b.allow(later));
         assert!(!b.allow(later), "半开只放行一个探针");
-        // 半开探针成功：闭合。
+        // 半开探针成功：闭合复位。
         b.record_success();
         assert!(!b.is_open());
         assert!(b.allow(later + 1));
     }
 
     #[test]
-    fn breaker_half_open_failure_reopens() {
+    fn breaker_half_open_failure_escalates_cooldown() {
         let mut b = PlatformBreaker::default();
         let now = 0;
+        // 先由两个房间触发打开。
         for _ in 0..BREAKER_FAIL_THRESHOLD {
-            let _ = b.record_failure(now);
+            let _ = b.record_failure("r1", now);
         }
+        assert!(b.record_failure("r2", now));
         assert!(b.is_open());
         let later = now + BREAKER_OPEN_MS;
         assert!(b.allow(later), "冷却结束放行半开探针");
-        assert!(b.record_failure(later), "半开失败必须重新打开");
+        assert!(b.record_failure("r1", later), "半开失败必须重新打开");
         assert!(b.is_open());
+        // 冷却升级为 2 倍：1 分钟后仍封闭，2 分钟后才半开。
         assert!(!b.allow(later + 1));
+        let later2 = later + BREAKER_OPEN_MS * 2;
+        assert!(b.allow(later2), "冷却升级后到点才放行");
+        assert!(b.record_failure("r1", later2));
+        // 再翻倍至 4 倍并封顶。
+        assert!(!b.allow(later2 + BREAKER_OPEN_MS * 3));
+        assert!(b.allow(later2 + BREAKER_OPEN_MS * 4));
     }
 
     #[test]
@@ -2020,13 +2182,39 @@ mod tests {
         let mut b = PlatformBreaker::default();
         let now = 0;
         for _ in 0..BREAKER_FAIL_THRESHOLD {
-            let _ = b.record_failure(now);
+            let _ = b.record_failure("r1", now);
         }
+        let _ = b.record_failure("r2", now);
         let half = now + BREAKER_OPEN_MS;
         assert!(b.allow(half));
         // 半开探针一直没结果：超过一个冷却周期后必须再放行一次，不能永久卡死。
         assert!(!b.allow(half + 1));
         assert!(b.allow(half + BREAKER_OPEN_MS));
+    }
+
+    #[test]
+    fn probe_retry_delay_backs_off_exponentially_and_caps() {
+        assert_eq!(probe_retry_delay_ms(1, None), ERROR_RETRY_MS);
+        assert_eq!(probe_retry_delay_ms(2, None), ERROR_RETRY_MS * 2);
+        assert_eq!(probe_retry_delay_ms(3, None), ERROR_RETRY_MS * 4);
+        assert_eq!(probe_retry_delay_ms(100, None), ERROR_RETRY_MAX_MS);
+        // 高错误率降载取更慢的那个。
+        assert_eq!(
+            probe_retry_delay_ms(1, Some(300)),
+            300_000.max(ERROR_RETRY_MS)
+        );
+    }
+
+    #[test]
+    fn initial_probe_jitter_is_stable_and_bounded() {
+        let id = "room-jitter-test";
+        let a = initial_probe_jitter_ms(id, 120);
+        let b = initial_probe_jitter_ms(id, 120);
+        assert_eq!(a, b, "同一房间哈希必须稳定");
+        assert!((0..=15_000).contains(&a));
+        // 基数很小时不超过基数一半。
+        let short = initial_probe_jitter_ms(id, 4);
+        assert!((0..=2_000).contains(&short));
     }
 
     #[tokio::test]

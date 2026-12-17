@@ -338,6 +338,47 @@ html.theme-dark .cand-card, .dark .cand-card {
   box-shadow: none;
 }
 
+.cand-page__sentinel {
+  height: 1px;
+  margin-top: -1px;
+}
+
+.cand-page__more-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 14px 0 10px;
+}
+
+.cand-page__more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 132px;
+  height: 38px;
+  padding: 0 18px;
+  border: 1px solid color-mix(in srgb, var(--login-blue) 18%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--login-blue) 9%, var(--ios-cell));
+  color: var(--login-blue);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 6px 16px -10px rgba(0, 122, 255, 0.55);
+  transition: transform 0.15s var(--ease-ios), background 0.15s var(--ease-ios),
+    opacity 0.15s var(--ease-ios);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.cand-page__more:active:not(:disabled) {
+  transform: scale(0.96);
+  background: color-mix(in srgb, var(--login-blue) 16%, var(--ios-cell));
+}
+
+.cand-page__more:disabled {
+  opacity: 0.6;
+}
+
 .cand-page__foot {
   position: sticky;
   bottom: 0;

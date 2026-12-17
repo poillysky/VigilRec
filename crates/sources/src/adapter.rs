@@ -42,6 +42,12 @@ pub struct AdapterCtx {
     /// URL 查询，并在 [`crate::types::Probe::set_source_id`] 里回填，编排层
     /// 下一轮就能带上（docs/04 §4）。
     pub known_source_id: Option<String>,
+    /// 编排层已记住的主播展示名（`RoomRuntimeView.host_name`）。
+    ///
+    /// 用于「展示名不在探测接口里」的平台（chaturbate/camsoda 等）：探测拿不到
+    /// 真实昵称时回退到这里，避免用 URL slug 覆盖已记住的真实名字；`None` 时
+    /// 各适配器自行回落到标识符。
+    pub known_host_name: Option<String>,
     /// ECH 客户端池（装配层按 `cfg.net.ech_hosts` 与每腿代理预建一次，全房间共享）。
     ///
     /// 只给 CDN 竞速的兜底腿用：直连全部 TLD 失败后，同一 URL 走 ECH 通道再打
@@ -120,6 +126,7 @@ impl AdapterCtx {
             profile: None,
             endpoints: None,
             known_source_id: None,
+            known_host_name: None,
             ech: None,
         }
     }
@@ -127,6 +134,12 @@ impl AdapterCtx {
     /// 挂上编排层已知的平台内部 ID（装配层调用）。
     pub fn with_source_id(mut self, id: Option<String>) -> Self {
         self.known_source_id = id;
+        self
+    }
+
+    /// 挂上编排层已记住的主播展示名（装配层调用）。
+    pub fn with_host_name(mut self, name: Option<String>) -> Self {
+        self.known_host_name = name;
         self
     }
 

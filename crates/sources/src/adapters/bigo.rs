@@ -1436,6 +1436,11 @@ impl SourceAdapter for Bigo {
                 SourceError::RateLimited { .. } => {
                     return Ok(Probe::offline(site_id.clone(), LiveStatus::RateLimited));
                 }
+                // 上游非 2xx/5xx 属于「无法判定」：落 unknown，不挂红字、不计熔断。
+                SourceError::Upstream(msg) => {
+                    tracing::debug!(error = %msg, "BIGO 探测无法判定，落 unknown");
+                    return Ok(Probe::offline(site_id.clone(), LiveStatus::Unknown));
+                }
                 other => return Err(other),
             },
         };
@@ -1447,27 +1452,26 @@ impl SourceAdapter for Bigo {
             }
             // 404 **不判删号**（docs/04 §4 bigo 行）：BIGO 没有权威的「房间不存在」
             // 字段，落 unknown 保留上次状态，避免一次上游抽风把房间永久摘掉或误判离线。
-            if resp.status == 404 {
+            tracing::debug!(status = resp.status, "BIGO API 非 2xx，落 unknown");
+            return Ok(Probe::offline(site_id.clone(), LiveStatus::Unknown));
+        }
+
+        let parsed: StudioResp = match serde_json::from_slice(&resp.body) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, "BIGO 响应解析失败，落 unknown");
                 return Ok(Probe::offline(site_id.clone(), LiveStatus::Unknown));
             }
-            return Err(SourceError::Upstream(format!(
-                "BIGO API 返回 HTTP {}",
-                resp.status
-            )));
-        }
-
-        let parsed: StudioResp = serde_json::from_slice(&resp.body)
-            .map_err(|e| SourceError::Upstream(format!("BIGO 响应解析失败: {e}")))?;
+        };
         if parsed.code != 0 {
-            return Err(SourceError::Upstream(format!(
-                "BIGO API code={}",
-                parsed.code
-            )));
+            tracing::debug!(code = parsed.code, "BIGO API 业务码非 0，落 unknown");
+            return Ok(Probe::offline(site_id.clone(), LiveStatus::Unknown));
         }
 
-        let mut data = parsed
-            .data
-            .ok_or_else(|| SourceError::Upstream("BIGO 响应缺少 data".into()))?;
+        let Some(mut data) = parsed.data else {
+            tracing::debug!("BIGO 响应缺少 data，落 unknown");
+            return Ok(Probe::offline(site_id.clone(), LiveStatus::Unknown));
+        };
 
         // studio 接口把 alive/uid/roomId 置空有两种情况：
         //   1) needLogin=true（无 Cookie / Cookie 失效）——参考实现会调 Presence 兜底；
@@ -1592,9 +1596,17 @@ impl SourceAdapter for Bigo {
                     opaque: None,
                 });
             }
-            return Err(SourceError::Upstream(
-                "BIGO 主播在线但接口未下发播放地址".into(),
-            ));
+            // 在线但没有任何地址/roomId：本端无法判定是否可播，落 unknown
+            // 保留上次状态，避免每轮挂红字并计入平台熔断。
+            return Ok(Probe {
+                status: LiveStatus::Unknown,
+                raw_status: Some("alive=1,no_url".into()),
+                flags: crate::types::ProbeFlags::NONE,
+                title: data.room_topic.trim().to_string(),
+                streamer,
+                cover,
+                opaque: None,
+            });
         }
 
         Ok(Probe {
@@ -2141,16 +2153,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nonzero_code_is_upstream_error() {
+    async fn nonzero_code_is_unknown_status() {
         let body = r#"{"code":1001,"data":{}}"#;
         let client = std::sync::Arc::new(FakeBigo::new(200, body));
         let ctx = ctx_with(client, "");
-        let err = Bigo
+        let p = Bigo
             .probe(&ctx, &room("https://www.bigo.tv/1"))
             .await
-            .unwrap_err();
-        assert!(matches!(err, SourceError::Upstream(_)), "{err:?}");
-        assert!(err.to_string().contains("1001"));
+            .expect("业务码异常应落 unknown 状态而不是探测错误");
+        assert_eq!(p.status, LiveStatus::Unknown);
+        assert!(!p.live());
     }
 
     #[tokio::test]
@@ -2209,27 +2221,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn null_data_is_upstream_error() {
+    async fn null_data_is_unknown_status() {
         let body = r#"{"code":0,"data":null}"#;
         let client = std::sync::Arc::new(FakeBigo::new(200, body));
         let ctx = ctx_with(client, "");
-        let err = Bigo
+        let p = Bigo
             .probe(&ctx, &room("https://www.bigo.tv/1"))
             .await
-            .unwrap_err();
-        assert!(matches!(err, SourceError::Upstream(_)), "{err:?}");
+            .expect("缺少 data 应落 unknown 状态");
+        assert_eq!(p.status, LiveStatus::Unknown);
+        assert!(!p.live());
     }
 
     #[tokio::test]
-    async fn alive_without_playback_url_is_upstream_error() {
+    async fn alive_without_playback_url_is_unknown_status() {
         let body = r#"{"code":0,"data":{"alive":1,"nick_name":"A"}}"#;
         let client = std::sync::Arc::new(FakeBigo::new(200, body));
         let ctx = ctx_with(client, "");
-        let err = Bigo
+        let p = Bigo
             .probe(&ctx, &room("https://www.bigo.tv/1"))
             .await
-            .unwrap_err();
-        assert!(matches!(err, SourceError::Upstream(_)), "{err:?}");
+            .expect("在线但无地址应落 unknown 状态");
+        assert_eq!(p.status, LiveStatus::Unknown);
+        assert!(!p.live());
     }
 
     #[test]

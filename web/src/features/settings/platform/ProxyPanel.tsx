@@ -414,7 +414,7 @@ export function ProxyPanel() {
               label: '单平台 RPS',
               kind: 'number',
               min: 0,
-              hint: '0=不设平台级闸',
+              hint: '不启用平台级限流',
             },
           ]}
         />

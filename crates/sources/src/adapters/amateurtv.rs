@@ -79,6 +79,18 @@ fn atv_headers(ctx: &AdapterCtx) -> Vec<(String, String)> {
     h
 }
 
+/// `show` 响应里的平台内部 ID（`camId`，字符串或数字）；缺失返回 `None`。
+///
+/// amateur.tv 的展示名只有 username（无独立昵称字段），`camId` 是唯一稳定
+/// 的账号 ID，回填后供后续按 ID 能力演进/排障使用。
+fn cam_id_from_show(j: &serde_json::Value) -> Option<String> {
+    match j.get("camId")? {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 /// `extra.quality`：`0`/未填 = 不限（取最高档）。
 fn preferred_resolution(ctx: &AdapterCtx) -> Option<u32> {
     ctx.platform_cfg()
@@ -419,21 +431,33 @@ impl SourceAdapter for AmateurTv {
         if !(200..300).contains(&resp.status) {
             return Ok(Probe::offline(slug, LiveStatus::Unknown));
         }
-        let json: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| SourceError::Upstream(format!("amateurtv 解析失败: {e}")))?;
+        let json: serde_json::Value = match serde_json::from_slice(&resp.body) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, "amateurtv 探测无法判定，落 unknown");
+                return Ok(Probe::offline(slug, LiveStatus::Unknown));
+            }
+        };
 
+        let source_id = cam_id_from_show(&json);
+        let with_source = |mut p: Probe| -> Probe {
+            if let Some(id) = source_id.as_deref() {
+                p.set_source_id(id);
+            }
+            p
+        };
         if json.get("message").and_then(|v| v.as_str()) == Some("NOT_FOUND") {
-            return Ok(Probe::offline(slug, LiveStatus::NotFound));
+            return Ok(with_source(Probe::offline(slug, LiveStatus::NotFound)));
         }
         if json.get("result").and_then(|v| v.as_str()) == Some("KO") {
-            return Ok(Probe::offline(slug, LiveStatus::Unknown));
+            return Ok(with_source(Probe::offline(slug, LiveStatus::Unknown)));
         }
         let status = json.get("status").and_then(|v| v.as_str()).unwrap_or("");
         match status {
             "online" => {
                 let private = json.get("privateChatStatus").is_some_and(|v| !v.is_null());
                 if private {
-                    return Ok(Probe::offline(slug, LiveStatus::Private));
+                    return Ok(with_source(Probe::offline(slug, LiveStatus::Private)));
                 }
                 let fmp4 = json
                     .get("videoTechnologies")
@@ -451,7 +475,7 @@ impl SourceAdapter for AmateurTv {
                 } else {
                     LiveStatus::Public
                 };
-                Ok(Probe {
+                Ok(with_source(Probe {
                     status: final_status,
                     raw_status: Some("online".into()),
                     flags: ProbeFlags::NONE,
@@ -463,10 +487,10 @@ impl SourceAdapter for AmateurTv {
                         "fmp4": fmp4,
                         "height": height,
                     }))),
-                })
+                }))
             }
-            "offline" => Ok(Probe::offline(slug, LiveStatus::Offline)),
-            _ => Ok(Probe::offline(slug, LiveStatus::Unknown)),
+            "offline" => Ok(with_source(Probe::offline(slug, LiveStatus::Offline))),
+            _ => Ok(with_source(Probe::offline(slug, LiveStatus::Unknown))),
         }
     }
 
@@ -526,6 +550,19 @@ mod tests {
             "alice"
         );
         assert!(room_slug("https://www.amateur.tv/videos/").is_err());
+    }
+
+    #[test]
+    fn reads_cam_id_from_show() {
+        assert_eq!(
+            cam_id_from_show(&serde_json::json!({"camId": "3871711"})).as_deref(),
+            Some("3871711")
+        );
+        assert_eq!(
+            cam_id_from_show(&serde_json::json!({"camId": 3871711})).as_deref(),
+            Some("3871711")
+        );
+        assert_eq!(cam_id_from_show(&serde_json::json!({})), None);
     }
 
     #[test]

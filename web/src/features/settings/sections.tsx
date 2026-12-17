@@ -7,16 +7,34 @@ import { SwToggle } from '@/components/ui/SwToggle'
 import { cn } from '@/lib/utils'
 import { ConfigFields, type ConfigField } from './ConfigFields'
 
-/** 取流协议分区：全局 / FLV / HLS / AGORA / RTMP（滑块切换）。 */
-const RECORD_TABS = [
+/**
+ * 取流协议分区：顶部三级大滑块（全局 / 常规 / 私有），常规与私有下再分协议小滑块。
+ *
+ * - 常规：HLS / FLV / RTMP（网页/CDN/直链类协议）
+ * - 私有：AGORA / BIGO NATIVE（平台私有直连通道）
+ */
+const RECORD_GROUPS = [
   { key: 'global', label: '全局' },
-  { key: 'flv', label: 'FLV' },
+  { key: 'regular', label: '常规' },
+  { key: 'private', label: '私有' },
+] as const
+
+type RecordGroupKey = (typeof RECORD_GROUPS)[number]['key']
+
+const REGULAR_TABS = [
   { key: 'hls', label: 'HLS' },
-  { key: 'agora', label: 'AGORA' },
+  { key: 'flv', label: 'FLV' },
   { key: 'rtmp', label: 'RTMP' },
 ] as const
 
-type RecordTabKey = (typeof RECORD_TABS)[number]['key']
+type RegularTabKey = (typeof REGULAR_TABS)[number]['key']
+
+const PRIVATE_TABS = [
+  { key: 'agora', label: 'AGORA' },
+  { key: 'bigo_native', label: 'BIGO NATIVE' },
+] as const
+
+type PrivateTabKey = (typeof PRIVATE_TABS)[number]['key']
 
 /** 全局参数：取流节奏 / 并发 / 重试，对所有协议生效。 */
 const RECORD_GLOBAL_FIELDS: ConfigField[] = [
@@ -24,10 +42,16 @@ const RECORD_GLOBAL_FIELDS: ConfigField[] = [
   { path: 'recorder.max_concurrent', label: '并发录制上限', kind: 'number', min: 1 },
   { path: 'recorder.min_valid_duration', label: '最短有效时长（秒）', kind: 'number', min: 0 },
   { path: 'recorder.stall_timeout', label: '卡流超时（秒）', kind: 'number', min: 5 },
-  { path: 'recorder.stall_err_divisor', label: '卡流容错除数', kind: 'number', min: 0, hint: '0/1=关闭加速' },
+  {
+    path: 'recorder.stall_err_divisor',
+    label: '卡流容错除数',
+    kind: 'number',
+    min: 0,
+    hint: 'CDN 故障时缩短卡流超时',
+  },
   { path: 'recorder.start_gate_seconds', label: '同平台启动间隔（秒）', kind: 'number', min: 0 },
   { path: 'recorder.min_file_size_mb', label: '最小成品体积（MB）', kind: 'number', min: 1 },
-  { path: 'recorder.max_retries', label: '失败重试上限', kind: 'number', min: 0, hint: '0=不限' },
+  { path: 'recorder.max_retries', label: '失败重试上限', kind: 'number', min: 0 },
   { path: 'recorder.audio_only', label: '仅录制音频', kind: 'bool' },
 ]
 
@@ -98,32 +122,96 @@ const RTMP_FIELDS: ConfigField[] = [
   },
 ]
 
+/** BIGO NATIVE：原生 TCP 私有协议；当前复用全局重试与 FLV 重连退避参数（均有真实读取点）。 */
+const BIGO_NATIVE_FIELDS: ConfigField[] = [
+  {
+    path: 'recorder.max_retries',
+    label: '失败重试上限',
+    kind: 'number',
+    min: 0,
+    zeroIsDefault: true,
+    defaultValue: '3',
+  },
+  {
+    path: 'recorder.flv.reconnect_delay_max',
+    label: '重连最大延迟（秒）',
+    kind: 'number',
+    min: 0,
+    zeroIsDefault: true,
+    defaultValue: '5',
+  },
+]
+
+const BIGO_NATIVE_NOTE =
+  '原生取流走 BIGO 私有 TCP 协议；「原生优先 / 网页优先」在「平台设置 → BIGO → 进阶」的 native 字段配置。'
+
 export function RecordSection() {
-  const [tab, setTab] = useState<RecordTabKey>('global')
+  const [group, setGroup] = useState<RecordGroupKey>('global')
+  const [regularTab, setRegularTab] = useState<RegularTabKey>('hls')
+  const [privateTab, setPrivateTab] = useState<PrivateTabKey>('agora')
 
   return (
     <div className="flex flex-col gap-4 pb-8 pt-2">
       <div className="seg">
-        {RECORD_TABS.map((t) => (
+        {RECORD_GROUPS.map((g) => (
           <button
-            key={t.key}
+            key={g.key}
             type="button"
-            onClick={() => setTab(t.key)}
+            onClick={() => setGroup(g.key)}
             className={cn(
               'seg__item',
-              tab === t.key ? 'seg__item--active' : 'text-[var(--mute)]',
+              group === g.key ? 'seg__item--active' : 'text-[var(--mute)]',
             )}
           >
-            {t.label}
+            {g.label}
           </button>
         ))}
       </div>
 
-      {tab === 'global' && <ConfigFields fields={RECORD_GLOBAL_FIELDS} />}
-      {tab === 'flv' && <ConfigFields fields={FLV_FIELDS} />}
-      {tab === 'hls' && <ConfigFields fields={HLS_FIELDS} />}
-      {tab === 'agora' && <ConfigFields fields={AGORA_FIELDS} />}
-      {tab === 'rtmp' && <ConfigFields fields={RTMP_FIELDS} />}
+      {group === 'regular' && (
+        <div className="seg">
+          {REGULAR_TABS.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setRegularTab(t.key)}
+              className={cn(
+                'seg__item',
+                regularTab === t.key ? 'seg__item--active' : 'text-[var(--mute)]',
+              )}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {group === 'private' && (
+        <div className="seg">
+          {PRIVATE_TABS.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setPrivateTab(t.key)}
+              className={cn(
+                'seg__item',
+                privateTab === t.key ? 'seg__item--active' : 'text-[var(--mute)]',
+              )}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {group === 'global' && <ConfigFields fields={RECORD_GLOBAL_FIELDS} />}
+      {group === 'regular' && regularTab === 'hls' && <ConfigFields fields={HLS_FIELDS} />}
+      {group === 'regular' && regularTab === 'flv' && <ConfigFields fields={FLV_FIELDS} />}
+      {group === 'regular' && regularTab === 'rtmp' && <ConfigFields fields={RTMP_FIELDS} />}
+      {group === 'private' && privateTab === 'agora' && <ConfigFields fields={AGORA_FIELDS} />}
+      {group === 'private' && privateTab === 'bigo_native' && (
+        <ConfigFields fields={BIGO_NATIVE_FIELDS} note={BIGO_NATIVE_NOTE} />
+      )}
     </div>
   )
 }

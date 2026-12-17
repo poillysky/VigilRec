@@ -104,10 +104,8 @@ impl SourceAdapter for Generic {
                 if let Some(status) = LiveStatus::from_http_status(resp.status) {
                     return Ok(Probe::offline("stream", status));
                 }
-                return Err(SourceError::Upstream(format!(
-                    "generic HLS 探测失败 status={}: {}",
-                    resp.status, room.url
-                )));
+                tracing::debug!(status = resp.status, "generic HLS 非明确状态，落 unknown");
+                return Ok(Probe::offline("stream", LiveStatus::Unknown));
             }
             http_status = resp.status;
             let text = String::from_utf8_lossy(&resp.body);
@@ -116,10 +114,8 @@ impl SourceAdapter for Generic {
                 .trim_start()
                 .starts_with("#EXTM3U")
             {
-                return Err(SourceError::Upstream(format!(
-                    "响应不是合法 m3u8: {}",
-                    room.url
-                )));
+                tracing::debug!("generic 响应不是合法 m3u8，落 unknown");
+                return Ok(Probe::offline("stream", LiveStatus::Unknown));
             }
         } else {
             let status = cdn
@@ -133,10 +129,8 @@ impl SourceAdapter for Generic {
                 if let Some(state) = LiveStatus::from_http_status(status) {
                     return Ok(Probe::offline("stream", state));
                 }
-                return Err(SourceError::Upstream(format!(
-                    "generic 直链探测失败 status={status}: {}",
-                    room.url
-                )));
+                tracing::debug!(status, "generic 直链非明确状态，落 unknown");
+                return Ok(Probe::offline("stream", LiveStatus::Unknown));
             }
             http_status = status;
         }
@@ -353,7 +347,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_rejects_non_playlist_body() {
-        // HLS 直链返回的是错误页/鉴权页而非 m3u8 → 报 Upstream，不再盲信 URL 形态。
+        // HLS 直链返回的是错误页/鉴权页而非 m3u8 → 无法判定，落 unknown 保留上次状态。
         let g = Generic;
         let room = RoomRef {
             platform: "generic",
@@ -364,7 +358,9 @@ mod tests {
             status: 200,
             body: b"<html>403 forbidden</html>",
         });
-        assert!(g.probe(&ctx, &room).await.is_err());
+        let p = g.probe(&ctx, &room).await.unwrap();
+        assert_eq!(p.status, LiveStatus::Unknown);
+        assert!(!p.live());
     }
 
     #[tokio::test]
@@ -403,8 +399,8 @@ mod tests {
 
     #[tokio::test]
     async fn probe_flv_head_status_gate() {
-        // FLV 直链 HEAD 非 2xx → 404/410 落 `unknown`（保留上次状态，不摘队），
-        // 其余（如 500）仍报 Upstream。
+        // FLV 直链 HEAD 非 2xx → 404/410 与 5xx 都落 `unknown`（保留上次状态，
+        // 不挂红字、不计平台熔断）。
         let g = Generic;
         let room = RoomRef {
             platform: "generic",
@@ -422,7 +418,9 @@ mod tests {
             status: 500,
             body: b"",
         });
-        assert!(g.probe(&broken, &room).await.is_err());
+        let p = g.probe(&broken, &room).await.unwrap();
+        assert_eq!(p.status, LiveStatus::Unknown);
+        assert!(g.probe(&broken, &room).await.is_ok());
         let ok = ctx_with(MockHttp {
             status: 200,
             body: b"",

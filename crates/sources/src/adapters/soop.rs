@@ -1088,8 +1088,13 @@ impl SourceAdapter for Soop {
         if !(200..300).contains(&resp.status) {
             return Ok(Probe::offline(channel, LiveStatus::Unknown));
         }
-        let j: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| SourceError::Upstream(format!("soop player_live_api 解析失败: {e}")))?;
+        let j: serde_json::Value = match serde_json::from_slice(&resp.body) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, "soop player_live_api 解析失败，落 unknown");
+                return Ok(Probe::offline(channel, LiveStatus::Unknown));
+            }
+        };
         let (
             mut result,
             mut api_bno,
@@ -1104,18 +1109,32 @@ impl SourceAdapter for Soop {
             // -6 = 登录失效：清缓存重登后重发一次。
             resp = post_api(ctx, &form).await?;
             if resp.status != 515 && (200..300).contains(&resp.status) {
-                let j2: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| {
-                    SourceError::Upstream(format!("soop player_live_api 解析失败: {e}"))
-                })?;
-                let (r2, b2, n2, t2, rm2, cd2, np2, pr2) = parse_channel(&j2);
-                result = r2;
-                api_bno = b2;
-                nick = n2;
-                title = t2;
-                rmd = rm2;
-                cdn = cd2;
-                need_pwd = np2;
-                presets = pr2;
+                match serde_json::from_slice(&resp.body) {
+                    Ok(j2) => {
+                        let (r2, b2, n2, t2, rm2, cd2, np2, pr2): (
+                            i64,
+                            String,
+                            String,
+                            String,
+                            String,
+                            String,
+                            bool,
+                            Vec<Preset>,
+                        ) = parse_channel(&j2);
+                        result = r2;
+                        api_bno = b2;
+                        nick = n2;
+                        title = t2;
+                        rmd = rm2;
+                        cdn = cd2;
+                        need_pwd = np2;
+                        presets = pr2;
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "soop 重登后player_live_api 解析失败，落 unknown");
+                        return Ok(Probe::offline(channel, LiveStatus::Unknown));
+                    }
+                }
             }
         }
         if result == RESULT_LOGIN {
