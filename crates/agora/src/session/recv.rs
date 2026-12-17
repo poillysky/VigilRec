@@ -431,6 +431,12 @@ impl VideoSink {
             .unwrap_or(0);
         self.wall_last = Some(now);
         self.last_packet_at = Some(now);
+        // 切分计时按**墙钟**推进，不能只在有 ready 包时才累加：重排缓冲/丢包修复
+        // 期间 `out.ready` 可能连续为空，旧逻辑把这段 delta 丢掉，导致 `elapsed_ms`
+        // 长期少算、单片实际时长超过 `max_duration` 好几分钟（实测 1913s/1975s）。
+        // 这里每来一个包就累计时间（不传 bytes、不触发切分），ready 循环里再按包
+        // 累加字节并在 IDR 处真正落刀。
+        let _ = self.planner.advance(delta_ms, 0, false);
 
         let out = self.reorder.push(pkt);
         if out.gap {
@@ -438,7 +444,6 @@ impl VideoSink {
             self.depack.mark_loss();
         }
         let mut sealed = None;
-        let mut first_advance = true;
         for p in out.ready {
             if self.rtp_first.is_none() {
                 self.rtp_first = Some(p.timestamp);
@@ -452,10 +457,8 @@ impl VideoSink {
             // （Go 在切分判断之前调 `scanParamSets`，`pionrec.go:979`）。
             let dep = self.depack.push(&p.payload);
             let written: u64 = dep.units.iter().map(|u| u.len() as u64).sum();
-            let d = if first_advance { delta_ms } else { 0 };
-            first_advance = false;
             // 到点且本包是 IDR：在写入之前换文件，保证新片以本 IDR 起头。
-            if let Some(trigger) = self.planner.advance(d, written, is_idr) {
+            if let Some(trigger) = self.planner.advance(0, written, is_idr) {
                 // 挂起的非 VCL 不能带进旧片：旧片会以「SPS/PPS/SEI 无图 AU」收尾，
                 // ffmpeg 解码时报 missing picture。新片头会重写 AUD+SPS+PPS，直接丢。
                 self.pending.clear();

@@ -330,8 +330,9 @@ pub(super) fn mux_part(
             }
         }
     }
-    args.push("-movflags".into());
-    args.push("+faststart".into());
+    // 分片是合并的中间产物，不写 `+faststart`：faststart 会把几百 MB 分片
+    // 整文件重写一遍，在接收循环里同步 mux 时能卡住收包十几到几十秒，导致
+    // 后续分片起始时间漂移、清单出现空洞。归档成品由 merge 阶段统一加 faststart。
     args.push(out.to_string_lossy().into_owned());
     run_ffmpeg(&job.ffmpeg, &args)
 }
