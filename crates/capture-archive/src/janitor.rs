@@ -32,6 +32,13 @@ pub const DEFAULT_GRACE_SEC: i64 = 600;
 /// 留存淘汰时每轮最多删多少个文件（防止一次清扫把 IO 打满）。
 pub const RETENTION_BATCH: usize = 512;
 
+/// 崩溃残留合并工作目录的宽限期：1 小时。
+///
+/// 单次 ffmpeg 调用超时 1800s（`CONCAT_TIMEOUT_SECS`），合并一组还会多次调用
+/// ffmpeg；但合并期间产物文件一直在写、mtime 不断刷新，所以「整棵子树最新
+/// mtime 超过 1 小时没动」足以断定不是活跃合并。
+pub const STALE_WORK_GRACE_SEC: i64 = 3600;
+
 /// janitor 配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct JanitorConfig {
@@ -98,6 +105,10 @@ pub struct JanitorReport {
     pub retained_bytes: u64,
     /// 删掉的空目录数。
     pub empty_dirs: usize,
+    /// staging 删掉的残留临时工作目录数（崩溃遗留的 `.tmp-*-work`）。
+    pub work_dirs: usize,
+    /// staging 删掉的残留临时工作目录字节数。
+    pub work_bytes: u64,
     /// 出错记录（不中断清扫）。
     pub errors: Vec<String>,
 }
@@ -105,7 +116,11 @@ pub struct JanitorReport {
 impl JanitorReport {
     /// 这一轮是否动了东西。
     pub fn touched_anything(&self) -> bool {
-        self.staging_dirs > 0 || self.fragments > 0 || self.retained_out > 0 || self.empty_dirs > 0
+        self.staging_dirs > 0
+            || self.fragments > 0
+            || self.retained_out > 0
+            || self.empty_dirs > 0
+            || self.work_dirs > 0
     }
 
     /// 是否出现需要人看的问题。
@@ -121,6 +136,8 @@ impl JanitorReport {
         self.retained_out += other.retained_out;
         self.retained_bytes += other.retained_bytes;
         self.empty_dirs += other.empty_dirs;
+        self.work_dirs += other.work_dirs;
+        self.work_bytes += other.work_bytes;
         self.errors.extend(other.errors);
     }
 }
@@ -197,6 +214,90 @@ pub fn sweep_staging(
                 report.staging_bytes += bytes;
             }
             Err(e) => report.errors.push(format!("{}: {e}", date_dir.display())),
+        }
+    }
+    report
+}
+
+/// 崩溃残留的临时工作目录名：`Layout::temp_dir_beside` 生成
+/// `.tmp-<pid>-<tag>-<stem>-work`（合并用 tag=merge）。
+fn is_tmp_work_dir(name: &str) -> bool {
+    name.starts_with(".tmp-") && name.ends_with("-work")
+}
+
+/// 目录树（含目录自身与全部子项）的最新 mtime（毫秒）；一个都读不到返回 `None`。
+fn newest_mtime_ms(root: &Path) -> Option<i64> {
+    let mut newest = mtime_ms(root);
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return newest;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        let m = if ft.is_dir() {
+            newest_mtime_ms(&p)
+        } else {
+            mtime_ms(&p)
+        };
+        if let Some(m) = m {
+            newest = Some(newest.map_or(m, |n| n.max(m)));
+        }
+    }
+    newest
+}
+
+/// 目录树内文件总字节数（读不到算 0）。
+fn tree_bytes(root: &Path) -> u64 {
+    let mut files = Vec::new();
+    if walk_files_skip_damaged(root, &mut files).is_err() {
+        return 0;
+    }
+    files
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// 清扫 staging 里崩溃残留的**非空**合并工作目录（§5.1）。
+///
+/// `Layout::temp_dir_beside` 生成 `.tmp-<pid>-merge-<stem>-work`，合并成功路径
+/// 只删内部 `group_xxx` 子目录、不删 work 根；进程若在合并中途被 kill，整棵
+/// 含归零片/中间产物的目录树会留在日期目录里。它非空，`sweep_empty_dirs`
+/// 删不掉；日期目录又因「无主日期目录」判据只看顶层文件而被跳过（顶层没有
+/// 普通文件），于是永久残留。
+///
+/// 判据：目录名形如 `.tmp-*-work`，且整棵子树最新 mtime 早于
+/// [`STALE_WORK_GRACE_SEC`]（正在合并的目录一直在写文件，mtime 不断刷新，
+/// 不会被误删）。命中后递归删除。
+pub fn sweep_stale_work_dirs(staging: &Path, now: i64) -> JanitorReport {
+    let mut report = JanitorReport::default();
+    let mut dirs = Vec::new();
+    if let Err(e) = collect_dirs_skip_damaged(staging, &mut dirs) {
+        report.errors.push(format!("扫描 staging 失败：{e}"));
+        return report;
+    }
+    for d in dirs {
+        let name = d.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if !is_tmp_work_dir(name) {
+            continue;
+        }
+        // 拿不到 mtime 或还在宽限期内：保守不动（可能正在合并）
+        let Some(newest) = newest_mtime_ms(&d) else {
+            continue;
+        };
+        if now - newest < STALE_WORK_GRACE_SEC * 1000 {
+            continue;
+        }
+        let bytes = tree_bytes(&d);
+        match std::fs::remove_dir_all(&d) {
+            Ok(()) => {
+                report.work_dirs += 1;
+                report.work_bytes += bytes;
+            }
+            Err(e) => report.errors.push(format!("{}: {e}", d.display())),
         }
     }
     report
@@ -863,6 +964,7 @@ pub fn sweep(
     available_bytes: Option<u64>,
 ) -> JanitorReport {
     let mut report = sweep_staging(staging, referenced, cfg, now);
+    report.merge(sweep_stale_work_dirs(staging, now));
     report.merge(sweep_archive_fragments(archive, cfg, now));
     report.merge(sweep_retention_with_space(
         archive,
@@ -1359,6 +1461,78 @@ mod tests {
         assert_eq!(report.empty_dirs, 0);
         assert!(room.join("a.mp4").exists(), "真实文件不能被误删");
         assert!(room.join(".DS_Store").exists(), "有真实文件时不碰目录");
+    }
+
+    #[test]
+    fn stale_work_dir_is_removed_but_fresh_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let day = staging.join("baoyu/host/20261217");
+        // 崩溃残留：非空合并工作目录（含 group 子目录与中间产物）
+        let stale = day.join(".tmp-1-merge-host_20261217_161430-P01-work");
+        write(&stale.join("group_000/merged.mp4"), 4096);
+        write(&stale.join("group_000/norm_000.mp4"), 4096);
+        // 仍在合并：刚写过的文件，宽限期内必须保留
+        let fresh = day.join(".tmp-2-merge-host_20261217_161500-P01-work");
+        write(&fresh.join("group_000/merged.mp4"), 4096);
+        // 无关隐藏目录不能被误删
+        let other = day.join(".keep-me");
+        write(&other.join("x"), 16);
+
+        // 把 stale 子树的时间回拨到宽限期之外（模拟崩溃遗留）
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs((STALE_WORK_GRACE_SEC * 2) as u64);
+        for p in [
+            stale.clone(),
+            stale.join("group_000"),
+            stale.join("group_000/merged.mp4"),
+            stale.join("group_000/norm_000.mp4"),
+        ] {
+            std::fs::File::open(&p).unwrap().set_modified(old).unwrap();
+        }
+        let now = now_ms();
+        let report = sweep_stale_work_dirs(&staging, now);
+        assert_eq!(
+            report.work_dirs, 1,
+            "只清过宽限期的合并工作目录：{report:?}"
+        );
+        assert_eq!(report.work_bytes, 8192);
+        assert!(!stale.exists(), "崩溃残留的非空工作目录必须自愈清掉");
+        assert!(fresh.exists(), "宽限期内的工作目录不能动");
+        assert!(other.exists(), "非合并工作目录不能动");
+        assert!(report.errors.is_empty(), "{report:?}");
+
+        let second = sweep_stale_work_dirs(&staging, now);
+        assert!(!second.touched_anything(), "第二轮必须幂等：{second:?}");
+    }
+
+    #[test]
+    fn full_sweep_removes_stale_merge_work_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let archive = dir.path().join("archive");
+        let work = staging.join("douyin/room/20261217/.tmp-1-merge-room_20261217_120000-work");
+        write(&work.join("group_000/merged.mp4"), 1024);
+        let cfg = JanitorConfig {
+            grace_sec: 0,
+            min_archive_bytes: 1024,
+            ..Default::default()
+        };
+        let now = now_ms() + STALE_WORK_GRACE_SEC * 2 * 1000;
+        let report = sweep(
+            &staging,
+            &archive,
+            &HashSet::new(),
+            &cfg,
+            now,
+            Some(1 << 40),
+        );
+        assert_eq!(report.work_dirs, 1, "{report:?}");
+        assert!(!work.exists());
+        assert!(
+            !staging.join("douyin/room/20261217").exists(),
+            "空日期目录随后应被收掉"
+        );
     }
 
     #[test]

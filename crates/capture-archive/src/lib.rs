@@ -16,8 +16,9 @@ pub use finalize::{
 };
 pub use janitor::{
     date_dirs, mtime_ms, now_ms, plan_max_items, plan_retention, sweep, sweep_archive_fragments,
-    sweep_empty_dirs, sweep_retention, sweep_staging, within_grace, JanitorConfig, JanitorReport,
-    RetentionCandidate, DEFAULT_GRACE_SEC, RETENTION_BATCH,
+    sweep_empty_dirs, sweep_retention, sweep_staging, sweep_stale_work_dirs, within_grace,
+    JanitorConfig, JanitorReport, RetentionCandidate, DEFAULT_GRACE_SEC, RETENTION_BATCH,
+    STALE_WORK_GRACE_SEC,
 };
 pub use lifecycle::{
     DomainLifecycle, LifecycleSet, RootLevel, TickReport, DEFAULT_SWEEP_INTERVAL_MS,

@@ -147,6 +147,8 @@ pub async fn run(wired: Arc<Wired>, cancel: CancelFlag) {
                         fragments = j.fragments,
                         retained_out = j.retained_out,
                         empty_dirs = j.empty_dirs,
+                        work_dirs = j.work_dirs,
+                        work_bytes = j.work_bytes,
                         "磁盘清扫完成"
                     );
                 }
