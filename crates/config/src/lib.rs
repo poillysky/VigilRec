@@ -124,8 +124,54 @@ pub fn save(cfg: &Config, path: impl AsRef<Path>) -> Result<(), ConfigError> {
     atomic_write(path, text.as_bytes())
 }
 
-/// 原子写文件：tmp(0600)+fsync+rename+目录 fsync，失败退化就地写。
+/// 目标文件是否是挂载点（如 Docker 单文件 bind-mount：`/app/config.yml`）。
+///
+/// 单文件 bind-mount 的 `rename(tmp → config.yml)` 在 Linux 上必然 `EBUSY`；
+/// 提前识别后直接就地写，避免每次保存都留下失败告警与 tmp 文件。绝大多数
+/// 普通文件与父目录同设备，不会命中。
+#[cfg(unix)]
+fn is_mount_point(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(file) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(dir) = std::fs::metadata(parent) else {
+        return false;
+    };
+    file.dev() != dir.dev()
+}
+
+/// 就地写配置（truncate + 0600 + fsync）：仅用于无法原子替换的挂载点或 rename 失败兜底。
+fn write_in_place(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// 原子写文件：tmp(0600)+fsync+rename+目录 fsync；挂载点 / rename 失败退化就地写。
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    #[cfg(unix)]
+    if is_mount_point(path) {
+        tracing::debug!(path = %path.display(), "配置文件为挂载点，就地写入（无法 rename 原子替换）");
+        return write_in_place(path, bytes);
+    }
     use std::io::Write;
     let file_name = path
         .file_name()
@@ -170,18 +216,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
         Err(e) => {
             // 跨文件系统 / bind-mount 等 rename 不可用：清理 tmp，就地兜底写。
             let _ = std::fs::remove_file(&tmp);
-            tracing::warn!(%e, "rename 临时文件失败，退化为就地写配置");
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            let mut f = opts.open(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            // Linux 单文件 bind-mount 是正常部署形态，不必每次保存都告警；
+            // 其它原因的 rename 失败仍保留 WARN 便于排查。
+            if e.raw_os_error() == Some(16) {
+                tracing::debug!(%e, "配置文件为挂载点，退化为就地写入");
+            } else {
+                tracing::warn!(%e, "rename 临时文件失败，退化为就地写配置");
             }
-            f.write_all(bytes)?;
-            f.sync_all()?;
-            Ok(())
+            write_in_place(path, bytes)
         }
     }
 }
@@ -392,6 +434,25 @@ mod tests {
         assert_eq!(back.recorder.interval, 37, "覆盖后应是后写的内容");
         let tmp = dir.join(".config.yml.tmp");
         assert!(!tmp.exists(), "原子写后不应残留 tmp 文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_write_truncates_and_enforces_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vigilrec_cfg_inplace_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.yml");
+        std::fs::write(&p, b"old-long-content").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_in_place(&p, b"new").unwrap();
+
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

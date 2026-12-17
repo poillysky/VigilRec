@@ -52,8 +52,10 @@ COPY config.example.yml /app/config.example.yml
 RUN mkdir -p /app/data /app/media /app/logs /app/tools /app/modules
 EXPOSE 18080
 VOLUME ["/app/data", "/app/media", "/app/logs", "/app/tools"]
+# 健康检查端口跟随挂载配置的 rpc.bind（如 `:8080` / `127.0.0.1:8080`），
+# 避免自定义端口时容器永远 unhealthy；解析不到时回落默认 18080。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:18080/healthz || exit 1
+  CMD-SHELL port=$(awk '/^rpc:/{r=1;next} r&&/^[^[:space:]]/{r=0} r&&/^[[:space:]]+bind:/{print $2;exit}' /app/config.yml | tr -d "\"'"); port=${port##*:}; [ -n "$port" ] || port=18080; curl -fsS "http://127.0.0.1:${port}/healthz" || exit 1
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["vigilrecd"]
 CMD ["-c", "/app/config.yml"]

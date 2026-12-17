@@ -56,6 +56,11 @@ const RECONNECT_MAX_BACKOFF_SECS: u64 = 60;
 /// 全局守护注册表：channel_id → 守护内部状态。`acquire` 幂等复用。
 static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Inner>>>> = OnceLock::new();
 
+/// 平台名是否允许获取 FC2 长连接守护（小写精确匹配，避免裸数字 URL 串台）。
+fn fc2_platform(platform: &str) -> bool {
+    platform.eq_ignore_ascii_case("fc2")
+}
+
 fn registry() -> &'static Mutex<HashMap<String, Arc<Inner>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -192,6 +197,12 @@ impl Fc2Keepalive {
     /// 若 `url` 是 FC2 频道地址则获取守护，否则返回 `None`。
     /// 供录制层在拉起 HLS 前无条件调用：非 fc2 平台零成本跳过。
     pub async fn acquire_for_url(ctx: &AdapterCtx, url: &str) -> Option<Fc2Keepalive> {
+        // 只认平台为 fc2 的房间：FC2 `channel_id` 也接受裸数字，其它平台
+        // （如 douyin 的裸房间号）会被误判成 FC2 频道，从而拉起幽灵守护
+        // 持续请求 getControlServer 并刷屏重连告警。
+        if !fc2_platform(&ctx.platform) {
+            return None;
+        }
         let channel_id = super::fc2::channel_id(url)?;
         match Self::acquire(ctx, &channel_id).await {
             Ok(guard) => Some(guard),
@@ -609,6 +620,15 @@ fn message_kind(text: &str) -> MsgKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_fc2_platform_may_acquire_keeper() {
+        assert!(fc2_platform("fc2"));
+        assert!(fc2_platform("FC2"));
+        assert!(!fc2_platform("douyin"));
+        assert!(!fc2_platform("pandatv"));
+        assert!(!fc2_platform(""));
+    }
 
     #[test]
     fn message_kind_classifies_known_names() {

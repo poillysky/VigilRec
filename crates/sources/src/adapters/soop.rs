@@ -1354,7 +1354,7 @@ impl SourceAdapter for Soop {
                 s.at = vigilrec_config::clock::mono();
             }
         }
-        tracing::info!(room = %channel, "soop 断流轻量刷新成功");
+        tracing::debug!(room = %channel, "soop 断流轻量刷新成功");
         Some(hls_plan(
             session_cookie(ctx).await,
             with_aid(&view_url, &aid),
