@@ -61,6 +61,7 @@ impl Config {
         self.validate_monitor()?;
         self.validate_observe()?;
         self.validate_update()?;
+        self.validate_plugins()?;
         self.validate_agora()?;
         self.validate_mtproto()?;
         self.validate_platforms()?;
@@ -499,6 +500,16 @@ impl Config {
         if !self.update.ffmpeg_mirror.trim().is_empty() {
             crate::security::validate_outbound_url(&self.update.ffmpeg_mirror).map_err(|e| {
                 ValidateError::new("update.ffmpeg_mirror", format!("出站地址非法：{e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `plugins.*`：索引地址只在非空时校验出站协议，空 = 离线只用内置清单。
+    fn validate_plugins(&self) -> Result<(), ValidateError> {
+        if !self.plugins.index_url.trim().is_empty() {
+            crate::security::validate_outbound_url(&self.plugins.index_url).map_err(|e| {
+                ValidateError::new("plugins.index_url", format!("出站地址非法：{e}"))
             })?;
         }
         Ok(())

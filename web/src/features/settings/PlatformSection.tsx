@@ -51,11 +51,40 @@ export function PlatformSection({
   onCategoryChange: (key: PlatformCategoryKey) => void
 }) {
   const platforms = useAppStore((s) => s.platforms)
+  const pluginRegistry = useAppStore((s) => s.pluginRegistry)
   const refreshPlatforms = useAppStore((s) => s.refreshPlatforms)
+  const { toast } = useOverlay()
+  const [updatingPlugins, setUpdatingPlugins] = useState(false)
 
   useEffect(() => {
     void refreshPlatforms().catch(() => undefined)
   }, [refreshPlatforms])
+
+  const checkPluginUpdates = async () => {
+    if (updatingPlugins) return
+    setUpdatingPlugins(true)
+    try {
+      const r = await api.updatePlatformPlugins()
+      await refreshPlatforms()
+      if (!r.ok) {
+        toast(r.error || '平台插件检查失败', 'error')
+        return
+      }
+      const updated = r.report?.updated.length ?? 0
+      const failed = r.report?.failed.length ?? 0
+      if (updated > 0) {
+        toast(`已更新 ${updated} 个平台插件${failed ? `，${failed} 个失败` : ''}`, failed ? 'warn' : 'success')
+      } else if (failed > 0) {
+        toast(`${failed} 个平台插件更新失败，已保留本地/内置版本`, 'warn')
+      } else {
+        toast('平台插件已是最新版本', 'success')
+      }
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      setUpdatingPlugins(false)
+    }
+  }
 
   const groups = useMemo(() => {
     const out: Record<PlatformCategoryKey, Platform[]> = {
@@ -77,8 +106,26 @@ export function PlatformSection({
   const tabs = PLATFORM_CATEGORY_ORDER.filter((key) => groups[key].length > 0)
   const activeTab = tabs.includes(category) ? category : tabs[0]
 
+  const versionedCount = platforms.filter((p) => p.kind !== 'transport' && p.version).length
+  const remoteConfigured = !!pluginRegistry?.index_url?.trim()
+
   return (
     <div className="flex flex-col gap-4 pb-8 pt-2">
+      <div className="flex items-center justify-between gap-2 px-1">
+        <span className="min-w-0 truncate text-[12px] text-[var(--mute)]">
+          平台插件 {versionedCount > 0 ? `${versionedCount} 个` : '1.0.0'}
+          {remoteConfigured ? ' · 已配置自动更新源' : ' · 内置 1.0.0'}
+        </span>
+        <button
+          type="button"
+          onClick={() => void checkPluginUpdates()}
+          disabled={updatingPlugins}
+          className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--hairline)] px-3 py-1 text-[12px] text-[var(--ink)] active:opacity-60 disabled:opacity-50"
+        >
+          {updatingPlugins && <Loader2 size={12} className="animate-spin" />}
+          检查更新
+        </button>
+      </div>
       {tabs.length > 0 && (
         <div className="seg">
           {tabs.map((key) => (
@@ -143,6 +190,7 @@ export function PlatformSection({
                           ? '聚合多协议'
                           : p.form_label || p.form || p.protocols.join('/')}
                         {p.needs_credential ? ' · 需凭据' : ''}
+                        {p.version ? ` · v${p.version}` : ''}
                       </span>
                     </span>
                     <span

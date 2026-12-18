@@ -215,7 +215,7 @@ function useLayers(): Layer[] {
           { k: '成品容器', v: String(out.container ?? 'mp4') },
           { k: '合并开关', v: out.archive_merge_enabled === false ? '关闭' : '开启' },
           { k: '组间隔阈值', v: `${numOf(out.archive_merge_gap_sec)} 秒` },
-          { k: '直拼优先', v: out.archive_merge_copy === false ? '否（直接重编码）' : '是（失败降级重编码）' },
+          { k: '合并方式', v: out.archive_merge_copy === false ? '重编（显式）' : '直拼（失败直接报错）' },
           { k: '保留源片', v: out.keep_source ? '是' : '否' },
         ],
         bar: archive?.used_pct ?? null,

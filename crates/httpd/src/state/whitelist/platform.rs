@@ -23,7 +23,9 @@ fn platform_mut<'a>(
     field: &str,
 ) -> Result<&'a mut vigilrec_config::PlatformConfig, UpdateError> {
     if !cfg.platforms_cfg.contains_key(id) {
-        if vigilrec_sources::capability::find(id).is_none() {
+        if vigilrec_sources::capability::find(id).is_none()
+            && !vigilrec_sources::plugin::global_known(id)
+        {
             return Err(UpdateError::BadValue {
                 field: field.to_string(),
                 msg: format!("未知平台 `{id}`"),

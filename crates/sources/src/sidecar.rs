@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::adapter::{AdapterCtx, SourceAdapter};
 use crate::error::SourceError;
@@ -49,7 +49,7 @@ pub const MAX_MANIFESTS: usize = 16;
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
 /// 流容器类型。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamKind {
     /// HLS 清单（默认）。
@@ -211,6 +211,11 @@ impl DeclarativeAdapter {
     fn new(spec: Manifest) -> Self {
         let name: &'static str = Box::leak(spec.id.clone().into_boxed_str());
         Self { spec, name }
+    }
+
+    /// 平台插件（新格式 manifest）转成声明式适配器时使用；调用方保证已校验。
+    pub(crate) fn from_validated(spec: Manifest) -> Self {
+        Self::new(spec)
     }
 
     /// 清单快照（诊断用）。

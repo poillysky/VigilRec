@@ -40,6 +40,8 @@ pub struct Config {
     /// 自更新（`17-横切基础设施` §13.3、`16-L7接入层` §12.6）：工具目录、
     /// ffmpeg 镜像、二进制更新清单与替换开关。
     pub update: UpdateConfig,
+    /// 平台插件（平台管理里的每个平台一份 manifest，可由 GitHub `platforms/` 目录自动更新）。
+    pub plugins: PluginsConfig,
     pub agora: AgoraConfig,
     /// Kiwi 网关（鲍鱼/多彩共用：9648 主网关、9875 旧网关、8003 节点池引导）。
     pub kiwi: KiwiConfig,
@@ -140,9 +142,12 @@ pub struct OutputConfig {
     pub archive_merge_max_size_mb: i64,
     pub archive_merge_gap_sec: i64,
     pub archive_merge_delete_parts: bool,
-    /// 合并方式：
-    /// - `true`（直拼，默认）：零转码 `-c copy` 先归零时间戳再直拼，快、无损；
-    /// - `false`（重编，最丝滑）：时间戳重置 + 统一 CFR + 音频对齐后重编码，接缝无缝但吃 CPU。
+    /// 合并方式（显式二选一，不自动降级）：
+    /// - `true`（直拼，默认）：只走归零 + `-c copy` 零转码；直拼任何一步失败直接报错、
+    ///   保留源片，**不再降级重编码**；
+    /// - `false`（重编）：用户显式选择 concat filter 全量重编码。
+    ///
+    /// 分片缺音轨不再补静音（直接报错，录制侧已前置拦截）。
     pub archive_merge_copy: bool,
     /// 合并前缺片守卫（`docs/03` §4.3）：
     /// - `"off"`：不检查；
@@ -161,7 +166,8 @@ pub struct OutputConfig {
     ///   断流空洞保留，成品时长 ≈ 直播跨度，用于对账/二次剪辑（对齐 refs 的 tfdt 基座）；
     /// - `"compressed"`：每片归零后拼接，空洞压掉，成品时长 ≈ 可播时长之和（纯回看）。
     ///
-    /// 两种口径都是 `-c copy` 零转码，只有既有的降级路径才会重编码。
+    /// `archive_merge_copy=true` 时两种口径都是 `-c copy` 零转码；只有用户显式
+    /// 选择 `archive_merge_copy=false` 才重编码。
     pub archive_merge_timeline: String,
 }
 
@@ -752,6 +758,32 @@ impl Default for UpdateConfig {
             ffmpeg_mirror: String::new(),
             manifest_url: String::new(),
             allow_self_replace: false,
+        }
+    }
+}
+
+/// 平台插件源与自动更新（docs/02、docs/06）。
+///
+/// `index_url` 可以指向 GitHub 仓库的 `platforms/index.json`，也可以指向
+/// `platforms` 目录（自动补 `/index.json`）；为空 = 只用内置 1.0.0 清单与本地
+/// `data/platforms/`，不做任何网络请求。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PluginsConfig {
+    /// 平台插件索引地址（如 `https://raw.githubusercontent.com/<owner>/<repo>/main/platforms`）。
+    pub index_url: String,
+    /// 启动与周期检查是否有新版本；false 时只能通过平台管理手动检查更新。
+    pub auto_update: bool,
+    /// 自动检查间隔（小时）；0 表示只在启动时检查一次。
+    pub check_interval_hours: u64,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            index_url: String::new(),
+            auto_update: true,
+            check_interval_hours: 24,
         }
     }
 }

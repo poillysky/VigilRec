@@ -124,6 +124,8 @@ pub struct AppState {
     pub profile_name: String,
     /// 自更新进度槽（`update-progress` SSE 的唯一来源）。
     pub update: Arc<crate::update_api::UpdateSlot>,
+    /// 平台插件管理器（平台管理版本/检查更新/热重载适配器）。
+    pub plugins: Option<Arc<vigilrec_sources::plugin::PluginManager>>,
     /// 文件变更队列（`fs-change` SSE 的生产源，按路径防抖后入队）。
     pub fs_changes: Arc<Mutex<VecDeque<FsChange>>>,
     /// SSE 帧版本号（单调递增，供前端丢弃旧帧）。
@@ -234,6 +236,7 @@ impl AppState {
         )));
         Self {
             update: crate::update_api::UpdateSlot::new(),
+            plugins: None,
             fs_changes: Arc::new(Mutex::new(VecDeque::new())),
             readiness: Arc::new(default_readiness(&config, &lifecycle)),
             lifecycle,
@@ -339,6 +342,13 @@ impl AppState {
     #[must_use]
     pub fn with_platform(mut self, platform: Arc<dyn PlatformOps>) -> Self {
         self.platform = platform;
+        self
+    }
+
+    /// 注入平台插件管理器（装配层把同一份句柄也挂到 Engine 的适配器注册表上）。
+    #[must_use]
+    pub fn with_plugins(mut self, plugins: Arc<vigilrec_sources::plugin::PluginManager>) -> Self {
+        self.plugins = Some(plugins);
         self
     }
 

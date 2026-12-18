@@ -1000,6 +1000,11 @@ pub(super) struct LiveSession {
     pub(super) current_audio_ssrc: Option<u32>,
     pub(super) video_track: Option<Arc<dyn TrackRemote>>,
     pub(super) media_ssrc: u32,
+    /// 本连接发 RTCP（PLI/NACK）用的 sender_ssrc：必须非零随机。
+    ///
+    /// 网关会静默丢弃 sender_ssrc=0 的 RTCP（NACK 已实测，PLI 同理），
+    /// 导致丢包后永远等不到 IDR、只能重进房。
+    pub(super) rtcp_sender_ssrc: u32,
     pub(super) last_video_stream: Option<StreamId>,
     /// 最近一次已知的音频订阅 stream_id（解除静音时补订阅用）。
     pub(super) last_audio_stream: Option<StreamId>,
@@ -1208,7 +1213,10 @@ pub(super) async fn establish_session(
     // `a=ssrc` 并照常订阅，否则 rtc 0.21 多 m= 段下音频 RTP 全部被丢、整场无音轨。
     let audio_preset = adds.audio.as_ref().is_none_or(|(_, ssrc)| *ssrc == 0);
     let audio_ssrc = if audio_preset {
-        let ssrc = crate::signal::last_audio_ssrc().unwrap_or(crate::signal::DEFAULT_AUDIO_SSRC);
+        // 新连接每次 join 网关都会重发基础 SSRC（实测音频恒为 20000、视频 40000）；
+        // 进程内记录的上一次音频 SSRC 可能是同连接换轨后的 20002，直接拿来预置
+        // 会让订阅的 ssrcId 与网关实际分配的流对不上。这里回到基础值。
+        let ssrc = crate::signal::DEFAULT_AUDIO_SSRC;
         let stream_id = adds.audio.as_ref().map_or_else(
             || host_uid.map_or(StreamId::Num(0), StreamId::Num),
             |(stream_id, _)| stream_id.clone(),
@@ -1257,6 +1265,12 @@ pub(super) async fn establish_session(
 
     let (pkt_tx, pkt_rx) = tokio::sync::mpsc::channel(PKT_CAP);
     let (ended_tx, ended_rx) = tokio::sync::mpsc::channel(1);
+    let rtcp_sender_ssrc: u32 = loop {
+        let v: u32 = rand::random();
+        if v != 0 {
+            break v;
+        }
+    };
     let current_video_ssrc = adds.video.as_ref().map(|(_, s)| *s).filter(|s| *s != 0);
     let current_audio_ssrc = adds.audio.as_ref().map(|(_, s)| *s).filter(|s| *s != 0);
     let mut last_video_stream = None;
@@ -1344,6 +1358,7 @@ pub(super) async fn establish_session(
         current_audio_ssrc,
         video_track: None,
         media_ssrc: 0,
+        rtcp_sender_ssrc,
         last_video_stream,
         last_audio_stream,
         audio_preset,
@@ -1438,7 +1453,7 @@ pub(super) async fn warm_pump(
                         sess.video_track = Some(track.clone());
                         if sess.media_ssrc != 0 {
                             let pli = PictureLossIndication {
-                                sender_ssrc: 0,
+                                sender_ssrc: sess.rtcp_sender_ssrc,
                                 media_ssrc: sess.media_ssrc,
                             };
                             let _ = track.write_rtcp(vec![Box::new(pli)]).await;
@@ -1450,13 +1465,7 @@ pub(super) async fn warm_pump(
             text = sess.ws.next_text() => {
                 match text {
                     Ok(Some(t)) => {
-                        if !warm_handle_signal(&mut sess, &t).await {
-                            return Err(StreamEnd::infra(
-                                MediaEnd::Transient,
-                                "agora.warm_ssrc",
-                                "热备连接音频 ssrc 与预置不一致，丢弃后重建".to_string(),
-                            ));
-                        }
+                        warm_handle_signal(&mut sess, &t).await;
                     }
                     Ok(None) => {
                         return Err(StreamEnd::infra(MediaEnd::Transient, "agora.ws", "热备连接被 edge 关闭".to_string()));
@@ -1504,7 +1513,7 @@ pub(super) async fn warm_pump(
                 if sess.media_ssrc != 0 {
                     if let Some(track) = sess.video_track.as_ref() {
                         let pli = PictureLossIndication {
-                            sender_ssrc: 0,
+                            sender_ssrc: sess.rtcp_sender_ssrc,
                             media_ssrc: sess.media_ssrc,
                         };
                         let _ = track.write_rtcp(vec![Box::new(pli)]).await;
@@ -1517,9 +1526,9 @@ pub(super) async fn warm_pump(
 
 /// 热备连接上后续的 `on_add_*`：补发订阅（与主循环同一套过滤规则）。
 ///
-/// 返回 `false` 表示这条热备连接已不可用（预置音频 ssrc 与真实 ssrc 不一致，
-/// 协商后无法重绑），调用方应丢弃它、让旧连接继续。
-pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) -> bool {
+/// 预置音频 ssrc 与真实 ssrc 不同不再丢弃连接：rtc 补丁会按 payload type 把新
+/// SSRC 动态绑到已有 receiver track，只需更新当前 ssrc 并补订阅。
+pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) {
     match parse_signal(text) {
         SignalEvent::AddVideo {
             uid,
@@ -1528,12 +1537,12 @@ pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) -> bo
         } => {
             if let Some(want) = sess.host_uid {
                 if uid != want && sess.current_video_ssrc.is_some() {
-                    return true;
+                    return;
                 }
             }
             let ssrc32 = u32::try_from(ssrc_id).unwrap_or(0);
             if ssrc32 != 0 && sess.current_video_ssrc == Some(ssrc32) {
-                return true;
+                return;
             }
             let _ = send_text(
                 &mut sess.ws,
@@ -1553,7 +1562,7 @@ pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) -> bo
         } => {
             if let Some(want) = sess.host_uid {
                 if uid != want && sess.current_audio_ssrc.is_some() {
-                    return true;
+                    return;
                 }
             }
             let ssrc32 = u32::try_from(ssrc_id).unwrap_or(0);
@@ -1567,16 +1576,19 @@ pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) -> bo
                     )
                     .await;
                 }
-                return true;
+                return;
+            }
+            if ssrc32 != 0 {
+                crate::signal::remember_audio_ssrc(ssrc32);
             }
             if sess.audio_preset && ssrc32 != 0 {
-                crate::signal::remember_audio_ssrc(ssrc32);
-                tracing::warn!(
+                tracing::info!(
                     preset = ?sess.current_audio_ssrc,
                     real = ssrc32,
-                    "热备连接真实音频 ssrc 与预置不一致，丢弃该热备连接"
+                    "热备连接音频真实 ssrc 与预置不同，同连接切换"
                 );
-                return false;
+                sess.audio_preset = false;
+                sess.current_audio_ssrc = Some(ssrc32);
             }
             let _ = send_text(
                 &mut sess.ws,
@@ -1584,12 +1596,9 @@ pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) -> bo
             )
             .await;
             sess.last_audio_stream = Some(stream_id);
-            if ssrc32 != 0 {
-                crate::signal::remember_audio_ssrc(ssrc32);
+            if ssrc32 != 0 && sess.current_audio_ssrc.is_none() {
                 sess.audio_preset = false;
-                if sess.current_audio_ssrc.is_none() {
-                    sess.current_audio_ssrc = Some(ssrc32);
-                }
+                sess.current_audio_ssrc = Some(ssrc32);
             }
         }
         SignalEvent::UnmuteAudio { uid } if sess.host_uid.is_none_or(|want| uid == want) => {
@@ -1608,5 +1617,4 @@ pub(super) async fn warm_handle_signal(sess: &mut LiveSession, text: &str) -> bo
         }
         _ => {}
     }
-    true
 }

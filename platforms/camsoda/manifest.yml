@@ -1,0 +1,9 @@
+schema: 1
+id: camsoda
+name: CamSoda
+version: "1.0.0"
+kind: platform
+description: CamSoda（标准 HLS）
+hosts:
+  - camsoda.com
+adapter: builtin

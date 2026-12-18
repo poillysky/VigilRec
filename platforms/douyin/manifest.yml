@@ -1,0 +1,11 @@
+schema: 1
+id: douyin
+name: 抖音
+version: "1.0.0"
+kind: platform
+description: 抖音直播（HLS 多码率，内置签名与多 CDN 降级）
+hosts:
+  - live.douyin.com
+  - www.douyin.com
+  - v.douyin.com
+adapter: builtin

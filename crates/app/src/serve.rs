@@ -485,6 +485,52 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
         }
     });
 
+    // 平台插件检查更新：启动立即检查一次，之后按 check_interval_hours 周期检查；
+    // 未配置 plugins.index_url 或 auto_update=false 时不做网络请求（手动检查仍可用）。
+    tasks.spawn("platform-plugins", {
+        let st = wired.state.clone();
+        let store = wired.store.clone();
+        let cancel = scheduler_cancel.clone();
+        async move {
+            loop {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let cfg = store.load_full();
+                let url = cfg.plugins.index_url.trim().to_string();
+                if !url.is_empty() && cfg.plugins.auto_update {
+                    if let Some(plugins) = st.plugins.clone() {
+                        let http: Arc<dyn vigilrec_net::HttpClient> =
+                            st.legs.client(vigilrec_net::ProxyLeg::Api);
+                        match plugins.update_from_index(&url, &http).await {
+                            Ok(rep) => tracing::info!(
+                                checked = rep.checked,
+                                updated = rep.updated.len(),
+                                skipped = rep.skipped,
+                                failed = rep.failed.len(),
+                                "平台插件检查完成"
+                            ),
+                            Err(e) => tracing::warn!(
+                                error = %e,
+                                "平台插件检查失败，保留本地旧版/内置 1.0.0"
+                            ),
+                        }
+                    }
+                }
+                let hours = cfg.plugins.check_interval_hours;
+                if hours == 0 {
+                    cancel.cancelled().await;
+                    break;
+                }
+                let sleep = Duration::from_secs(hours.saturating_mul(3600).max(60));
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(sleep) => {}
+                }
+            }
+        }
+    });
+
     let mut app = build_router(wired.state.clone());
     // 转推端点（L7-9）**必须在鉴权层外**——播放器 `<video src>`、ffplay 与
     // Rex 模块不能带自定义登录头。路由常驻挂载，handler 内按当前配置热判断

@@ -259,6 +259,13 @@ async fn get_room(
 
 // ------------------------------------------------------------ 新建/更新
 
+/// 平台是否已知：能力矩阵（内置 14 个）+ 平台插件（内置清单或本地更新版本）。
+fn platform_known(st: &AppState, id: &str) -> bool {
+    vigilrec_sources::capability::find(id).is_some()
+        || st.plugins.as_ref().is_some_and(|p| p.find(id).is_some())
+        || vigilrec_sources::plugin::global_known(id)
+}
+
 /// `POST /api/rooms`
 async fn create_room(
     State(st): State<Arc<AppState>>,
@@ -269,9 +276,7 @@ async fn create_room(
     let platform = resolve_create_platform(input.platform.as_deref(), raw_url);
     let url = normalize_room_url(&platform, raw_url)?;
     let id = vigilrec_state::models::room_id_for(&url);
-    let known = vigilrec_sources::capability::builtin_matrix()
-        .iter()
-        .any(|c| c.id == platform);
+    let known = platform_known(&st, &platform);
     if !known {
         return Err(ApiError::bad_request(
             codes::ROOM_UNKNOWN_PLATFORM,
@@ -472,9 +477,7 @@ async fn create_room_batch(
                 continue;
             }
         };
-        let known = vigilrec_sources::capability::builtin_matrix()
-            .iter()
-            .any(|c| c.id == platform);
+        let known = platform_known(&st, &platform);
         if !known {
             errors.push(RoomBatchError {
                 index,
@@ -680,9 +683,7 @@ async fn apply_room_update(
         .map(str::trim)
         .filter(|p| !p.is_empty())
     {
-        let known = vigilrec_sources::capability::builtin_matrix()
-            .iter()
-            .any(|c| c.id == p);
+        let known = platform_known(&st, p);
         if !known {
             return Err(ApiError::bad_request(
                 codes::ROOM_UNKNOWN_PLATFORM,
@@ -939,6 +940,14 @@ async fn room_artifacts(
 async fn list_platforms(State(st): State<Arc<AppState>>) -> Json<Value> {
     let cfg = st.config.store().load_full();
     let matrix = vigilrec_sources::capability::builtin_matrix();
+    let plugin_entries: std::collections::BTreeMap<String, vigilrec_sources::plugin::PluginEntry> =
+        st.plugins
+            .as_ref()
+            .map(|p| p.snapshot())
+            .unwrap_or_else(vigilrec_sources::plugin::global_plugins)
+            .into_iter()
+            .map(|p| (p.manifest.id.clone(), p))
+            .collect();
     let mut out: Vec<Value> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for cap in &matrix {
@@ -947,9 +956,18 @@ async fn list_platforms(State(st): State<Arc<AppState>>) -> Json<Value> {
             .platforms_cfg
             .get(&cap.id)
             .map(|p| PlatformView::from_config(&cap.id, p));
+        let plugin = plugin_entries.get(&cap.id);
+        let version = plugin.map(|p| p.manifest.version.clone());
+        let plugin_source = plugin.map(|p| p.source);
+        let plugin_adapter = plugin.map(|p| p.manifest.adapter.as_str());
+        let plugin_description = plugin.map(|p| p.manifest.description.clone());
         out.push(json!({
             "id": cap.id,
             "name": cap.name,
+            "version": version,
+            "plugin_source": plugin_source,
+            "plugin_adapter": plugin_adapter,
+            "plugin_description": plugin_description,
             // 类别：`platform`（有房间号）或 `transport`（收流通道，如 Agora）。
             // 前端据此决定渲染到「平台管理」卡片网格还是「取流协议 → WebRTC 通道」，
             // 不再靠 id == "agora" 这种硬编码。
@@ -985,6 +1003,73 @@ async fn list_platforms(State(st): State<Arc<AppState>>) -> Json<Value> {
             "needs_credential": cap.needs_credential,
             "priority": cap.priority.as_str(),
             "fields": cap.fields,
+            "configured": pv.is_some(),
+            "enabled": pv.as_ref().map(|p| p.enabled).unwrap_or(false),
+            "use_proxy": pv.as_ref().map(|p| p.use_proxy).unwrap_or(false),
+            "has_credential": pv.as_ref().map(|p| p.has_credential).unwrap_or(false),
+        }));
+    }
+    // 插件里新增、但内置能力矩阵还没有条目的平台：也出现在平台管理里（最小能力卡片）。
+    for (id, entry) in &plugin_entries {
+        if seen.contains(id) {
+            continue;
+        }
+        seen.insert(id.clone());
+        let m = &entry.manifest;
+        let pv = cfg
+            .platforms_cfg
+            .get(id)
+            .map(|p| PlatformView::from_config(id, p));
+        let form = match m.stream_kind {
+            vigilrec_sources::sidecar::StreamKind::Hls => "standard_hls",
+            vigilrec_sources::sidecar::StreamKind::Flv => "flv",
+            vigilrec_sources::sidecar::StreamKind::Mp4
+            | vigilrec_sources::sidecar::StreamKind::Ts => "direct",
+        };
+        let protocols: Vec<String> = if m.protocols.is_empty() {
+            match m.stream_kind {
+                vigilrec_sources::sidecar::StreamKind::Hls => vec!["hls".into()],
+                vigilrec_sources::sidecar::StreamKind::Flv => vec!["flv".into()],
+                vigilrec_sources::sidecar::StreamKind::Mp4
+                | vigilrec_sources::sidecar::StreamKind::Ts => vec!["direct".into()],
+            }
+        } else {
+            m.protocols.clone()
+        };
+        out.push(json!({
+            "id": m.id,
+            "name": m.name,
+            "version": m.version,
+            "plugin_source": entry.source,
+            "plugin_adapter": m.adapter.as_str(),
+            "plugin_description": m.description,
+            "kind": m.kind.as_str(),
+            "aggregator": false,
+            "form": form,
+            "form_label": form,
+            "reuses": "",
+            "needs_crypto_module": false,
+            "needs_webrtc": protocols.iter().any(|p| p == "webrtc"),
+            "is_hls": protocols.iter().any(|p| p == "hls"),
+            "prerequisites": Vec::<String>::new(),
+            "protocols": protocols,
+            "capabilities": {
+                "room_list": false,
+                "candidate_search": false,
+                "extra_modal": false,
+                "login": false,
+                "multi_guest": false,
+            },
+            "auth": vigilrec_sources::capability::PlatformAuth::none(),
+            "room_types": Vec::<vigilrec_sources::capability::RoomTypeSpec>::new(),
+            "live_statuses": Vec::<vigilrec_sources::capability::LiveStatusSpec>::new(),
+            "ui_features": Vec::<String>::new(),
+            "room_tabs": Vec::<vigilrec_sources::capability::RoomTab>::new(),
+            "room_tab_groups": Vec::<vigilrec_sources::capability::RoomTabGroup>::new(),
+            "room_regions": Vec::<vigilrec_sources::capability::RoomTab>::new(),
+            "needs_credential": false,
+            "priority": "P3",
+            "fields": Vec::<vigilrec_sources::capability::PlatformField>::new(),
             "configured": pv.is_some(),
             "enabled": pv.as_ref().map(|p| p.enabled).unwrap_or(false),
             "use_proxy": pv.as_ref().map(|p| p.use_proxy).unwrap_or(false),
@@ -1036,9 +1121,21 @@ async fn list_platforms(State(st): State<Arc<AppState>>) -> Json<Value> {
                 .cmp(b["id"].as_str().unwrap_or(""))
         })
     });
+    let (last_check_ms, last_error, last_report) = st
+        .plugins
+        .as_ref()
+        .map_or((None, None, None), |p| p.last_check());
     Json(json!({
         "platforms": out,
         "matrix_version": crate::app::PLATFORM_MATRIX_VERSION,
+        "plugins": {
+            "index_url": cfg.plugins.index_url,
+            "auto_update": cfg.plugins.auto_update,
+            "check_interval_hours": cfg.plugins.check_interval_hours,
+            "last_check_ms": last_check_ms,
+            "last_error": last_error,
+            "last_report": last_report,
+        },
     }))
 }
 

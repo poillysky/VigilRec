@@ -13,18 +13,23 @@
 //! 产物就是**唯一**留下来的东西——整段内容彻底丢失，且无法重试。所以
 //! [`merge_group`] 里删分片是最后一步，且只在 [`VerifyOutcome::Ok`] 之后执行。
 //!
-//! # 归零失败不要硬拼
+//! # 直拼失败直接报错，不偷偷转码
 //!
-//! `-c copy` 归零失败（源容器时间戳乱到 ffmpeg 都归不了零）时直接走重编码
-//! 保底，而不是「跳过归零继续直拼」。跳过归零的直拼产出会「边播边停」，
-//! 校验能过（时长对得上）但观感全毁——这种问题用户会当成录制器坏了。
+//! `archive_merge_copy=true`（默认，直拼）时只走归零 + `-c copy`：任何一步失败
+//! 都直接返回错误、保留源片（不再降级重编码保底）。`archive_merge_copy=false`
+//! 是用户显式选择的重编路径，会跳过直拼走 concat filter。
+//!
+//! # 无音频不得产出
+//!
+//! 任意分片缺音轨都返回 [`MergeError::MissingAudio`]，不再补静音音轨（录制侧
+//! 已在封口/收尾阶段前置拦截，见 `docs/03` §3.6）。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use vigilrec_media_ffmpeg::concat::{
     concat_copy_with_durations, concat_reencode_with_audio, normalize_all, normalize_all_frag,
-    normalize_all_ts, pad_audio_silence, remux, trim_to_duration, ConcatError, CONCAT_TIMEOUT_SECS,
+    normalize_all_ts, remux, trim_to_duration, ConcatError, CONCAT_TIMEOUT_SECS,
 };
 use vigilrec_media_ffmpeg::probe::{self, VerifyOutcome};
 use vigilrec_media_ffmpeg::quality::{self, CheckVerdict, QualityConfig};
@@ -93,7 +98,7 @@ pub enum MergeOutcome {
         duration_sec: f64,
         /// 合并了几片。
         parts: usize,
-        /// 是否走了重编码保底。
+        /// 是否走了显式重编（`output.archive_merge_copy=false`）。
         reencoded: bool,
         /// 质量检查是否判可疑（`docs/2-分层设计/10-L3录制核心.md` §7.8）。
         ///
@@ -158,6 +163,12 @@ pub enum MergeError {
         /// 失败原因。
         detail: String,
     },
+    /// 组内某片缺少音轨：全平台不允许产出无音频文件，整组不拼、源片保留。
+    /// 不再补静音音轨，也不再因此转重编码。
+    MissingAudio {
+        /// 第几片（组内下标，含被跳过的空片后的原始下标）。
+        index: usize,
+    },
 }
 
 impl std::fmt::Display for MergeError {
@@ -190,6 +201,11 @@ impl std::fmt::Display for MergeError {
             Self::TimelineShift { index, detail } => write!(
                 f,
                 "preserved 时间轴处理失败（第 {} 片：{detail}），整组降级到 compressed 合并",
+                index + 1
+            ),
+            Self::MissingAudio { index } => write!(
+                f,
+                "第 {} 片缺少音轨（不允许产出无音频文件），整组不合并、源片已保留",
                 index + 1
             ),
         }
@@ -516,8 +532,9 @@ pub struct MergeConfig {
     pub gap_sec: f64,
     /// 合并后删已消费分片。
     pub delete_parts: bool,
-    /// `true` 先归零 + `-c copy` 直拼（失败降级重编码）；`false` 直接重编码。
-    /// 对齐 girlscam `archive_merge_copy`（默认 `true`）。
+    /// `true`（默认，直拼）：只走归零 + `-c copy`，失败直接返回错误、保留源片。
+    /// `false`（重编）：用户显式选择，跳过直拼直接 concat filter 重编码。
+    /// 对齐 `output.archive_merge_copy`；不存在「直拼失败自动重编」的兜底。
     pub copy: bool,
     /// 单次 ffmpeg 调用超时。
     pub timeout: Duration,
@@ -563,8 +580,8 @@ impl MergeConfig {
         self
     }
 
-    /// 设置直拼开关（对齐 girlscam `archive_merge_copy`）：`false` 时跳过归零 +
-    /// `-c copy`，直接走 concat filter 重编码保底通路。
+    /// 设置合并方式（`output.archive_merge_copy`）：`true` = 只直拼（失败报错），
+    /// `false` = 用户显式选择的重编路径。
     pub fn with_copy(mut self, copy: bool) -> Self {
         self.copy = copy;
         self
@@ -643,8 +660,9 @@ pub fn merge_group(
         // 搬进 archive 或换封装都只会产出打不开的文件。直接清掉，按「无片」返回。
         // `probe` 失败时（纯元数据分片会触发）再用字节结构兜底判一次，避免
         // 把「只有 onMetaData、没有一帧媒体」的 descriptor part 当成坏片。
-        let header_only = match probe::probe(&cfg.ffprobe, &p.media) {
-            Ok(pb) => is_header_only(&pb, p),
+        let probed_single = probe::probe(&cfg.ffprobe, &p.media);
+        let header_only = match &probed_single {
+            Ok(pb) => is_header_only(pb, p),
             Err(_) => structurally_header_only(p),
         };
         if header_only {
@@ -657,6 +675,13 @@ pub fn merge_group(
                 let _ = remove_session(&p.media, &p.index);
             }
             return Ok(MergeOutcome::Nothing);
+        }
+        // 单片也必须含音轨：全平台不允许产出无音频文件。录制侧已前置拦截，
+        // 这里是历史分片/异常残留的最后一道闸门。
+        if let Ok(pb) = &probed_single {
+            if !pb.has_audio() {
+                return Err(MergeError::MissingAudio { index: 0 });
+            }
         }
         // **不能只看扩展名**：HLS 的 staging 一律叫 `.mp4`，真实字节可能是 TS
         // （经典 TS 分片 / 平台线路不同）。只看扩展名会把 TS 原样搬成 `.mp4`，
@@ -896,34 +921,19 @@ pub fn merge_group(
         .map(|secs| secs.iter().sum::<f64>())
         .filter(|secs| *secs > 0.0);
     let expected = media_expected.unwrap_or(wall_expected);
-    std::fs::create_dir_all(work_dir).map_err(|e| MergeError::Concat(ConcatError::List(e)))?;
-    // 缺音轨的分片先补一条静音音轨（视频 copy），否则 concat 的 `:a:0`
-    // 会直接报 matches no streams，整组留在 staging 永远合不了。
-    let mut padded: Vec<PathBuf> = Vec::new();
-    let mut inputs: Vec<PathBuf> = Vec::with_capacity(kept.len());
-    for (i, p) in kept.iter().enumerate() {
-        if has_audio.get(i).copied().unwrap_or(true) {
-            inputs.push(p.media.clone());
-        } else {
-            let out = work_dir.join(format!("pad_audio_{i}.mp4"));
-            pad_audio_silence(&cfg.ffmpeg, &p.media, &out, cfg.timeout)?;
-            inputs.push(out.clone());
-            padded.push(out);
-            tracing::warn!(
-                part = %p.media.display(),
-                "分片缺音轨，补静音后参与合并（视频仍是 copy）"
-            );
-        }
+    // 无音频不得产出：组内任何一片缺音轨直接报错、保留整组源片，不再补静音音轨。
+    if let Some(idx) = has_audio.iter().position(|ok| !*ok) {
+        let orig = kept_orig.get(idx).copied().unwrap_or(idx);
+        return Err(MergeError::MissingAudio { index: orig });
     }
+    std::fs::create_dir_all(work_dir).map_err(|e| MergeError::Concat(ConcatError::List(e)))?;
+    let inputs: Vec<PathBuf> = kept.iter().map(|p| p.media.clone()).collect();
 
-    // 1) 归零 + 直拼；`archive_merge_copy=false` 或任何一步失败才降级重编码。
-    // 补过静音的分片音轨是 AAC，和原始 Opus 拼不到一起，必须走重编码。
-    let need_reencode = !cfg.copy || !padded.is_empty();
-    // 时间轴口径（`docs/03` §4.0）：`preserved` 先算好「每片在直播时间轴上的位置」，
-    // 成品时长按跨度算（含空洞），否则空洞会被时长校验误判成 TooLong。
-    // 重编码保底（`archive_merge_copy=false` 或缺音轨补静音）走 concat filter，
-    // 时间轴逐片归零后拼接，断流空洞必然被压掉：此时不能再按 preserved 的直播
-    // 跨度校验（否则成品短于期望被判 TooShort、整组永久卡 staging）。
+    // 合并方式显式二选一：`copy=true` 只直拼（失败直接报错、不降级重编）；
+    // `copy=false` 是用户显式选择的重编。时间轴口径（`docs/03` §4.0）：
+    // `preserved` 先算好每片在直播时间轴上的位置；重编路径会压掉空洞，不能按
+    // preserved 的跨度校验，故仅直拼时计算 plan。
+    let need_reencode = !cfg.copy;
     let plan = if cfg.timeline == TimelineMode::Preserved && !need_reencode {
         build_plan(&kept, &probed_secs)
     } else {
@@ -934,7 +944,6 @@ pub fn merge_group(
         .map(|p| p.total_secs)
         .filter(|secs| *secs > 0.0)
         .unwrap_or(expected);
-    // 滚动分组没有上层兜底：直拼失败就地重编码，否则整组永远卡在 staging。
     let attempt = run_concat(
         cfg,
         &inputs,
@@ -942,7 +951,6 @@ pub fn merge_group(
         expected,
         &ConcatPolicy {
             need_reencode,
-            reencode_on_copy_failure: true,
             same_resolution,
             plan: plan.as_ref(),
         },
@@ -950,7 +958,7 @@ pub fn merge_group(
     let (produced, reencoded, expected) = match attempt {
         Ok(v) => v,
         // `preserved` 的时间轴处理失败（分片里没有 tfdt / 平移溢出）：**整组**降级到
-        // `compressed` 现行为继续合，不许因为口径问题把整组卡在 staging，更不许产坏文件。
+        // `compressed` 口径继续合，不许因为口径问题把整组卡在 staging，更不许产坏文件。
         Err(ref e) if should_fall_back_to_compressed(e, plan.is_some(), need_reencode) => {
             if let MergeError::TimelineShift { index, detail } = e {
                 tracing::warn!(
@@ -968,17 +976,14 @@ pub fn merge_group(
                 compressed_expected,
                 &ConcatPolicy {
                     need_reencode,
-                    reencode_on_copy_failure: true,
                     same_resolution,
                     plan: None,
                 },
             )?
         }
+        // 直拼失败直接报错并保留源片，绝不降级重编码。
         Err(e) => return Err(e),
     };
-    for p in &padded {
-        let _ = std::fs::remove_file(p);
-    }
 
     let sources: Vec<SourcePart> = kept
         .iter()
@@ -1140,27 +1145,20 @@ struct SourcePart {
     index: PathBuf,
 }
 
-/// 一次直拼的策略位（`run_concat` 的入参）。
-///
-/// 打成一包是为了让「要不要重编码 / 失败怎么退 / 走哪条归一化」这四件事一起传递，
-/// 而不是四个散落的 bool（调用点也更容易看懂）。
+/// 一次合并的执行策略（`run_concat` 的入参）。
 struct ConcatPolicy<'a> {
-    /// `true` = 直接走重编码保底（`archive_merge_copy=false` 或补过静音）。
+    /// `true` = 用户显式选择重编（`archive_merge_copy=false`）；`false` = 直拼。
     need_reencode: bool,
-    /// 直拼失败是否就地重编码（滚动分组 true / finalize 尾片 false）。
-    reencode_on_copy_failure: bool,
     /// 组内分辨率是否一致（`false` → TS 归一化后直拼）。
     same_resolution: bool,
     /// `preserved` 口径的时间轴计划；`None` = `compressed`。
     plan: Option<&'a PreservedPlan>,
 }
 
-/// concat 执行器：按 `need_reencode` 选择零转码直拼或重编码保底。
+/// concat 执行器：按 `need_reencode` 选择零转码直拼或用户显式重编。
 ///
-/// 两条合并路径（滚动分组 / finalize 尾片）都只调这一个执行器，差别只在
-/// `reencode_on_copy_failure` 这一个策略位：
-/// - 滚动分组没有上层兜底，直拼失败必须就地重编码，否则整组卡在 staging；
-/// - finalize 的调用方还有「原归档路径」可回退，直拼失败就返回错误，不偷偷转码。
+/// 两条合并路径（滚动分组 / finalize 尾片）都只调这一个执行器：直拼失败一律
+/// 直接返回错误并保留源片，**绝不**降级重编码。
 fn run_concat(
     cfg: &MergeConfig,
     inputs: &[PathBuf],
@@ -1170,40 +1168,21 @@ fn run_concat(
 ) -> Result<(PathBuf, bool, f64), MergeError> {
     let ConcatPolicy {
         need_reencode,
-        reencode_on_copy_failure,
         same_resolution,
         plan,
     } = *policy;
-    let reencode = |cfg: &MergeConfig| -> Result<PathBuf, MergeError> {
+    if need_reencode {
         let out = work_dir.join(format!("reencoded.{}", cfg.archive_container.as_str()));
         concat_reencode_with_audio(&cfg.ffmpeg, inputs, &out, true, cfg.timeout)?;
-        Ok(out)
-    };
-    if need_reencode {
-        return Ok((reencode(cfg)?, true, expected));
+        return Ok((out, true, expected));
     }
-    match try_copy_path(cfg, inputs, work_dir, same_resolution, plan) {
-        Ok((p, normalized_secs)) => {
-            // 直拼成品的真实长度：`compressed` = 归零后可播时长之和（断流空洞已被压掉）；
-            // `preserved` = 累计跨度（空洞保留，见 [`plan_preserved`]）。
-            let expected = normalized_secs
-                .filter(|secs| secs.is_finite() && *secs > 0.0)
-                .unwrap_or(expected);
-            Ok((p, false, expected))
-        }
-        Err(MergeError::Concat(e)) if !reencode_on_copy_failure => Err(MergeError::Concat(e)),
-        // 时间轴处理失败要交给调用方按 `compressed` 口径重来，不能被重编码兜过去。
-        Err(e @ MergeError::TimelineShift { .. }) => Err(e),
-        Err(e) => {
-            tracing::warn!(
-                parts = inputs.len(),
-                expected_secs = expected,
-                error = %e,
-                "零转码直拼失败，降级重编码保底（唯一允许转码的路径）"
-            );
-            Ok((reencode(cfg)?, true, expected))
-        }
-    }
+    let (p, normalized_secs) = try_copy_path(cfg, inputs, work_dir, same_resolution, plan)?;
+    // 直拼成品的真实长度：`compressed` = 归零后可播时长之和（断流空洞已被压掉）；
+    // `preserved` = 累计跨度（空洞保留，见 [`plan_preserved`]）。
+    let expected = normalized_secs
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .unwrap_or(expected);
+    Ok((p, false, expected))
 }
 
 /// 合并后半段的入参。
@@ -1488,6 +1467,14 @@ fn finalize_concat_copy_inner(
     if present.is_empty() {
         return Ok(MergeOutcome::Nothing);
     }
+    // 无音频不得产出：输入中任一片缺音轨直接报错、保留源片。
+    for (i, p) in present.iter().enumerate() {
+        if let Ok(pb) = probe::probe(&cfg.ffprobe, p) {
+            if !pb.has_audio() {
+                return Err(MergeError::MissingAudio { index: i });
+            }
+        }
+    }
 
     std::fs::create_dir_all(work_dir).map_err(|e| MergeError::Concat(ConcatError::List(e)))?;
 
@@ -1507,9 +1494,8 @@ fn finalize_concat_copy_inner(
         .map(|p| p.total_secs)
         .filter(|secs| *secs > 0.0)
         .unwrap_or(media_sum);
-    // `archive_merge_copy=false` 直接走 concat filter 重编码（对齐 girlscam
-    // `use_copy` 分支）；`true` 走归零 + `-c copy` 直拼，失败仍返回 Err 由调用
-    // 方回退原归档路径，不在这里偷偷转码（故 `reencode_on_copy_failure=false`）。
+    // `archive_merge_copy=false` 是用户显式选择的重编路径；`true` 只走归零 +
+    // `-c copy` 直拼，失败直接返回 Err、保留源片（不降级重编）。
     let attempt = run_concat(
         cfg,
         &present,
@@ -1517,7 +1503,6 @@ fn finalize_concat_copy_inner(
         expected,
         &ConcatPolicy {
             need_reencode: !cfg.copy,
-            reencode_on_copy_failure: false,
             same_resolution: true,
             plan: plan.as_ref(),
         },
@@ -1541,7 +1526,6 @@ fn finalize_concat_copy_inner(
                 media_sum,
                 &ConcatPolicy {
                     need_reencode: false,
-                    reencode_on_copy_failure: false,
                     same_resolution: true,
                     plan: None,
                 },
@@ -1830,6 +1814,112 @@ mod tests {
         );
         assert!(!cfg(dir.path()).with_copy(false).copy);
         assert!(cfg(dir.path()).with_copy(false).with_copy(true).copy);
+    }
+
+    /// 写一个只有视频轨、没有音轨的极小 mp4（用于验证缺音轨闸门）。
+    fn write_video_only_mp4(dest: &Path) {
+        let out = dest.with_extension("fixture.mp4");
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=16x16:r=25:d=0.5",
+                "-t",
+                "0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+                out.to_string_lossy().as_ref(),
+            ])
+            .status()
+            .expect("生成无音频测试 mp4 需要 ffmpeg");
+        assert!(st.success(), "ffmpeg 生成无音频测试 mp4 失败");
+        std::fs::rename(&out, dest).unwrap();
+    }
+
+    #[test]
+    fn missing_audio_single_part_errors_and_keeps_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("noaudio.mp4");
+        write_video_only_mp4(&media);
+        let parts = vec![part(0, 0, 0.5, &media)];
+        let err = merge_group(
+            &cfg(dir.path()),
+            &parts,
+            &dir.path().join("out.mp4"),
+            &dir.path().join("work"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, MergeError::MissingAudio { index: 0 }));
+        assert!(media.exists(), "缺音轨报错时源片必须保留");
+        assert!(!dir.path().join("out.mp4").exists(), "绝不产出无音频成品");
+    }
+
+    #[test]
+    fn missing_audio_multi_part_errors_and_keeps_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        write_playable_mp4(&a);
+        write_video_only_mp4(&b);
+        let parts = vec![part(0, 0, 0.5, &a), part(1, 500, 0.5, &b)];
+        let err = merge_group(
+            &cfg(dir.path()),
+            &parts,
+            &dir.path().join("out.mp4"),
+            &dir.path().join("work"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, MergeError::MissingAudio { index: 1 }));
+        assert!(a.exists() && b.exists(), "整组源片保留");
+        assert!(!dir.path().join("out.mp4").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_failure_does_not_fallback_to_reencode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        write_playable_mp4(&a);
+        write_playable_mp4(&b);
+        let log = dir.path().join("ffmpeg.log");
+        let fake = dir.path().join("fake-ffmpeg.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            log.display()
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut c = cfg(dir.path());
+        c.ffmpeg = fake.to_string_lossy().to_string();
+        let parts = vec![part(0, 0, 0.5, &a), part(1, 500, 0.5, &b)];
+        let err = merge_group(
+            &c,
+            &parts,
+            &dir.path().join("out.mp4"),
+            &dir.path().join("work"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, MergeError::Concat(_)));
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!calls.is_empty(), "直拼路径应调用过 ffmpeg");
+        assert!(
+            !calls.contains("libx264"),
+            "直拼失败不得降级重编码，实际调用：{calls}"
+        );
+        assert!(a.exists() && b.exists(), "失败时源片必须保留");
     }
 
     /// 缺片守卫的 PartFile 夹具：在 [`part`] 基础上补台账片数。

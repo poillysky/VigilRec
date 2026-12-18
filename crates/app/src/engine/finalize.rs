@@ -505,6 +505,29 @@ impl Engine {
             )
             .with_retryable(false));
         }
+        // 全平台音轨闸门（收尾兜底）：单文件成品必须含音轨；缺音轨拒绝归档、
+        // 删除无音频媒体并告警。合并路径由 merge_group 的 MissingAudio 兜底。
+        if let Some(reason) = missing_audio(&cfg.recorder.ffprobe_path, &paths.media) {
+            tracing::error!(room = %room_id, path = %paths.media.display(), "{reason}");
+            let _ = std::fs::remove_file(&paths.media);
+            let _ = std::fs::remove_file(&paths.index);
+            let end = StreamEnd::archive(MediaEnd::Fatal, "missing_audio", reason.clone());
+            self.record_layer_failure(&end);
+            self.push_event_detail(
+                EventLevel::Error,
+                NotifyCategory::Storage,
+                "artifact.missing_audio",
+                room_id,
+                &[("reason", reason.as_str())],
+            );
+            self.alert(
+                AlertKind::PermanentError,
+                room_id,
+                &format!("{host} 产物缺少音轨，已拒绝归档：{reason}"),
+            )
+            .await;
+            return Err(end.with_retryable(false));
+        }
         let verdict = judge_keep(true, bytes, duration, rule);
         if verdict != KeepVerdict::Keep {
             // 残片/单片过小：不硬卡（对齐 girlscam `archive_single` 单片无 min_file_size
@@ -832,6 +855,25 @@ impl Engine {
                     NotifyCategory::Storage,
                     "artifact.suspect_unplayable",
                     room_id,
+                );
+                continue;
+            }
+            // 全平台音轨闸门：分轨文件同样不允许无音频产出。
+            if let Some(reason) = missing_audio(&cfg.recorder.ffprobe_path, file) {
+                tracing::error!(room = %room_id, path = %file.display(), "{reason}");
+                let _ = std::fs::remove_file(file);
+                let _ = std::fs::remove_file(file.with_extension("idx"));
+                self.record_layer_failure(&StreamEnd::archive(
+                    MediaEnd::Fatal,
+                    "missing_audio",
+                    reason.clone(),
+                ));
+                self.push_event_detail(
+                    EventLevel::Error,
+                    NotifyCategory::Storage,
+                    "artifact.missing_audio",
+                    room_id,
+                    &[("reason", reason.as_str())],
                 );
                 continue;
             }

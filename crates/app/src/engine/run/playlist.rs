@@ -469,6 +469,8 @@ impl Engine {
             // 本 part 已录时长同理：tracker 是值语义，runner 里的那份只改自己，
             // 外层 tracker 从未 add_fragment，必须从 runner 现读（否则恒 0）。
             let part_duration_sec = runner.part_duration_sec();
+            // 首个媒体片缺音轨会被 runner 提前拦截并置位；必须在 finish 消耗前取出。
+            let audio_missing = runner.audio_missing_error();
             let summary = runner.finish();
             bridge.abort();
 
@@ -501,6 +503,45 @@ impl Engine {
             total_fragments += fragments;
             total_bytes += bytes;
             finished_bytes.store(total_bytes, std::sync::atomic::Ordering::Relaxed);
+
+            // 全平台音轨闸门（封口兜底）：首个媒体片提前拒绝，或整 part 收工后
+            // 确认文件缺音轨。命中即删无音频文件、会话判 Failed、直接报错，
+            // 不进入合并/归档。
+            let audio_issue = audio_missing.or_else(|| {
+                let media = &cur_paths.media;
+                if media.is_file() && std::fs::metadata(media).map(|m| m.len()).unwrap_or(0) > 0 {
+                    missing_audio(&c.cfg.recorder.ffprobe_path, media)
+                } else {
+                    None
+                }
+            });
+            if let Some(reason) = audio_issue {
+                tracing::error!(
+                    room_id,
+                    part_no,
+                    path = %cur_paths.media.display(),
+                    "{reason}"
+                );
+                let _ = self.repo.finish_session(
+                    session.id,
+                    Self::ts_ms(),
+                    bytes,
+                    fragments,
+                    SessionStatus::Failed,
+                );
+                let _ = std::fs::remove_file(&cur_paths.media);
+                let _ = std::fs::remove_file(&cur_paths.index);
+                let end = StreamEnd::archive(MediaEnd::Fatal, "missing_audio", reason.clone());
+                self.record_layer_failure(&end);
+                self.push_event_detail(
+                    EventLevel::Error,
+                    NotifyCategory::Recording,
+                    "room.part.missing_audio",
+                    room_id,
+                    &[("reason", reason.as_str())],
+                );
+                return Err(end);
+            }
 
             // —— 结算本 part 的会话台账 ——
             let ended_at = Self::ts_ms();

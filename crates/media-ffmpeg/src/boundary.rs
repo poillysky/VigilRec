@@ -19,7 +19,7 @@
 //! | [`FfmpegPurpose::ProbeVerify`] | 否 | 成品时长/轨道校验（最常见） |
 //! | [`FfmpegPurpose::RemuxCopy`] | 否 | TS→mp4 换封装、归档换封装 |
 //! | [`FfmpegPurpose::TsFallback`] | 否 | 纯 Rust demux 失败后的 TS 兜底 |
-//! | [`FfmpegPurpose::RepairReencode`] | **是** | 归零失败时的重编码保底，必须告警 |
+//! | [`FfmpegPurpose::RepairReencode`] | **是** | 用户显式选择 `archive_merge_copy=false` 时的全量重编，必须告警（直拼失败不自动降级） |
 //!
 //! 前三类都走 `-c copy`，只有最后一类允许重编码，且 [`Purpose::allows_transcode`]
 //! 返回 `false` 的用途**拒绝**接受带 `-c:v libx264` 之类参数的调用。

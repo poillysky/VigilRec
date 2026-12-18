@@ -58,17 +58,22 @@ pub(super) fn emit_ready_parts(
         // 音频分片按 1 起的视频片号命名，台账 part_no 从 0 起，这里必须 +1，
         // 否则首片取不到 Ogg → 封出无声 P01、且 Ogg 永远删不掉。
         let audio_path = audio.take_path_for(raw.part_no.saturating_add(1));
-        // 只有 Ogg 头、没有任何 Opus 包的分片（换轨/重进房后音频订阅晚到时会出这种）
-        // 交给 ffmpeg 会直接 "Error opening input: End of file" 并让整场录制失败。
-        // 宁可按纯视频封装，也不能因为一条音轨没起来把视频丢了。
-        let audio_path = audio_path.filter(|p| {
+        // 全平台音轨闸门：没有可用音频分片（未订阅到音频/只有 Ogg 头）时
+        // 不允许按纯视频封装出无音频文件，直接报错结束本轮录制。
+        let Some(audio_path) = audio_path.filter(|p| {
             let usable = std::fs::metadata(p).is_ok_and(|m| m.len() > 1024);
             if !usable {
-                tracing::warn!(path = %p.display(), "音频分片无有效数据，按纯视频封装");
                 let _ = std::fs::remove_file(p);
             }
             usable
-        });
+        }) else {
+            let _ = std::fs::remove_file(&raw.path);
+            return Err(StreamEnd::infra(
+                MediaEnd::Fatal,
+                "agora.missing_audio",
+                format!("Agora 分片 {} 缺少音频轨，拒绝产出无音频文件", raw.part_no),
+            ));
+        };
         let mut dest = part_dest(job, raw.part_no, raw.started_ms);
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -79,7 +84,7 @@ pub(super) fn emit_ready_parts(
             raw.stat.rtp_first,
             raw.stat.rtp_last,
         );
-        mux_part(job, &raw.path, audio_path.as_ref(), &dest, fps)?;
+        mux_part(job, &raw.path, Some(&audio_path), &dest, fps)?;
         // 关闭合并时 part0 走单片模板（无 `-P` 后缀）：一旦还要继续出下一片，
         // 先把 part0 改名 `-P01`，否则续片会出现 `-P02` 空档。
         if raw.part_no == 0 && !final_seal {
@@ -90,9 +95,7 @@ pub(super) fn emit_ready_parts(
         // 分片已经封成 mp4 并交给 engine，裸流/临时 Ogg 再留着只会在 sta 里
         // 越堆越多（用户看到的“p1..pN.h264 不删”）。成品校验通过后立刻删。
         let _ = std::fs::remove_file(&raw.path);
-        if let Some(a) = &audio_path {
-            let _ = std::fs::remove_file(a);
-        }
+        let _ = std::fs::remove_file(&audio_path);
         let sealed = PartSealed {
             run_id: 0,
             part_no: raw.part_no,
@@ -143,22 +146,28 @@ pub(super) fn mux_all_parts(
     for (i, raw) in parts.iter().enumerate() {
         let no = u32::try_from(i + 1).unwrap_or(u32::MAX);
         let tmp = job.work_dir.join(format!(".agora-part-{no}.mp4"));
+        // 只有 Ogg 头、没有任何 Opus 包的空分片（126B 左右）不能交给 ffmpeg；
+        // 全平台音轨闸门要求不产出无音频文件，缺音频直接报错而非按纯视频封装。
         let audio = audio_parts
             .iter()
             .find(|(idx, _)| *idx == no)
             .map(|(_, p)| p)
-            // 只有 Ogg 头、没有任何 Opus 包的空分片（126B 左右）不能交给 ffmpeg：
-            // 会 "Error opening input: End of file" 并可能拖垮整片封装。
-            // 命中即删，按纯视频封装（与 `emit_ready_parts` 的 >1024 判据一致）。
             .filter(|p| {
                 let usable = std::fs::metadata(p).is_ok_and(|m| m.len() > 1024);
                 if !usable {
-                    tracing::warn!(path = %p.display(), "音频分片无有效数据，按纯视频封装");
+                    tracing::warn!(path = %p.display(), "音频分片无有效数据");
                     let _ = std::fs::remove_file(p);
                 }
                 usable
             });
-        mux_part(job, raw, audio, &tmp, part_fps(stats, i, global_fps))?;
+        let Some(audio) = audio else {
+            return Err(StreamEnd::infra(
+                MediaEnd::Fatal,
+                "agora.missing_audio",
+                format!("Agora 分片 {no} 缺少音频轨，拒绝产出无音频文件"),
+            ));
+        };
+        mux_part(job, raw, Some(audio), &tmp, part_fps(stats, i, global_fps))?;
         inputs.push(tmp);
     }
     Ok(inputs)
@@ -263,6 +272,13 @@ pub(super) fn concat_muxed(
     let audio_n = probe.streams.iter().filter(|s| s.is_audio()).count() as u32;
     match check_streams(&[("video", video_n), ("audio", audio_n)]) {
         StreamCheck::Complete => {}
+        StreamCheck::MissingAudio => {
+            return Err(StreamEnd::infra(
+                MediaEnd::Fatal,
+                StreamCheck::MissingAudio.code(),
+                "Agora 成品缺少音频轨，拒绝产出无音频文件",
+            ));
+        }
         other => {
             tracing::warn!(code = other.code(), "Agora 成品流不完整");
         }

@@ -28,10 +28,12 @@ rand = "0.8"
 flate2 = "1"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
+wasmi = { version = "0.46", features = ["wat"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 tempfile = "3"
+wat = "1"
 
 [lints]
 workspace = true

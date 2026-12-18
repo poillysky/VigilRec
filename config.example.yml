@@ -31,6 +31,10 @@ output:
   archive_merge_max_size_mb: 2048
   archive_merge_gap_sec: 5
   archive_merge_delete_parts: true
+  # 合并方式（显式二选一，不自动降级）：
+  #   true  = 直拼（只 -c copy；失败直接报错并保留源片，不降级重编）
+  #   false = 重编（用户显式选择 concat filter 全量重编码）
+  # 注：缺音轨分片不再补静音，录制侧已前置拦截，合并遇到缺音轨直接报 MissingAudio。
   archive_merge_copy: true
   archive_merge_missing_guard: warn
   archive_merge_missing_max_ratio: 0.05
@@ -150,6 +154,13 @@ update:
   ffmpeg_mirror: ''
   manifest_url: ''
   allow_self_replace: false
+plugins:
+  # 平台插件索引地址（GitHub 仓库的 platforms 目录或其中 index.json）：
+  # https://raw.githubusercontent.com/<owner>/<repo>/main/platforms
+  # 留空 = 只用内置 1.0.0 清单与本地 data/platforms/，不联网。
+  index_url: ''
+  auto_update: true
+  check_interval_hours: 24
 agora:
   app_id: ''
   token: ''

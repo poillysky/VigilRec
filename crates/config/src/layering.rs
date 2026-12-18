@@ -131,6 +131,12 @@ pub const SEGMENT_OWNERSHIP: &[SegmentOwnership] = &[
         reader: "media-ffmpeg::release / httpd",
     },
     SegmentOwnership {
+        prefix: "plugins.*",
+        layer: ConfigLayer::Ops,
+        purpose: "平台插件索引地址、自动更新开关与周期（manifest/WASM 热更新）",
+        reader: "sources::plugin / app::serve / httpd::plugins_api",
+    },
+    SegmentOwnership {
         prefix: "rooms",
         layer: ConfigLayer::Platform,
         purpose: "房间列表：平台、地址、启用、所属域",

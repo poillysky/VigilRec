@@ -333,6 +333,17 @@ pub fn build_with(
         }
     }
 
+    // 平台插件：内置 14 份 1.0.0 清单 + data/platforms 本地版本（含 WASM），
+    // 与 Engine 共享同一个 AdapterRegistry（更新后热替换，不重启）。
+    let platforms_dir = layout.data_dir().join("platforms");
+    let sidecar_dir = store
+        .path()
+        .parent()
+        .map(|d| d.join(vigilrec_sources::sidecar::SIDECAR_DIR))
+        .unwrap_or_else(|| std::path::PathBuf::from(vigilrec_sources::sidecar::SIDECAR_DIR));
+    let plugins = vigilrec_sources::plugin::PluginManager::load(platforms_dir, Some(sidecar_dir));
+    vigilrec_sources::plugin::install_global(&plugins);
+
     let engine = Engine::new(EngineParts {
         store: store.clone(),
         repo: repo.clone(),
@@ -347,6 +358,7 @@ pub fn build_with(
         mouflon,
         cdn: Some(cdn.clone()),
         ech: state.ech.clone(),
+        adapters: Some(plugins.registry()),
     });
     // 引擎持有同一份引用：开播成功时由 `run_room` 记一次规律样本。
     engine.attach_predictor(predictor.clone(), schedule.clone());
@@ -356,6 +368,7 @@ pub fn build_with(
             .with_control(engine.clone())
             .with_platform(engine.clone())
             .with_post(engine.clone())
+            .with_plugins(plugins.clone())
             // `/api/cache` 需要数据目录与预测引擎：清缓存时同步清内存模型，
             // 只删文件会让「样本 0 条但预测照旧」。
             .with_cache_sources(

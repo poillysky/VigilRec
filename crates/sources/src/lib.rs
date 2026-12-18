@@ -16,6 +16,7 @@ pub mod jsonx;
 pub mod kiwi;
 pub mod lineage;
 pub mod platform_ops;
+pub mod plugin;
 pub mod quality;
 pub mod registry;
 pub mod retry;

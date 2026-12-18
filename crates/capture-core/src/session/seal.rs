@@ -90,6 +90,29 @@ impl SessionRunner {
                 // 「45s 没有分片写盘」的 idle 停录线会兜住，不会静默空转。
                 continue;
             }
+            // 全平台音轨闸门（提前拦截）：首个媒体片写盘前确认音频轨存在。
+            // 明确无音轨（不是「暂无法判定」）就拒写并取消本会话，避免录出
+            // 无音频文件。
+            if self.written == 0 {
+                let audio_state = {
+                    let init = self
+                        .sent_init
+                        .as_deref()
+                        .and_then(|u| self.init_cache.get(u));
+                    vigilrec_media::audio::audio_track_in_session(init, &data)
+                };
+                if audio_state == Some(false) {
+                    let detail = format!(
+                        "首个媒体片缺少音轨（seq={seq}，{} 字节），拒绝录制无音频文件",
+                        data.len()
+                    );
+                    tracing::error!(seq, bytes = data.len(), "{detail}");
+                    self.audio_missing = Some(detail);
+                    // 复用取消通道让 run 循环退出；上层据 audio_missing_error 定性。
+                    self.cancel.cancel();
+                    return false;
+                }
+            }
             // 优先用分片下载时记下的 EXTINF；清单兜底只覆盖「当拍就写完」的快路径。
             let duration_ms = self
                 .seg_durations

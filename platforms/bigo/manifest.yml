@@ -1,0 +1,10 @@
+schema: 1
+id: bigo
+name: BIGO LIVE
+version: "1.0.0"
+kind: platform
+description: BIGO LIVE（原生 TCP 私有协议，单流与多嘉宾分轨）
+hosts:
+  - bigo.tv
+  - bigo.sg
+adapter: builtin

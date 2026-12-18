@@ -507,6 +507,11 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
                 }
             };
             let mut pending: Vec<u8> = Vec::with_capacity(READ_BUF_BYTES + TS_PACKET_BYTES);
+            // 全平台音轨闸门（提前拦截）：累积前 256 KiB TS 字节解析 PAT/PMT，
+            // 确认存在音频 PID；明确无音频直接报错收工，不写无音频文件。
+            const AUDIO_PROBE_LIMIT: usize = 256 * 1024;
+            let mut audio_probe: Vec<u8> = Vec::new();
+            let mut audio_checked = false;
             let mut last_tick = now_ms();
             let round_start = last_tick;
             let mut round_bytes = 0u64;
@@ -521,6 +526,36 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
                 match read {
                     Ok(Ok(0)) => break, // EOF：ffmpeg 结束
                     Ok(Ok(n)) => {
+                        // 音频闸门：PAT/PMT 出现后立即判定，无音频 PID 直接失败。
+                        if !audio_checked && audio_probe.len() < AUDIO_PROBE_LIMIT {
+                            let take = (AUDIO_PROBE_LIMIT - audio_probe.len()).min(n);
+                            audio_probe.extend_from_slice(&buf[..take]);
+                            match vigilrec_media::audio::ts_audio_track_present(&audio_probe) {
+                                Some(true) => {
+                                    audio_checked = true;
+                                    audio_probe.clear();
+                                }
+                                Some(false) => {
+                                    tracing::error!(
+                                        bytes = audio_probe.len(),
+                                        "RTMP 流 PMT 无音频 PID，拒绝录制无音频文件"
+                                    );
+                                    break 'outer Err(StreamEnd::infra(
+                                        MediaEnd::Fatal,
+                                        "rtmp.missing_audio",
+                                        "RTMP 流缺少音频轨（PMT 无音频 PID），拒绝录制无音频文件"
+                                            .to_string(),
+                                    ));
+                                }
+                                None => {
+                                    if audio_probe.len() >= AUDIO_PROBE_LIMIT {
+                                        // 窗口内一直没解析到 PAT/PMT：交给封口阶段兜底。
+                                        audio_checked = true;
+                                        audio_probe.clear();
+                                    }
+                                }
+                            }
+                        }
                         // 只写完整 TS 包；不足一包的尾巴留到下一次读（或下一片开头），
                         // 保证轮转点永远在 188 字节边界上。
                         pending.extend_from_slice(&buf[..n]);

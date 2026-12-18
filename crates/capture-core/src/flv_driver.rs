@@ -38,7 +38,8 @@ use vigilrec_contract::{
     MediaEnd, PartBoundary, PartRef, PartSealed, Recovery, SplitReason, StreamEnd,
 };
 use vigilrec_media::flv::{
-    file_header_block, parse_audio_tag, parse_video_tag, write_tag, FlvSplicer, FlvTag, TagType,
+    file_header_block, parse_audio_tag, parse_video_tag, write_tag, FlvHeader, FlvSplicer, FlvTag,
+    TagType,
 };
 use vigilrec_net::{ChunkSink, HttpClient, NetError, StreamHead};
 
@@ -772,13 +773,27 @@ impl FlvSink {
     /// 只有第一个音视频 tag 到来时才调用：文件也是此刻才创建，没有媒体就
     /// 相等于没有 part，不会留下任何残片。
     fn write_head(&mut self) {
-        if self.head_written {
+        if self.head_written || self.fatal.is_some() {
             return;
+        }
+        let head = compose_head(&self.preamble, &self.pending_head);
+        // 全平台音轨闸门（提前拦截）：FLV 文件头声明无音频轨时直接报错收工，
+        // 不创建 P01、不写任何媒体字节，绝不产出无音频文件。
+        if let Ok(header) = FlvHeader::parse(&head) {
+            if !header.has_audio() {
+                tracing::error!("FLV 流文件头声明无音频轨，拒绝录制无音频文件");
+                self.fatal = Some(StreamEnd::infra(
+                    MediaEnd::Fatal,
+                    "flv.missing_audio",
+                    "FLV 流文件头声明无音频轨，拒绝录制无音频文件".to_string(),
+                ));
+                self.cancel.cancel();
+                return;
+            }
         }
         if !self.ensure_writer() {
             return;
         }
-        let head = compose_head(&self.preamble, &self.pending_head);
         let Some(w) = self.writer.as_ref() else {
             return;
         };

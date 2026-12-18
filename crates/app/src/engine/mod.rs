@@ -185,6 +185,8 @@ pub struct EngineParts {
     ///
     /// 是可热替换的句柄：`net.ech_hosts` 改了要整体换池，引擎每次现取当前快照。
     pub ech: vigilrec_net::EchPool,
+    /// 平台插件共享注册表（装配层传入；None 时回退仅内置+旧侧载，供测试用）。
+    pub adapters: Option<Arc<AdapterRegistry>>,
 }
 
 /// 调度探测结果复用的有效窗口（毫秒）。
@@ -205,7 +207,7 @@ pub struct Engine {
     live_cache: Mutex<RoomCache>,
     /// 房间状态（武装/切分/失败计数/任务/合并门），可脱离 Engine 单测。
     pub(crate) rooms: RoomState,
-    adapters: AdapterRegistry,
+    adapters: Arc<AdapterRegistry>,
     post: Arc<PostService>,
     mouflon: Arc<parking_lot::RwLock<vigilrec_media::m3u8::MouflonKeys>>,
     /// 在线预测引擎（L2-15）。装配层在 `build_with` 里挂上，缺席时预测全走 EWMA/直方图。
@@ -255,13 +257,17 @@ impl Engine {
         vigilrec_config::metrics::set_global(metrics.clone());
         // 声明式侧载目录取「配置文件所在目录 / data/adapters」：配置与数据都
         // 跟着部署目录走，不引入新配置项（D-05）。目录不存在时等价于没有侧载。
-        let sidecar_dir = p
-            .store
-            .path()
-            .parent()
-            .map(|d| d.join(vigilrec_sources::sidecar::SIDECAR_DIR))
-            .unwrap_or_else(|| std::path::PathBuf::from(vigilrec_sources::sidecar::SIDECAR_DIR));
-        let adapters = AdapterRegistry::builtin_with_sidecars(&sidecar_dir);
+        let adapters = p.adapters.unwrap_or_else(|| {
+            let sidecar_dir = p
+                .store
+                .path()
+                .parent()
+                .map(|d| d.join(vigilrec_sources::sidecar::SIDECAR_DIR))
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(vigilrec_sources::sidecar::SIDECAR_DIR)
+                });
+            Arc::new(AdapterRegistry::builtin_with_sidecars(&sidecar_dir))
+        });
         let engine = Arc::new(Self {
             store: p.store,
             repo: p.repo,

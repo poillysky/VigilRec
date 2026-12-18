@@ -1,0 +1,9 @@
+schema: 1
+id: stripchat
+name: Stripchat
+version: "1.0.0"
+kind: platform
+description: Stripchat（私有 HLS 加密 + MOUFLON 解密 + ECH 多 TLD）
+hosts:
+  - stripchat.com
+adapter: builtin

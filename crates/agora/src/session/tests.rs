@@ -633,9 +633,8 @@ fn segment_names_follow_each_parts_own_start() {
 }
 
 #[test]
-fn idr_wait_escalates_resubscribe_then_rejoin() {
-    // D（2026-12-15）：等 IDR 超时 —— 阈值内继续等，到阈值重订阅一次，
-    // 再一个阈值仍无 IDR 就换连接。
+fn idr_wait_escalates_to_resubscribe_only() {
+    // 2026-12-18：等 IDR 超时只重订阅 + PLI，绝不重进房。
     assert_eq!(idr_wait_action(0, false), IdrWaitAction::KeepWaiting);
     assert_eq!(
         idr_wait_action(IDR_WAIT_ESCALATE_SECS - 1, false),
@@ -647,10 +646,10 @@ fn idr_wait_escalates_resubscribe_then_rejoin() {
     );
     assert_eq!(
         idr_wait_action(IDR_WAIT_ESCALATE_SECS, true),
-        IdrWaitAction::Rejoin
+        IdrWaitAction::Resubscribe
     );
     assert_eq!(
         idr_wait_action(IDR_WAIT_ESCALATE_SECS * 2, true),
-        IdrWaitAction::Rejoin
+        IdrWaitAction::Resubscribe
     );
 }

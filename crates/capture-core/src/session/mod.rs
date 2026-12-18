@@ -100,6 +100,12 @@ pub struct SessionRunner {
     cur_init_url: Option<String>,
     /// seq → 入队时的 init URL。
     seg_init: std::collections::HashMap<u64, Option<String>>,
+    /// 首个媒体片缺音轨的原因（`Some` = 已拒绝写盘并取消本会话）。
+    ///
+    /// 全平台不允许产出无音频文件：首个媒体片写盘前就确认无音轨时记在这里，
+    /// 上层收到 `SessionOutcome::Cancelled` 后用 [`Self::audio_missing_error`]
+    /// 区分「用户取消」与「缺音轨失败」。
+    audio_missing: Option<String>,
     /// 是否还没处理过任何一份非空清单。
     ///
     /// 只为「从直播边缘起录」服务：首份清单里压着已播完的回看窗口（实测鲍鱼
@@ -196,6 +202,7 @@ impl SessionRunner {
             headers: Vec::new(),
             reorder: ReorderBuffer::new(),
             last_playlist_url: None,
+            audio_missing: None,
             sent_init: None,
             cur_init_url: None,
             seg_init: std::collections::HashMap::new(),
@@ -276,6 +283,11 @@ impl SessionRunner {
     /// 写盘进度句柄（录制期间可从其它任务按秒快照）。
     pub fn progress_handle(&self) -> std::sync::Arc<crate::writer::ProgressCounters> {
         self.writer.progress_handle()
+    }
+
+    /// 首个媒体片缺音轨的失败原因（`None` = 未触发音轨闸门）。
+    pub fn audio_missing_error(&self) -> Option<String> {
+        self.audio_missing.clone()
     }
 
     /// 缺口账本。

@@ -1,0 +1,9 @@
+schema: 1
+id: chaturbate
+name: Chaturbate
+version: "1.0.0"
+kind: platform
+description: Chaturbate（标准 HLS）
+hosts:
+  - chaturbate.com
+adapter: builtin

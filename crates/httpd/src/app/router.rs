@@ -117,6 +117,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(crate::alert_api::router())
         .merge(crate::update_api::router())
         .merge(crate::rooms_api::router())
+        .merge(crate::plugins_api::router())
         .merge(crate::data_api::router())
         .merge(crate::cache_api::router())
         .merge(crate::secret_api::router())

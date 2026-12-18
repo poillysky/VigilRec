@@ -559,6 +559,28 @@ pub(super) fn source_error_code(e: &vigilrec_sources::SourceError) -> String {
 ///
 /// 复用 `vigilrec_config::media_ext::MEDIA_ARTIFACTS`（与 staging 恢复扫描同一份
 /// 真相源），不再各写一套：否则清单会漂移，恢复能认的产物后处理不认、或反之。
+/// 全平台音轨闸门：媒体文件必须含音频轨，返回 `Some(原因)` 表示确认缺音轨。
+///
+/// 先走纯 Rust 头部探测（零子进程，覆盖 TS/FLV/fMP4）；头部判不出（如 moov 在
+/// 文件尾的普通 MP4）再用 ffprobe 复核。探测本身失败返回 `None`（无法判定，
+/// 交给后续不可播/时长校验），只在**明确无音频**时拒绝产出。
+pub(super) fn missing_audio(ffprobe: &str, path: &Path) -> Option<String> {
+    let has_audio = match vigilrec_media::audio::audio_track_present_file(path) {
+        Some(v) => Some(v),
+        None => vigilrec_media_ffmpeg::probe::probe_with_timeout(
+            ffprobe,
+            path,
+            std::time::Duration::from_secs(10),
+        )
+        .ok()
+        .map(|p| p.has_audio()),
+    };
+    match has_audio {
+        Some(false) => Some(format!("媒体缺少音轨：{}", path.display())),
+        _ => None,
+    }
+}
+
 pub fn is_media_file(p: &Path) -> bool {
     p.extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())

@@ -50,6 +50,8 @@ interface AppState {
   // 四切片
   rooms: Room[]
   platforms: Platform[]
+  /** GET /api/platforms 附带的插件源状态（版本/上次检查/更新报告）。 */
+  pluginRegistry: import('@/lib/api/types').PlatformPluginRegistry | null
   settings: Record<string, unknown>
   events: BusEvent[]
   notifications: Notification[]
@@ -240,6 +242,7 @@ export const useAppStore = create<AppState>((set, get) => {
   return {
     rooms: [],
     platforms: [],
+    pluginRegistry: null,
     settings: {},
     events: [],
     notifications: [],
@@ -271,6 +274,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (gen !== platformsGen) return
       // 能力矩阵是唯一带 name/protocols 的完整来源，空响应不清空已有列表。
       if (out.platforms.length) set({ platforms: out.platforms })
+      set({ pluginRegistry: out.plugins ?? null })
     },
 
     refreshConfig: async () => {

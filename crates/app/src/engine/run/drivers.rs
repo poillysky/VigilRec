@@ -154,6 +154,7 @@ impl Engine {
                 let hook_layout = c.layout.clone();
                 let hook_run_id = session.id;
                 let hook_part0 = c.paths.media.clone();
+                let hook_cancel = c.cancel.clone();
                 let progress_slot: vigilrec_capture::flv_driver::ProgressSlot =
                     Arc::new(std::sync::Mutex::new(None));
                 let finished_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -174,6 +175,7 @@ impl Engine {
                             hook_run_id,
                             b,
                             &hook_part0,
+                            &hook_cancel,
                         );
                     }));
                 let job = vigilrec_capture::flv_driver::FlvJob {
@@ -306,6 +308,7 @@ impl Engine {
                 let hook_layout = c.layout.clone();
                 let hook_run_id = session.id;
                 let hook_part0 = c.paths.media.clone();
+                let hook_cancel = c.cancel.clone();
                 let on_part: Option<vigilrec_capture::rtmp_driver::PartHook> =
                     Some(Box::new(move |b: &PartBoundary| {
                         hook_engine.record_part_boundary(
@@ -318,6 +321,7 @@ impl Engine {
                             hook_run_id,
                             b,
                             &hook_part0,
+                            &hook_cancel,
                         );
                     }));
                 let proxy_leg = match &rtmp.proxy {
@@ -479,6 +483,7 @@ impl Engine {
                 let hook_layout = c.layout.clone();
                 let hook_run_id = session.id;
                 let hook_part0 = c.paths.media.clone();
+                let hook_cancel = c.cancel.clone();
                 let progress_slot: vigilrec_bigo::native_driver::ProgressSlot =
                     Arc::new(std::sync::Mutex::new(None));
                 let finished_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -499,6 +504,7 @@ impl Engine {
                             hook_run_id,
                             b,
                             &hook_part0,
+                            &hook_cancel,
                         );
                     }));
                 let refresh_sid = native.channel.sid;
@@ -727,6 +733,7 @@ impl Engine {
         let hook_room_id = c.room_id.to_string();
         let hook_layout = c.layout.clone();
         let hook_part0 = c.paths.media.clone();
+        let hook_cancel = c.cancel.clone();
         let finished_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let hook_finished = Arc::clone(&finished_bytes);
         let on_part: Option<vigilrec_bigo::native_driver::PartHook> =
@@ -751,6 +758,7 @@ impl Engine {
                     run_id,
                     b,
                     &hook_part0,
+                    &hook_cancel,
                 );
             }));
 

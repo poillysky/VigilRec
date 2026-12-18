@@ -1,0 +1,8 @@
+schema: 1
+id: duocai
+name: 多彩
+version: "1.0.0"
+kind: platform
+description: 多彩（Agora WebRTC 单通道，Kiwi 网关）
+hosts: []
+adapter: builtin

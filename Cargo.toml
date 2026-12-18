@@ -57,3 +57,6 @@ unused_dependencies = "allow"
 # 移植该补丁（见 vendor/wreq/README-PATCH.md）。
 [patch.crates-io]
 wreq = { path = "vendor/wreq" }
+# rtc 0.21.2 私有补丁（Agora 同连接换轨/音频解静音动态绑定新 SSRC，见
+# vendor/rtc/README-PATCH.md）。升级 rtc/webrtc 时需重新移植该补丁。
+rtc = { path = "vendor/rtc" }

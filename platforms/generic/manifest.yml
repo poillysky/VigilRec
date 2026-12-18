@@ -1,0 +1,8 @@
+schema: 1
+id: generic
+name: 通用直链
+version: "1.0.0"
+kind: platform
+description: 通用直链（m3u8/mpd/flv/mp4/ts 按后缀分派）
+hosts: []
+adapter: builtin

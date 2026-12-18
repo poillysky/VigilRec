@@ -1,0 +1,8 @@
+schema: 1
+id: baoyu
+name: 鲍鱼盒子
+version: "1.0.0"
+kind: platform
+description: 鲍鱼盒子聚合平台（HLS/FLV/RTMP/WebRTC，会员鉴权与 Kiwi 网关）
+hosts: []
+adapter: builtin

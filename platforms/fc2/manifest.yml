@@ -1,0 +1,9 @@
+schema: 1
+id: fc2
+name: FC2 Live
+version: "1.0.0"
+kind: platform
+description: FC2 Live（HLS + 观察室看守 WS）
+hosts:
+  - live.fc2.com
+adapter: builtin

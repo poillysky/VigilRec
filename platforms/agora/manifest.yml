@@ -1,0 +1,8 @@
+schema: 1
+id: agora
+name: Agora（WebRTC 通道）
+version: "1.0.0"
+kind: transport
+description: Agora ORTC/WebRTC 收流通道（给带 app_id/channel/token 的 agora:// 链接用）
+hosts: []
+adapter: builtin

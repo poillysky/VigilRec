@@ -1,12 +1,13 @@
 //! 分片合并（`docs/3-专题/18-分片落盘与转移.md` §5.4）。
 //!
-//! 三条路径，按优先级：
+//! 三条路径（显式选择，不存在自动降级）：
 //!
 //! 1. **单片组**：mp4 直接搬；非 mp4 用 `-c copy` 换封装（不重编码）。
 //! 2. **零转码直拼**：先逐片 [`normalize_args`]（时间戳归零 + 统一 mp4），
-//!    再用 concat demuxer `-c copy` 直拼。
-//! 3. **重编码保底**：归零失败才走 concat filter（`setpts`/`aresample` + `libx264`）。
-//!    这是全项目**唯一**允许转码的地方，必须显式调用并告警。
+//!    再用 concat demuxer `-c copy` 直拼；任何一步失败直接报错、保留源片。
+//! 3. **显式重编**：仅当用户配置 `output.archive_merge_copy=false` 时走 concat
+//!    filter（`setpts`/`aresample` + `libx264`）。这是全项目**唯一**允许转码的地方，
+//!    必须显式调用并告警；直拼失败**不会**自动降级到这里。
 //!
 //! # concat list 必须写绝对路径
 //!
@@ -29,19 +30,19 @@ use crate::proc::{run_with_timeout, ProcError, ProcOutput};
 /// 归零/统一封装用的视频时间基（90kHz 是 mp4 的常用时间基，兼容性最好）。
 pub const VIDEO_TIMESCALE: u32 = 90_000;
 
-/// 重编码保底的目标帧率（CFR）。
+/// 显式重编的目标帧率（CFR）。
 pub const FALLBACK_FPS: u32 = 30;
 
-/// 重编码保底的 GOP（2 秒一个关键帧 @30fps）。
+/// 显式重编的 GOP（2 秒一个关键帧 @30fps）。
 pub const FALLBACK_GOP: u32 = 60;
 
-/// 重编码保底的 CRF。
+/// 显式重编的 CRF。
 pub const FALLBACK_CRF: u32 = 18;
 
-/// 重编码保底的音频码率。
+/// 显式重编的音频码率。
 pub const FALLBACK_AUDIO_BITRATE: &str = "128k";
 
-/// 重编码保底的音频采样率。
+/// 显式重编的音频采样率。
 pub const FALLBACK_AUDIO_RATE: &str = "48000";
 
 /// 合并类 ffmpeg 操作的默认超时（秒）。
@@ -708,47 +709,7 @@ pub fn trim_duration_args(input: &Path, output: &Path, seconds: f64) -> Vec<Stri
     ]
 }
 
-/// 给「只有视频没有音频」的分片补一条静音音轨（视频 `-c:v copy` 不重编码）。
-///
-/// Agora 起播时音频订阅可能比视频晚几秒，首片就会没有 Opus 包；归档合并的
-/// concat filter 要求每段都有音轨，否则报 `:a:0 matches no streams`。补静音
-/// 只编码一条 AAC 空音轨，画面仍是 copy，不破坏零转码红线。
-pub fn pad_audio_silence(
-    ffmpeg: &str,
-    input: &Path,
-    output: &Path,
-    timeout: std::time::Duration,
-) -> Result<ProcOutput, ConcatError> {
-    let args = vec![
-        "-y".into(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-i".into(),
-        input.to_string_lossy().into_owned(),
-        "-f".into(),
-        "lavfi".into(),
-        "-i".into(),
-        "anullsrc=channel_layout=stereo:sample_rate=48000".into(),
-        "-map".into(),
-        "0:v:0".into(),
-        "-map".into(),
-        "1:a:0".into(),
-        "-c:v".into(),
-        "copy".into(),
-        "-c:a".into(),
-        "aac".into(),
-        "-b:a".into(),
-        "128k".into(),
-        "-shortest".into(),
-        "-movflags".into(),
-        "+faststart".into(),
-        output.to_string_lossy().into_owned(),
-    ];
-    run_ffmpeg(ffmpeg, args, timeout)
-}
-
-/// 重编码保底（唯一允许转码的入口）。
+/// 重编码（用户显式选择 `output.archive_merge_copy=false` 时的合并路径）。
 pub fn concat_reencode(
     ffmpeg: &str,
     inputs: &[PathBuf],

@@ -168,20 +168,17 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
             let mut current_audio_ssrc = sess.current_audio_ssrc;
             let mut video_ended = false;
             let mut audio_ended = false;
-            // 新视频/音频 ssrc 到达后等 3 秒再判定（`pionrec.go:685-706`）。
+            // 新视频 ssrc 到达后等 3 秒再判定（`pionrec.go:685-706`）：
+            // 旧轨已停则同连接切轨（切新片、不重进房），否则视为大小流重复轨。
             let mut video_change_at: Option<tokio::time::Instant> = None;
-            let mut audio_change_at: Option<tokio::time::Instant> = None;
+            let mut pending_video_ssrc: Option<u32> = None;
             let mut video_track: Option<Arc<dyn TrackRemote>> = sess.video_track.clone();
             let mut media_ssrc: u32 = sess.media_ssrc;
-            // NACK 的 sender_ssrc 必须非零随机（对齐 pion interceptor 的
-            // `rand.Uint32()`，generator_interceptor.go:157）：网关校验过 0，
-            // 会静默丢弃整条 NACK——实测 rtx=0 / gaps 无法愈合就是这个形态。
-            let nack_sender_ssrc: u32 = loop {
-                let v: u32 = rand::random();
-                if v != 0 {
-                    break v;
-                }
-            };
+            // RTCP（PLI/NACK）的 sender_ssrc 必须非零随机（对齐 pion interceptor
+            // 的 `rand.Uint32()`，generator_interceptor.go:157）：网关校验过 0，
+            // 会静默丢弃整条反馈——NACK 实测 rtx 恒 0，PLI 也带 0 时丢包后只能
+            // 干等 IDR 超时重进房。统一用连接级随机 SSRC。
+            let mut rtcp_sender_ssrc = sess.rtcp_sender_ssrc;
             // establish 里已经发出首轮订阅；outbox 只留给后续要补发的报文。
             let mut outbox: std::collections::VecDeque<String> = std::collections::VecDeque::new();
             let mut last_video_stream: Option<StreamId> = sess.last_video_stream.clone();
@@ -201,6 +198,12 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
             let mut nack_at = tokio::time::Instant::now() + Duration::from_millis(NACK_INTERVAL_MS);
             let mut check_at = tokio::time::Instant::now();
             let mut resub_count = 0u32;
+            // 音频看门狗：视频在正常出帧但音频长时间没有任何包（例如主播静音
+            // 态进房后解除静音、网关没补发 on_add/on_add 丢了订阅记录）时，
+            // 定期补发音频订阅，带退避上限，避免刷屏。
+            let mut audio_resub_at = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut audio_resub_backoff_secs: u64 = 10;
+            let mut audio_silent_logged = false;
             // 静默判定用「已落盘帧数」而不是「最后收包时刻」：丢包后解包器进入
             // 修复态，RTP 包还在到、但除 IDR 外全被丢弃——按收包时间判永远
             // 不静默，文件不再增长却一直显示「正在录制」（多彩实测 6 分钟只写
@@ -375,7 +378,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 }
                                 // 新的主播 ssrc：可能是主播重推流（换轨），也可能是大小流
                                 // 重复轨。Go 先全部订阅，再由 OnTrack 在 3 秒后看旧轨是否
-                                // 已停来决定 rejoin（`pionrec.go:672-707`）。
+                                // 已停来决定 rejoin（`pionrec.go:672-707`）。这里同连接
+                                // 动态绑定新 ssrc（rtc 补丁），3 秒后旧轨已停就本地切轨。
                                 last_video_stream = Some(stream_id.clone());
                                 outbox.push_back(
                                     SubscribeRequest::video(stream_id.clone(), ssrc_id).to_json(),
@@ -389,7 +393,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 } else if current_video_ssrc.is_none() {
                                     current_video_ssrc = Some(ssrc32);
                                 } else if video_change_at.is_none() {
-                                    tracing::warn!(
+                                    pending_video_ssrc = Some(ssrc32);
+                                    tracing::info!(
                                         old = ?current_video_ssrc,
                                         new = ssrc_id,
                                         "主播视频轨出现新 ssrc，3 秒后确认旧轨是否已停"
@@ -429,17 +434,22 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     continue;
                                 }
                                 if audio_preset && ssrc32 != 0 {
-                                    // answer 里预置的是兜底 ssrc，真实 ssrc 不同就
-                                    // 无法重绑（rtc 0.21 协商后无 API 追加 ssrc），
-                                    // 只能重进房让 answer 写入真实 ssrc。先记住真实
-                                    // ssrc，下一轮预置就能直接命中，避免反复重进。
+                                    // 预置的是兜底 ssrc，真实 ssrc 由 rtc 补丁动态
+                                    // 绑定（不再重进房重建 answer），记住真实值并补订阅。
                                     crate::signal::remember_audio_ssrc(ssrc32);
-                                    tracing::warn!(
+                                    tracing::info!(
                                         preset = ?current_audio_ssrc,
                                         real = ssrc32,
-                                        "真实音频 ssrc 与预置不一致，重进房重建 answer"
+                                        "主播音频真实 ssrc 与预置不一致，同连接切换"
                                     );
-                                    break Ok(RoundEnd::Rejoin);
+                                    audio_preset = false;
+                                    current_audio_ssrc = Some(ssrc32);
+                                    audio_ended = false;
+                                    last_audio_stream = Some(stream_id.clone());
+                                    outbox.push_back(
+                                        SubscribeRequest::audio(stream_id, ssrc_id).to_json(),
+                                    );
+                                    continue;
                                 }
                                 crate::signal::remember_audio_ssrc(ssrc32);
                                 last_audio_stream = Some(stream_id.clone());
@@ -453,14 +463,30 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     );
                                 } else if current_audio_ssrc.is_none() {
                                     current_audio_ssrc = Some(ssrc32);
-                                } else if audio_change_at.is_none() {
-                                    tracing::warn!(
-                                        old = ?current_audio_ssrc,
-                                        new = ssrc_id,
-                                        "主播音频轨出现新 ssrc，3 秒后确认旧轨是否已停"
-                                    );
-                                    audio_change_at =
-                                        Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                                } else {
+                                    let now_std = vigilrec_config::clock::mono();
+                                    let silent = audio.last_seen().is_none_or(|t| {
+                                        now_std.duration_since(t) > Duration::from_secs(2)
+                                    });
+                                    if audio_ended || silent {
+                                        tracing::info!(
+                                            old = ?current_audio_ssrc,
+                                            new = ssrc32,
+                                            "主播音频切轨（旧轨已停），同连接切换 ssrc"
+                                        );
+                                        current_audio_ssrc = Some(ssrc32);
+                                        audio_ended = false;
+                                        audio_silent_logged = false;
+                                        audio_resub_backoff_secs = 10;
+                                        audio_resub_at =
+                                            tokio::time::Instant::now() + Duration::from_secs(10);
+                                    } else {
+                                        tracing::debug!(
+                                            old = ?current_audio_ssrc,
+                                            new = ssrc32,
+                                            "忽略重复音频轨（旧轨仍在出包）"
+                                        );
+                                    }
                                 }
                             }
                             SignalEvent::UnmuteAudio { uid }
@@ -734,6 +760,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 current_audio_ssrc = sess.current_audio_ssrc;
                                 video_track = sess.video_track.clone();
                                 media_ssrc = sess.media_ssrc;
+                                rtcp_sender_ssrc = sess.rtcp_sender_ssrc;
                                 last_video_stream = sess.last_video_stream.clone();
                                 last_audio_stream = sess.last_audio_stream.clone();
                                 audio_preset = sess.audio_preset;
@@ -796,7 +823,10 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 video_ended = false;
                                 audio_ended = false;
                                 video_change_at = None;
-                                audio_change_at = None;
+                                pending_video_ssrc = None;
+                                audio_resub_at = now + Duration::from_secs(10);
+                                audio_resub_backoff_secs = 10;
+                                audio_silent_logged = false;
                                 outbox.clear();
                                 renewed_ok = false;
                                 ticket_inflight = false;
@@ -842,7 +872,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             // 先见洞再等 300ms 宽限——白等几秒（实测起录 9.6s）。
                             if media_ssrc != 0 {
                                 let pli = PictureLossIndication {
-                                    sender_ssrc: 0,
+                                    sender_ssrc: rtcp_sender_ssrc,
                                     media_ssrc,
                                 };
                                 if let Err(e) = track.write_rtcp(vec![Box::new(pli)]).await {
@@ -914,8 +944,48 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             // 分辨率变化不在这里重进房：源已锁高流，参数变化只观测
                             // （`ParamWatcher` 在 `push` 里告警），继续同片续写。
                         } else {
-                            if current_audio_ssrc != Some(pkt.ssrc) {
-                                continue;
+                            // 同连接音频轨自动接管：rtc 补丁按 PT 把新 SSRC 绑到了
+                            // 同一个音频 receiver，但主循环只写当前 ssrc。旧音频轨
+                            // 可能已静音/切轨（或预置 ssrc 未命中），此时直接切换到
+                            // 真实包 ssrc 并补发订阅，不再为此重进房。
+                            if current_audio_ssrc == Some(pkt.ssrc) {
+                                // 真实包命中了当前 ssrc：预置标记完成使命，后续新
+                                // ssrc 只按「旧轨静默」判定，避免重复包误切。
+                                audio_preset = false;
+                            } else {
+                                let old_silent = audio_preset
+                                    || current_audio_ssrc.is_none()
+                                    || audio_ended
+                                    || audio.last_seen().is_none_or(|t| {
+                                        vigilrec_config::clock::mono().duration_since(t)
+                                            > Duration::from_secs(2)
+                                    });
+                                if pkt.ssrc == 0 || !old_silent {
+                                    continue;
+                                }
+                                let old = current_audio_ssrc;
+                                current_audio_ssrc = Some(pkt.ssrc);
+                                audio_preset = false;
+                                audio_ended = false;
+                                crate::signal::remember_audio_ssrc(pkt.ssrc);
+                                let stream_id = last_audio_stream
+                                    .clone()
+                                    .or_else(|| sess.host_uid.map(StreamId::Num))
+                                    .unwrap_or(StreamId::Num(0));
+                                last_audio_stream = Some(stream_id.clone());
+                                outbox.push_back(
+                                    SubscribeRequest::audio(stream_id, u64::from(pkt.ssrc))
+                                        .to_json(),
+                                );
+                                tracing::info!(
+                                    old = ?old,
+                                    real = pkt.ssrc,
+                                    "音频轨同连接接管真实 ssrc"
+                                );
+                            }
+                            if audio_silent_logged {
+                                audio_silent_logged = false;
+                                audio_resub_backoff_secs = 10;
                             }
                             // 视频首帧（IDR）之前不写音频：否则音轨会比画面早
                             // 几秒开始，封装后整场音画不同步。
@@ -936,44 +1006,64 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             tracing::warn!(code = %end.code, context = %end.message, "信令读超时，重新进房续录");
                             break Ok(RoundEnd::Rejoin);
                         }
-                        // 新 ssrc 到达 3 秒后判定换轨（`pionrec.go:685-706`）：
-                        // 旧轨已结束或静默 >2s 才重进房，否则视为大小流重复轨。
+                        // 新 ssrc 到达 3 秒后判定切轨（`pionrec.go:685-706`）：
+                        // 旧轨已结束或静默 >2s 就同连接切新片续录（rtc 补丁已动态
+                        // 绑定新 ssrc，不重进房）；旧轨仍在出帧则视为大小流重复轨。
                         if let Some(at) = video_change_at {
                             if now >= at {
                                 video_change_at = None;
-                                let now_std = vigilrec_config::clock::mono();
-                                let silent = video.last_seen().is_none_or(|t| {
-                                    now_std.duration_since(t) > Duration::from_secs(2)
-                                });
-                                if video_ended || silent {
-                                    tracing::warn!(
-                                        ssrc = ?current_video_ssrc,
-                                        video_ended,
-                                        silent,
-                                        "主播视频换轨，重新进房订阅"
-                                    );
-                                    break Ok(RoundEnd::Rejoin);
+                                if let Some(new_ssrc) = pending_video_ssrc.take() {
+                                    let now_std = vigilrec_config::clock::mono();
+                                    let silent = video.last_seen().is_none_or(|t| {
+                                        now_std.duration_since(t) > Duration::from_secs(2)
+                                    });
+                                    if video_ended || silent {
+                                        let old = current_video_ssrc;
+                                        current_video_ssrc = Some(new_ssrc);
+                                        media_ssrc = new_ssrc;
+                                        video_ended = false;
+                                        resub_count = 0;
+                                        idr_wait_since = None;
+                                        idr_wait_resub = false;
+                                        gap_pli_at = None;
+                                        let part = video.seal_for_rejoin();
+                                        post_start_base.depack = None;
+                                        post_start_base.reorder_rtx = None;
+                                        mark_post_start!();
+                                        audio.follow(part, video.current_name_secs());
+                                        if let Err(e) = emit_ready_parts(
+                                            &job,
+                                            video.drain_sealed(),
+                                            &mut audio,
+                                            false,
+                                        ) {
+                                            break Err(e);
+                                        }
+                                        last_frame_count = video.frames;
+                                        last_frame_at = now;
+                                        if let (Some(track), true) =
+                                            (video_track.as_ref(), media_ssrc != 0)
+                                        {
+                                            let pli = PictureLossIndication {
+                                                sender_ssrc: rtcp_sender_ssrc,
+                                                media_ssrc,
+                                            };
+                                            let _ = track.write_rtcp(vec![Box::new(pli)]).await;
+                                        }
+                                        tracing::info!(
+                                            old = ?old,
+                                            new = new_ssrc,
+                                            part,
+                                            "主播视频切轨（旧轨已停），同连接切新片续录"
+                                        );
+                                    } else {
+                                        tracing::info!(
+                                            ssrc = ?current_video_ssrc,
+                                            pending = new_ssrc,
+                                            "忽略重复视频轨（旧轨仍在出帧）"
+                                        );
+                                    }
                                 }
-                                tracing::info!(ssrc = ?current_video_ssrc, "忽略重复视频轨（旧轨仍在出帧）");
-                            }
-                        }
-                        if let Some(at) = audio_change_at {
-                            if now >= at {
-                                audio_change_at = None;
-                                let now_std = vigilrec_config::clock::mono();
-                                let silent = audio.last_seen().is_none_or(|t| {
-                                    now_std.duration_since(t) > Duration::from_secs(2)
-                                });
-                                if audio_ended || silent {
-                                    tracing::warn!(
-                                        ssrc = ?current_audio_ssrc,
-                                        audio_ended,
-                                        silent,
-                                        "主播音频换轨，重新进房订阅"
-                                    );
-                                    break Ok(RoundEnd::Rejoin);
-                                }
-                                tracing::info!(ssrc = ?current_audio_ssrc, "忽略重复音频轨（旧轨仍在出包）");
                             }
                         }
                         if now >= ping_at {
@@ -985,7 +1075,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 // 定期请求关键帧：不请求时服务端 GOP 可能长达十几秒，
                                 // 首次对齐要等到下一个 IDR 才可能开始。
                                 let pli = PictureLossIndication {
-                                    sender_ssrc: 0,
+                                    sender_ssrc: rtcp_sender_ssrc,
                                     media_ssrc,
                                 };
                                 if let Err(e) = track.write_rtcp(vec![Box::new(pli)]).await {
@@ -1006,14 +1096,14 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         (video_track.as_ref(), media_ssrc != 0)
                                     {
                                         let pli = PictureLossIndication {
-                                            sender_ssrc: 0,
+                                            sender_ssrc: rtcp_sender_ssrc,
                                             media_ssrc,
                                         };
                                         if let Err(e) = track.write_rtcp(vec![Box::new(pli)]).await
                                         {
                                             tracing::debug!(error = %e, "紧急 PLI 发送失败");
                                         }
-                                        tracing::info!(
+                                        tracing::debug!(
                                             rtx = super::recv::rtx_seen(),
                                             holes = video.reorder.has_holes(),
                                             "检测到丢包洞，已加发 PLI 请求关键帧"
@@ -1038,7 +1128,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 if !missing.is_empty() {
                                     let pairs = nack_pairs_from_sequence_numbers(&missing);
                                     let nack = TransportLayerNack {
-                                        sender_ssrc: nack_sender_ssrc,
+                                        sender_ssrc: rtcp_sender_ssrc,
                                         media_ssrc,
                                         nacks: pairs.into_iter().take(NACK_MAX_PAIRS).collect(),
                                     };
@@ -1139,23 +1229,37 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                             .unwrap_or(-1.0);
                                         let (nalus, dropped, losses, recoveries) =
                                             video.depack.stats();
-                                        tracing::warn!(
-                                            idle,
-                                            resub_count,
-                                            frames = video.frames,
-                                            bytes = video.bytes,
-                                            pkt_idle,
-                                            nalus,
-                                            dropped,
-                                            losses,
-                                            recoveries,
-                                            gaps = video.reorder.gaps(),
-                                            late = video.reorder.late(),
-                                            buffered = video.reorder.buffered(),
-                                            rtx = super::recv::rtx_seen(),
-                                            ssrc = ?current_video_ssrc,
-                                            "视频静默（无新帧落盘），重新请求关键帧并重订阅"
-                                        );
+                                        let log = |warn: bool| {
+                                            if warn {
+                                                tracing::warn!(
+                                                    idle,
+                                                    resub_count,
+                                                    frames = video.frames,
+                                                    bytes = video.bytes,
+                                                    pkt_idle,
+                                                    nalus,
+                                                    dropped,
+                                                    losses,
+                                                    recoveries,
+                                                    gaps = video.reorder.gaps(),
+                                                    late = video.reorder.late(),
+                                                    buffered = video.reorder.buffered(),
+                                                    rtx = super::recv::rtx_seen(),
+                                                    ssrc = ?current_video_ssrc,
+                                                    "视频静默（无新帧落盘），重新请求关键帧并重订阅"
+                                                );
+                                            } else {
+                                                tracing::debug!(
+                                                    idle,
+                                                    resub_count,
+                                                    frames = video.frames,
+                                                    pkt_idle,
+                                                    resub = true,
+                                                    "视频静默持续，再次重订阅"
+                                                );
+                                            }
+                                        };
+                                        log(resub_count <= 2);
                                         // 只置订阅标志不重发报文没用：网关不会因为我们「忘了」
                                         // 就重发 `on_add_video_stream`。必须显式再要一次。
                                         if let Some(stream_id) = &last_video_stream {
@@ -1164,7 +1268,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         if media_ssrc != 0 {
                                             if let Some(track) = video_track.as_ref() {
                                                 let pli = PictureLossIndication {
-                                                    sender_ssrc: 0,
+                                                    sender_ssrc: rtcp_sender_ssrc,
                                                     media_ssrc,
                                                 };
                                                 let _ = track.write_rtcp(vec![Box::new(pli)]).await;
@@ -1173,43 +1277,86 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     }
                                 }
                             }
-                            // D：等 IDR 超时升级（2026-12-15）。
-                            // 实测网关不回 RTX，洞只能靠 PLI 催 IDR 填。正常 1–3s 就
-                            // 来；若「仍在等 IDR」持续 IDR_WAIT_ESCALATE_SECS 还没来，
-                            // 先重订阅一次视频流（催 on_add + 新 PLI），再等一个周期
-                            // 还没来就 RoundEnd::Rejoin（换连接）。见洞的条件 =
-                            // reorder 有洞 或 解包器仍处修复态。
+                            // 音频看门狗：视频在出帧但音频长时间没包（主播静音态
+                            // 进房后解静音、网关丢了订阅记录等），周期补订阅；
+                            // 退避 10s→20s→40s→60s 封顶，避免对静音房间刷信令。
+                            if started && now >= audio_resub_at {
+                                let silent = audio.last_seen().is_none_or(|t| {
+                                    vigilrec_config::clock::mono().duration_since(t)
+                                        > Duration::from_secs(10)
+                                });
+                                if silent {
+                                    let stream_id = last_audio_stream
+                                        .clone()
+                                        .or_else(|| sess.host_uid.map(StreamId::Num))
+                                        .unwrap_or(StreamId::Num(0));
+                                    let ssrc = current_audio_ssrc.unwrap_or(0);
+                                    if !audio_silent_logged {
+                                        tracing::info!(
+                                            ?stream_id,
+                                            ssrc,
+                                            video_frames = video.frames,
+                                            "音频持续无包，补发音频订阅"
+                                        );
+                                        audio_silent_logged = true;
+                                    } else {
+                                        tracing::debug!(
+                                            ?stream_id,
+                                            ssrc,
+                                            "音频仍无包，再次补发音频订阅"
+                                        );
+                                    }
+                                    last_audio_stream = Some(stream_id.clone());
+                                    outbox.push_back(
+                                        SubscribeRequest::audio(stream_id, u64::from(ssrc))
+                                            .to_json(),
+                                    );
+                                    audio_resub_at =
+                                        now + Duration::from_secs(audio_resub_backoff_secs);
+                                    audio_resub_backoff_secs =
+                                        (audio_resub_backoff_secs * 2).min(60);
+                                } else {
+                                    audio_silent_logged = false;
+                                    audio_resub_backoff_secs = 10;
+                                    audio_resub_at = now + Duration::from_secs(10);
+                                }
+                            }
+                            // D：等 IDR 升级。包在流但解包器等 IDR（丢洞无 RTX）时
+                            // 只重订阅 + 发 PLI，不再重进房（旧逻辑 5s+5s 就换连接，
+                            // 正是 12-17 无音频事故的触发源）；真正连包都没了由上面的
+                            // 视频静默看门狗兜底。
                             if started && (video.reorder.has_holes() || video.depack.is_damaged()) {
                                 let since = *idr_wait_since.get_or_insert(now);
                                 let waited = now.duration_since(since).as_secs();
                                 match idr_wait_action(waited, idr_wait_resub) {
                                     IdrWaitAction::KeepWaiting => {}
                                     IdrWaitAction::Resubscribe => {
+                                        let first = !idr_wait_resub;
                                         idr_wait_resub = true;
                                         idr_wait_since = Some(now);
-                                        tracing::warn!(
-                                            waited,
-                                            "等 IDR 超时，重订阅视频流并再发 PLI"
-                                        );
+                                        if first {
+                                            tracing::warn!(
+                                                waited,
+                                                "等 IDR 超时，重订阅视频流并再发 PLI"
+                                            );
+                                        } else {
+                                            tracing::debug!(
+                                                waited,
+                                                "等 IDR 仍超时，重复订阅视频流并再发 PLI"
+                                            );
+                                        }
                                         if let Some(stream_id) = &last_video_stream {
                                             outbox.extend(video_high_stream_json(stream_id));
                                         }
                                         if media_ssrc != 0 {
                                             if let Some(track) = video_track.as_ref() {
                                                 let pli = PictureLossIndication {
-                                                    sender_ssrc: 0,
+                                                    sender_ssrc: rtcp_sender_ssrc,
                                                     media_ssrc,
                                                 };
                                                 let _ = track.write_rtcp(vec![Box::new(pli)]).await;
                                             }
                                         }
-                                    }
-                                    IdrWaitAction::Rejoin => {
-                                        tracing::warn!(
-                                            waited,
-                                            "等 IDR 超时（重订阅后仍无），换连接重进房"
-                                        );
-                                        break Ok(RoundEnd::Rejoin);
                                     }
                                 }
                             } else if idr_wait_since.is_some() {
@@ -1446,27 +1593,24 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     })
 }
 
-/// 「等 IDR」升级决定（D，2026-12-15）：洞已存在 `waited` 秒时该做什么。
+/// 「等 IDR」升级决定（D，2026-12-15；2026-12-18 去掉重进房）：洞已存在
+/// `waited` 秒时该做什么。
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum IdrWaitAction {
     /// 还没到阈值，继续等（PLI 已在 100ms 节拍上催）。
     KeepWaiting,
-    /// 到阈值：重订阅一次视频流 + 再发 PLI。
+    /// 到阈值：重订阅视频流 + 再发 PLI。持续没有 IDR 也只在同连接重复，
+    /// 绝不因此重进房（包仍在流，换连接只会制造无音频分片）。
     Resubscribe,
-    /// 重订阅后还等了一个阈值：换连接重进房。
-    Rejoin,
 }
 
-/// 等 IDR 超时升级判定。
+/// 等 IDR 超时升级判定（阈值后每轮都重订阅 + PLI）。
 ///
-/// 实测网关不回 RTX，洞只能靠 PLI 催 IDR 填（正常 1–3s）；超过
-/// `IDR_WAIT_ESCALATE_SECS` 记为「没人理」→ 先 `Resubscribe`，再一个阈值
-/// 仍无 IDR → `Rejoin`。
-pub(super) fn idr_wait_action(waited_secs: u64, already_resubscribed: bool) -> IdrWaitAction {
+/// 实测网关不回 RTX，洞只能靠 PLI 催 IDR 填（PLI sender_ssrc 非零后正常
+/// 1–3s 就来）；`already_resubscribed` 仅用于调用方日志降噪。
+pub(super) fn idr_wait_action(waited_secs: u64, _already_resubscribed: bool) -> IdrWaitAction {
     if waited_secs < IDR_WAIT_ESCALATE_SECS {
         IdrWaitAction::KeepWaiting
-    } else if already_resubscribed {
-        IdrWaitAction::Rejoin
     } else {
         IdrWaitAction::Resubscribe
     }

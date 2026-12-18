@@ -290,11 +290,57 @@ export interface Platform {
   enabled: boolean
   use_proxy: boolean
   has_credential: boolean
+  /** 平台插件版本（1.0.0 起；由 platforms/<id>/manifest.yml 声明）。 */
+  version?: string
+  /** 插件来源：bundled（内置 1.0.0）或 local（data/platforms 已安装版本）。 */
+  plugin_source?: string
+  /** 适配器形态：builtin / declarative / wasm。 */
+  plugin_adapter?: string
+  plugin_description?: string
+}
+
+/** 平台插件更新报告中的单条更新。 */
+export interface PlatformPluginUpdate {
+  id: string
+  from: string
+  to: string
+}
+
+/** 平台插件更新报告中的单条失败。 */
+export interface PlatformPluginUpdateFailure {
+  id: string
+  error: string
+}
+
+export interface PlatformPluginUpdateReport {
+  checked: number
+  updated: PlatformPluginUpdate[]
+  skipped: number
+  failed: PlatformPluginUpdateFailure[]
+  checked_at_ms: number
+}
+
+/** `GET /api/platforms` 附带的插件源状态。 */
+export interface PlatformPluginRegistry {
+  index_url: string
+  auto_update: boolean
+  check_interval_hours: number
+  last_check_ms?: number | null
+  last_error?: string | null
+  last_report?: PlatformPluginUpdateReport | null
+}
+
+export interface PlatformPluginUpdateResponse {
+  ok: boolean
+  error?: string
+  report?: PlatformPluginUpdateReport | null
+  plugins?: Platform[]
 }
 
 export interface PlatformList {
   platforms: Platform[]
   matrix_version: number
+  plugins?: PlatformPluginRegistry
 }
 
 interface PlatformView {

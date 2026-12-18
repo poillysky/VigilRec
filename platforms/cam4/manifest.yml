@@ -1,0 +1,9 @@
+schema: 1
+id: cam4
+name: Cam4
+version: "1.0.0"
+kind: platform
+description: Cam4（标准 HLS）
+hosts:
+  - cam4.com
+adapter: builtin

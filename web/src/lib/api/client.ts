@@ -34,6 +34,7 @@ import type {
   PlatformAccountSnapshot,
   PlatformLoginOutcome,
   PlatformList,
+  PlatformPluginUpdateResponse,
   AgoraSignTestResult,
   ProbeResult,
   ProxyProbeReply,
@@ -434,6 +435,10 @@ export const api = {
   // ------------------------------------------------------------- platforms
 
   listPlatforms: () => request<PlatformList>('GET', '/api/platforms'),
+
+  /** 平台插件：按 config.plugins.index_url 检查并安装更新。 */
+  updatePlatformPlugins: () =>
+    request<PlatformPluginUpdateResponse>('POST', '/api/platforms/plugins/update'),
 
   /** 统一添加模型：平台筛选维度 / 分页 / 搜索声明。 */
   getAddModel: (platform: string) =>

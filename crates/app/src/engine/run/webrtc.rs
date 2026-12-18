@@ -99,6 +99,7 @@ impl Engine {
                 let hook_layout = c.layout.clone();
                 let hook_run_id = session.id;
                 let hook_part0 = c.paths.media.clone();
+                let hook_cancel = c.cancel.clone();
                 // 已封口分片的累计字节 + 当前裸流路径。WebRTC 没有写线程账本，
                 // 封口片又会被滚动合并转移/删除；只量 staging 目录会让
                 // 「正在录制」每到接缝就从头计算。当前片路径由落盘器实时公布
@@ -121,6 +122,7 @@ impl Engine {
                             hook_run_id,
                             b,
                             &hook_part0,
+                            &hook_cancel,
                         );
                     });
                 let agora_plan = vigilrec_agora::session::SessionPlan {

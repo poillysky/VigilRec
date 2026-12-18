@@ -1,0 +1,11 @@
+schema: 1
+id: soop
+name: SOOP
+version: "1.0.0"
+kind: platform
+description: SOOP（原 AfreecaTV，HLS）
+hosts:
+  - sooplive.com
+  - sooplive.co.kr
+  - afreecatv.com
+adapter: builtin

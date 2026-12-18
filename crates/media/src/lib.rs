@@ -4,6 +4,7 @@
 //! **不依赖 `net`**——所有网络 I/O 由 `capture` 注入，本 crate 保持纯函数化、可单测。
 
 pub mod aes;
+pub mod audio;
 pub mod boxed;
 pub mod cancel;
 pub mod chunk;
@@ -24,6 +25,10 @@ pub mod writer;
 
 pub use aes::{
     decrypt_cbc, decrypt_segment, iv_from_hex, iv_from_sequence, resolve_iv, DecryptError,
+};
+pub use audio::{
+    audio_track_in_session, audio_track_present_file, audio_track_present_in,
+    ts_audio_track_present, AUDIO_PROBE_MAX_BYTES,
 };
 pub use boxed::{
     check_tail, find_box, full_box_header, is_container, read_u32, read_u64, scan_boxes,

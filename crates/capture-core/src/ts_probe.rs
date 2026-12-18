@@ -234,11 +234,30 @@ pub fn fixture_playable_ts() -> Vec<u8> {
         p.extend_from_slice(body);
         p
     }
+    fn pes_audio(pts_90k: u64, body: &[u8]) -> Vec<u8> {
+        let mut p = vec![0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x80, 0x05];
+        p.extend_from_slice(&encode(pts_90k, 0b0011));
+        p.extend_from_slice(body);
+        p
+    }
     let mut s = Vec::new();
     s.extend(pkt(0, true, 0, &pat(1, 0x1000)));
-    s.extend(pkt(0x1000, true, 0, &pmt(1, &[(0x1B, 0x100)])));
+    // 视频 + 音频两路：全平台要求录制产物必须含音轨，夹具也要真实带音频 PID。
+    s.extend(pkt(
+        0x1000,
+        true,
+        0,
+        &pmt(1, &[(0x1B, 0x100), (0x0F, 0x101)]),
+    ));
     s.extend(pkt(0x100, true, 0, &pes(0, &[0, 0, 0, 1, 0x65, 0x88])));
     s.extend(pkt(0x100, true, 1, &pes(90_000, &[0, 0, 0, 1, 0x41, 0x88])));
+    // 一帧带 ADTS 头的 AAC（ffprobe 看到流类型的实包才会列出音频流）。
+    s.extend(pkt(
+        0x101,
+        true,
+        0,
+        &pes_audio(0, &[0xFF, 0xF1, 0x50, 0x80, 0x01, 0x1F, 0xFC, 0x21]),
+    ));
     s
 }
 

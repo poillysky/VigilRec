@@ -1,0 +1,9 @@
+schema: 1
+id: pandatv
+name: Pandatv
+version: "1.0.0"
+kind: platform
+description: Pandatv（PandaTV 直播，HLS）
+hosts:
+  - pandalive.co.kr
+adapter: builtin

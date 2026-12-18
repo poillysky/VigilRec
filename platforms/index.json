@@ -1,0 +1,131 @@
+{
+  "schema": 1,
+  "plugins": [
+    {
+      "id": "agora",
+      "name": "Agora（WebRTC 通道）",
+      "version": "1.0.0",
+      "kind": "transport",
+      "adapter": "builtin",
+      "manifest_url": "agora/manifest.yml",
+      "manifest_sha256": "aacc2489dfa0639cd87e451d92d14a9a0a9c56295ab22b30551ac4970149f349"
+    },
+    {
+      "id": "amateurtv",
+      "name": "Amateur.tv",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "amateurtv/manifest.yml",
+      "manifest_sha256": "489fbdf2fabc43f27df4f40c02cdcb61b9ada87ec661ced2555b3bb444a5491a"
+    },
+    {
+      "id": "baoyu",
+      "name": "鲍鱼盒子",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "baoyu/manifest.yml",
+      "manifest_sha256": "5f98ba2657e416093bbc7e844b6a265b7182c20a92961a982e764164f5d882d7"
+    },
+    {
+      "id": "bigo",
+      "name": "BIGO LIVE",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "bigo/manifest.yml",
+      "manifest_sha256": "9b99585222fe9514e92b8d1514f3e27b4356a3ae252580714b18828b1c817279"
+    },
+    {
+      "id": "cam4",
+      "name": "Cam4",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "cam4/manifest.yml",
+      "manifest_sha256": "eb051a16e645882be27c065c4758633b54b3916f1eabc2c81e9115c2d610a824"
+    },
+    {
+      "id": "camsoda",
+      "name": "CamSoda",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "camsoda/manifest.yml",
+      "manifest_sha256": "f444ee7aad9c5daffc4b05ed68642b16b0fafbebb36b3b17c41d8abb54d9cd6d"
+    },
+    {
+      "id": "chaturbate",
+      "name": "Chaturbate",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "chaturbate/manifest.yml",
+      "manifest_sha256": "709c8eb7292bde625baab926b33444ea007b815c557b3b8d9e4776fd2354bd52"
+    },
+    {
+      "id": "douyin",
+      "name": "抖音",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "douyin/manifest.yml",
+      "manifest_sha256": "f8dfdea76c83e05ec3b7aefc89545deeb659e06598c93d06d42064e54deacd98"
+    },
+    {
+      "id": "duocai",
+      "name": "多彩",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "duocai/manifest.yml",
+      "manifest_sha256": "339f52b24356a434a7ff5192697076ae0b97b4b89423cf4e15db2c320c1d55f5"
+    },
+    {
+      "id": "fc2",
+      "name": "FC2 Live",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "fc2/manifest.yml",
+      "manifest_sha256": "053c1669de2731cbaa353533da1806f4329752281ceb71c22bee73ca72c6a867"
+    },
+    {
+      "id": "generic",
+      "name": "通用直链",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "generic/manifest.yml",
+      "manifest_sha256": "30e8c16a80f7e114802d8f382fbf2a972e716b22a449ba37e6cc2c7c6a0b6b2d"
+    },
+    {
+      "id": "pandatv",
+      "name": "Pandatv",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "pandatv/manifest.yml",
+      "manifest_sha256": "0dc4fa5d2b47f5731d4db6719a329690d10e09e53efc269a8d4e0c4b5249a7a9"
+    },
+    {
+      "id": "soop",
+      "name": "SOOP",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "soop/manifest.yml",
+      "manifest_sha256": "1420f43c26f6853b5ae8b9339ca8870430e9e2e55e7fa87f8359e5a3975a555a"
+    },
+    {
+      "id": "stripchat",
+      "name": "Stripchat",
+      "version": "1.0.0",
+      "kind": "platform",
+      "adapter": "builtin",
+      "manifest_url": "stripchat/manifest.yml",
+      "manifest_sha256": "8ba8ecfa0ce602916ec99002b0220efb537f1b4ff4c6c81bc39178f4d751f782"
+    }
+  ]
+}

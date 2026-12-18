@@ -24,6 +24,7 @@ pub mod observe_bridge;
 pub mod platform_account_api;
 pub mod platform_api;
 pub mod platform_health_api;
+pub mod plugins_api;
 pub mod proxy_api;
 pub mod relay_api;
 pub mod rooms_api;

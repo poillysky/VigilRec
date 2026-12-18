@@ -283,8 +283,10 @@ impl Engine {
         run_id: u64,
         boundary: &PartBoundary,
         part0_media: &std::path::Path,
+        cancel: &CancelFlag,
     ) {
         // 1. 封口上一片（part0 的行在 run 开始时已建；续录片的行在开写时建）。
+        let mut audio_rejected = false;
         if let Some(sealed) = &boundary.sealed {
             let existing = self.repo.sessions_of_run(run_id).ok().and_then(|v| {
                 v.into_iter()
@@ -338,8 +340,40 @@ impl Engine {
                     0,
                     SessionStatus::Completed,
                 );
-                self.hooks.on_part_sealed(room_id, sealed);
+                // 全平台音轨闸门：封口片必须含音轨。缺音轨时删除该无音频文件、
+                // 会话判 Failed（不参与合并/归档）、记错误并取消本轮录制，绝不产出
+                // 无音频成品。
+                if let Some(reason) = missing_audio(&cfg.recorder.ffprobe_path, &sealed.media_path)
+                {
+                    tracing::error!(
+                        room_id,
+                        part_no = sealed.part_no,
+                        path = %sealed.media_path.display(),
+                        "{reason}"
+                    );
+                    let _ = self.repo.set_session_status(id, SessionStatus::Failed);
+                    let _ = std::fs::remove_file(&sealed.media_path);
+                    let _ = std::fs::remove_file(&sealed.index_path);
+                    let end = StreamEnd::archive(MediaEnd::Fatal, "missing_audio", reason.clone());
+                    self.record_layer_failure(&end);
+                    self.push_event_detail(
+                        EventLevel::Error,
+                        NotifyCategory::Recording,
+                        "room.part.missing_audio",
+                        room_id,
+                        &[("reason", reason.as_str())],
+                    );
+                    cancel.cancel();
+                    audio_rejected = true;
+                } else {
+                    self.hooks.on_part_sealed(room_id, sealed);
+                }
             }
+        }
+        if audio_rejected {
+            // 本轮已因缺音轨取消：不再登记刚开写的新片（避免留下空台账），
+            // 也不触发滚动合并；之前已正常封口的好片留给下次收尾/启动补合并。
+            return;
         }
         // 2. 登记刚开写的新片（此刻还没写完，保持 Recording）。
         //    split_reason 描述的是「这一片为什么结束」；刚开写的新片还没结束，
