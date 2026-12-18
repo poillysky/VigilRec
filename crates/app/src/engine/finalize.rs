@@ -151,11 +151,13 @@ impl Engine {
                 continue;
             }
             recs.sort_by_key(|s| (s.part_no, s.id));
-            let Some(first) = recs.first() else { continue };
-            let media = PathBuf::from(&first.media_path);
-            if !media.is_file() {
+            // 首片可能已在历史合并里被删（或上次失败残留），不能因为首片文件
+            // 不存在就把整组永久跳过：取第一条文件仍在的记录作为会话锚点。
+            let Some(first) = recs.iter().find(|s| PathBuf::from(&s.media_path).is_file()) else {
+                tracing::debug!(room_id, run_id, "该 run 没有可用的分片文件，跳过启动补合并");
                 continue;
-            }
+            };
+            let media = PathBuf::from(&first.media_path);
             let paths = vigilrec_state::SessionPaths {
                 dir: media
                     .parent()
@@ -505,28 +507,17 @@ impl Engine {
             )
             .with_retryable(false));
         }
-        // 全平台音轨闸门（收尾兜底）：单文件成品必须含音轨；缺音轨拒绝归档、
-        // 删除无音频媒体并告警。合并路径由 merge_group 的 MissingAudio 兜底。
-        if let Some(reason) = missing_audio(&cfg.recorder.ffprobe_path, &paths.media) {
-            tracing::error!(room = %room_id, path = %paths.media.display(), "{reason}");
-            let _ = std::fs::remove_file(&paths.media);
-            let _ = std::fs::remove_file(&paths.index);
-            let end = StreamEnd::archive(MediaEnd::Fatal, "missing_audio", reason.clone());
-            self.record_layer_failure(&end);
+        // 缺音轨降级：不再删文件拒绝归档，改为保留成品、标可疑 + WARN，继续归档。
+        let missing_audio_reason = missing_audio(&cfg.recorder.ffprobe_path, &paths.media);
+        if let Some(reason) = &missing_audio_reason {
+            tracing::warn!(room = %room_id, path = %paths.media.display(), "{reason}");
             self.push_event_detail(
-                EventLevel::Error,
+                EventLevel::Warn,
                 NotifyCategory::Storage,
                 "artifact.missing_audio",
                 room_id,
                 &[("reason", reason.as_str())],
             );
-            self.alert(
-                AlertKind::PermanentError,
-                room_id,
-                &format!("{host} 产物缺少音轨，已拒绝归档：{reason}"),
-            )
-            .await;
-            return Err(end.with_retryable(false));
         }
         let verdict = judge_keep(true, bytes, duration, rule);
         if verdict != KeepVerdict::Keep {
@@ -718,6 +709,18 @@ impl Engine {
             let idx_dest = placed_dest.with_extension("idx");
             let _ = std::fs::rename(&paths.index, &idx_dest);
         }
+        let suspect = missing_audio_reason.is_some();
+        if let Some(reason) = &missing_audio_reason {
+            if let Err(e) =
+                vigilrec_state::suspect::mark(&placed_dest, std::slice::from_ref(reason))
+            {
+                tracing::warn!(
+                    artifact = %placed_dest.display(),
+                    error = %e,
+                    "写可疑标记失败（成品已归档）"
+                );
+            }
+        }
 
         // ★ 生产调用点（C-17 / §4.4）：归档已落盘，按开关清源 + 收空目录。
         //    非合并路径（direct/flv/webrtc 或未开启合并的单文件）用 `keep_source`；
@@ -764,7 +767,7 @@ impl Engine {
                 .collect(),
             meta: std::collections::BTreeMap::from([("host".to_string(), host.to_string())]),
         };
-        let artifact = artifact_record_from_ready(&ready, session_id, vec![session_id], false);
+        let artifact = artifact_record_from_ready(&ready, session_id, vec![session_id], suspect);
         self.repo
             .commit_artifact(&artifact, &[session_id])
             .map_err(|e| {
@@ -858,24 +861,17 @@ impl Engine {
                 );
                 continue;
             }
-            // 全平台音轨闸门：分轨文件同样不允许无音频产出。
-            if let Some(reason) = missing_audio(&cfg.recorder.ffprobe_path, file) {
-                tracing::error!(room = %room_id, path = %file.display(), "{reason}");
-                let _ = std::fs::remove_file(file);
-                let _ = std::fs::remove_file(file.with_extension("idx"));
-                self.record_layer_failure(&StreamEnd::archive(
-                    MediaEnd::Fatal,
-                    "missing_audio",
-                    reason.clone(),
-                ));
+            // 缺音轨降级：分轨文件保留、标可疑 + WARN，继续归档。
+            let missing_audio_reason = missing_audio(&cfg.recorder.ffprobe_path, file);
+            if let Some(reason) = &missing_audio_reason {
+                tracing::warn!(room = %room_id, path = %file.display(), "{reason}");
                 self.push_event_detail(
-                    EventLevel::Error,
+                    EventLevel::Warn,
                     NotifyCategory::Storage,
                     "artifact.missing_audio",
                     room_id,
                     &[("reason", reason.as_str())],
                 );
-                continue;
             }
             let Some(name) = file.file_name() else {
                 continue;
@@ -894,6 +890,18 @@ impl Engine {
                     file.with_extension("idx"),
                     placed.dest.with_extension("idx"),
                 );
+            }
+            let suspect = missing_audio_reason.is_some();
+            if let Some(reason) = &missing_audio_reason {
+                if let Err(e) =
+                    vigilrec_state::suspect::mark(&placed.dest, std::slice::from_ref(reason))
+                {
+                    tracing::warn!(
+                        artifact = %placed.dest.display(),
+                        error = %e,
+                        "写分轨可疑标记失败（成品已归档）"
+                    );
+                }
             }
             let staging = file.to_string_lossy().to_string();
             let row = sessions.iter().find(|s| s.media_path == staging);
@@ -922,7 +930,8 @@ impl Engine {
                 meta: std::collections::BTreeMap::from([("host".to_string(), host.to_string())]),
             };
             let session_id = row.map_or(0, |s| s.id);
-            let artifact = artifact_record_from_ready(&ready, session_id, vec![session_id], false);
+            let artifact =
+                artifact_record_from_ready(&ready, session_id, vec![session_id], suspect);
             self.repo
                 .commit_artifact(&artifact, &[session_id])
                 .map_err(|e| {
@@ -1213,9 +1222,14 @@ impl Engine {
                     suspect,
                     ..
                 } => (artifact, bytes, duration_sec, suspect),
-                vigilrec_capture::MergeOutcome::Single { artifact, bytes } => {
+                vigilrec_capture::MergeOutcome::Single {
+                    artifact,
+                    bytes,
+                    suspect,
+                    ..
+                } => {
                     let secs = slice.iter().map(|p| p.duration_sec.max(0.0)).sum();
-                    (artifact, bytes, secs, false)
+                    (artifact, bytes, secs, suspect)
                 }
                 vigilrec_capture::MergeOutcome::Nothing => continue,
             };

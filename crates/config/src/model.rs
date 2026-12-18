@@ -147,7 +147,8 @@ pub struct OutputConfig {
     ///   保留源片，**不再降级重编码**；
     /// - `false`（重编）：用户显式选择 concat filter 全量重编码。
     ///
-    /// 分片缺音轨不再补静音（直接报错，录制侧已前置拦截）。
+    /// 分片缺音轨不再补静音：合并侧降级为纯视频直拼（`-c copy`）并标 suspect，
+    /// 录制侧仍前置拦截（见 `docs/03` §3.6）。
     pub archive_merge_copy: bool,
     /// 合并前缺片守卫（`docs/03` §4.3）：
     /// - `"off"`：不检查；
