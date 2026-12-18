@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap};
+use axum::http::header;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -33,7 +33,7 @@ pub async fn require_auth(State(st): State<Arc<AppState>>, req: Request, next: N
     if relay_read_token_allowed(&st, &req, &token) {
         return next.run(req).await;
     }
-    let ip = client_ip(req.headers());
+    let ip = peer_ip(&req);
     let now = i64::try_from(now_wall_ms()).unwrap_or(0);
     // 校验结果先取出来再 await：`parking_lot` 的守卫不是 `Send`，把它带过
     // `next.run(req).await` 会让整个中间件的 Future 变成非 `Send`，axum 直接
@@ -50,12 +50,14 @@ pub async fn require_auth(State(st): State<Arc<AppState>>, req: Request, next: N
 
 /// 转发令牌是否可用于本次只读请求。
 fn relay_read_token_allowed(st: &AppState, req: &Request, token: &str) -> bool {
+    if req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD {
+        return false;
+    }
     let path = req.uri().path();
     let allowed = path == "/api/relay/rooms"
         || path == "/api/cover"
         || path == "/api/platforms"
-        || (req.method() == axum::http::Method::GET
-            && path.starts_with("/api/platforms/")
+        || (path.starts_with("/api/platforms/")
             && (path.ends_with("/candidates")
                 || path.ends_with("/add-options")
                 || path.ends_with("/add-model")));
@@ -64,7 +66,9 @@ fn relay_read_token_allowed(st: &AppState, req: &Request, token: &str) -> bool {
     }
     let cfg = st.config.store().load_full();
     let relay_token = cfg.relay.token.trim();
-    cfg.relay.enabled && !relay_token.is_empty() && relay_token == token
+    cfg.relay.enabled
+        && !relay_token.is_empty()
+        && crate::auth::constant_time_eq(relay_token.as_bytes(), token.as_bytes())
 }
 
 /// 从请求里取 token。
@@ -94,11 +98,13 @@ pub fn token_from_request(req: &Request) -> Option<String> {
     })
 }
 
-/// 取客户端 IP。
+/// 取客户端 IP（socket 层对端地址）。
 ///
 /// **只信 socket 层，不信 `X-Forwarded-For`**：本项目默认直接对外监听，
 /// 没有可信反向代理；采信客户端自己写的头等于让攻击者用 `X-Forwarded-For: 127.0.0.1`
 /// 绕过按 IP 的锁定计数。
-pub(crate) fn client_ip(_headers: &HeaderMap) -> Option<String> {
-    None
+pub(crate) fn peer_ip(req: &Request) -> Option<String> {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
 }

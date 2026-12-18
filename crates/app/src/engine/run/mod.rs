@@ -163,35 +163,24 @@ impl Engine {
             // 无论成功/失败/取消，都要释放同平台启动许可（正常路径已在
             // 进入 Recording 时提前释放；按 token 只释放本场的，幂等兜底）。
             engine.rooms.release_start_if(&id, token);
+            // 只认自己的句柄：stop_all 清空 jobs 后可能已有新一场开录，旧任务的
+            // 收尾不能写任何房间状态/事件/告警（否则会把新一场打回 Idle 或写旧错误）。
+            if engine.rooms.jobs.lock().get(&id).map(|h| h.token) != Some(token) {
+                tracing::info!(
+                    room_id = %id,
+                    token,
+                    "旧录制任务收尾时句柄已不属于本场，跳过状态回写与告警"
+                );
+                return;
+            }
             // 记录本场结束时刻：平台下播状态常滞后数十秒，若不冷却，调度会
             // 把同一场直播反复重开成一堆碎文件。用户主动 stop 不算。
             if !stop_check.is_cancelled() {
                 engine.rooms.note_session_end(&id);
             }
-            // 只摘自己的句柄：stop 后立刻重开时，旧任务仍在收尾，不能把新任务的
-            // 句柄删掉（否则 is_running 变假 → 调度再开一场，且 stop 取消不了）。
-            // 摘句柄与写回 Idle 在同一把锁里做：若释放锁后再写，新一场可能已经
-            // 起跑（Starting/Probing），这条迟到的 Idle 会把它的状态打回去。
-            {
-                let mut jobs = engine.rooms.jobs.lock();
-                if jobs.get(&id).map(|h| h.token) == Some(token) {
-                    jobs.remove(&id);
-                    engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
-                        v.state = RoomPhase::Idle;
-                        v.current_session = None;
-                        // 正常下播走 `Action::Offline` early return，没经过
-                        // `set_state(Finalizing)`；这里兜底清掉实时进度，否则
-                        // 前端「总速度」会永远挂着上一场的平均值。
-                        v.recorder = None;
-                    });
-                }
-            }
-            engine.push_event(
-                EventLevel::Info,
-                NotifyCategory::Recording,
-                "room.stopped",
-                &id,
-            );
+            // 收尾期间的房间状态写都在本场句柄仍占位时进行（start_room 的
+            // room_busy 检查会挡住并发新开录）；最后统一摘句柄并落最终态。
+            let mut final_phase = RoomPhase::Idle;
             if let Err(end) = result {
                 match lifecycle::decide(end.kind, None) {
                     lifecycle::Action::LiveNoMedia => {
@@ -273,9 +262,7 @@ impl Engine {
                         // 软失败不写面板红字（避免过期错误一直挂着），但运行态必须
                         // 如实标成 Backoff：否则「在线 + 已武装」的房间在退避期间
                         // 会一直显示「等待开播」，看起来像卡死。
-                        engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
-                            v.state = RoomPhase::Backoff;
-                        });
+                        final_phase = RoomPhase::Backoff;
                         tracing::warn!(
                             streak,
                             code = %end.code,
@@ -318,8 +305,51 @@ impl Engine {
                 engine.rooms.reset_resolve_fail(&id);
                 engine.rooms.reset_auth_fail(&id);
             }
+            engine.push_event(
+                EventLevel::Info,
+                NotifyCategory::Recording,
+                "room.stopped",
+                &id,
+            );
+            // 摘句柄与落最终态在同一把锁里：旧任务的 Idle 不会覆盖新一场。
+            let mut jobs = engine.rooms.jobs.lock();
+            if jobs.get(&id).map(|h| h.token) == Some(token) {
+                jobs.remove(&id);
+                engine.runtime.update(&id, |v: &mut RoomRuntimeView| {
+                    v.state = final_phase;
+                    v.current_session = None;
+                    // 正常下播走 `Action::Offline` early return，没经过
+                    // `set_state(Finalizing)`；这里兜底清掉实时进度，否则
+                    // 前端「总速度」会永远挂着上一场的平均值。
+                    v.recorder = None;
+                });
+            }
+            drop(jobs);
         });
         Ok(())
+    }
+
+    /// 录制主体已经失败时，Err 分支对已落盘素材补做归档；归档再失败
+    /// 不能静默吞掉：staging 会残留且用户无感知。记 ERROR 日志 + 错误事件，
+    /// 保留原始失败原因继续上抛（由任务层按原类别退避/告警）。
+    fn report_finalize_error(&self, room_id: &str, end: &StreamEnd) {
+        tracing::error!(
+            room_id,
+            layer = end.layer.as_str(),
+            code = %end.code,
+            error = %end.message,
+            "失败路径补做归档仍失败，staging 素材保留待重试"
+        );
+        self.push_event_detail(
+            EventLevel::Error,
+            NotifyCategory::Recording,
+            "room.finalize_failed",
+            room_id,
+            &[
+                ("code", end.code.as_str()),
+                ("message", end.message.as_str()),
+            ],
+        );
     }
 
     /// 后台任务主体：探测 → 解析 → 取流 → 收尾 → 归档 → 后处理。
@@ -740,9 +770,12 @@ impl Engine {
                     };
                     if plan.protocol() == "native_guest" {
                         let files = crate::engine::finalize::collect_guest_files(&paths.dir);
-                        let _ = self
+                        if let Err(fe) = self
                             .finalize_guest_tracks(&session_ref, &paths.dir, &files, &layout)
-                            .await;
+                            .await
+                        {
+                            self.report_finalize_error(room_id, &fe);
+                        }
                     } else {
                         // Err 路径没有 `recorded.final_media`：关闭合并 + 已切分时
                         // part0 被改名 `-P01`，要先按目录找回真实路径再 finalize。
@@ -761,9 +794,12 @@ impl Engine {
                                 final_paths.media = media;
                             }
                         }
-                        let _ = self
+                        if let Err(fe) = self
                             .finalize_and_post(&session_ref, &final_paths, &layout)
-                            .await;
+                            .await
+                        {
+                            self.report_finalize_error(room_id, &fe);
+                        }
                     }
                 } else {
                     tracing::debug!(room_id, context = %end.message, "0 字节会话，跳过 finalize 直接退避");

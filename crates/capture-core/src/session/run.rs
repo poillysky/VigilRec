@@ -283,14 +283,12 @@ impl SessionRunner {
                     self.settle_round(RoundKind::Downloaded, stats.progressed, stats.bytes, clock),
                     &mut need_refresh,
                 ) {
-                    let _ = self.flush_ready(&[]);
                     return self.outcome_stopped(reason);
                 }
             } else {
                 // 对齐参考：没有「连续空轮 / 连续 pending」提前判死，只有
                 // 「45s 没有任何分片写盘」这一条兜底线。
                 if let StopVerdict::Stop(reason) = self.stops.check_idle(clock) {
-                    let _ = self.flush_ready(&[]);
                     return self.outcome_stopped(reason);
                 }
                 // 每个普通失败喂一次连续 CDN 失败线；达阈值即响应式重解析。
@@ -325,7 +323,6 @@ impl SessionRunner {
                     PlaylistRefresh::Swapped(_) => {
                         tracing::warn!("重解析仍返回同一清单 URL，按刷新失败计数");
                         if self.stops.on_playlist_refresh_failure() {
-                            let _ = self.flush_ready(&[]);
                             return self.outcome_stopped(StopReason::PlaylistErrors);
                         }
                     }
@@ -530,7 +527,6 @@ impl SessionRunner {
             // 每拍只查 45s 无写盘兜底线（对齐参考 fetch_loop）。
             if new_segments.is_empty() && pending_jobs.is_empty() && in_flight.is_empty() {
                 if let StopVerdict::Stop(reason) = self.stops.check_idle(clock) {
-                    let _ = self.flush_ready(&[]);
                     return self.outcome_stopped(reason);
                 }
                 if self.written != self.last_progress_written {
@@ -543,7 +539,6 @@ impl SessionRunner {
                 let end_list = fetched.playlist.end_list;
                 if end_list && self.stall_refreshes >= MAX_STALL_REFRESHES {
                     tracing::info!("ENDLIST 后刷新次数用尽，确认直播结束");
-                    let _ = self.flush_ready(&[]);
                     return self.outcome_ended();
                 }
                 let idle_ms = self.stops.idle_ms(clock);
@@ -582,7 +577,6 @@ impl SessionRunner {
                     // 普通静默则继续等下一拍/判死线，给 CDN 抖动留恢复窗口。
                     if end_list {
                         tracing::info!("ENDLIST 后无可用新源，收尾当前录制");
-                        let _ = self.flush_ready(&[]);
                         return self.outcome_ended();
                     }
                 }

@@ -114,6 +114,7 @@ let platformsGen = 0
 let configGen = 0
 let notificationsGen = 0
 let eventsGen = 0
+let systemGen = 0
 /** SSE 连接清理函数（幂等连接用）。 */
 let stopSse: (() => void) | null = null
 
@@ -292,12 +293,14 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     refreshSystem: async () => {
+      const gen = ++systemGen
       const [l, d, sv, st] = await Promise.all([
         api.systemLoad(),
         api.systemDisk(),
         api.system(),
         api.stats(),
       ])
+      if (gen !== systemGen) return
       set({ load: l, disk: dedupeDisk(d), sys: sv, stats: st })
     },
 

@@ -549,7 +549,11 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
     app = app.merge(crate::relay::stream_router(wired.relay.clone()));
     // 关闭信号通道：serve 等它，信号处理也等它。
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
         // 接收端被 drop 时这里也会返回，等于「不等了，直接关」。
         let _ = rx.await;
     });

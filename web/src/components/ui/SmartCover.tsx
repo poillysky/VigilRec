@@ -62,7 +62,7 @@ export function SmartCover({
       timer.current = window.setTimeout(() => {
         timer.current = null
         setState((prev) =>
-          prev.src === src ? { ...prev, times: prev.times + 1 } : { src, times: 0, failed: false },
+          prev.src === src ? { ...prev, times: prev.times + 1 } : { src, times: 1, failed: false },
         )
       }, RETRY_DELAYS[times])
     },
@@ -85,7 +85,9 @@ export function SmartCover({
       className={className}
       onLoad={onLoad}
       onError={() =>
-        setState((prev) => (prev.src === src ? { ...prev, failed: true } : prev))
+        setState((prev) =>
+          prev.src === src ? { ...prev, failed: true } : { src, times: 0, failed: true },
+        )
       }
     />
   )

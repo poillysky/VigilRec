@@ -124,8 +124,6 @@ export function CandidatePickerPage({
         setLoadingMore(false)
         setLoading(true)
         setItems([])
-        setSelected(new Set())
-        setRoomTag(initialTag)
         nextOffsetRef.current = null
         setHasMore(false)
       }
@@ -159,8 +157,19 @@ export function CandidatePickerPage({
         }
       }
     },
-    [platform, selectorsJson, toast, initialTag],
+    [platform, selectorsJson, toast],
   )
+
+  // 只有切换平台/排序/房间类型集合时才重置类型标签与已选（React 推荐的
+  // 「渲染期随 props 调整 state」写法，避免 effect 内 setState 级联渲染）；
+  // 关键词搜索重载列表不得把用户已选的房间和当前类型标签清掉。
+  const ctxKey = `${platform}|${selectorsJson}|${initialTag}`
+  const [ctxKeyState, setCtxKeyState] = useState(ctxKey)
+  if (ctxKeyState !== ctxKey) {
+    setCtxKeyState(ctxKey)
+    setSelected(new Set())
+    setRoomTag(initialTag)
+  }
 
   // 页面自动加载：哨兵滚动进可视区（提前 240px）即加载下一页。
   useEffect(() => {

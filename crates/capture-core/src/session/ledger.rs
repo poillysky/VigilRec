@@ -142,6 +142,21 @@ impl ReorderBuffer {
         out
     }
 
+    /// 退出收尾：无视缺口，按序号升序取出所有已到的分片。
+    ///
+    /// 正常写出只用 [`Self::drain_ready`] 排空连续前缀；会话退出时不会再有
+    /// 缺失序号补进来，必须把已下载但被缺口卡住的片全部取出交给写线程，
+    /// 否则它们会随 runner 一起丢掉。
+    pub fn drain_all(&mut self) -> Vec<(u64, Vec<u8>)> {
+        self.expected.clear();
+        self.skipped.clear();
+        let ready = std::mem::take(&mut self.ready);
+        if let Some(last) = ready.keys().next_back() {
+            self.next = Some(last.saturating_add(1));
+        }
+        ready.into_iter().collect()
+    }
+
     /// 校准期望集合：把「不会再到的序号」顶掉。
     ///
     /// 尾片 404 后若该序号滑出清单窗口，就再也不会被派发；此时它还躺在

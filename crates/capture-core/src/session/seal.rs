@@ -12,6 +12,12 @@ use crate::writer::{Fragment, WriterConfig};
 
 use super::{SessionConfig, SessionOutcome, SessionRunner};
 
+/// 退出收尾补刷重排缓冲的总时间预算（ms）。
+///
+/// 写队列正常时几毫秒就排空；写线程已死或磁盘卡死时最多等这么久，
+/// 避免会话退出被写盘拖死。
+const EXIT_FLUSH_BUDGET_MS: u64 = 2_000;
+
 /// part 的第一份媒体是否可以当作「片首」落盘。
 ///
 /// `has_init == true` 表示本 part 已经写过 `EXT-X-MAP` init，媒体必须是 ISO
@@ -29,6 +35,20 @@ pub(super) fn part_head_playable(data: &[u8], has_init: bool) -> bool {
     check_head(data, ctx) == HeadVerdict::Playable
 }
 
+/// 单分片写出结果。
+///
+/// `Retry` 携带原片，调用方决定退回重排缓冲（正常轮询）还是放弃（退出收尾）。
+enum SendResult {
+    /// 已交给写线程。
+    Sent,
+    /// 按闸门规则丢弃（坏片首 / 缺音轨）。
+    Dropped,
+    /// 达切分阈值。
+    Split,
+    /// 写队列满或 init 未缓存，本轮停手。
+    Retry(u64, Vec<u8>),
+}
+
 impl SessionRunner {
     /// 把重排缓冲里的连续前缀交给写线程。
     ///
@@ -43,99 +63,177 @@ impl SessionRunner {
         let mut ready: std::collections::VecDeque<(u64, Vec<u8>)> =
             self.reorder.drain_ready().into();
         while let Some((seq, data)) = ready.pop_front() {
-            // 清单累计位置先只算不提交：写队列满会把片退回重排缓冲、下一拍原样
-            // 再来一次，游标必须跟着「真的写出去」走，否则重试会被当成序号回退。
-            let timeline_start_ms = self.next_timeline_start(seq);
-            // 分片自带的 init 世代：mid-stream `EXT-X-MAP` 变更时在正确位置
-            // 重写一次 init（参考实现同样逐片 prepend 各自的 init）。
-            //
-            // init 段自身没有媒体时间，取**紧随其后媒体片的同一位置**：这样
-            // `.idx` 首行（fMP4 会话的第一条记录就是 init）也能直接读到 part
-            // 起点，合并侧不必为了跳过 init 去扫整份台账。
-            let init_url = self.seg_init.get(&seq).cloned().flatten();
-            if let Some(url) = init_url {
-                if self.sent_init.as_deref() != Some(url.as_str()) {
-                    let Some(bytes) = self.init_cache.get(&url) else {
-                        // init 还没落地：把片和后续片一起退回，等下一拍（不丢数据）。
-                        ready.push_front((seq, data));
-                        self.reorder.requeue_batch(ready);
-                        return false;
-                    };
-                    if !self.writer.try_send(
-                        Fragment::init(0, bytes.to_vec())
-                            .with_timeline_start_ms(Some(timeline_start_ms)),
-                    ) {
-                        ready.push_front((seq, data));
-                        self.reorder.requeue_batch(ready);
-                        return false;
-                    }
-                    self.sent_init = Some(url);
-                }
-            }
-            // 片首闸门：part 的第一份媒体决定整片可播性。坏片首（错误页、
-            // 只有容器头、init 段误当媒体）不落盘，推水位线占住时长后等下一片
-            // 作为新片首；不中断会话，也不给整组合并留下坏开头。
-            if self.written == 0 && !part_head_playable(&data, self.sent_init.is_some()) {
-                tracing::warn!(
-                    seq,
-                    bytes = data.len(),
-                    kind = ?sniff_head(&data),
-                    has_init = self.sent_init.is_some(),
-                    "片首容器不可播，丢弃等待下一片作为新片首"
-                );
-                self.ordered.commit(seq);
-                self.seg_durations.remove(&seq);
-                self.gaps.note_loss(1);
-                // 不喂 CDN 失败线：单片坏片首不该触发换源。若源持续给垃圾，
-                // 「45s 没有分片写盘」的 idle 停录线会兜住，不会静默空转。
-                continue;
-            }
-            // 全平台音轨闸门（提前拦截）：首个媒体片写盘前确认音频轨存在。
-            // 明确无音轨（不是「暂无法判定」）就拒写并取消本会话，避免录出
-            // 无音频文件。
-            if self.written == 0 {
-                let audio_state = {
-                    let init = self
-                        .sent_init
-                        .as_deref()
-                        .and_then(|u| self.init_cache.get(u));
-                    vigilrec_media::audio::audio_track_in_session(init, &data)
-                };
-                if audio_state == Some(false) {
-                    let detail = format!(
-                        "首个媒体片缺少音轨（seq={seq}，{} 字节），拒绝录制无音频文件",
-                        data.len()
-                    );
-                    tracing::error!(seq, bytes = data.len(), "{detail}");
-                    self.audio_missing = Some(detail);
-                    // 复用取消通道让 run 循环退出；上层据 audio_missing_error 定性。
-                    self.cancel.cancel();
+            match self.send_fragment(seq, data, durations, None) {
+                SendResult::Sent | SendResult::Dropped => {}
+                SendResult::Split => return true,
+                SendResult::Retry(seq, data) => {
+                    ready.push_front((seq, data));
+                    self.reorder.requeue_batch(ready);
                     return false;
                 }
             }
-            // 优先用分片下载时记下的 EXTINF；清单兜底只覆盖「当拍就写完」的快路径。
-            let duration_ms = self
-                .seg_durations
-                .get(&seq)
-                .copied()
-                .or_else(|| durations.iter().find(|(s, _)| *s == seq).map(|(_, d)| *d))
-                .unwrap_or(0);
-            let data_len = data.len() as u64;
-            if !self.writer.try_send(
-                Fragment::media(seq, duration_ms, data.clone())
-                    .with_timeline_start_ms(Some(timeline_start_ms)),
-            ) {
-                ready.push_front((seq, data));
-                self.reorder.requeue_batch(ready);
-                tracing::warn!(seq, "写队列已满，本轮停止写出");
-                return false;
+        }
+        false
+    }
+
+    /// 退出收尾：把重排缓冲里**所有**已到分片（含被缺口卡住的）尽量交给写线程。
+    ///
+    /// 正常写出只排空连续前缀，退出时不会再有缺失序号补进来；不刷出的话
+    /// 这些分片会随 runner 一起丢弃。写队列满时用 `send_wait` 施加背压，
+    /// 总预算 [`EXIT_FLUSH_BUDGET_MS`] 毫秒，超时则告警并放弃剩余分片。
+    ///
+    /// 切分封口（`SplitSealed`）不调用本方法：切分点之后的分片属于下一 part，
+    /// 由下一 part 按 `last_seq` 续录重新拉取。
+    pub(super) fn flush_exit(&mut self) {
+        if self.audio_missing.is_some() {
+            // 缺音轨已判本会话失败，写进去只会留下无音频文件。
+            return;
+        }
+        let mut ready: std::collections::VecDeque<(u64, Vec<u8>)> = self.reorder.drain_all().into();
+        if ready.is_empty() {
+            return;
+        }
+        let deadline =
+            vigilrec_config::clock::mono() + std::time::Duration::from_millis(EXIT_FLUSH_BUDGET_MS);
+        while let Some((seq, data)) = ready.pop_front() {
+            let now = vigilrec_config::clock::mono();
+            let wait_ms = if now >= deadline {
+                0
+            } else {
+                let left = deadline.saturating_duration_since(now).as_millis() as u64;
+                left.clamp(1, 100)
+            };
+            match self.send_fragment(seq, data, &[], Some(wait_ms)) {
+                SendResult::Sent | SendResult::Dropped => {}
+                SendResult::Split => {
+                    tracing::warn!(
+                        remaining = ready.len() + 1,
+                        "退出收尾途中达切分阈值，剩余分片留待续录重拉"
+                    );
+                    break;
+                }
+                SendResult::Retry(seq, _) => {
+                    tracing::warn!(
+                        seq,
+                        remaining = ready.len() + 1,
+                        "退出收尾写队列未接受分片，剩余分片未落盘"
+                    );
+                    break;
+                }
             }
-            self.commit_timeline(seq, timeline_start_ms, duration_ms);
+        }
+    }
+
+    /// 写出单个分片（init 闸门 + 片首闸门 + 音轨闸门 + 写队列）。
+    ///
+    /// `wait_ms = None` 用非阻塞 `try_send`（正常轮询）；`Some` 用 `send_wait`
+    /// 施加背压（退出收尾，最多等 `wait_ms`）。返回 `Retry` 时调用方决定退回
+    /// 缓冲（正常路径）还是放弃（退出路径）。
+    fn send_fragment(
+        &mut self,
+        seq: u64,
+        data: Vec<u8>,
+        durations: &[(u64, u64)],
+        wait_ms: Option<u64>,
+    ) -> SendResult {
+        // 清单累计位置先只算不提交：写队列满会把片退回重排缓冲、下一拍原样
+        // 再来一次，游标必须跟着「真的写出去」走，否则重试会被当成序号回退。
+        let timeline_start_ms = self.next_timeline_start(seq);
+        // 分片自带的 init 世代：mid-stream `EXT-X-MAP` 变更时在正确位置
+        // 重写一次 init（参考实现同样逐片 prepend 各自的 init）。
+        //
+        // init 段自身没有媒体时间，取**紧随其后媒体片的同一位置**：这样
+        // `.idx` 首行（fMP4 会话的第一条记录就是 init）也能直接读到 part
+        // 起点，合并侧不必为了跳过 init 去扫整份台账。
+        let init_url = self.seg_init.get(&seq).cloned().flatten();
+        if let Some(url) = init_url {
+            if self.sent_init.as_deref() != Some(url.as_str()) {
+                let Some(bytes) = self.init_cache.get(&url).map(<[u8]>::to_vec) else {
+                    // init 还没落地：把片和后续片一起退回，等下一拍（不丢数据）。
+                    tracing::warn!(seq, url = %url, "init 段尚未缓存，分片暂不能写出");
+                    return SendResult::Retry(seq, data);
+                };
+                let frag = Fragment::init(0, bytes).with_timeline_start_ms(Some(timeline_start_ms));
+                let sent = match wait_ms {
+                    Some(ms) => self.writer.send_wait(frag, ms),
+                    None => self.writer.try_send(frag),
+                };
+                if !sent {
+                    return SendResult::Retry(seq, data);
+                }
+                self.sent_init = Some(url);
+            }
+        }
+        // 片首闸门：part 的第一份媒体决定整片可播性。坏片首（错误页、
+        // 只有容器头、init 段误当媒体）不落盘，推水位线占住时长后等下一片
+        // 作为新片首；不中断会话，也不给整组合并留下坏开头。
+        if self.written == 0 && !part_head_playable(&data, self.sent_init.is_some()) {
+            tracing::warn!(
+                seq,
+                bytes = data.len(),
+                kind = ?sniff_head(&data),
+                has_init = self.sent_init.is_some(),
+                "片首容器不可播，丢弃等待下一片作为新片首"
+            );
             self.ordered.commit(seq);
             self.seg_durations.remove(&seq);
-            self.written += 1;
-            self.written_bytes += data_len;
-            // 计入切分追踪：达阈值即请求封口（片上界不会超，因为一片写满后才判）。
+            self.gaps.note_loss(1);
+            // 不喂 CDN 失败线：单片坏片首不该触发换源。若源持续给垃圾，
+            // 「45s 没有分片写盘」的 idle 停录线会兜住，不会静默空转。
+            return SendResult::Dropped;
+        }
+        // 全平台音轨闸门（提前拦截）：首个媒体片写盘前确认音频轨存在。
+        // 明确无音轨（不是「暂无法判定」）就拒写并取消本会话，避免录出
+        // 无音频文件。
+        if self.written == 0 {
+            let audio_state = {
+                let init = self
+                    .sent_init
+                    .as_deref()
+                    .and_then(|u| self.init_cache.get(u));
+                vigilrec_media::audio::audio_track_in_session(init, &data)
+            };
+            if audio_state == Some(false) {
+                let detail = format!(
+                    "首个媒体片缺少音轨（seq={seq}，{} 字节），拒绝录制无音频文件",
+                    data.len()
+                );
+                tracing::error!(seq, bytes = data.len(), "{detail}");
+                self.audio_missing = Some(detail);
+                // 复用取消通道让 run 循环退出；上层据 audio_missing_error 定性。
+                self.cancel.cancel();
+                return SendResult::Dropped;
+            }
+        }
+        // 优先用分片下载时记下的 EXTINF；清单兜底只覆盖「当拍就写完」的快路径。
+        let duration_ms = self
+            .seg_durations
+            .get(&seq)
+            .copied()
+            .or_else(|| durations.iter().find(|(s, _)| *s == seq).map(|(_, d)| *d))
+            .unwrap_or(0);
+        let data_len = data.len() as u64;
+        let frag = Fragment::media(seq, duration_ms, data.clone())
+            .with_timeline_start_ms(Some(timeline_start_ms));
+        let sent = match wait_ms {
+            Some(ms) => self.writer.send_wait(frag, ms),
+            None => self.writer.try_send(frag),
+        };
+        if !sent {
+            if wait_ms.is_none() {
+                tracing::warn!(seq, "写队列已满，本轮停止写出");
+            }
+            return SendResult::Retry(seq, data);
+        }
+        self.commit_timeline(seq, timeline_start_ms, duration_ms);
+        self.ordered.commit(seq);
+        self.seg_durations.remove(&seq);
+        self.written += 1;
+        self.written_bytes += data_len;
+        // 计入切分追踪：达阈值即请求封口（片上界不会超，因为一片写满后才判）。
+        // 退出收尾（`wait_ms = Some`）不再触发切分：那时 outcome 已定性，
+        // 不能再让上层开新 part 续录。
+        if wait_ms.is_none() {
             if let Some(t) = self.tracker.as_mut() {
                 t.add_fragment(duration_ms as f64 / 1000.0, data_len);
                 if t.should_split() {
@@ -145,11 +243,11 @@ impl SessionRunner {
                         bytes = t.part_bytes(),
                         "达单文件切分阈值，封口当前 part"
                     );
-                    return true;
+                    return SendResult::Split;
                 }
             }
         }
-        false
+        SendResult::Sent
     }
 
     /// 该片首帧应落在清单时间轴的哪个位置（毫秒，纯计算、不推进游标）。
@@ -203,7 +301,13 @@ impl SessionRunner {
         }
     }
 
-    pub(super) fn outcome_ended(&self) -> SessionOutcome {
+    /// 正常/异常退出收尾：先把重排缓冲里已到的分片尽量补刷给写线程，
+    /// 再清理临时文件并生成 outcome。
+    ///
+    /// 正常写出只排空连续前缀，退出时缺口不会再补；不补刷的话这些分片
+    /// 会随 runner 一起丢失（`flush_ready` 返回 `false` 时尤其明显）。
+    pub(super) fn outcome_ended(&mut self) -> SessionOutcome {
+        self.flush_exit();
         self.cleanup_work_files();
         SessionOutcome::Ended {
             fragments: self.written,
@@ -211,7 +315,8 @@ impl SessionRunner {
         }
     }
 
-    pub(super) fn outcome_cancelled(&self) -> SessionOutcome {
+    pub(super) fn outcome_cancelled(&mut self) -> SessionOutcome {
+        self.flush_exit();
         self.cleanup_work_files();
         SessionOutcome::Cancelled {
             fragments: self.written,
@@ -219,7 +324,8 @@ impl SessionRunner {
         }
     }
 
-    pub(super) fn outcome_stopped(&self, reason: StopReason) -> SessionOutcome {
+    pub(super) fn outcome_stopped(&mut self, reason: StopReason) -> SessionOutcome {
+        self.flush_exit();
         self.cleanup_work_files();
         SessionOutcome::Stopped {
             reason,

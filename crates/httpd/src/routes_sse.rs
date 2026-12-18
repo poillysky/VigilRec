@@ -137,6 +137,7 @@ fn poll_state_frames(
     seen_config_version: &mut u64,
     seen_rooms: &mut String,
     seen_epoch: &mut u64,
+    fs_cursor: &mut u64,
     out: &mut Vec<u8>,
 ) -> bool {
     let mut emitted = false;
@@ -162,12 +163,35 @@ fn poll_state_frames(
         out.extend_from_slice(rooms_frame(st.next_frame_version(), &rooms).as_bytes());
         emitted = true;
     }
-    let changes = st.drain_fs_changes();
+    let changes = st.fs_changes_since(fs_cursor);
     if !changes.is_empty() {
         out.extend_from_slice(fs_change_frame(st, &changes).as_bytes());
         emitted = true;
     }
     emitted
+}
+
+/// SSE 订阅守卫：流被 drop（客户端断开）时自动退订 StateHub，避免死订阅泄漏。
+struct SubGuard {
+    hub: Arc<parking_lot::Mutex<vigilrec_capture::StateHub>>,
+    sub: Option<vigilrec_capture::Subscription>,
+}
+
+impl SubGuard {
+    fn drain(&self) -> Vec<(String, vigilrec_capture::RoomLiveState)> {
+        match self.sub {
+            Some(sub) => self.hub.lock().drain(sub),
+            None => Vec::new(),
+        }
+    }
+}
+
+impl Drop for SubGuard {
+    fn drop(&mut self) {
+        if let Some(sub) = self.sub.take() {
+            self.hub.lock().unsubscribe(sub);
+        }
+    }
 }
 
 /// 把当前全量快照编码成一帧 SSE `snapshot`。
@@ -191,6 +215,10 @@ fn build_stream(
             Some(list) => hub.subscribe_rooms(list),
             None => hub.subscribe_all(),
         }
+    };
+    let subscription = SubGuard {
+        hub: st.state_hub.clone(),
+        sub: Some(subscription),
     };
 
     // 首轮要发的帧：首连推快照，重连不推；房间状态首帧由 StateHub 提供。
@@ -219,6 +247,7 @@ fn build_stream(
     let seen_config_version = st.config.version();
     let seen_rooms = serde_json::to_string(&rooms_snapshot(&st)).unwrap_or_default();
     let seen_epoch = st.bus.lock().epoch();
+    let fs_cursor = st.fs_changes_cursor();
 
     futures::stream::unfold(
         (
@@ -232,6 +261,7 @@ fn build_stream(
             seen_config_version,
             seen_rooms,
             seen_epoch,
+            fs_cursor,
         ),
         move |(
             st,
@@ -244,6 +274,7 @@ fn build_stream(
             mut seen_config_version,
             mut seen_rooms,
             mut seen_epoch,
+            mut fs_cursor,
         )| async move {
             let mut out: Vec<u8> = Vec::new();
             for frame in initial {
@@ -260,7 +291,7 @@ fn build_stream(
                     out.extend_from_slice(bus_frame(&e).as_bytes());
                 }
             }
-            let live = st.state_hub.lock().drain(sub);
+            let live = sub.drain();
             if !live.is_empty() {
                 let version = st.next_frame_version();
                 out.extend_from_slice(crate::events::live_rooms_frame(version, &live).as_bytes());
@@ -271,6 +302,7 @@ fn build_stream(
                 &mut seen_config_version,
                 &mut seen_rooms,
                 &mut seen_epoch,
+                &mut fs_cursor,
                 &mut out,
             ) {
                 last_beat_ms = vigilrec_config::obs::now_wall_ms();
@@ -303,7 +335,7 @@ fn build_stream(
                         out.extend_from_slice(bus_frame(&e).as_bytes());
                     }
                 }
-                let live = st.state_hub.lock().drain(sub);
+                let live = sub.drain();
                 if !live.is_empty() {
                     let version = st.next_frame_version();
                     out.extend_from_slice(
@@ -316,6 +348,7 @@ fn build_stream(
                     &mut seen_config_version,
                     &mut seen_rooms,
                     &mut seen_epoch,
+                    &mut fs_cursor,
                     &mut out,
                 ) {
                     last_beat_ms = vigilrec_config::obs::now_wall_ms();
@@ -345,6 +378,7 @@ fn build_stream(
                     seen_config_version,
                     seen_rooms,
                     seen_epoch,
+                    fs_cursor,
                 ),
             ))
         },

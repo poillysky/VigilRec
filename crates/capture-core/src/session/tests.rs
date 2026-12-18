@@ -1148,3 +1148,33 @@ fn timeline_cursor_pads_gaps_and_never_goes_backwards() {
     // 回退片之后的下一片仍按最大已见序号接续（不会被 104 拉回去）。
     assert_eq!(r.next_timeline_start(106), 14_000);
 }
+
+/// 退出收尾必须把被缺口卡在重排缓冲里的分片补刷给写线程（2.1）。
+#[test]
+fn exit_flushes_buffered_segments_behind_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = runner(dir.path(), vec![], &ts_payload(400));
+    // seq 0 声明会到但永远没来，seq 1 已下载但被缺口卡住。
+    r.reorder.start_at(0);
+    r.reorder.expect_all(&[0, 1]);
+    r.reorder.push(1, ts_payload(400));
+    assert_eq!(r.reorder.waiting(), 1, "1 应卡在缓冲里");
+    let outcome = r.outcome_ended();
+    assert_eq!(outcome.fragments(), 1, "退出时应补刷出 1 片");
+    let summary = r.finish().unwrap();
+    assert_eq!(summary.fragments, 1, "补刷的分片必须真正落盘");
+    assert_eq!(summary.bytes, 400);
+}
+
+#[test]
+fn drain_all_returns_buffered_segments_in_order() {
+    let mut r = ReorderBuffer::new();
+    r.start_at(0);
+    r.expect_all(&[0, 1, 2]);
+    r.push(2, vec![2]);
+    r.push(1, vec![1]);
+    let all = r.drain_all();
+    assert_eq!(all, vec![(1, vec![1]), (2, vec![2])]);
+    assert_eq!(r.waiting(), 0);
+    assert_eq!(r.next_seq(), Some(3));
+}

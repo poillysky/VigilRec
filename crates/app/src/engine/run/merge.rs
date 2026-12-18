@@ -83,9 +83,20 @@ impl Engine {
                         part_no = s.part_no,
                         "空分片（0 字节）不参与合并，已清理"
                     );
-                    let _ = std::fs::remove_file(&media);
-                    let _ = std::fs::remove_file(&s.index_path);
-                    let _ = self.repo.set_session_status(s.id, SessionStatus::Failed);
+                    if let Err(e) = std::fs::remove_file(&media) {
+                        tracing::warn!(media = %media.display(), error = %e, "清理空分片失败");
+                    }
+                    if let Err(e) = std::fs::remove_file(&s.index_path) {
+                        tracing::warn!(index = %s.index_path, error = %e, "清理空分片索引失败");
+                    }
+                    if let Err(e) = self.repo.set_session_status(s.id, SessionStatus::Failed) {
+                        tracing::error!(
+                            session_id = s.id,
+                            part_no = s.part_no,
+                            error = %e,
+                            "空分片标记 Failed 失败：会话状态未同步"
+                        );
+                    }
                     continue;
                 }
                 let end = s.ended_at.unwrap_or(s.started_at);
@@ -328,18 +339,57 @@ impl Engine {
                 // part0 改名成 `-P01`，台账必须跟着走，否则清理/合并找不到文件。
                 let sealed_media = sealed.media_path.to_string_lossy().to_string();
                 let sealed_index = sealed.index_path.to_string_lossy().to_string();
-                let _ = self.repo.update_session(id, |s| {
+                let part_no_s = sealed.part_no.to_string();
+                if let Err(e) = self.repo.update_session(id, |s| {
                     s.split_reason = Some(sealed.split_reason.as_str().to_string());
                     s.media_path = sealed_media;
                     s.index_path = sealed_index;
-                });
-                let _ = self.repo.finish_session(
+                }) {
+                    let err_s = e.to_string();
+                    tracing::error!(
+                        room_id,
+                        part_no = sealed.part_no,
+                        error = %e,
+                        "封口分片台账回写失败：split_reason/路径未同步，合并分组可能错位"
+                    );
+                    self.push_event_detail(
+                        EventLevel::Error,
+                        NotifyCategory::Recording,
+                        "room.part.ledger_failed",
+                        room_id,
+                        &[
+                            ("part_no", part_no_s.as_str()),
+                            ("stage", "update"),
+                            ("error", err_s.as_str()),
+                        ],
+                    );
+                }
+                if let Err(e) = self.repo.finish_session(
                     id,
                     sealed.ended_ms,
                     sealed.bytes,
                     0,
                     SessionStatus::Completed,
-                );
+                ) {
+                    let err_s = e.to_string();
+                    tracing::error!(
+                        room_id,
+                        part_no = sealed.part_no,
+                        error = %e,
+                        "封口分片台账收尾失败：会话仍为未结束，恢复时可能重复处理"
+                    );
+                    self.push_event_detail(
+                        EventLevel::Error,
+                        NotifyCategory::Recording,
+                        "room.part.ledger_failed",
+                        room_id,
+                        &[
+                            ("part_no", part_no_s.as_str()),
+                            ("stage", "finish"),
+                            ("error", err_s.as_str()),
+                        ],
+                    );
+                }
                 // 全平台音轨闸门：封口片必须含音轨。缺音轨时删除该无音频文件、
                 // 会话判 Failed（不参与合并/归档）、记错误并取消本轮录制，绝不产出
                 // 无音频成品。
@@ -351,7 +401,14 @@ impl Engine {
                         path = %sealed.media_path.display(),
                         "{reason}"
                     );
-                    let _ = self.repo.set_session_status(id, SessionStatus::Failed);
+                    if let Err(e) = self.repo.set_session_status(id, SessionStatus::Failed) {
+                        tracing::error!(
+                            room_id,
+                            part_no = sealed.part_no,
+                            error = %e,
+                            "缺音轨分片标记 Failed 失败"
+                        );
+                    }
                     let _ = std::fs::remove_file(&sealed.media_path);
                     let _ = std::fs::remove_file(&sealed.index_path);
                     let end = StreamEnd::archive(MediaEnd::Fatal, "missing_audio", reason.clone());

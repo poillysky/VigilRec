@@ -340,6 +340,34 @@ impl PathGuard {
         Ok(canon)
     }
 
+    /// 目标尚不存在时：把最深的已存在祖先 canonicalize，确认仍在根内。
+    ///
+    /// 词法 [`Self::resolve`] 挡不住「根内有一个符号链接目录指向根外，再在它下面
+    /// 建目录 / 重命名」——字面上完全在根内，真实落点却在根外。
+    fn ensure_ancestors_in_root(&self, path: &Path) -> Result<(), FsError> {
+        let mut cur = path;
+        loop {
+            match cur.canonicalize() {
+                Ok(canon) => {
+                    if !self.contains_canonical(&canon) {
+                        return Err(FsError::SymlinkEscape { resolved: canon });
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match cur.parent() {
+                    Some(parent) if parent != cur => cur = parent,
+                    _ => return Ok(()),
+                },
+                Err(e) => {
+                    return Err(FsError::Io {
+                        path: cur.to_path_buf(),
+                        detail: e.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
     /// 路径是否落在某个根之内（词法比较，用于尚未存在的目标）。
     ///
     /// **两份根都查**：用户可能用 `/var/...` 也可能用 `/private/var/...`（macOS
@@ -427,6 +455,7 @@ impl PathGuard {
     /// 建目录（递归）。
     pub fn create_dir(&self, requested: &str) -> Result<PathBuf, FsError> {
         let path = self.resolve(requested)?;
+        self.ensure_ancestors_in_root(&path)?;
         if path.exists() {
             return Err(FsError::Exists { path });
         }
@@ -441,6 +470,7 @@ impl PathGuard {
     pub fn rename(&self, from: &str, to: &str) -> Result<PathBuf, FsError> {
         let src = self.resolve_existing(from)?;
         let dst = self.resolve(to)?;
+        self.ensure_ancestors_in_root(&dst)?;
         if dst.exists() {
             return Err(FsError::Exists { path: dst });
         }

@@ -146,6 +146,8 @@ export function connectSse(opts: SseOptions): () => void {
     lastFrameAt = Date.now()
     watchdog = setInterval(() => {
       if (closed || Date.now() - lastFrameAt < WATCHDOG_MS) return
+      // 触发后先停表，避免 abort 到 catch 之间重复触发多次状态/abort。
+      stopWatchdog()
       // 先标状态再 abort：UI 上能立刻看到「重连中」，不用等下一次退避。
       timedOut = true
       setState('retrying', '心跳超时（已主动重连）')
@@ -171,6 +173,9 @@ export function connectSse(opts: SseOptions): () => void {
     const token = getToken()
     if (token) headers.Authorization = `Bearer ${token}`
     if (cursor !== undefined) headers['Last-Event-ID'] = String(cursor)
+    // 从发起请求就开始计时：代理/对端挂死时可能连响应头都不返回，
+    // 若等 fetch resolve 后再启动看门狗，这种形态永远无法触发重连。
+    startWatchdog()
 
     try {
       const resp = await fetch(buildUrl(), {
@@ -195,7 +200,6 @@ export function connectSse(opts: SseOptions): () => void {
       if (!resp.body) throw new Error('响应无 body')
       setState('open')
       attempt = 0
-      startWatchdog()
 
       const reader = resp.body.getReader()
       const decoder = new TextDecoder()

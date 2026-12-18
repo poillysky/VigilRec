@@ -127,7 +127,9 @@ pub struct AppState {
     /// 平台插件管理器（平台管理版本/检查更新/热重载适配器）。
     pub plugins: Option<Arc<vigilrec_sources::plugin::PluginManager>>,
     /// 文件变更队列（`fs-change` SSE 的生产源，按路径防抖后入队）。
-    pub fs_changes: Arc<Mutex<VecDeque<FsChange>>>,
+    pub fs_changes: Arc<Mutex<VecDeque<(u64, FsChange)>>>,
+    /// 文件变更序号水位（每条变更一个单调序号，供多连接按游标补发）。
+    fs_changes_seq: AtomicU64,
     /// SSE 帧版本号（单调递增，供前端丢弃旧帧）。
     frame_version: AtomicU64,
     /// 域磁盘生命周期（12§9.1）：一域一实例，各自探各自的盘、各自的留存策略。
@@ -238,6 +240,7 @@ impl AppState {
             update: crate::update_api::UpdateSlot::new(),
             plugins: None,
             fs_changes: Arc::new(Mutex::new(VecDeque::new())),
+            fs_changes_seq: AtomicU64::new(0),
             readiness: Arc::new(default_readiness(&config, &lifecycle)),
             lifecycle,
             ech,
@@ -453,24 +456,48 @@ impl AppState {
     /// 吐出几千条变更把浏览器打死。
     pub fn publish_fs_change(&self, path: PathBuf, kind: ChangeKind) {
         let now = i64::try_from(now_wall_ms()).unwrap_or(0);
+        let seq = self.fs_changes_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let mut q = self.fs_changes.lock();
         if q.len() >= crate::fs_watch::MAX_PENDING_PATHS {
             q.pop_front();
         }
-        q.push_back(FsChange {
-            path,
-            kind,
-            class: "config".into(),
-            first_seen_ms: now,
-            last_seen_ms: now,
-            repeats: 1,
-        });
+        q.push_back((
+            seq,
+            FsChange {
+                path,
+                kind,
+                class: "config".into(),
+                first_seen_ms: now,
+                last_seen_ms: now,
+                repeats: 1,
+            },
+        ));
     }
 
     /// 取走待推送的文件变更（每条只推一次）。
+    ///
+    /// 单消费者语义（测试/一次性消费用）；SSE 多连接走 [`Self::fs_changes_since`]。
     pub fn drain_fs_changes(&self) -> Vec<FsChange> {
         let mut q = self.fs_changes.lock();
-        q.drain(..).collect()
+        q.drain(..).map(|(_, c)| c).collect()
+    }
+
+    /// 当前文件变更序号水位（SSE 连接建立时对齐，避免把旧变更重放给新连接）。
+    pub fn fs_changes_cursor(&self) -> u64 {
+        self.fs_changes_seq.load(Ordering::SeqCst)
+    }
+
+    /// 取序号大于 `cursor` 的文件变更并推进游标（多连接各自持有游标，互不抢帧）。
+    pub fn fs_changes_since(&self, cursor: &mut u64) -> Vec<FsChange> {
+        let q = self.fs_changes.lock();
+        let mut out = Vec::new();
+        for (seq, change) in q.iter() {
+            if *seq > *cursor {
+                *cursor = *seq;
+                out.push(change.clone());
+            }
+        }
+        out
     }
 
     /// 状态库，未接入时 503。

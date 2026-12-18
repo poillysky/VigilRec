@@ -105,6 +105,20 @@ impl ConfigStore {
         crate::save(&cfg, &self.path)?;
         Ok(())
     }
+
+    /// 先把新快照落盘，成功后再原子替换内存快照。
+    ///
+    /// 写盘失败时内存快照保持旧值，避免「接口报错但运行态已变、版本号未接受」
+    /// 的错位；整个「写盘 + 替换」在同一把写锁内完成。
+    pub fn swap_and_save(&self, new_cfg: Config) -> Result<ReloadOutcome, ReloadError> {
+        let _g = self.write_lock.lock();
+        crate::save(&new_cfg, &self.path)?;
+        let old = self.inner.load_full();
+        let changes = diff(&old, &new_cfg);
+        let changed = !changes.is_empty();
+        self.inner.store(Arc::new(new_cfg));
+        Ok(ReloadOutcome { changed, changes })
+    }
 }
 
 /// 比较两份配置的结构性差异，返回可读摘要（不含凭据）。

@@ -23,14 +23,20 @@ impl Engine {
                     // 已经是 Completed（入库成功、只是台账回填没走到）就不该被
                     // 打成 Failed；其余情况终结成 Failed，避免下次重启又被
                     // `sessions_needing_finalize` 捞出来。
-                    let _ = self.repo.update_session(
+                    if let Err(e) = self.repo.update_session(
                         sess.id,
                         |r: &mut vigilrec_state::SessionRecord| {
                             if !matches!(r.status, SessionStatus::Completed) {
                                 r.status = SessionStatus::Failed;
                             }
                         },
-                    );
+                    ) {
+                        tracing::error!(
+                            session_id = sess.id,
+                            error = %e,
+                            "启动收尾失败后标记 Failed 未落库：会话可能被反复重试"
+                        );
+                    }
                 }
             }
         }
@@ -64,21 +70,33 @@ impl Engine {
         for task in pending {
             // 已终结（比如被 /api/tasks/cancel）就不再碰。
             let Some(artifact) = self.repo.get_artifact(&task.artifact_id).ok().flatten() else {
-                let _ = self.repo.update_task(&task.id, |t| {
+                if let Err(e) = self.repo.update_task(&task.id, |t| {
                     t.status = TaskStatus::Failed;
                     t.error = Some("产物记录不存在".to_string());
                     t.updated_at = now;
-                });
+                }) {
+                    tracing::error!(
+                        task = %task.id,
+                        error = %e,
+                        "后处理任务（产物记录不存在）标记 Failed 失败"
+                    );
+                }
                 continue;
             };
             let room = match self.room_cfg(&cfg, &artifact.room_id) {
                 Some(r) => r,
                 None => {
-                    let _ = self.repo.update_task(&task.id, |t| {
+                    if let Err(e) = self.repo.update_task(&task.id, |t| {
                         t.status = TaskStatus::Failed;
                         t.error = Some("房间配置已不存在".to_string());
                         t.updated_at = now;
-                    });
+                    }) {
+                        tracing::error!(
+                            task = %task.id,
+                            error = %e,
+                            "后处理任务（房间配置已不存在）标记 Failed 失败"
+                        );
+                    }
                     continue;
                 }
             };
@@ -98,13 +116,22 @@ impl Engine {
             }
             let ready = artifact_ready_from_record(&artifact, &room.name);
             // manual：启动补做视为人工触发，不受「未开流水线就跳过」的静默影响。
-            let _ = self.run_post(&ready, true).await;
-            let _ = self.repo.update_task(&task.id, |t| {
-                // run_post 不返回成败（空流水线是正常态）；能走到这里即视为已消费。
-                // 真正需重试的由 run_post 内部 alert 记录，任务本身记 Done 防重复消费。
-                t.status = TaskStatus::Done;
+            let outcome = self.run_post(&ready, true).await;
+            // 空流水线 / 已完成都算消费成功；失败必须落成 Failed，不能无条件
+            // 标 Done 把失败任务吞掉（用户永远看不到这条后处理失败）。
+            let ok = outcome.is_ok();
+            let err = outcome.error.clone();
+            if let Err(e) = self.repo.update_task(&task.id, |t| {
+                if ok {
+                    t.status = TaskStatus::Done;
+                } else {
+                    t.status = TaskStatus::Failed;
+                    t.error = err;
+                }
                 t.updated_at = Self::ts_ms();
-            });
+            }) {
+                tracing::warn!(task = %task.id, error = %e, "启动补后处理回写任务状态失败");
+            }
             done += 1;
         }
         done
@@ -258,13 +285,19 @@ impl Engine {
 
         let bytes = std::fs::metadata(&media).map(|m| m.len()).unwrap_or(0);
         let fragments = frags.len() as u64;
-        let _ = self.repo.finish_session(
+        if let Err(e) = self.repo.finish_session(
             sess.id,
             Self::ts_ms(),
             bytes,
             fragments,
             SessionStatus::Completed,
-        );
+        ) {
+            tracing::error!(
+                session_id = sess.id,
+                error = %e,
+                "启动收尾写会话 Completed 失败：统计量/状态未同步"
+            );
+        }
 
         if !media.exists() {
             return Err(StreamEnd::archive(
@@ -385,7 +418,14 @@ impl Engine {
             source_sessions: vec![rec.id],
         };
         tracing::debug!(room = %room_id, host, artifact = %art.id, "启动收尾补登记产物");
-        let _ = self.repo.commit_artifact(&art, &[rec.id]);
+        if let Err(e) = self.repo.commit_artifact(&art, &[rec.id]) {
+            tracing::error!(
+                room = %room_id,
+                artifact = %art.id,
+                error = %e,
+                "启动收尾补登记产物失败：成品已落盘但台账缺失，下次启动可能重复归档"
+            );
+        }
     }
 
     /// 收尾：判活 → 归档 → 建产物 → 后处理。
@@ -465,11 +505,15 @@ impl Engine {
                 Ok(_) => {
                     if let Err(e) = std::fs::rename(&tmp, &paths.media) {
                         tracing::warn!(error = %e, "抽音轨产物替换失败，保留原始录像");
-                        let _ = std::fs::remove_file(&tmp);
+                        if let Err(rm) = std::fs::remove_file(&tmp) {
+                            tracing::warn!(tmp = %tmp.display(), error = %rm, "清理抽音轨临时文件失败");
+                        }
                     }
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
+                    if let Err(rm) = std::fs::remove_file(&tmp) {
+                        tracing::warn!(tmp = %tmp.display(), error = %rm, "清理抽音轨临时文件失败");
+                    }
                     tracing::warn!(error = %e, "抽音轨失败，保留原始录像");
                 }
             }
@@ -665,7 +709,9 @@ impl Engine {
                     }
                     Err(e) => {
                         // 保留原容器：文件名后缀要跟着真实字节走，否则播放器打不开。
-                        let _ = std::fs::remove_file(&tmp);
+                        if let Err(rm) = std::fs::remove_file(&tmp) {
+                            tracing::warn!(tmp = %tmp.display(), error = %rm, "清理换封装临时文件失败");
+                        }
                         self.alert(
                             AlertKind::PermanentError,
                             room_id,
@@ -842,7 +888,9 @@ impl Engine {
             let bytes = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
             if bytes == 0 {
                 // 空片不落盘、不占号（docs/03 §6）。
-                let _ = std::fs::remove_file(file);
+                if let Err(rm) = std::fs::remove_file(file) {
+                    tracing::warn!(file = %file.display(), error = %rm, "清理空片失败");
+                }
                 continue;
             }
             let duration = probe_duration(&cfg.recorder.ffprobe_path, file);
@@ -906,14 +954,20 @@ impl Engine {
             let staging = file.to_string_lossy().to_string();
             let row = sessions.iter().find(|s| s.media_path == staging);
             if let Some(row) = row {
-                let _ = self.repo.update_session(row.id, |s| {
+                if let Err(e) = self.repo.update_session(row.id, |s| {
                     s.media_path = placed.dest.to_string_lossy().to_string();
                     s.index_path = placed
                         .dest
                         .with_extension("idx")
                         .to_string_lossy()
                         .to_string();
-                });
+                }) {
+                    tracing::error!(
+                        session_id = row.id,
+                        error = %e,
+                        "归档后回写会话路径失败：台账仍指向 staging，后续清理可能误删"
+                    );
+                }
             }
             let created_at = Self::ts_ms();
             let duration_ms = duration.map(|d| (d * 1000.0) as u64).unwrap_or(0);
@@ -1088,12 +1142,16 @@ impl Engine {
         } else {
             !cfg.output.keep_source
         };
+        // 删源必须推迟到 `commit_artifact` 成功之后：合并层自己删源时，若台账
+        // 入库失败，源片已没了但会话仍是 `merged_into=None`，下次启动会拿着
+        // 不存在的分片反复重试，成品也成了无记录的孤儿。这里固定让合并层
+        // 保留源（copy_to），由本函数在入库成功后显式清理。
         let merge_cfg = vigilrec_capture::merge::MergeConfig::new(
             cfg.recorder.ffmpeg_path.clone(),
             cfg.recorder.ffprobe_path.clone(),
             mode,
             cfg.output.archive_merge_gap_sec,
-            delete_parts,
+            false,
             work_root.clone(),
         )
         .with_copy(cfg.output.archive_merge_copy)
@@ -1231,7 +1289,15 @@ impl Engine {
                     let secs = slice.iter().map(|p| p.duration_sec.max(0.0)).sum();
                     (artifact, bytes, secs, suspect)
                 }
-                vigilrec_capture::MergeOutcome::Nothing => continue,
+                vigilrec_capture::MergeOutcome::Nothing => {
+                    // 全是空片/仅容器头的组没有成品可入库，直接按配置清掉源片。
+                    if delete_parts {
+                        for p in slice {
+                            let _ = vigilrec_capture::remove_session(&p.media, &p.index);
+                        }
+                    }
+                    continue;
+                }
             };
             // 最小归档体积门槛（`output.min_archive_mb` 与全局 `recorder.min_file_size_mb`
             // 取更严者）：合并后的成品太小则标记可疑并记事件，保留数据不删源。
@@ -1296,7 +1362,24 @@ impl Engine {
                 suspect,
             );
             if let Err(e) = self.repo.commit_artifact(&artifact, &source_sessions) {
-                // 成品已落盘，只是台账写失败：告警后继续，不回滚已产出的文件。
+                // 台账写失败：源分片仍在（合并层未删源），删掉刚落盘的成品避免
+                // 下次重试再生成一份重复文件，并计失败保留 staging 待重试。
+                if let Err(rm) = std::fs::remove_file(&path) {
+                    tracing::warn!(
+                        artifact = %path.display(),
+                        error = %rm,
+                        "入库失败后清理成品失败，可能残留重复文件"
+                    );
+                }
+                let marker = vigilrec_state::suspect::marker_path(&path);
+                if let Err(rm) = std::fs::remove_file(&marker) {
+                    tracing::warn!(
+                        marker = %marker.display(),
+                        error = %rm,
+                        "入库失败后清理可疑标记失败"
+                    );
+                }
+                failed += 1;
                 self.record_layer_failure(&StreamEnd::archive(
                     MediaEnd::Fatal,
                     "artifact_commit_failed",
@@ -1308,8 +1391,20 @@ impl Engine {
                     &format!("{host} 合并成品入库失败：{e}"),
                 )
                 .await;
-                tracing::warn!(error = %e, artifact = %artifact.path, "合并成品入库失败");
+                tracing::warn!(error = %e, artifact = %artifact.path, "合并成品入库失败，已回滚成品并保留源片");
                 continue;
+            }
+            // 入库成功后再删源（安全顺序：先落盘+入库，最后才删 sta 源片）。
+            if delete_parts {
+                for p in &slice {
+                    if let Err(e) = vigilrec_capture::remove_session(&p.media, &p.index) {
+                        tracing::warn!(
+                            media = %p.media.display(),
+                            error = %e,
+                            "入库后清理源分片失败（仅残留源文件）"
+                        );
+                    }
+                }
             }
             produced += 1;
             // 缺片守卫放行了这一组（warn）：成品照常入库，但缺片必须作为独立事件

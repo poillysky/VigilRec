@@ -4,7 +4,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,7 +13,7 @@ use crate::error::{codes, ApiError, ApiResult};
 use crate::events::BusEvent;
 use vigilrec_config::obs::now_wall_ms;
 
-use super::super::mw::{client_ip, token_from_request};
+use super::super::mw::token_from_request;
 use super::super::state::AppState;
 
 // ------------------------------------------------------------------- auth
@@ -118,11 +117,11 @@ pub(crate) struct LoginBody {
 
 pub(crate) async fn auth_login(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    ci: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(body): Json<LoginBody>,
 ) -> ApiResult<Json<Value>> {
     let now = i64::try_from(now_wall_ms()).unwrap_or(0);
-    let ip = client_ip(&headers);
+    let ip = ci.map(|c| c.0 .0.ip().to_string());
     let token = generate_token();
     let mut a = st.auth.lock();
     // 用户名不符按「密码错误」处理，不区分具体是哪一项错，避免用户名枚举。

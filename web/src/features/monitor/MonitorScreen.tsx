@@ -689,8 +689,9 @@ function AddRoomScreen({ onBack }: { onBack: () => void }) {
         else if (ok && fail) toast(`成功 ${ok} 个，失败 ${fail} 个：${out.errors[0].message}`, 'warn')
         else if (fail) toast(`添加失败：${out.errors[0].message}`, 'error')
         else toast('添加失败', 'error')
-        await refreshRooms()
+        // 先跳回列表再后台刷新：等 refreshRooms 的网络往返会让页面停在添加页。
         if (ok) onBack()
+        void refreshRooms().catch(() => undefined)
       } catch (e) {
         setCreating(false)
         toast(`添加失败：${(e as Error).message}`, 'error')

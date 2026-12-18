@@ -77,7 +77,7 @@ fn hash_password(password: &str) -> Option<String> {
 ///
 /// 不用 `==` 是因为 `==` 会在首个不同字节处短路，攻击者可据响应时间逐字节
 /// 爆破哈希值。这里把耗时与差异位置解耦。
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -752,6 +752,9 @@ impl Authenticator {
 
 /// 回环地址不绑定（手机切换 Wi-Fi 会误伤，而回环上不存在跨机复用）。
 fn bind_ip(ip: &str) -> Option<String> {
+    if ip.trim().is_empty() {
+        return None;
+    }
     let loopback = ip == "127.0.0.1" || ip == "::1" || ip == "localhost" || ip.starts_with("127.");
     if loopback {
         None

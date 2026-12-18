@@ -10,7 +10,7 @@ import { AppCenterModal } from '@/components/ui/AppCenterModal'
 import { BackButton } from '@/components/ui/BackButton'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { useOverlay } from '@/components/overlay/OverlayContext'
-import type { TabRoute } from '@/shell'
+import { useTabPaneVisible, type TabRoute } from '@/shell'
 import { makeHref } from '@/shell/nav/urlNav'
 import { usePageHistory, useTabLocation, useTabUrlSync } from '@/shell/nav/useTabHistory'
 import { cn } from '@/lib/utils'
@@ -107,6 +107,12 @@ export function FilesScreen() {
         )
         lastGoodStack.current = { kind: 'dir', root: key, segments }
         if (!path) setStack({ kind: 'dir', root: key, segments })
+        // 每次进目录都刷新成品索引：新录完的成品要能马上匹配到 id 取缩略图，
+        // 不能只在挂载时拉一次（否则要手动刷新页面）。
+        void api
+          .listArtifacts(undefined, 2000)
+          .then((out) => setArtifacts(out.artifacts))
+          .catch(() => undefined)
       } catch (e) {
         if (seq !== loadSeqRef.current) return
         // 列目录失败：把地址栈退回上一个成功加载的目录，否则面包屑是失败路径、
@@ -162,12 +168,15 @@ export function FilesScreen() {
   }, [toast])
 
   // 成品索引：文件行靠它匹配 artifact id 取首帧缩略图。
+  // 首次挂载 + 切回本 Tab 时各刷新一次，避免列表常驻导致索引过期。
+  const paneVisible = useTabPaneVisible()
   useEffect(() => {
+    if (!paneVisible) return
     void api
       .listArtifacts(undefined, 2000)
       .then((out) => setArtifacts(out.artifacts))
       .catch(() => undefined)
-  }, [])
+  }, [paneVisible])
 
   // 地址栏变化（返回/前进/深链）→ 重新列目录。
   // setState 由「地址栏这个外部状态」驱动，是订阅外部系统的正当用法，
@@ -483,7 +492,10 @@ export function FilesScreen() {
                     {e.is_dir ? (
                       <img src={folderIcon.src} alt="" className="h-full w-full object-contain" />
                     ) : (
-                      <FileThumb artifactId={artifactByEntry.get(e.path)?.id} />
+                      <FileThumb
+                        key={artifactByEntry.get(e.path)?.id ?? 'none'}
+                        artifactId={artifactByEntry.get(e.path)?.id}
+                      />
                     )}
                   </span>
                   <span className="min-w-0 flex-1">
