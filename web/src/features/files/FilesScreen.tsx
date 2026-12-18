@@ -49,6 +49,8 @@ export function FilesScreen() {
   const [specs, setSpecs] = useState<Record<string, string>>({})
   /** 成品索引：按绝对路径匹配，给文件行取缩略图 id。 */
   const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([])
+  /** 缩略图真实宽高比缓存：绝对路径 → w/h，按原视频比例展示（竖的竖、横的横）。 */
+  const [thumbRatios, setThumbRatios] = useState<Record<string, number>>({})
   const [deletingDir, setDeletingDir] = useState(false)
   const [confirmDir, setConfirmDir] = useState<DirEntry | null>(null)
   const [cleaning, setCleaning] = useState(false)
@@ -236,6 +238,13 @@ export function FilesScreen() {
     }
     return map
   }, [artifacts, entries])
+
+  /** 文件缩略图宽度：高度固定 40px，宽度跟真实宽高比走（限制在 24–96px）。 */
+  function thumbWidthFor(path: string): number {
+    const ratio = thumbRatios[path]
+    if (!ratio || !Number.isFinite(ratio)) return 56
+    return Math.max(24, Math.min(96, Math.round(40 * ratio)))
+  }
 
   function goDir(next: Stack): void {
     setQ('')
@@ -486,8 +495,9 @@ export function FilesScreen() {
                   <span
                     className={cn(
                       'flex shrink-0 items-center justify-center overflow-hidden rounded-[12px]',
-                      e.is_dir ? 'h-10 w-10' : 'h-10 w-14 bg-[#f0eefc] text-[#6b5bd2]',
+                      e.is_dir ? 'h-10 w-10' : 'h-10 bg-[#f0eefc] text-[#6b5bd2]',
                     )}
+                    style={e.is_dir ? undefined : { width: thumbWidthFor(e.path) }}
                   >
                     {e.is_dir ? (
                       <img src={folderIcon.src} alt="" className="h-full w-full object-contain" />
@@ -495,6 +505,11 @@ export function FilesScreen() {
                       <FileThumb
                         key={artifactByEntry.get(e.path)?.id ?? 'none'}
                         artifactId={artifactByEntry.get(e.path)?.id}
+                        onRatio={(ratio) =>
+                          setThumbRatios((prev) =>
+                            prev[e.path] === ratio ? prev : { ...prev, [e.path]: ratio },
+                          )
+                        }
                       />
                     )}
                   </span>
@@ -605,6 +620,8 @@ function ArtifactViewer({
   const [busy, setBusy] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [playing, setPlaying] = useState(false)
+  /** 缩略图真实比例（按路径记，避免换文件时短暂沿用旧比例）。 */
+  const [thumbAspect, setThumbAspect] = useState<{ path: string; ratio: number } | null>(null)
 
   // 后端存相对路径（./media/archive/...），磁盘给绝对路径：按后缀兜底匹配
   const artifact = useMemo(() => {
@@ -678,6 +695,20 @@ function ArtifactViewer({
   }
 
   const streamUrl = artifact && !loadingArtifacts ? api.artifactStreamUrl(artifact.id) : null
+  // 预览区比例：优先 ffprobe 宽高，其次缩略图加载得到的真实比例；未知时回落 16:9。
+  const mediaRatio =
+    probe?.video?.width && probe.video.height
+      ? probe.video.width / probe.video.height
+      : thumbAspect?.path === path
+        ? thumbAspect.ratio
+        : null
+  // 竖屏按视口高度限宽，避免铺满整屏高度；横屏保持满宽。
+  const mediaStyle = mediaRatio
+    ? {
+        aspectRatio: String(mediaRatio),
+        maxWidth: mediaRatio < 1 ? `${Math.round(65 * mediaRatio)}vh` : undefined,
+      }
+    : undefined
 
   return (
     <AppPush
@@ -713,12 +744,20 @@ function ArtifactViewer({
                 controls
                 playsInline
                 autoPlay
-                className="aspect-video w-full"
+                style={mediaStyle}
+                className={cn(
+                  'mx-auto block max-h-[65vh] w-full bg-black object-contain',
+                  !mediaStyle && 'aspect-video',
+                )}
               />
             ) : (
               <button
                 type="button"
-                className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-black"
+                style={mediaStyle}
+                className={cn(
+                  'relative mx-auto flex w-full items-center justify-center overflow-hidden bg-black',
+                  !mediaStyle && 'aspect-video',
+                )}
                 onClick={() => setPlaying(true)}
               >
                 {artifact && (
@@ -726,6 +765,12 @@ function ArtifactViewer({
                     src={api.artifactThumbUrl(artifact.id)}
                     alt=""
                     className="absolute inset-0 h-full w-full object-cover opacity-80"
+                    onLoad={(e) => {
+                      const { naturalWidth, naturalHeight } = e.currentTarget
+                      if (naturalWidth > 0 && naturalHeight > 0) {
+                        setThumbAspect({ path, ratio: naturalWidth / naturalHeight })
+                      }
+                    }}
                   />
                 )}
                 <span className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-transparent" />
@@ -871,7 +916,13 @@ function Divider() {
   return <div className="ml-4 h-px bg-[var(--hairline)]" />
 }
 
-function FileThumb({ artifactId }: { artifactId?: string }) {
+function FileThumb({
+  artifactId,
+  onRatio,
+}: {
+  artifactId?: string
+  onRatio?: (ratio: number) => void
+}) {
   const [attempt, setAttempt] = useState(0)
   const [failed, setFailed] = useState(false)
   const retryTimer = useRef<number | null>(null)
@@ -896,6 +947,10 @@ function FileThumb({ artifactId }: { artifactId?: string }) {
       alt=""
       loading="lazy"
       className="h-full w-full object-cover"
+      onLoad={(e) => {
+        const { naturalWidth, naturalHeight } = e.currentTarget
+        if (naturalWidth > 0 && naturalHeight > 0) onRatio?.(naturalWidth / naturalHeight)
+      }}
       onError={() => {
         if (attempt >= 2) {
           setFailed(true)

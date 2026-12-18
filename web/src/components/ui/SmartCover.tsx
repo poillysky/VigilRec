@@ -22,11 +22,13 @@ export function SmartCover({
   alt = '',
   className,
   referrerPolicy,
+  loading,
 }: {
   src: string
   alt?: string
   className?: string
   referrerPolicy?: 'no-referrer' | 'origin'
+  loading?: 'lazy' | 'eager'
 }) {
   const [state, setState] = useState<{ src: string; times: number; failed: boolean }>({
     src,
@@ -83,6 +85,8 @@ export function SmartCover({
       alt={alt}
       referrerPolicy={referrerPolicy}
       className={className}
+      loading={loading}
+      decoding="async"
       onLoad={onLoad}
       onError={() =>
         setState((prev) =>

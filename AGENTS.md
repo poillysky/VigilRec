@@ -40,6 +40,12 @@
 | 05 | `docs/05-构建测试与运维.md` | cargo、门禁、运行与排障 |
 | 06 | `docs/06-框架基座与平台扩展规范.md` | 基座不变量、扩展点、B1–B7 任务 |
 
+## NAS 部署环境
+- 连接：`poilly@192.168.2.38:22`，优先用本机密钥 `~/.ssh/id_ed25519_nas`。
+- 密码 / sudo 密码只存本地忽略文件 `data/secrets/nas.md`（不入 git，禁止写进本文档或日志）。
+- 部署目录：`/vol1/1000/Docker/vigilrec`；容器名 `vigilrec`；日志 `logs/vigilrec.log`；健康接口 `127.0.0.1:8080/healthz`、`/readyz`。
+- 巡检流程见 [.trae/skills/vigilrec-nas-triage/SKILL.md](.trae/skills/vigilrec-nas-triage/SKILL.md)。
+
 ## Rust 编译与测试
 - 默认轻量：`cargo check -p <crate>`（跨包 `--workspace --all-targets`）；未过 check 不 build、不跑全量。局部只跑 `cargo test -p <crate> <filter>`。
 - 全量仅在：改 `Cargo.toml`/`Cargo.lock`、改 `build.rs`/宏、跨 crate 公共 API 变更、缓存损坏、提交前。

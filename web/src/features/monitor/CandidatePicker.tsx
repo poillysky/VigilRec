@@ -300,7 +300,12 @@ export function CandidatePickerPage({
         )}
       </div>
 
-      {loading ? (
+      {confirming ? (
+        <div className="flex items-center justify-center gap-2 py-16 text-[14px] text-[var(--mute)]">
+          <Loader2 size={16} className="animate-spin" />
+          添加中…
+        </div>
+      ) : loading ? (
         <div className="flex items-center justify-center gap-2 py-16 text-[14px] text-[var(--mute)]">
           <Loader2 size={16} className="animate-spin" />
           加载中…
@@ -323,7 +328,11 @@ export function CandidatePickerPage({
               >
                 <div className="relative aspect-[4/3] w-full bg-[var(--ios-fill)]">
                   {src ? (
-                    <SmartCover src={src} className="h-full w-full object-cover" />
+                    <SmartCover
+                      src={src}
+                      loading="lazy"
+                      className="h-full w-full object-cover"
+                    />
                   ) : (
                     <span className="flex h-full w-full items-center justify-center opacity-30">
                       <Video size={20} strokeWidth={1.6} />
