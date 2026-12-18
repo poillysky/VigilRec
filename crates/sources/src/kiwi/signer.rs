@@ -1,4 +1,4 @@
-//! Agora token 签发器：本地 kiwi 游客身份走 9648（kiwi_go 节点池）优先，9875 兜底，签发 007e token。
+//! Agora token 签发器：本地 kiwi 游客身份走 9648（kiwi_go 节点池）签发 007e token。
 //!
 //! 对齐 `refs/girlcams/app/internal/kiwi/signer.go` 与 manager 侧的 token 缓存
 //! （`data/secrets/agora_token.json`，24h TTL）。
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::bootstrap::bootstrap_session;
 use super::pb::{pb_int, pb_string, PbValue};
-use super::ws::{endpoint_9648, endpoint_9875, KiwiEndpoint, WsClient};
+use super::ws::{endpoint_9648, KiwiEndpoint, WsClient};
 use super::KiwiError;
 
 /// Agora 真实 App ID。所有鲍鱼系 Agora 子平台共用。
@@ -44,7 +44,7 @@ pub struct Cred {
     pub token: String,
 }
 
-/// 用本地 kiwi 游客身份签 Agora token（优先 9648 主网关，失败回落 9875）。
+/// 用本地 kiwi 游客身份签 Agora token（9648 主网关，节点池 kiwi_go 候选）。
 pub struct Signer {
     identity: Identity,
     timeout: Duration,
@@ -62,24 +62,13 @@ impl Signer {
 
     /// 为 channel 签发 007e token；uid 为空时用身份里的 user_id。
     ///
-    /// **9648（kiwi_go，服务器节点池）优先，9875 旧网关最后兜底**（2026-12-15 实测
-    /// 9875 长年握手超时；9648 的节点池候选能签）。两个入口用同一个 kiwi 身份。
+    /// 只走 9648 主网关（节点池 kiwi_go gid==67 候选逐个试握手）。
+    /// 2026-12-18 v38：9875 旧网关已删（长期超时）。
     pub fn sign(&self, channel: &str, uid: &str) -> Result<Cred, KiwiError> {
-        match self.sign_on(endpoint_9648(), channel, uid) {
-            Ok(c) => Ok(c),
-            Err(first) => {
-                tracing::warn!(channel, error = %first, "kiwi 9648 签发失败，尝试 9875 兜底");
-                match self.sign_on(endpoint_9875(), channel, uid) {
-                    Ok(c) => Ok(c),
-                    Err(second) => Err(KiwiError::msg(format!(
-                        "9648 与 9875 均签发失败: 9648={first}; 9875={second}"
-                    ))),
-                }
-            }
-        }
+        self.sign_on(endpoint_9648(), channel, uid)
     }
 
-    /// 在指定入口签发 token（9648 多彩 kiwi_go；9875 旧网关兜底）。
+    /// 在指定入口签发 token（9648 多彩 kiwi_go）。
     pub(crate) fn sign_on(
         &self,
         endpoint: KiwiEndpoint,
@@ -135,7 +124,7 @@ impl Signer {
         let session = bootstrap_session(timeout)?;
         let t_boot = t0.elapsed();
         // 9648 走节点池动态节点（dns 名 kiwi_go）：候选逐个试握手（节点池轮换、
-        // 常有个别节点不通）。9875 静态地址无 dns 名 → resolve_candidates 只返回它自己。
+        // 常有个别节点不通）。
         let mut client = WsClient::connect_any(
             &self.identity.jwt,
             &session,

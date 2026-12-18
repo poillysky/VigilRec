@@ -1069,8 +1069,6 @@ impl Engine {
         profile: &ResolvedProfile,
         http: Arc<dyn HttpClient>,
     ) -> AdapterCtx {
-        // Kiwi 网关参数（鲍鱼/多彩共用）每次装配上下文时与当前配置同步。
-        vigilrec_sources::kiwi::sync_from_config(cfg);
         AdapterCtx {
             http,
             cfg: cfg.clone(),

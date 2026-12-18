@@ -149,12 +149,6 @@ pub const SEGMENT_OWNERSHIP: &[SegmentOwnership] = &[
         reader: "capture::mouflon_sync",
     },
     SegmentOwnership {
-        prefix: "kiwi.*",
-        layer: ConfigLayer::Platform,
-        purpose: "Kiwi 网关（鲍鱼/多彩共用）：9648/9875/8003 地址与端口",
-        reader: "sources::kiwi",
-    },
-    SegmentOwnership {
         prefix: "mtproto.*",
         layer: ConfigLayer::Ops,
         purpose: "Telegram MTProto 直传：api_id/hash、DC、对端、会话与公钥文件",
@@ -197,7 +191,6 @@ pub const SETTINGS_GROUPS: &[SettingsGroup] = &[
         segments: &[
             "profiles.*",
             "platforms_cfg.*",
-            "kiwi.*",
             "rooms",
             "proxy.platforms",
             "net.*",

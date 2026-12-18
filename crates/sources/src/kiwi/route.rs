@@ -27,9 +27,6 @@ pub(crate) const SIGN_SALT: u32 = 0x1234_5678;
 pub const ROUTE_ID_KIWI_GO: u32 = 0x1a8;
 /// 图片 / CDN（`kiwi_cdn`）。
 pub const ROUTE_ID_KIWI_CDN: u32 = 0x1aa;
-/// 9875 旧网关的服务路由 id。
-pub const ROUTE_ID_LEGACY: u32 = 0x00e2;
-
 /// 按给定参数生成 56B route。
 pub(crate) fn build_route(route_id: u32, nonce: u8, key: u8, ts: u32) -> Vec<u8> {
     let sign = (u32::from(nonce) ^ (FLAGS & 0xff)) ^ ts ^ SIGN_SALT;

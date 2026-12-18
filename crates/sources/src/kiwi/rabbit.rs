@@ -1,7 +1,7 @@
 //! Rabbit 流密码（RFC 4503）。
 //!
 //! 逐位对齐 `refs/girlcams/app/internal/kiwi/rabbit.go`：key/iv 装载、状态更新、
-//! 密钥流取字节的节奏都不能改，否则 9875 服务端解不出内容。
+//! 密钥流取字节的节奏都不能改，否则服务端解不出内容。
 
 /// Rabbit 状态：8 个状态字 + 8 个计数器字。
 pub(crate) struct Rabbit {

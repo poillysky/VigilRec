@@ -2,9 +2,12 @@
 //!
 //! 对齐 `refs/girlcams/app/internal/kiwi/bootstrap.go`：
 //! umid 格式为 `701#数字#7#hex`，服务端不校验；唯一动态的是节点 IP/端口与随机 session。
+//!
+//! 入口地址（2026-12-18 v37，App 实测）：直问公共 DNS `223.6.6.6`（不走系统 DNS），
+//! 查登记子域 `<32hex>.aliyunl.com` → 106.55.158.133 → UDP 8003。
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,8 +16,12 @@ use super::KiwiError;
 
 const BOOTSTRAP_CONV: u32 = 0x0bea_d30f;
 const BOOTSTRAP_XOR: u8 = 0x3f;
-/// 参考实现的兜底入口。
-const BOOTSTRAP_FALLBACK_IP: [u8; 4] = [106, 55, 158, 133];
+/// 引导 UDP 端口（8003）。
+const BOOTSTRAP_PORT: u16 = 8003;
+/// App 自己写死的公共 DNS（不走系统 DNS）。
+const DNS_SERVER: &str = "223.6.6.6";
+/// 登记子域（pm clear 抓包里的 qname），只有这一串能解析到活的引导 IP。
+const REGISTERED_SUBDOMAIN: &str = "0c03735124fa3812a340469dbe3b29f1";
 /// 单轮等待上限。参考实现一次等满 timeout（12s），首包一丢就是 12s 白等；
 /// 这里每轮只等 3s，失败立刻换下一轮，最坏总耗时反而更短。
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -73,11 +80,6 @@ fn pool_cache() -> &'static PoolCache {
     C.get_or_init(|| Mutex::new(None))
 }
 
-/// 丢弃节点池缓存（Kiwi 网关参数热更新后调用）。
-pub(crate) fn reset_pool() {
-    *pool_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
 /// 进程级节点池（10 分钟缓存）：业务主机动态解析用，失败回退调用方的静态常量。
 pub(crate) fn pool_cached(timeout: Duration) -> Result<Arc<NodePool>, KiwiError> {
     {
@@ -114,16 +116,45 @@ fn fetch_pool(timeout: Duration) -> Result<NodePool, KiwiError> {
     )))
 }
 
+/// 按 App 的方式解析引导 IP：UDP 53 直问 223.6.6.6，A 查询登记子域
+/// `<32hex>.aliyunl.com` → 106.55.158.133。
+fn resolve_bootstrap_ip() -> Result<std::net::Ipv4Addr, KiwiError> {
+    let name = format!("{REGISTERED_SUBDOMAIN}.aliyunl.com");
+    let ip = raw_dns_a(&name, DNS_SERVER)
+        .ok_or_else(|| KiwiError::msg(format!("DNS 查询失败: {name}")))?;
+    Ok(ip)
+}
+
+/// 发 UDP 53 的 A 记录查询（手写 DNS 报文），返回 IPv4；任何失败返回 None。
+fn raw_dns_a(name: &str, server: &str) -> Option<std::net::Ipv4Addr> {
+    let mut q: Vec<u8> = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+    for part in name.split('.') {
+        q.push(part.len() as u8);
+        q.extend_from_slice(part.as_bytes());
+    }
+    q.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    sock.send_to(&q, (server, 53)).ok()?;
+    let mut buf = [0u8; 512];
+    let n = sock.recv(&mut buf).ok()?;
+    if n < 4 {
+        return None;
+    }
+    let bytes = &buf[..n];
+    Some(std::net::Ipv4Addr::new(
+        bytes[n - 4],
+        bytes[n - 3],
+        bytes[n - 2],
+        bytes[n - 1],
+    ))
+}
+
 fn bootstrap_once(timeout: Duration) -> Result<NodePool, KiwiError> {
     let umid = make_umid();
     let android_id = hex_encode(&rand_bytes(8));
 
-    let net = super::net();
-    let addr = (net.bootstrap_host.as_str(), net.bootstrap_port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-        .unwrap_or_else(|| SocketAddr::from((BOOTSTRAP_FALLBACK_IP, net.bootstrap_port)));
+    let addr = SocketAddr::from((resolve_bootstrap_ip()?, BOOTSTRAP_PORT));
 
     let pkt = build_bootstrap_packet(&umid, &android_id);
     let sock = UdpSocket::bind("0.0.0.0:0")?;

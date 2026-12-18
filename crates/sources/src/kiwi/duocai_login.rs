@@ -1,8 +1,7 @@
 //! 多彩（duocai）**自建**游客登录 —— 纯 Rust 移植 `pure_guest_login.py`。
 //!
-//! 多彩是独立平台：除了「房间列表」借鲍鱼聚合网关（游客号）之外，登录 / JWT /
-//! 登录走多彩旧网关 `config.kiwi.legacy_host:legacy_port`（默认 162.14.199.148:9875），
-//! Agora 签发优先主网关、旧网关兜底；**不碰鲍鱼会员任何一环**。
+//! 多彩是独立平台：登录 / JWT / Agora 签发都走多彩自己的 kiwi 链路
+//! （8003 引导 → 节点池 gid==67 节点，与 9648 WS 同节点）；**不碰鲍鱼会员任何一环**。
 //!
 //! 复用的只是 `super` 里已移植好的密码学原语（Rabbit / AES-CFB / encrypt_path /
 //! KCP），协议常量与字节结构**完全照多彩实测抓包**，与鲍鱼的业务登录是两条路：
@@ -177,7 +176,7 @@ fn parse_segs(pt: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
 
 /// 凭空游客登录，返回自签身份（jwt/apns/user_id）。
 ///
-/// 全程只打多彩旧网关（`config.kiwi.legacy_host/legacy_port`，默认 9875），
+/// 打本次 8003 引导节点池里的 gid==67 节点（与 9648 WS 同节点），
 /// **不借鲍鱼会员任何环节**。
 pub fn guest_login(timeout: Duration) -> Result<DuocaiIdentity, KiwiError> {
     let body = build_body(DEVICE_UUID);
@@ -443,6 +442,21 @@ fn decrypt_body_keyed(raw: &[u8], key: &[u8; 16], iv: &[u8], skip: usize) -> Vec
     }
     plain
 }
+/// 2026-12-18 v38：旧网关 `162.14.199.148:9875` 已超时不可达（已删）。
+/// 新方案：登录网关 = 本次 8003 bootstrap 节点池里 **gid==67** 的节点（与 9648 WS 同节点）。
+/// 候选 = 节点池 gid==67 的全部 node（`pool_cached` 失败则空 → 上层报「登录无可用候选」）。
+fn login_host_candidates(timeout: Duration) -> Vec<(String, u16)> {
+    let mut out: Vec<(String, u16)> = Vec::new();
+    if let Ok(pool) = super::bootstrap::pool_cached(timeout) {
+        for (ip, port) in pool.nodes_for_gid(67) {
+            if !out.contains(&(ip.clone(), port)) {
+                out.push((ip, port));
+            }
+        }
+    }
+    out
+}
+
 fn login_exchange(path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>, KiwiError> {
     let session = bootstrap_session(timeout)?;
 
@@ -499,47 +513,69 @@ fn login_exchange(path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>,
     let mut wire = salt.clone();
     wire.extend_from_slice(&enc);
 
-    let net = super::net();
-    let sock = UdpSocket::bind("0.0.0.0:0")?;
-    sock.connect((net.legacy_host.as_str(), net.legacy_port))?;
-    sock.set_read_timeout(Some(Duration::from_millis(1000)))?;
-    sock.send(&wire)?;
-
-    // 收响应：按 sn 归并 5703 数据段
+    // 候选逐个试（2026-12-18 v38）：节点池 gid==67 的全部 node（旧 9875 网关已删）。
+    let candidates = login_host_candidates(timeout);
     let mut resp: std::collections::BTreeMap<u32, Vec<u8>> = std::collections::BTreeMap::new();
-    let deadline = vigilrec_config::clock::mono() + timeout;
-    let mut buf = vec![0u8; 65535];
-    while vigilrec_config::clock::mono() < deadline {
-        let n = match sock.recv(&mut buf) {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
-        if n < 16 {
+    let mut last_err: Option<String> = None;
+    for (host, port) in candidates {
+        let sock = UdpSocket::bind("0.0.0.0:0")?;
+        if let Err(e) = sock.connect((host.as_str(), port)) {
+            last_err = Some(format!("{host}:{port} connect: {e}"));
             continue;
         }
-        let sage = &buf[..16];
-        let plain = match aes_cfb_decrypt(&buf[16..n], sage) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        for (c, sn, payload) in parse_segs(&plain) {
-            if c != conv {
+        sock.set_read_timeout(Some(Duration::from_millis(1000)))?;
+        if let Err(e) = sock.send(&wire) {
+            last_err = Some(format!("{host}:{port} send: {e}"));
+            continue;
+        }
+        resp.clear();
+        // 每个候选只给一小段超时（超时/3，至少 800ms；总预算仍由 deadline 控）
+        let try_timeout = (timeout / 3).max(Duration::from_millis(800)).min(timeout);
+        let deadline = vigilrec_config::clock::mono() + try_timeout;
+        let mut buf = vec![0u8; 65535];
+        while vigilrec_config::clock::mono() < deadline {
+            let n = match sock.recv(&mut buf) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            if n < 16 {
                 continue;
             }
-            if payload.len() >= 4 && payload[0] == 0x57 && payload[1] == 0x03 {
-                let ln = u16::from_be_bytes([payload[2], payload[3]]) as usize;
-                if 4 + ln <= payload.len() {
-                    let d = xor_byte(&payload[4..4 + ln], key);
-                    // 服务端会重传同一 sn，这里按 sn 覆盖（对齐 Python resp[sn]=payload），
-                    // 绝不能 append —— 否则重传数据重复拼接成乱码。
-                    resp.insert(sn, d);
+            let sage = &buf[..16];
+            let plain = match aes_cfb_decrypt(&buf[16..n], sage) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            for (c, sn, payload) in parse_segs(&plain) {
+                if c != conv {
+                    continue;
+                }
+                if payload.len() >= 4 && payload[0] == 0x57 && payload[1] == 0x03 {
+                    let ln = u16::from_be_bytes([payload[2], payload[3]]) as usize;
+                    if 4 + ln <= payload.len() {
+                        let d = xor_byte(&payload[4..4 + ln], key);
+                        // 服务端会重传同一 sn，这里按 sn 覆盖（对齐 Python resp[sn]=payload），
+                        // 绝不能 append —— 否则重传数据重复拼接成乱码。
+                        resp.insert(sn, d);
+                    }
                 }
             }
+            // HTTP 报文收全就提前结束（验证码接口没有 JWT，不能靠 JWT 判定）
+            if http_complete(&concat_resp(&resp)) {
+                break;
+            }
         }
-        // HTTP 报文收全就提前结束（验证码接口没有 JWT，不能靠 JWT 判定）
-        if http_complete(&concat_resp(&resp)) {
+        if !resp.is_empty() {
+            tracing::debug!(host = %host, port, "多彩登录候选命中");
             break;
         }
+        last_err = Some(format!("{host}:{port} 无响应"));
+    }
+    if resp.is_empty() && last_err.is_some() {
+        return Err(KiwiError::msg(format!(
+            "登录无可用候选: {}",
+            last_err.unwrap_or_default()
+        )));
     }
 
     let raw = concat_resp(&resp);

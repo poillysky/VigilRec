@@ -1,4 +1,4 @@
-//! kiwi 9875 链路密码学底座。
+//! kiwi 链路密码学底座（KCP/AES-CFB/Rabbit/route 通用）。
 //!
 //! 全部常量与流程逐字节对齐 `refs/girlcams/app/internal/kiwi/{crypto.go,util.go}`：
 //! Rabbit 密钥派生、AES-128-CFB 外层、路径混淆、protobuf 最小编解码、CRC32。
@@ -14,7 +14,7 @@ use rand::RngCore;
 
 use super::KiwiError;
 
-/// 9875 外层 AES-128-CFB 的固定密钥。
+/// kiwi 外层 AES-128-CFB 的固定密钥。
 pub(crate) const AES_KEY: &[u8; 16] = b"PJkem8euJ42BT09O";
 
 /// Rabbit 密钥派生用的 35 字节常量（逗号分隔十进制）。
@@ -170,7 +170,7 @@ fn encrypt_path_with_ivs(path: &str, iv1: &[u8], iv2: &[u8]) -> String {
     URL_SAFE.encode(out)
 }
 
-/// 标准 base64 编码（9875 头/路由用）。
+/// 标准 base64 编码（kiwi 头/路由用）。
 pub(crate) fn base64_encode(b: &[u8]) -> String {
     use base64::engine::general_purpose::STANDARD;
     STANDARD.encode(b)

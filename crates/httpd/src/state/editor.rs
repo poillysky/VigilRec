@@ -102,8 +102,6 @@ impl ConfigEditor {
         self.store
             .swap_and_save(next)
             .map_err(|e| UpdateError::Save(e.to_string()))?;
-        // Kiwi 网关参数（鲍鱼/多彩共用的全局配置）随配置快照一起热更新。
-        vigilrec_sources::kiwi::sync_from_config(&self.store.load_full());
         self.version.lock().accept(new_version);
         Ok(UpdateOutcome {
             changed: true,
@@ -144,8 +142,6 @@ impl ConfigEditor {
         self.store
             .swap_and_save(next)
             .map_err(|e| UpdateError::Save(e.to_string()))?;
-        // Kiwi 网关参数（鲍鱼/多彩共用的全局配置）随配置快照一起热更新。
-        vigilrec_sources::kiwi::sync_from_config(&self.store.load_full());
         self.version.lock().accept(new_version);
         Ok(UpdateOutcome {
             changed: true,
@@ -195,7 +191,6 @@ impl ConfigEditor {
         }
         let new_version = self.version.lock().bump();
         // Kiwi 网关参数（鲍鱼/多彩共用的全局配置）随配置快照一起热更新。
-        vigilrec_sources::kiwi::sync_from_config(&next);
         self.store.swap(next);
         self.version.lock().accept(new_version);
         Ok(UpdateOutcome {
@@ -232,8 +227,6 @@ impl ConfigEditor {
         self.store
             .swap_and_save(next)
             .map_err(|e| UpdateError::Save(e.to_string()))?;
-        // Kiwi 网关参数（鲍鱼/多彩共用的全局配置）随配置快照一起热更新。
-        vigilrec_sources::kiwi::sync_from_config(&self.store.load_full());
         self.version.lock().accept(new_version);
         Ok(UpdateOutcome {
             changed: true,

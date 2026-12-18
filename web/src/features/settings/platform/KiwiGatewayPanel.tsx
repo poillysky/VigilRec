@@ -1,56 +1,34 @@
 'use client'
 
-import { ConfigFields } from '../ConfigFields'
+import { InfoRow } from './InfoRow'
 
 /**
- * Kiwi 网关参数（鲍鱼 / 多彩共用）。
+ * Kiwi 网关链路（鲍鱼 / 多彩共用）——只读展示当前的真实链路参数。
  *
- * 读写全局 `config.kiwi.*`：主网关（房间列表/详情）、登录与 Agora 签发网关、
- * 节点池引导地址。两个平台的「进阶」页展示的是同一份配置。
+ * 链路（2026-12-18 v37 实测，App 同款）：
+ *   1. UDP 53 直问 223.6.6.6（App 写死的公共 DNS）→ 查登记子域
+ *      `0c03735124fa3812a340469dbe3b29f1.aliyunl.com` → 106.55.158.133
+ *   2. UDP 8003 引导（handler 0302，device_json）→ 返回节点池
+ *   3. 节点池 `kiwi_go` gid==67 节点 → 房间列表 / 详情 / 登录 / Agora 签发
  */
 export function KiwiGatewayPanel() {
   return (
     <div className="flex flex-col gap-3">
-      <ConfigFields
-        title="Kiwi 网关（鲍鱼 / 多彩共用）"
-        fields={[
-          {
-            path: 'kiwi.bootstrap_host',
-            label: '节点池引导地址',
-            kind: 'text',
-            wide: true,
-            placeholder: '75a89a88ffdd4b5eab6d58994a3854a0.aliyunl.com',
-          },
-          { path: 'kiwi.bootstrap_port', label: '节点池引导端口', kind: 'number', min: 1 },
-          {
-            path: 'kiwi.host',
-            label: '房间列表/详情与 Agora 签发网关地址',
-            kind: 'text',
-            wide: true,
-            placeholder: '123.207.49.60',
-          },
-          {
-            path: 'kiwi.port',
-            label: '房间列表/详情与 Agora 签发网关端口',
-            kind: 'number',
-            min: 1,
-          },
-          {
-            path: 'kiwi.legacy_host',
-            label: '登录 / Agora 兜底网关地址',
-            kind: 'text',
-            wide: true,
-            placeholder: '162.14.199.148',
-          },
-          {
-            path: 'kiwi.legacy_port',
-            label: '登录 / Agora 兜底网关端口',
-            kind: 'number',
-            min: 1,
-          },
-        ]}
-        note="链路：节点池引导 → 房间列表/详情与 Agora 签发（主网关）→ 登录 / Agora 兜底（旧网关）。鲍鱼与多彩共用同一套 Kiwi 网关；留空或端口 0 时回落内置默认，修改后下一次探测/签发生效。"
-      />
+      <div className="ios-group-title">Kiwi 网关（鲍鱼 / 多彩共用）</div>
+      <div className="ios-group">
+        <InfoRow label="引导 DNS" value="223.6.6.6" />
+        <InfoRow
+          label="登记子域"
+          value="0c03735124fa3812a340469dbe3b29f1.aliyunl.com"
+          title="0c03735124fa3812a340469dbe3b29f1.aliyunl.com → 106.55.158.133"
+        />
+        <InfoRow label="引导端口" value="8003 (UDP)" />
+        <InfoRow label="节点池路由" value="kiwi_go · gid==67" />
+      </div>
+      <div className="px-1 text-[13px] text-[var(--mute)]">
+        链路：223.6.6.6 DNS 查登记子域 → 106.55.158.133 → UDP 8003 引导 → 节点池 kiwi_go
+        gid==67 节点（房间列表/详情、登录、Agora 签发共用）。
+      </div>
     </div>
   )
 }

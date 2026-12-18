@@ -11,18 +11,6 @@ use vigilrec_config::Config;
 
 use super::{as_bool, as_f64, as_i64, as_nonneg_i64, as_str, as_str_owned, FieldPath, UpdateError};
 
-/// 端口号：1..=65535。
-fn as_port(field: &str, value: &Value) -> Result<u16, UpdateError> {
-    let n = as_i64(field, value)?;
-    u16::try_from(n)
-        .ok()
-        .filter(|p| *p > 0)
-        .ok_or_else(|| UpdateError::BadValue {
-            field: field.to_string(),
-            msg: "端口需在 1..=65535".into(),
-        })
-}
-
 /// 全局标量字段写入；未命中返回 `Ok(None)`。
 pub(super) fn apply_scalar_settings(
     cfg: &mut Config,
@@ -561,49 +549,6 @@ pub(super) fn apply_scalar_settings(
         |c: &Config| c.agora.cloud_proxy,
         |c: &mut Config, v| c.agora.cloud_proxy = v,
         as_bool
-    );
-    // Kiwi 网关（鲍鱼/多彩共用）：9648 主网关、9875 旧网关、8003 节点池引导。
-    simple!(
-        "kiwi.host",
-        [("kiwi", false), ("host", false)],
-        |c: &Config| c.kiwi.host.clone(),
-        |c: &mut Config, v| c.kiwi.host = v,
-        as_str_owned
-    );
-    simple!(
-        "kiwi.port",
-        [("kiwi", false), ("port", false)],
-        |c: &Config| c.kiwi.port,
-        |c: &mut Config, v| c.kiwi.port = v,
-        as_port
-    );
-    simple!(
-        "kiwi.legacy_host",
-        [("kiwi", false), ("legacy_host", false)],
-        |c: &Config| c.kiwi.legacy_host.clone(),
-        |c: &mut Config, v| c.kiwi.legacy_host = v,
-        as_str_owned
-    );
-    simple!(
-        "kiwi.legacy_port",
-        [("kiwi", false), ("legacy_port", false)],
-        |c: &Config| c.kiwi.legacy_port,
-        |c: &mut Config, v| c.kiwi.legacy_port = v,
-        as_port
-    );
-    simple!(
-        "kiwi.bootstrap_host",
-        [("kiwi", false), ("bootstrap_host", false)],
-        |c: &Config| c.kiwi.bootstrap_host.clone(),
-        |c: &mut Config, v| c.kiwi.bootstrap_host = v,
-        as_str_owned
-    );
-    simple!(
-        "kiwi.bootstrap_port",
-        [("kiwi", false), ("bootstrap_port", false)],
-        |c: &Config| c.kiwi.bootstrap_port,
-        |c: &mut Config, v| c.kiwi.bootstrap_port = v,
-        as_port
     );
     simple!(
         "mouflon.worker_url",

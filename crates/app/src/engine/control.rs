@@ -93,8 +93,6 @@ impl RoomControl for Engine {
         channel: &str,
         uid: &str,
     ) -> Result<AgoraSignTestResult, ApiError> {
-        // 显式频道不走 adapter_ctx，先同步一次 Kiwi 网关参数。
-        vigilrec_sources::kiwi::sync_from_config(&self.store.load_full());
         // 空频道 = 用半糖在线列表第一个房间的真实频道。走完整适配器链路
         // （列表 → 详情 → real_room_id → kiwi 签发），比固定假频道更能验证实现。
         if channel.trim().is_empty() {

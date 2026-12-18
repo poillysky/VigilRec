@@ -43,8 +43,6 @@ pub struct Config {
     /// 平台插件（平台管理里的每个平台一份 manifest，可由 GitHub `platforms/` 目录自动更新）。
     pub plugins: PluginsConfig,
     pub agora: AgoraConfig,
-    /// Kiwi 网关（鲍鱼/多彩共用：9648 主网关、9875 旧网关、8003 节点池引导）。
-    pub kiwi: KiwiConfig,
     pub mouflon: MouflonConfig,
     /// Telegram MTProto 直传（`18§6.3` / N-7）：>2 GiB 成品走客户端协议。
     pub mtproto: MtProtoConfig,
@@ -818,42 +816,6 @@ impl Default for AgoraConfig {
     }
 }
 
-/// Kiwi 网关内置默认地址（鲍鱼与多彩共用）。
-pub const KIWI_HOST_DEFAULT: &str = "123.207.49.60";
-pub const KIWI_PORT_DEFAULT: u16 = 9648;
-pub const KIWI_LEGACY_HOST_DEFAULT: &str = "162.14.199.148";
-pub const KIWI_LEGACY_PORT_DEFAULT: u16 = 9875;
-pub const KIWI_BOOTSTRAP_HOST_DEFAULT: &str = "75a89a88ffdd4b5eab6d58994a3854a0.aliyunl.com";
-pub const KIWI_BOOTSTRAP_PORT_DEFAULT: u16 = 8003;
-
-/// Kiwi 网关参数（鲍鱼与多彩共用）。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct KiwiConfig {
-    /// 9648 主网关地址（kiwi_go 业务/签发入口，支持节点池时仍动态选路）。
-    pub host: String,
-    pub port: u16,
-    /// 9875 旧网关地址（登录/签发兜底）。
-    pub legacy_host: String,
-    pub legacy_port: u16,
-    /// 8003 节点池引导地址。
-    pub bootstrap_host: String,
-    pub bootstrap_port: u16,
-}
-
-impl Default for KiwiConfig {
-    fn default() -> Self {
-        Self {
-            host: KIWI_HOST_DEFAULT.into(),
-            port: KIWI_PORT_DEFAULT,
-            legacy_host: KIWI_LEGACY_HOST_DEFAULT.into(),
-            legacy_port: KIWI_LEGACY_PORT_DEFAULT,
-            bootstrap_host: KIWI_BOOTSTRAP_HOST_DEFAULT.into(),
-            bootstrap_port: KIWI_BOOTSTRAP_PORT_DEFAULT,
-        }
-    }
-}
-
 /// MOUFLON 密钥同步。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -930,19 +892,6 @@ mod tests {
     #[test]
     fn net_default_disables_ech() {
         assert!(NetConfig::default().ech_hosts.is_empty());
-    }
-
-    #[test]
-    fn kiwi_defaults_are_builtin_shared_gateways() {
-        let k = KiwiConfig::default();
-        assert_eq!(k.host, KIWI_HOST_DEFAULT);
-        assert_eq!(k.port, KIWI_PORT_DEFAULT);
-        assert_eq!(k.legacy_host, KIWI_LEGACY_HOST_DEFAULT);
-        assert_eq!(k.legacy_port, KIWI_LEGACY_PORT_DEFAULT);
-        assert_eq!(k.bootstrap_host, KIWI_BOOTSTRAP_HOST_DEFAULT);
-        assert_eq!(k.bootstrap_port, KIWI_BOOTSTRAP_PORT_DEFAULT);
-        let yaml = serde_yaml::to_string(&Config::default()).expect("serialize");
-        assert!(yaml.contains("kiwi:"), "Config 序列化应包含 kiwi 段");
     }
 
     /// 平台登录身份显式选择（`extra.active_identity`）必须随 config.yml 往返保留。
