@@ -101,12 +101,34 @@ impl Engine {
                 }
                 let end = s.ended_at.unwrap_or(s.started_at);
                 let recorded = ((end - s.started_at).max(0) as f64) / 1000.0;
+                // 合并前可播预检：ffprobe 明确判「不可播且不是空片」= 半截 / 缺 moov。
+                // 这种片会让合并侧按 `UnplayablePart` 拒掉**整组**，于是每次启动都
+                // 重试一遍、源片永久滞留 staging。这里先判 failed 并剔除，同组其余
+                // 可播片照常归档（空洞由清单时间轴保留）。
+                let (playability, probed_media_secs) =
+                    vigilrec_capture::classify_media(&cfg.recorder.ffprobe_path, &media, bytes);
+                if playability == vigilrec_capture::PartPlayability::Broken {
+                    tracing::warn!(
+                        media = %media.display(),
+                        part_no = s.part_no,
+                        bytes,
+                        "半截分片不可播（缺 moov / 被截断）：剔除并判 failed，不拖累同组其余分片"
+                    );
+                    if let Err(e) = self.repo.set_session_status(s.id, SessionStatus::Failed) {
+                        tracing::error!(
+                            session_id = s.id,
+                            part_no = s.part_no,
+                            error = %e,
+                            "不可播分片标记 Failed 失败：会话状态未同步"
+                        );
+                    }
+                    continue;
+                }
                 // 时长口径与协议无关：优先用容器探测值；但平台把**绝对时间戳**
                 // 写进 FLV tag 时 ffprobe 会报 15175s / 30406s 这类整场绝对秒数，
                 // 远超本片墙钟跨度。超过「墙钟 × 2 + 60s」的一律判为不可信，
                 // 回退墙钟。HLS 因重试导致的墙钟偏大仍以探测值为准。
-                let probed = probe_duration(&cfg.recorder.ffprobe_path, &media)
-                    .filter(|d| d.is_finite() && *d > 0.0);
+                let probed = probed_media_secs.filter(|d| d.is_finite() && *d > 0.0);
                 let duration_sec = match probed {
                     Some(p) if recorded <= 0.0 => p,
                     Some(p) if p <= recorded * 2.0 + 60.0 => p,

@@ -57,10 +57,8 @@ const EMPTY_PART_MAX_BYTES: u64 = 64 * 1024;
 ///
 /// 注意：探测**失败**（ffprobe 不可用 / 文件彻底无法解析）不算空片——那种情况
 /// 无法区分「空」和「半截但有数据」，必须保守拒绝合并、保留源片。
-fn is_header_only(pb: &probe::MediaProbe, part: &PartFile) -> bool {
-    let bytes = std::fs::metadata(&part.media)
-        .map(|m| m.len())
-        .unwrap_or(part.bytes);
+fn is_header_only(pb: &probe::MediaProbe, media: &Path, bytes: u64) -> bool {
+    let bytes = std::fs::metadata(media).map(|m| m.len()).unwrap_or(bytes);
     if bytes > EMPTY_PART_MAX_BYTES {
         return false;
     }
@@ -80,11 +78,57 @@ fn is_header_only(pb: &probe::MediaProbe, part: &PartFile) -> bool {
 ///
 /// 只有结构扫描**确认**无媒体负载（`Some(true)`）才当空片；`None`（未知容器 /
 /// 结构损坏 / 文件过大）保持保守，仍按无法播放拒绝，避免丢掉半截但有数据的片。
-fn structurally_header_only(part: &PartFile) -> bool {
+fn structurally_header_only(media: &Path) -> bool {
     matches!(
-        vigilrec_media::sniff::is_header_only_file(&part.media),
+        vigilrec_media::sniff::is_header_only_file(media),
         Some(true)
     )
+}
+
+/// 单片可播预检结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartPlayability {
+    /// 可播：进合并。
+    Playable,
+    /// 空片（0 字节 / 仅容器头）：不进合并，可按 `delete_parts` 清理，不算失败。
+    Empty,
+    /// 自身不可播（半截 / moov 缺失，且不是空片）：不进合并，调用方应判 `failed`
+    /// 并保留源片，避免每次启动重试同一组、源片永久滞留 staging。
+    Broken,
+}
+
+/// 给单片下「可播 / 空片 / 损坏」结论，供合并与归档前剔除共用同一口径。
+///
+/// 返回结论与探测到的媒体时长（秒）；`ffprobe` 失败时时长为 `None`，由调用方
+/// 回退墙钟 / 台账口径。判据与 [`merge_group`] 内部完全一致：
+///
+/// 1. 0 字节 → [`PartPlayability::Empty`]；
+/// 2. `probe` 可播 → [`PartPlayability::Playable`]；
+/// 3. `probe` 成功但不可播、且属于「仅容器头」→ [`PartPlayability::Empty`]；
+/// 4. `probe` 失败但结构扫描确认「仅容器头」→ [`PartPlayability::Empty`]；
+/// 5. 其余不可播 → [`PartPlayability::Broken`]。
+pub fn classify_media(ffprobe: &str, media: &Path, bytes: u64) -> (PartPlayability, Option<f64>) {
+    let file_bytes = std::fs::metadata(media).map(|m| m.len()).unwrap_or(bytes);
+    if file_bytes == 0 {
+        return (PartPlayability::Empty, None);
+    }
+    let probed = probe::probe(ffprobe, media);
+    let duration = probed
+        .as_ref()
+        .ok()
+        .and_then(|pb| pb.video_duration().or_else(|| pb.audio_duration()));
+    if probed.as_ref().is_ok_and(|x| x.is_playable()) {
+        return (PartPlayability::Playable, duration);
+    }
+    let header_only = match probed.as_ref() {
+        Ok(pb) => is_header_only(pb, media, file_bytes),
+        Err(_) => structurally_header_only(media),
+    };
+    if header_only {
+        (PartPlayability::Empty, duration)
+    } else {
+        (PartPlayability::Broken, duration)
+    }
 }
 
 /// 合并结果。
@@ -657,8 +701,8 @@ pub fn merge_group(
         // 把「只有 onMetaData、没有一帧媒体」的 descriptor part 当成坏片。
         let probed_single = probe::probe(&cfg.ffprobe, &p.media);
         let header_only = match &probed_single {
-            Ok(pb) => is_header_only(pb, p),
-            Err(_) => structurally_header_only(p),
+            Ok(pb) => is_header_only(pb, &p.media, p.bytes),
+            Err(_) => structurally_header_only(&p.media),
         };
         if header_only {
             tracing::warn!(
@@ -862,8 +906,8 @@ pub fn merge_group(
             // onMetaData、没有一帧媒体」的 descriptor part（ffprobe 对它
             // 直接 `End of file`，拿不到 `MediaProbe`）。
             let header_only = match probed.as_ref() {
-                Ok(pb) => is_header_only(pb, p),
-                Err(_) => structurally_header_only(p),
+                Ok(pb) => is_header_only(pb, &p.media, file_bytes),
+                Err(_) => structurally_header_only(&p.media),
             };
             if header_only {
                 tracing::warn!(
@@ -2426,7 +2470,10 @@ mod tests {
             duration_secs: Some(0.0),
             ..Default::default()
         };
-        assert!(is_header_only(&empty, &p), "404B、时长为 0 应判空片");
+        assert!(
+            is_header_only(&empty, &p.media, p.bytes),
+            "404B、时长为 0 应判空片"
+        );
 
         // 实测还会出现 215B、伪时长 0.006s 的残片（FLV 头 + script tag）：
         // 它带着 0x0 视频流，必须同样判空片，否则会毒化整组格式签名。
@@ -2444,14 +2491,14 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            is_header_only(&tiny, &p),
+            is_header_only(&tiny, &p.media, p.bytes),
             "215B、0.006s 的伪时长残片应判空片"
         );
 
         // 同样的探测结果，但文件很大 → 不是空片（可能含可恢复数据）
         std::fs::write(&f, vec![0u8; (EMPTY_PART_MAX_BYTES + 1) as usize]).unwrap();
         assert!(
-            !is_header_only(&empty, &p),
+            !is_header_only(&empty, &p.media, p.bytes),
             "超过阈值的残片必须保守拒绝，不能当空片丢"
         );
 
@@ -2462,7 +2509,40 @@ mod tests {
             duration_secs: Some(3.0),
             ..Default::default()
         };
-        assert!(!is_header_only(&playable, &p));
+        assert!(!is_header_only(&playable, &p.media, p.bytes));
+    }
+
+    #[test]
+    fn classify_media_splits_playable_empty_and_broken() {
+        let d = tempfile::tempdir().unwrap();
+
+        // 0 字节：空片（不是损坏），不进合并但可按 delete_parts 清理。
+        let zero = d.path().join("zero.mp4");
+        std::fs::write(&zero, b"").unwrap();
+        assert_eq!(
+            classify_media("ffprobe", &zero, 0).0,
+            PartPlayability::Empty
+        );
+
+        // 可播片：正常进组合并，且带回媒体时长。
+        let good = d.path().join("good.mp4");
+        write_playable_mp4(&good);
+        let (kind, dur) = classify_media("ffprobe", &good, 4096);
+        assert_eq!(kind, PartPlayability::Playable);
+        assert!(dur.unwrap_or(0.0) > 0.0, "可播片必须能探出时长");
+
+        // 半截片（moov 被截掉）：必须判 Broken，交给归档侧判 failed 剔除，
+        // 不能让它在合并时把整组拖死、每次启动重试一遍。
+        let broken = d.path().join("broken.mp4");
+        let data = std::fs::read(&good).unwrap();
+        let cut = data.len() / 4;
+        std::fs::write(&broken, &data[..cut]).unwrap();
+        let kind = classify_media("ffprobe", &broken, cut as u64).0;
+        assert_eq!(
+            kind,
+            PartPlayability::Broken,
+            "截断到 {cut} 字节的片必须判损坏"
+        );
     }
 
     #[test]

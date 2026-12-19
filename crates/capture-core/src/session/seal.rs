@@ -26,9 +26,10 @@ const TIMELINE_WARN_INTERVAL_SECS: u64 = 60;
 
 /// 限频闸门：到了间隔就记账并返回 `true`（允许 WARN），否则 `false`（降 debug）。
 fn warn_due(last: &mut Option<std::time::Instant>) -> bool {
-    let due = last.is_none_or(|t| t.elapsed().as_secs() >= TIMELINE_WARN_INTERVAL_SECS);
+    let now = vigilrec_config::clock::mono();
+    let due = last.is_none_or(|t| now.duration_since(t).as_secs() >= TIMELINE_WARN_INTERVAL_SECS);
     if due {
-        *last = Some(std::time::Instant::now());
+        *last = Some(now);
     }
     due
 }
