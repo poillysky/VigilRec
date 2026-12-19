@@ -18,6 +18,21 @@ use super::{SessionConfig, SessionOutcome, SessionRunner};
 /// 避免会话退出被写盘拖死。
 const EXIT_FLUSH_BUDGET_MS: u64 = 2_000;
 
+/// 「清单跳号 / 分片序号回退」告警的最小间隔（秒）。
+///
+/// CDN 抖动时这两条 WARN 会成串出现（实测 25 分钟 180 条），限频后既能看到
+/// 现象又不至于把日志刷成噪声；被限频的那几次仍以 debug 留痕。
+const TIMELINE_WARN_INTERVAL_SECS: u64 = 60;
+
+/// 限频闸门：到了间隔就记账并返回 `true`（允许 WARN），否则 `false`（降 debug）。
+fn warn_due(last: &mut Option<std::time::Instant>) -> bool {
+    let due = last.is_none_or(|t| t.elapsed().as_secs() >= TIMELINE_WARN_INTERVAL_SECS);
+    if due {
+        *last = Some(std::time::Instant::now());
+    }
+    due
+}
+
 /// part 的第一份媒体是否可以当作「片首」落盘。
 ///
 /// `has_init == true` 表示本 part 已经写过 `EXT-X-MAP` init，媒体必须是 ISO
@@ -274,15 +289,25 @@ impl SessionRunner {
     pub(super) fn commit_timeline(&mut self, seq: u64, start_ms: u64, duration_ms: u64) {
         if let Some(prev) = self.timeline_prev_seq {
             if seq > prev.saturating_add(1) {
-                tracing::warn!(
-                    seq,
-                    prev,
-                    missing = seq.saturating_sub(prev).saturating_sub(1),
-                    pad_ms = start_ms.saturating_sub(self.timeline_ms),
-                    "清单跳号：按 #EXT-X-TARGETDURATION 在清单时间轴上补出空洞"
-                );
+                let missing = seq.saturating_sub(prev).saturating_sub(1);
+                let pad_ms = start_ms.saturating_sub(self.timeline_ms);
+                if warn_due(&mut self.last_gap_warn) {
+                    tracing::warn!(
+                        seq,
+                        prev,
+                        missing,
+                        pad_ms,
+                        "清单跳号：按 #EXT-X-TARGETDURATION 在清单时间轴上补出空洞"
+                    );
+                } else {
+                    tracing::debug!(seq, prev, missing, pad_ms, "清单跳号（限频）");
+                }
             } else if seq <= prev {
-                tracing::warn!(seq, prev, "分片序号回退：清单时间轴按 0 增长处理（不倒退）");
+                if warn_due(&mut self.last_regress_warn) {
+                    tracing::warn!(seq, prev, "分片序号回退：清单时间轴按 0 增长处理（不倒退）");
+                } else {
+                    tracing::debug!(seq, prev, "分片序号回退（限频）");
+                }
             }
         }
         self.timeline_ms = start_ms.saturating_add(duration_ms);

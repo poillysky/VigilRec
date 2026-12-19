@@ -1319,7 +1319,7 @@ impl SourceAdapter for PandaTv {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
-        tracing::info!(room = %id, "pandatv 断流轻量换址成功");
+        tracing::debug!(room = %id, "pandatv 轻量刷新清单地址成功");
         Some(StreamPlan::Hls(HlsPlan {
             url: url.to_string(),
             alternates: Vec::new(),

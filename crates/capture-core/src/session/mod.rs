@@ -160,6 +160,10 @@ pub struct SessionRunner {
     /// 只用于给「缺失序号」补时长：缺了 k 片就按 `k × target_duration` 推进，
     /// 这段空洞在归档成品里必须留出来，不能压掉。
     target_duration_ms: u64,
+    /// 「清单跳号」告警的最近输出时刻（会话内限频，避免抖动画出告警瀑布）。
+    last_gap_warn: Option<std::time::Instant>,
+    /// 「分片序号回退」告警的最近输出时刻（同上）。
+    last_regress_warn: Option<std::time::Instant>,
 }
 
 impl SessionRunner {
@@ -221,6 +225,8 @@ impl SessionRunner {
             timeline_ms: 0,
             timeline_prev_seq: None,
             target_duration_ms: 0,
+            last_gap_warn: None,
+            last_regress_warn: None,
             cfg,
             source,
             fetcher,
