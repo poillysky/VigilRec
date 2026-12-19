@@ -18,12 +18,15 @@ pub use streams::{CdnCandidateFn, KeyDecoder, RoundOutcome};
 
 /// 切分动因（L2 产生，L3/L4 消费）。
 ///
-/// 三种切分里只有 [`SplitReason::Discontinuity`] 必须切断合并组：阈值切分的
-/// 两个 part 时间轴连续，直拼无碍；流不连续/断流直拼会「边播边停」。
+/// 四种切分里只有 [`SplitReason::Discontinuity`] / [`SplitReason::Interrupted`]
+/// 必须切断合并组：阈值切分与过程抖动（`jitter`）的两个 part 时间轴连续，
+/// 直拼无碍；流不连续/断流直拼会「边播边停」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitReason {
     /// 时长/体积到阈值（流仍连续）。
     Threshold,
+    /// 过程抖动（清单停滞/刷新失败/CDN 重试），主播未下播，run 内续录。
+    Jitter,
     /// 流不连续（`EXT-X-DISCONTINUITY` / `EXT-X-MAP` 变化 / 换轨）。
     Discontinuity,
     /// 断流/停止/用户停止（run 结束）。
@@ -35,6 +38,7 @@ impl SplitReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Threshold => "threshold",
+            Self::Jitter => "jitter",
             Self::Discontinuity => "discontinuity",
             Self::Interrupted => "interrupted",
         }
@@ -46,6 +50,7 @@ impl SplitReason {
     /// 容错，否则一次升级就让所有老会话读失败。
     pub fn parse(raw: &str) -> Self {
         match raw {
+            "jitter" => Self::Jitter,
             "discontinuity" => Self::Discontinuity,
             "interrupted" => Self::Interrupted,
             _ => Self::Threshold,
@@ -54,7 +59,7 @@ impl SplitReason {
 
     /// 是否只封 part、run 继续。
     pub fn keeps_run_open(self) -> bool {
-        matches!(self, Self::Threshold | Self::Discontinuity)
+        matches!(self, Self::Threshold | Self::Jitter | Self::Discontinuity)
     }
 
     /// 是否强制切断合并组。
@@ -336,6 +341,7 @@ mod tests {
     fn split_reason_round_trip_and_semantics() {
         for r in [
             SplitReason::Threshold,
+            SplitReason::Jitter,
             SplitReason::Discontinuity,
             SplitReason::Interrupted,
         ] {
@@ -347,11 +353,17 @@ mod tests {
             "未知值必须容错成阈值切分"
         );
         assert!(SplitReason::Threshold.keeps_run_open());
+        assert!(SplitReason::Jitter.keeps_run_open());
         assert!(!SplitReason::Interrupted.keeps_run_open());
         assert!(!SplitReason::Threshold.breaks_merge_group());
+        assert!(
+            !SplitReason::Jitter.breaks_merge_group(),
+            "抖动续录要能并进同一组合，不能切组"
+        );
         assert!(SplitReason::Discontinuity.breaks_merge_group());
         assert!(SplitReason::Interrupted.breaks_merge_group());
         assert!(SplitReason::Discontinuity.is_rollover());
+        assert!(!SplitReason::Jitter.is_rollover());
     }
 
     #[test]

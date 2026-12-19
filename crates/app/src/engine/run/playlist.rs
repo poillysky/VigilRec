@@ -4,7 +4,46 @@ use super::super::helpers::*;
 use super::super::*;
 use super::RunCtx;
 
+use vigilrec_contract::SplitReason;
 use vigilrec_task::TaskSet;
+
+/// 抖动续录：连续可恢复中断最多续录次数。
+///
+/// HLS/DASH 的 `stall` / `playlist_errors` / `pending_retries` 多数是 CDN 边缘
+/// 抖动或清单短暂停更，主播并没有下播。旧行为直接结束 run，调度器重新拉起
+/// 就是一个小文件；这里改为 run 内续录，只有连续抖动超过预算才真正结束。
+const JITTER_MAX_ATTEMPTS: u32 = 8;
+
+/// 抖动续录：连续抖动累计等待上限（毫秒）。
+///
+/// 超过它说明不是「过程抖动」而是真断流，结束 run 交给调度器按平台退避重开，
+/// 避免在主播已下播时无限续录出一个超长空洞文件。
+const JITTER_MAX_GAP_MS: u64 = 180_000;
+
+/// 单 part 实际写出这么多秒，视为链路已恢复，抖动预算清零。
+const JITTER_HEALTHY_SECS: f64 = 30.0;
+
+/// 抖动重试退避上限（毫秒）。
+const JITTER_BACKOFF_MAX_MS: u64 = 15_000;
+
+/// 过程抖动是否可续录：只认这三种「源还在、只是暂时没数据」。
+///
+/// `empty_playlists` 是清单连续为空（真下播），不能续录；`Cancelled` 是用户
+/// 停止/磁盘低水位，也不能续录。
+fn jitter_resumable(
+    outcome: &vigilrec_capture::SessionOutcome,
+) -> Option<vigilrec_capture::StopReason> {
+    let vigilrec_capture::SessionOutcome::Stopped { reason, .. } = outcome else {
+        return None;
+    };
+    matches!(
+        *reason,
+        vigilrec_capture::StopReason::Stall
+            | vigilrec_capture::StopReason::PlaylistErrors
+            | vigilrec_capture::StopReason::PendingRetries
+    )
+    .then_some(*reason)
+}
 
 /// 给单文件切分阈值加 ±10% 的稳定抖动（按房间 id）。
 ///
@@ -277,6 +316,11 @@ impl Engine {
         // 跨 part 继承最近一次生效的 init URL：清单滑窗不保证每份快照都重复
         // `EXT-X-MAP`，不继承会让续录 part 缺 moov（归档合并整组失败）。
         let mut last_init_url: Option<String> = None;
+        // 抖动续录预算：连续抖动次数 + 本轮连续抖动的起始时刻。
+        let mut jitter_attempts: u32 = 0;
+        let mut jitter_window_start: Option<tokio::time::Instant> = None;
+        // 下一个 part 的封口动因（阈值切分默认，抖动续录时改 jitter）。
+        let mut next_split_reason: &'static str = SplitReason::Threshold.as_str();
 
         loop {
             // —— 新开一个 part：建会话台账 ——
@@ -290,9 +334,10 @@ impl Engine {
             let split_reason = if part_no == 0 {
                 None
             } else {
-                // 续录 part 的成因固定为阈值切分（后续可扩展 discontinuity）。
-                Some("threshold")
+                // 续录 part 的成因：阈值切分，或过程抖动续录（jitter）。
+                Some(next_split_reason)
             };
+            next_split_reason = SplitReason::Threshold.as_str();
             let session = self
                 .repo
                 .open_session(
@@ -469,6 +514,9 @@ impl Engine {
             // 本 part 已录时长同理：tracker 是值语义，runner 里的那份只改自己，
             // 外层 tracker 从未 add_fragment，必须从 runner 现读（否则恒 0）。
             let part_duration_sec = runner.part_duration_sec();
+            // 抖动续录要从「本片最后写出的 seq」继续；非封口结束时 outcome 里
+            // 没有 last_seq，必须在 finish() 前从这里取。
+            let part_last_seq = runner.last_seq();
             // 首个媒体片缺音轨会被 runner 提前拦截并置位；必须在 finish 消耗前取出。
             let audio_missing = runner.audio_missing_error();
             let summary = runner.finish();
@@ -503,6 +551,57 @@ impl Engine {
             total_fragments += fragments;
             total_bytes += bytes;
             finished_bytes.store(total_bytes, std::sync::atomic::Ordering::Relaxed);
+
+            // —— 抖动续录判定 ——
+            // `stall` / `playlist_errors` / `pending_retries` 多为 CDN 边缘抖动，
+            // 主播并未下播。旧行为直接结束 run，调度器重开就是一个小文件；这里
+            // 在预算内 run 内续录，只有连续抖动超预算才真正结束本场。
+            let jitter_reason = if sealed {
+                None
+            } else {
+                jitter_resumable(&outcome)
+            };
+            let mut resume_jitter = false;
+            if let Some(reason) = jitter_reason {
+                // 本片已正常写出足够内容：链路恢复，抖动预算清零。
+                if fragments > 0 && part_duration_sec >= JITTER_HEALTHY_SECS {
+                    jitter_attempts = 0;
+                    jitter_window_start = None;
+                }
+                let within_budget = jitter_window_start
+                    .is_none_or(|t| t.elapsed().as_millis() < u128::from(JITTER_MAX_GAP_MS));
+                if !c.cancel.is_cancelled()
+                    && jitter_attempts < JITTER_MAX_ATTEMPTS
+                    && within_budget
+                {
+                    jitter_attempts += 1;
+                    jitter_window_start.get_or_insert_with(tokio::time::Instant::now);
+                    let backoff_ms =
+                        (1_000u64 << jitter_attempts.min(4)).min(JITTER_BACKOFF_MAX_MS);
+                    tracing::warn!(
+                        room_id,
+                        part_no,
+                        reason = reason.as_str(),
+                        attempts = jitter_attempts,
+                        backoff_ms,
+                        "过程抖动（主播未下播）：run 内续录，不结束本场"
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                            resume_jitter = true;
+                        }
+                        _ = c.cancel.cancelled() => {}
+                    }
+                }
+            }
+            // 0 分片/0 字节的抖动 part 没有可归档内容：删文件、台账判 failed，
+            // 用同一 part 号重开（不产生空编号，也不进合并组）。
+            let jitter_empty = resume_jitter && (fragments == 0 || bytes == 0);
+            if jitter_empty {
+                let _ = std::fs::remove_file(&cur_paths.media);
+                let _ = std::fs::remove_file(&cur_paths.index);
+                pending_started_ms = Some(part_started_ms);
+            }
 
             // 全平台音轨闸门（封口兜底）：首个媒体片提前拒绝，或整 part 收工后
             // 确认文件缺音轨。命中即删无音频文件、会话判 Failed、直接报错，
@@ -544,22 +643,39 @@ impl Engine {
             }
 
             // —— 结算本 part 的会话台账 ——
+            // 抖动空片没有任何可归档内容：判 `failed`，这样合并侧会按已判死
+            // 过滤掉它，不会把同一路径下的新片重复计入。
             let ended_at = Self::ts_ms();
-            let _ = self.repo.finish_session(
-                session.id,
-                ended_at,
-                bytes,
-                fragments,
-                SessionStatus::Completed,
-            );
+            let part_status = if jitter_empty {
+                SessionStatus::Failed
+            } else {
+                SessionStatus::Completed
+            };
+            let _ = self
+                .repo
+                .finish_session(session.id, ended_at, bytes, fragments, part_status);
             let _ = self.repo.update_session(session.id, |s| {
                 s.missing_seqs = part_missing;
                 s.gap_count = u64::from(part_gaps);
             });
 
             // —— 判断是否封口续录 ——
-            if sealed {
-                let last_seq = last_seq.unwrap_or(0);
+            if jitter_empty {
+                // 同一 part 号重开：不 seal、不推进序号，仅按预算重试。
+                // 重开出的这一片仍是「抖动续录」，必须继续标 `jitter`
+                // （part_no>0 时），否则合并分组会用常规 gap 阈值把它切出去。
+                if part_no > 0 {
+                    next_split_reason = SplitReason::Jitter.as_str();
+                }
+                interrupt_reason = None;
+                // 空片不产出任何素材，不能计入本场总量（否则 UI/台账虚高）。
+                total_fragments = total_fragments.saturating_sub(fragments);
+                total_bytes = total_bytes.saturating_sub(bytes);
+                finished_bytes.store(total_bytes, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            if sealed || resume_jitter {
+                let last_seq = last_seq.or(part_last_seq).unwrap_or(0);
                 // 先取本 part 已录时长（seal 会清零），累计给下一 part 续录基线。
                 accumulated_sec += part_duration_sec;
                 tracker.seal(Self::ts_ms());
@@ -654,7 +770,16 @@ impl Engine {
                 }
                 // 标记本次续录：下一 part 的 `open_session` 前，编排器若需再
                 // 走 `try_start`（例如 part 间发生重建），跳过 `start_gate`。
+                // 抖动续录也属于「同一场还在录」，同样跳过启动闸门。
                 self.rooms.set_split_continue(room_id, true);
+                next_split_reason = if sealed {
+                    SplitReason::Threshold.as_str()
+                } else {
+                    SplitReason::Jitter.as_str()
+                };
+                // 抖动已被 run 内续录吸收：不算一次「run 结束」，清掉中断标记，
+                // 避免最终收尾时误记 task_restart / interrupted 事件。
+                interrupt_reason = None;
                 continue;
             }
             // 非切分：run 真正结束，跳出循环。
@@ -830,5 +955,49 @@ mod split_jitter_tests {
             "不同房间应错开切分点"
         );
         assert_eq!(jittered_split_secs(0, "a"), 0, "0 表示不切分，不能抖动成 1");
+    }
+
+    #[test]
+    fn only_transient_stops_are_resumed_in_run() {
+        use super::jitter_resumable;
+        use vigilrec_capture::{SessionOutcome, StopReason};
+
+        let stopped = |reason| SessionOutcome::Stopped {
+            reason,
+            fragments: 1,
+            bytes: 1,
+        };
+        for r in [
+            StopReason::Stall,
+            StopReason::PlaylistErrors,
+            StopReason::PendingRetries,
+        ] {
+            assert_eq!(
+                jitter_resumable(&stopped(r)),
+                Some(r),
+                "{r:?} 应 run 内续录"
+            );
+        }
+        assert_eq!(
+            jitter_resumable(&stopped(StopReason::EmptyPlaylists)),
+            None,
+            "清单连续为空是真下播，不能续录"
+        );
+        assert_eq!(
+            jitter_resumable(&SessionOutcome::Cancelled {
+                fragments: 1,
+                bytes: 1
+            }),
+            None,
+            "用户取消不能续录"
+        );
+        assert_eq!(
+            jitter_resumable(&SessionOutcome::Ended {
+                fragments: 1,
+                bytes: 1
+            }),
+            None,
+            "正常下播不能续录"
+        );
     }
 }

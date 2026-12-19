@@ -1723,6 +1723,7 @@ mod tests {
             bytes: 1024,
             ended_ms: None,
             rollover: false,
+            jitter: false,
             declared_frags: 0,
             missing_frags: 0,
             timeline_start_ms: None,

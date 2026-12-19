@@ -118,6 +118,8 @@ impl Engine {
                     s.split_reason.as_deref(),
                     Some("discontinuity" | "interrupted")
                 );
+                // 抖动续录：允许更长的墙钟缺口并组，但不跨 rollover。
+                let jitter = s.split_reason.as_deref() == Some("jitter");
                 // 清单累计位置：`.idx` 首行的 `timeline_start_ms`（`docs/02` §4.3）。
                 // 只读首行——24h 单文件会话的台账有几万行，合并只要 part 起点。
                 // 旧台账没有该字段 / 非 HLS 协议时是 `None`，合并侧自动回落墙钟口径。
@@ -137,6 +139,7 @@ impl Engine {
                     // 真实墙钟结束时刻（对齐 girlscam 用 session.ended_ms 算分组 gap）。
                     ended_ms: s.ended_at,
                     rollover,
+                    jitter,
                     // 缺片守卫的输入：声明片数 = 实到 + 缺口（`docs/03` §4.3）。
                     declared_frags: s.segment_count.saturating_add(s.missing_seqs),
                     missing_frags: s.missing_seqs,
@@ -166,6 +169,7 @@ impl Engine {
                     bytes,
                     ended_ms: Some(last_end_ms),
                     rollover: false,
+                    jitter: false,
                     // 扫目录兜底拿不到缺口台账：声明片数未知，守卫不触发。
                     declared_frags: 0,
                     missing_frags: 0,

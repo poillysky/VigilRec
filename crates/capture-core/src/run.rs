@@ -217,6 +217,11 @@ pub struct PartFile {
     pub ended_ms: Option<i64>,
     /// 是否因流不连续而封口（合并时必须切组）。
     pub rollover: bool,
+    /// 是否由「过程抖动续录」开出（`split_reason = jitter`）。
+    ///
+    /// 抖动续录允许比常规阈值更长的墙钟缺口（CDN 恢复时间），合并分组时用
+    /// [`JITTER_GAP_TOLERANCE_SEC`] 放宽 gap 判据；但它**不切断合并组**。
+    pub jitter: bool,
     /// 清单声明分片总数（实到 + 缺口，来自会话台账 `segment_count + missing_seqs`）。
     ///
     /// `0` = 无台账 / 未知：合并前的缺片守卫据此跳过，不把「不知道」当成「没缺片」。
@@ -265,6 +270,10 @@ impl PartFile {
     /// 第 3 条必须用「结束→开始」而不是「开始→开始」：正常连续的 part
     /// 开始时刻间隔恒等于其时长，用开始时刻算的话阈值只能设成比片长还大，
     /// 等于这条判据失效。
+    ///
+    /// **抖动续录放宽**：`next.jitter = true` 时 gap 上限抬到
+    /// [`JITTER_GAP_TOLERANCE_SEC`]，避免 CDN 恢复的几十秒把同一次直播切成
+    /// 一堆小文件；仍不跨 `rollover` 拼接。
     pub fn continues_into(&self, next: &Self, gap_sec: f64) -> bool {
         if self.rollover {
             return false;
@@ -273,9 +282,14 @@ impl PartFile {
             return false;
         }
         let gap = (next.started_ms - self.end_ms()) as f64 / 1000.0;
+        let gap_limit = if next.jitter {
+            gap_sec.max(JITTER_GAP_TOLERANCE_SEC)
+        } else {
+            gap_sec
+        };
         // 轻微负值（时长按 EXTINF 累计、略大于墙钟）容忍 1s；更大负值说明
         // 时钟回拨或 part 乱序，不能拼。
-        (-1.0..=gap_sec).contains(&gap)
+        (-1.0..=gap_limit).contains(&gap)
     }
 }
 
@@ -301,6 +315,12 @@ pub enum GroupMode {
 
 /// 分组容差（`docs` 明确 10%）。
 pub const GROUP_TOLERANCE: f64 = 0.9;
+
+/// 抖动续录 part 允许的最大墙钟缺口（秒）。
+///
+/// 与 `app` 侧 `JITTER_MAX_GAP_MS`（180s）对齐：CDN 掉几十秒后恢复仍算同一次
+/// 直播，允许并进同一组合；超过这个缺口由 run 结束另行处理。
+pub const JITTER_GAP_TOLERANCE_SEC: f64 = 180.0;
 
 impl GroupMode {
     /// 由一组阈值构造 `Duration`（兼容既有调用；两个阈值都 `<=0` 时一组到底）。
@@ -570,6 +590,7 @@ mod tests {
             // 测试里默认不提供真实 ended，让 `end_ms` 走 started+duration 现算。
             ended_ms: None,
             rollover: false,
+            jitter: false,
             declared_frags: 0,
             missing_frags: 0,
             timeline_start_ms: None,
