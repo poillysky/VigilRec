@@ -71,6 +71,13 @@ impl NodePool {
     pub(crate) fn nodes_for_gid(&self, gid: u32) -> Vec<(String, u16)> {
         self.nodes.get(&gid).cloned().unwrap_or_default()
     }
+
+    /// 节点池里全部 dns 名（诊断用：定位「服务器改了下发名」）。
+    pub(crate) fn dns_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.dns.keys().cloned().collect();
+        v.sort();
+        v
+    }
 }
 
 type PoolCache = Mutex<Option<(Arc<NodePool>, Instant)>>;
@@ -80,20 +87,52 @@ fn pool_cache() -> &'static PoolCache {
     C.get_or_init(|| Mutex::new(None))
 }
 
-/// 进程级节点池（10 分钟缓存）：业务主机动态解析用，失败回退调用方的静态常量。
+/// 进程级节点池（10 分钟缓存）：业务主机动态解析用；刷新失败沿用旧快照。
+///
+/// **刷新失败不能直接返回空**：8003 是 UDP 引导，间歇性丢包/超时很常见
+/// （2026-12-19 12:41–12:52 实测连续 10 分钟拿不到池子，多彩 Agora 签发整条挂掉，
+/// 两个房间都卡在「连接中」）。只要进程里有过一份成功快照，刷新失败就沿用旧
+/// 快照（节点可能已轮换，但 `connect_any` 会逐候选试），比「零候选」好得多。
 pub(crate) fn pool_cached(timeout: Duration) -> Result<Arc<NodePool>, KiwiError> {
-    {
+    let cached = {
         let g = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((pool, at)) = g.as_ref() {
-            if at.elapsed() <= POOL_TTL {
-                return Ok(Arc::clone(pool));
-            }
+        g.as_ref().map(|(p, at)| (Arc::clone(p), *at))
+    };
+    if let Some((pool, at)) = &cached {
+        if at.elapsed() <= POOL_TTL {
+            return Ok(Arc::clone(pool));
         }
     }
+    match fetch_pool(timeout) {
+        Ok(pool) => {
+            let pool = Arc::new(pool);
+            store_pool(&pool);
+            Ok(pool)
+        }
+        Err(e) => match cached {
+            Some((stale, at)) => {
+                tracing::warn!(
+                    age_secs = at.elapsed().as_secs(),
+                    error = %e,
+                    "kiwi 节点池刷新失败，沿用旧快照"
+                );
+                Ok(stale)
+            }
+            None => Err(e),
+        },
+    }
+}
+
+/// 强制刷新节点池（绕过 TTL）：`connect_any` 在「零候选/全候选连不上」时再试一次。
+pub(crate) fn pool_refresh(timeout: Duration) -> Result<Arc<NodePool>, KiwiError> {
     let pool = Arc::new(fetch_pool(timeout)?);
-    let mut g = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
-    *g = Some((Arc::clone(&pool), vigilrec_config::clock::mono()));
+    store_pool(&pool);
     Ok(pool)
+}
+
+fn store_pool(pool: &Arc<NodePool>) {
+    let mut g = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some((Arc::clone(pool), vigilrec_config::clock::mono()));
 }
 
 /// 取本次会话的 8 字节 session；失败重试 3 轮，每轮有独立短超时。

@@ -123,9 +123,11 @@ pub const NACK_MAX_PAIRS: usize = crate::params::NACK_MAX_PAIRS;
 pub const TICKET_RETRY_WINDOW_SECS: u64 = 35;
 /// 进房后多久就提前刷新 token（秒）。
 ///
-/// 平台 token 寿命约 60s，网关在剩余约 30s 时发 `will_expire`。热备续期要留出
-/// 「刷新 + AP 选路 + join + 等首个 IDR」的窗口，提前到剩余约 25s 开始；
-/// 拉得太晚会让热备还没就绪旧连接就已经到期。
+/// 这是**兜底节奏**，不是 token 的真实寿命：2026-12-07 的交接记录里出现过
+/// 「某平台 token 约 60s、网关提前 30s 发 `will_expire`」，但当前线上 kiwi
+/// 签发的 007e token 实测是 24h（缓存 `expire=签发+24h`；59 分钟连续录制期间
+/// 网关一次 `will_expire` 都没发）。所以实际是否安排这次刷新由
+/// `run.rs::early_refresh_deadline` 按 token 剩余寿命决定：>5 分钟不安排。
 pub const EARLY_REFRESH_SECS: u64 = 35;
 /// 收尾时等收流协程退出的上限（秒）。
 pub const DRAIN_TIMEOUT_SECS_U64: u64 = DRAIN_TIMEOUT_SECS;

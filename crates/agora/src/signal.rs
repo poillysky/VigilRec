@@ -720,18 +720,66 @@ pub fn parse_ap_ticket(body: &str) -> Result<String, String> {
 
 /// 解析 AccessToken2 的过期时间（Unix 秒），仅用于诊断（不输出 token 本体）。
 ///
-/// AccessToken2 结构：`"007" + base64(appId[32] + expire_be[4] + salt[32] + ...)`。
-/// 续期被网关回 `error_code=110` 时，用它判断平台发的新 token 是否真的把
-/// 过期时间往后延了——同过期时间换签名是无效续期。
+/// 线上 `007e` token 是 **zlib 压缩**过的：`"007" + base64(zlib(appId + 时间戳 + TTL + 盐 …))`，
+/// 直接按 `[32..36]` 读会得到 1970/2055 之类垃圾年份（旧实现就踩了这个坑）。
+/// 这里先解压，再在载荷里找 32 字节 hex 形式的 appId，紧跟着 8 字节是
+/// `issue_ts` 与 `ttl` 秒数（kiwi 实测小端，官方库是大端，两种都认），
+/// 过期时间 = `issue_ts + ttl`；实测 kiwi 签发为 `issue + 86400`（24h）。
+///
+/// 未压缩的简化布局（appId(32) + 绝对过期 BE32 + salt）仍按旧规则兜底。
 #[must_use]
 pub fn token_expire_at(token: &str) -> Option<i64> {
     let raw = base64_decode(token.strip_prefix("007")?)?;
+    // zlib 头固定 `78 9c` / `78 01` / `78 da`，首字节 0x78 即压缩载荷。
+    let raw = if raw.first() == Some(&0x78) {
+        let mut out = Vec::new();
+        let mut d = flate2::read::ZlibDecoder::new(raw.as_slice());
+        std::io::Read::read_to_end(&mut d, &mut out).ok()?;
+        out
+    } else {
+        raw
+    };
+    if let Some(ts) = expire_from_appid_ts(&raw) {
+        return Some(ts);
+    }
     if raw.len() < 36 {
         return None;
     }
     Some(i64::from(u32::from_be_bytes([
         raw[32], raw[33], raw[34], raw[35],
     ])))
+}
+
+/// 压缩载荷里 `appId(32 hex) + issue_ts + ttl` 布局的过期时间。
+fn expire_from_appid_ts(raw: &[u8]) -> Option<i64> {
+    let now = vigilrec_config::clock::wall_secs();
+    let last = raw.len().checked_sub(40)?;
+    for i in 0..=last {
+        let appid = &raw[i..i + 32];
+        if !appid.iter().all(u8::is_ascii_hexdigit) {
+            continue;
+        }
+        let b = &raw[i + 32..i + 40];
+        let le = (
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        );
+        let be = (
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+        );
+        for (issue, ttl) in [le, be] {
+            let (issue, ttl) = (i64::from(issue), i64::from(ttl));
+            // issue 必须落在近 7 天~未来 1 天，ttl 在 1 分钟~7 天：同时满足才算
+            // 命中，避免把随机盐或十六进制串误判成时间戳。
+            if (now - 7 * 86_400..=now + 86_400).contains(&issue)
+                && (60..=7 * 86_400).contains(&ttl)
+            {
+                return Some(issue + ttl);
+            }
+        }
+    }
+    None
 }
 
 /// 解码 base64（同时接受 URL-safe 字符）。
@@ -1812,6 +1860,49 @@ mod tests {
         let t = "007QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEAAA4QQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
         assert_eq!(token_expire_at(t), Some(3600));
         assert_eq!(token_expire_at("not-a-token"), None);
+    }
+
+    /// 线上 `007e` 是 zlib 压缩的 `appId + issue(LE) + ttl(LE)`；
+    /// 必须解出 `issue + ttl`（kiwi 实测 86400 = 24h）。
+    #[test]
+    fn compressed_access_token_expiry_is_decoded() {
+        let issue = u32::try_from(vigilrec_config::clock::wall_secs()).unwrap();
+        let mut payload = b"84437b2ceb75422ab1f7df9c2689241d".to_vec();
+        payload.extend_from_slice(&issue.to_le_bytes());
+        payload.extend_from_slice(&86_400u32.to_le_bytes());
+        payload.extend_from_slice(&[0x5au8; 32]);
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, &payload).unwrap();
+        let comp = enc.finish().unwrap();
+        let token = format!("007{}", base64_encode(&comp));
+        assert_eq!(
+            token_expire_at(&token),
+            Some(i64::from(issue) + 86_400),
+            "压缩 token 必须按 issue+ttl 解出 24h 过期时间"
+        );
+    }
+
+    /// 测试用 base64（标准字母表，带 `=` 填充）。
+    fn base64_encode(data: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b = [
+                chunk[0],
+                chunk.get(1).copied().unwrap_or(0),
+                chunk.get(2).copied().unwrap_or(0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            let idx = [(n >> 18) & 63, (n >> 12) & 63, (n >> 6) & 63, n & 63];
+            let keep = chunk.len() + 1;
+            for k in idx.iter().take(keep) {
+                out.push(char::from(T[usize::try_from(*k).unwrap_or(0)]));
+            }
+            for _ in keep..4 {
+                out.push('=');
+            }
+        }
+        out
     }
 
     #[test]

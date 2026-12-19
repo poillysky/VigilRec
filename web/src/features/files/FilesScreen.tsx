@@ -494,7 +494,7 @@ export function FilesScreen() {
                 >
                   <span
                     className={cn(
-                      'flex shrink-0 items-center justify-center overflow-hidden rounded-[12px]',
+                      'flex shrink-0 items-center justify-center overflow-hidden rounded-[6px]',
                       e.is_dir ? 'h-10 w-10' : 'h-10 bg-[#f0eefc] text-[#6b5bd2]',
                     )}
                     style={e.is_dir ? undefined : { width: thumbWidthFor(e.path) }}

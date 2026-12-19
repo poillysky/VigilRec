@@ -60,22 +60,42 @@ fn node_name(endpoint: &KiwiEndpoint) -> Option<&'static str> {
 ///
 /// 2026-12-18 v38：静态 9648 兜底地址（kiwi.host/port）已删 —— 地址只走节点池
 /// （8003 引导 → `kiwi_go` gid==67 候选）。
+///
+/// **零候选必须能说清原因**：旧实现把 `pool_cached` 的错误吞成空 Vec，
+/// 最终只剩一句「kiwi 没有可用候选地址」，无法区分「引导失败 / 服务器改了下发名 /
+/// gid 下没节点」——2026-12-19 线上就因此排查困难。这里逐层告警。
 pub(crate) fn resolve_candidates(endpoint: &KiwiEndpoint, timeout: Duration) -> Vec<(String, u16)> {
-    let mut out: Vec<(String, u16)> = Vec::new();
-    if let Some(name) = node_name(endpoint) {
-        if let Ok(pool) = super::bootstrap::pool_cached(timeout) {
-            if let Some((gid, _)) = pool.dns_pair(name) {
-                // 系统里同名 gid 可能对应多个 node，全取（HashMap<u32,(ip,port)> 只有一条，
-                // 这里仍把其它同 gid 名字的节点也考虑进来——见 NodePool::nodes_for_gid）。
-                for (ip, port) in pool.nodes_for_gid(gid) {
-                    if !out.contains(&(ip.clone(), port)) {
-                        out.push((ip, port));
-                    }
-                }
-            }
+    let Some(name) = node_name(endpoint) else {
+        tracing::warn!(
+            route_id = endpoint.route_id,
+            "kiwi 端点没有对应节点池 dns 名"
+        );
+        return Vec::new();
+    };
+    match super::bootstrap::pool_cached(timeout) {
+        Ok(pool) => candidates_from_pool(&pool, name),
+        Err(e) => {
+            tracing::warn!(dns = name, error = %e, "kiwi 节点池获取失败，无候选地址");
+            Vec::new()
         }
     }
-    out
+}
+
+/// 从一份节点池快照里挑某 dns 名的全部候选节点（缺项时给出明确告警）。
+fn candidates_from_pool(pool: &super::bootstrap::NodePool, name: &str) -> Vec<(String, u16)> {
+    let Some((gid, _)) = pool.dns_pair(name) else {
+        tracing::warn!(
+            dns = name,
+            dns_names = ?pool.dns_names(),
+            "kiwi 节点池缺少该 dns 名（服务器可能改了下发名）"
+        );
+        return Vec::new();
+    };
+    let nodes = pool.nodes_for_gid(gid);
+    if nodes.is_empty() {
+        tracing::warn!(dns = name, gid, "kiwi 节点池该 gid 下没有节点");
+    }
+    nodes
 }
 
 /// 一次 kiwi WS 会话。
@@ -159,19 +179,41 @@ impl WsClient {
         endpoint: KiwiEndpoint,
         try_timeout: Duration,
     ) -> Result<Self, KiwiError> {
-        let candidates = resolve_candidates(&endpoint, try_timeout);
         let mut last: Option<KiwiError> = None;
-        for (host, port) in candidates {
-            let mut c = match Self::new_at(jwt, session, endpoint.clone(), host.clone(), port) {
-                Ok(c) => c,
-                Err(e) => {
-                    last = Some(e);
-                    continue;
+        let mut tried: Vec<(String, u16)> = Vec::new();
+        // 两轮：先用手上（可能是 10 分钟缓存/旧快照）的候选；全部连不上/零候选时
+        // 强制刷新一次节点池再试。节点池每轮都会轮换，缓存的旧节点很可能已下线。
+        for round in 0..2 {
+            let candidates = if round == 0 {
+                resolve_candidates(&endpoint, try_timeout)
+            } else {
+                match super::bootstrap::pool_refresh(try_timeout) {
+                    Ok(pool) => match node_name(&endpoint) {
+                        Some(name) => candidates_from_pool(&pool, name),
+                        None => Vec::new(),
+                    },
+                    Err(e) => {
+                        last = Some(e);
+                        break;
+                    }
                 }
             };
-            match c.connect(try_timeout) {
-                Ok(()) => return Ok(c),
-                Err(e) => last = Some(e),
+            for (host, port) in candidates {
+                if tried.contains(&(host.clone(), port)) {
+                    continue;
+                }
+                tried.push((host.clone(), port));
+                let mut c = match Self::new_at(jwt, session, endpoint.clone(), host.clone(), port) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last = Some(e);
+                        continue;
+                    }
+                };
+                match c.connect(try_timeout) {
+                    Ok(()) => return Ok(c),
+                    Err(e) => last = Some(e),
+                }
             }
         }
         Err(last.unwrap_or_else(|| KiwiError::msg("kiwi 没有可用候选地址")))

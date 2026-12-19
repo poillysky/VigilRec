@@ -30,6 +30,36 @@ use super::signal::{
 use super::split::{concat_muxed, emit_ready_parts, mux_all_parts, place_segments};
 use super::{NACK_INTERVAL_MS, NACK_MAX_PAIRS};
 
+/// token 剩余寿命超过它就不安排「进房 35s 提前刷新」。
+///
+/// 这个提前刷新是为「平台 token 只有约 60s、网关提前 30s 发 `will_expire`」的
+/// 场景准备的（见 [`EARLY_REFRESH_SECS`]）。kiwi 签发的 007e token 寿命是 24h，
+/// 按 35s 去刷新只会拿到同一枚缓存 token，白打一次平台接口并刷一条
+/// 「平台仍返回同一枚 token」的 WARN。剩余寿命充足时改为依赖网关的
+/// `will_expire` 事件（长 token 通常不会发）。
+const EARLY_REFRESH_LONG_TOKEN_SECS: i64 = 300;
+
+/// 是否/何时安排一次提前刷新。
+///
+/// - token 解析不出过期时间（未知格式）：保守按老行为，35s 后刷新；
+/// - 剩余寿命 > [`EARLY_REFRESH_LONG_TOKEN_SECS`]：不安排；
+/// - 否则 35s 后刷新（短 token 的正常续期节奏）。
+fn early_refresh_deadline(token: &str) -> Option<tokio::time::Instant> {
+    let Some(exp) = crate::signal::token_expire_at(token) else {
+        return Some(tokio::time::Instant::now() + Duration::from_secs(EARLY_REFRESH_SECS));
+    };
+    let now = vigilrec_config::clock::wall_secs();
+    let remaining = exp - now;
+    if remaining > EARLY_REFRESH_LONG_TOKEN_SECS {
+        tracing::debug!(
+            remaining_secs = remaining,
+            "token 剩余寿命充足，不安排提前刷新"
+        );
+        return None;
+    }
+    Some(tokio::time::Instant::now() + Duration::from_secs(EARLY_REFRESH_SECS))
+}
+
 /// 一轮连接的结束方式（`record` 的外层重进房循环用它区分）。
 #[derive(Debug, Clone, Copy)]
 pub(super) enum RoundEnd {
@@ -218,9 +248,10 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
             // 热备切换后若音频超前墙钟，跳过若干个包把漂移夹回 ±30ms。
             let mut skip_audio_packets = 0u32;
             // 提前续期：旧连接还在正常收流时就并行准备下一条连接（热备），
-            // 拿到新身份后不必等 `will_expire` 再动手。
+            // 拿到新身份后不必等 `will_expire` 再动手；长寿命 token 不安排
+            // （见 [`early_refresh_deadline`]）。
             let mut early_refresh_at: Option<tokio::time::Instant> =
-                Some(tokio::time::Instant::now() + Duration::from_secs(EARLY_REFRESH_SECS));
+                early_refresh_deadline(&plan.token);
             // 本轮是否已成功发出 renew_token（网关的 will_expire 可能晚于续期到达）。
             let mut renewed_ok = false;
 
@@ -580,7 +611,20 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                         let uid_changed = p.uid_str != plan.uid_str;
                         tracing::info!(token_changed, uid_changed, "平台 token 已刷新");
                         if !token_changed && !uid_changed {
-                            tracing::warn!("平台仍返回同一枚 token，等待到期后重进房");
+                            // 长寿命 token（kiwi 签发 24h）刷新必然同枚：这不是异常，
+                            // 只是平台端缓存没变，降到 info，别按告警刷屏。
+                            let now_secs = vigilrec_config::clock::wall_secs();
+                            let remaining =
+                                crate::signal::token_expire_at(&plan.token).map(|e| e - now_secs);
+                            match remaining {
+                                Some(r) if r > EARLY_REFRESH_LONG_TOKEN_SECS => tracing::info!(
+                                    remaining_secs = r,
+                                    "平台刷新返回同一枚长寿命 token，按到期时间续期"
+                                ),
+                                _ => {
+                                    tracing::warn!("平台仍返回同一枚 token，等待到期后重进房")
+                                }
+                            }
                             continue;
                         }
                         // 应用新身份：Swag(475) 每次刷新会换一枚新的匿名 uid，
@@ -836,8 +880,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     now + Duration::from_secs(FIRST_FRAME_TIMEOUT_SECS);
                                 publisher_deadline =
                                     now + Duration::from_secs(NO_PUBLISHER_TIMEOUT_SECS);
-                                early_refresh_at =
-                                    Some(now + Duration::from_secs(EARLY_REFRESH_SECS));
+                                early_refresh_at = early_refresh_deadline(&plan.token);
                                 tracing::info!(
                                     uid = sess.join_uid,
                                     bytes = video.bytes,

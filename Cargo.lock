@@ -3805,6 +3805,7 @@ name = "vigilrec-agora"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "flate2",
  "futures-util",
  "rand 0.8.8",
  "rtc",
