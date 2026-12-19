@@ -318,9 +318,9 @@ pub const GROUP_TOLERANCE: f64 = 0.9;
 
 /// 抖动续录 part 允许的最大墙钟缺口（秒）。
 ///
-/// 与 `app` 侧 `JITTER_MAX_GAP_MS`（180s）对齐：CDN 掉几十秒后恢复仍算同一次
-/// 直播，允许并进同一组合；超过这个缺口由 run 结束另行处理。
-pub const JITTER_GAP_TOLERANCE_SEC: f64 = 180.0;
+/// 与 `app` 侧 `JITTER_MAX_GAP_MS`（600s）对齐：CDN 掉几十秒到几分钟后恢复仍算
+/// 同一次直播，允许并进同一组合；超过这个缺口由 run 结束另行处理。
+pub const JITTER_GAP_TOLERANCE_SEC: f64 = 600.0;
 
 impl GroupMode {
     /// 由一组阈值构造 `Duration`（兼容既有调用；两个阈值都 `<=0` 时一组到底）。

@@ -12,13 +12,17 @@ use vigilrec_task::TaskSet;
 /// HLS/DASH 的 `stall` / `playlist_errors` / `pending_retries` 多数是 CDN 边缘
 /// 抖动或清单短暂停更，主播并没有下播。旧行为直接结束 run，调度器重新拉起
 /// 就是一个小文件；这里改为 run 内续录，只有连续抖动超过预算才真正结束。
-const JITTER_MAX_ATTEMPTS: u32 = 8;
+///
+/// 预算按 SOOP 这类「间歇推流」源标定：主播端每 30–60s 断续一次很常见，
+/// 8 次 / 180s 会在两分钟内耗尽、把一次直播切成好几个 run（= 好几个小文件）。
+/// 现在放宽到 20 次 / 10 分钟；真下播走 `empty_playlists`，不靠这条预算兜底。
+const JITTER_MAX_ATTEMPTS: u32 = 20;
 
 /// 抖动续录：连续抖动累计等待上限（毫秒）。
 ///
 /// 超过它说明不是「过程抖动」而是真断流，结束 run 交给调度器按平台退避重开，
 /// 避免在主播已下播时无限续录出一个超长空洞文件。
-const JITTER_MAX_GAP_MS: u64 = 180_000;
+const JITTER_MAX_GAP_MS: u64 = 600_000;
 
 /// 单 part 实际写出这么多秒，视为链路已恢复，抖动预算清零。
 const JITTER_HEALTHY_SECS: f64 = 30.0;
