@@ -94,6 +94,13 @@ pub struct SessionRunner {
     /// **只在常规轮询更新**：重拉时要么同 URL（累加失败）、要么换 URL（清零），
     /// 绝不能把「正常直播每轮同一个 URL」误判成失败。
     last_playlist_url: Option<String>,
+    /// 上一轮清单的 `#EXT-X-MEDIA-SEQUENCE`，用于识别「回退 / 大跳号」。
+    last_media_sequence: Option<u64>,
+    /// 上一次「回退 / 大跳号复核」的时刻（墙钟毫秒，限频用）。
+    last_verify_ms: u64,
+    /// 上一次成功拉清单的 host。换 host = 换了边缘节点，序号体系可能完全不同，
+    /// 必须重置水位线，而不是当成「序号回退」。
+    last_source_host: Option<String>,
     /// 已写出的 init 段 URL（同一 init 只写一次；变更点前重写）。
     sent_init: Option<String>,
     /// 当前生效的 init URL（按清单行推进，跨拍沿用）。
@@ -206,6 +213,9 @@ impl SessionRunner {
             headers: Vec::new(),
             reorder: ReorderBuffer::new(),
             last_playlist_url: None,
+            last_media_sequence: None,
+            last_verify_ms: 0,
+            last_source_host: None,
             audio_missing: None,
             sent_init: None,
             cur_init_url: None,

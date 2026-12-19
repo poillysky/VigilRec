@@ -21,6 +21,22 @@ use super::{
     SessionRunner, ACTIVE_DOWNLOAD_POLL_MS,
 };
 
+/// 清单 `#EXT-X-MEDIA-SEQUENCE` 一次前进超过该值，就先怀疑拿到的是「另一份/
+/// 被缓存的清单」，复核一次再当真。
+const PLAYLIST_JUMP_TOLERANCE: u64 = 120;
+
+/// 复核的最小间隔（墙钟毫秒）：异常源不该把清单请求数翻倍。
+const PLAYLIST_VERIFY_MIN_INTERVAL_MS: u64 = 30_000;
+
+/// 取 URL 的 host（小写，含端口）；解析不出返回 `None`。
+///
+/// 只用来判断「是否换了边缘节点」，为此引 `url` 依赖不值得。
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r)?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
 /// 一个分片任务的回报（含 init 世代快照）。
 #[derive(Debug)]
 struct JobReport {
@@ -107,7 +123,23 @@ async fn run_job(
     }
 }
 
+/// 判定清单序号是否可疑且已过复核限频（纯函数，便于单测）。
+fn playlist_verify_due(prev: Option<u64>, cur: u64, last_verify_ms: u64, now_ms: u64) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
+    let suspicious = cur < prev || cur.saturating_sub(prev) > PLAYLIST_JUMP_TOLERANCE;
+    suspicious && now_ms.saturating_sub(last_verify_ms) >= PLAYLIST_VERIFY_MIN_INTERVAL_MS
+}
+
 impl SessionRunner {
+    /// 本轮清单序号是否可疑（回退 / 大跳号），且已过复核限频。
+    ///
+    /// 只做判定，不改状态；调用方负责记账 `last_verify_ms` 并用复核结果覆盖。
+    fn playlist_needs_verify(&self, cur: u64, now_ms: u64) -> bool {
+        playlist_verify_due(self.last_media_sequence, cur, self.last_verify_ms, now_ms)
+    }
+
     /// 真实录制轮次结算：L2 六类语义 → L1 三态 → 判停线。
     ///
     /// `into_outcome` 把本轮分片数/字节数带进 `Progress`，把三类失败带进
@@ -374,9 +406,49 @@ impl SessionRunner {
             };
 
             let fetched = match fetched {
-                Ok(f) => {
+                Ok(mut f) => {
                     // 清单真的拉到了：这才算恢复，清清单失败线。
                     self.stops.on_playlist_fetched();
+                    // 序号回退 / 大跳号先怀疑「CDN 缓存了旧窗口」：带 no-cache 立即
+                    // 重取同一地址一次，以第二次为准（限频，异常源不翻倍请求）。
+                    if self.playlist_needs_verify(f.playlist.media_sequence, clock) {
+                        self.last_verify_ms = clock;
+                        if let Ok(again) = self.source.fetch().await {
+                            if again.url == f.url {
+                                tracing::debug!(
+                                    first = f.playlist.media_sequence,
+                                    again = again.playlist.media_sequence,
+                                    "清单序号异常，已复核一次"
+                                );
+                                f = again;
+                            }
+                        }
+                    }
+                    // 换 host = 换了边缘节点：不同边缘的 live 窗口序号并不同步，
+                    // 必须重置序号水位线（不判回退、不补洞），否则正常换节点会被
+                    // 记成「分片序号回退 / 清单跳号」。
+                    let host = url_host(&f.url);
+                    if let (Some(now_host), Some(prev_host)) =
+                        (host.as_deref(), self.last_source_host.as_deref())
+                    {
+                        if now_host != prev_host {
+                            tracing::info!(
+                                from = prev_host,
+                                to = now_host,
+                                "清单 host 变化（换边缘），重置序号水位线"
+                            );
+                            self.generation = self.generation.wrapping_add(1);
+                            if let Some(first) = f.playlist.segments.first().map(|s| s.seq) {
+                                self.reorder.rebaseline(first);
+                                self.ordered.rebaseline(first);
+                            }
+                            queued.clear();
+                            pending_jobs.clear();
+                            self.last_media_sequence = None;
+                        }
+                    }
+                    self.last_source_host = host;
+                    self.last_media_sequence = Some(f.playlist.media_sequence);
                     // 常规轮询才更新基线；重拉的比较在上面单独做。
                     self.last_playlist_url = Some(f.url.clone());
                     // 目标时长是「缺失序号按多少补」的唯一依据，每轮跟着清单走
@@ -871,5 +943,42 @@ impl SessionRunner {
             vigilrec_task::TaskSet::process_global()
                 .spawn("capture-fetch", async move { src.fetch().await }),
         );
+    }
+}
+
+#[cfg(test)]
+mod playlist_guard_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{playlist_verify_due, url_host, PLAYLIST_JUMP_TOLERANCE};
+
+    #[test]
+    fn url_host_strips_scheme_and_path() {
+        assert_eq!(
+            url_host("https://CDN.Example.com:8443/live/x.m3u8?token=a").as_deref(),
+            Some("cdn.example.com:8443")
+        );
+        assert_eq!(url_host("rtmp://x/live").as_deref(), Some("x"));
+        assert_eq!(url_host("not-a-url"), None);
+    }
+
+    /// 只有「回退 / 大跳号」且过了限频才复核；正常前进与非可疑前进都不复核。
+    #[test]
+    fn verify_only_on_backwards_or_huge_jump() {
+        // 正常前进（窗口大小量级）不复核。
+        assert!(!playlist_verify_due(Some(100), 102, 0, 60_000));
+        // 回退 → 复核。
+        assert!(playlist_verify_due(Some(100), 90, 0, 60_000));
+        // 大跳号 → 复核。
+        assert!(playlist_verify_due(
+            Some(100),
+            100 + PLAYLIST_JUMP_TOLERANCE + 1,
+            0,
+            60_000
+        ));
+        // 限频期内不重复复核。
+        assert!(!playlist_verify_due(Some(100), 90, 60_000, 60_500));
+        // 首轮没有基线，不复核。
+        assert!(!playlist_verify_due(None, 1, 0, 60_000));
     }
 }

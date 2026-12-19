@@ -299,8 +299,31 @@ pub struct HttpPlaylistSource {
     /// 首次选档是否已完成。窗口只作用于第一次选档：录制中重选必须立刻出结果，
     /// 否则一次清单轮询被拖住就是实打实的缺口。
     first_selection_done: AtomicBool,
+    /// 竞速闸门：正常轮询走单腿（稳定同一边缘），首轮 / 连续失败才启用跨 TLD 竞速。
+    race_gate: Mutex<RaceGate>,
     /// 档位等待结果回调（装配层据此发事件）。
     quality_notice: Option<QualityNoticeFn>,
+}
+
+/// 清单竞速闸门。
+///
+/// 跨 TLD 竞速能绕开单节点故障，但**每轮都竞速**意味着每轮可能落到不同边缘：
+/// 同一直播在不同边缘上的 `EXT-X-MEDIA-SEQUENCE` 并不同步，混着取就会表现为
+/// 「分片序号回退 / 清单跳号」。因此只在首轮选路与连续失败时才竞速。
+#[derive(Debug, Clone, Copy, Default)]
+struct RaceGate {
+    /// 是否成功拉到过清单。
+    first_done: bool,
+    /// 连续失败次数。
+    failures: u32,
+}
+
+/// 连续失败多少次才允许跨 TLD 竞速换边缘。
+const RACE_AFTER_FAILURES: u32 = 3;
+
+/// 是否允许跨 TLD 竞速（纯函数，便于单测）。
+fn should_race(g: &RaceGate) -> bool {
+    !g.first_done || g.failures >= RACE_AFTER_FAILURES
 }
 
 /// 已钉住的变体。
@@ -406,6 +429,7 @@ impl HttpPlaylistSource {
             pin: Mutex::new(None),
             quality_wait: QualityWait::OFF,
             first_selection_done: AtomicBool::new(false),
+            race_gate: Mutex::new(RaceGate::default()),
             quality_notice: None,
         }
     }
@@ -489,9 +513,17 @@ impl HttpPlaylistSource {
 
     /// 拉一个清单文本。
     async fn fetch_text(&self, url: &str) -> Result<String, IngestError> {
-        let mut headers = self.headers.clone();
-        headers.push(("Accept".into(), PLAYLIST_ACCEPT.into()));
-        let resp = match &self.racer {
+        let headers = self.playlist_headers();
+        // 竞速策略：首轮或连续失败 `RACE_AFTER_FAILURES` 次才允许跨 TLD 竞速。
+        // 正常轮询必须走单腿——不同边缘节点的 live 窗口序号不同步，每轮随机
+        // 落到不同节点就会表现为「分片序号回退 / 清单跳号」。
+        let race_now = should_race(&self.race_gate.lock());
+        let racer = if race_now {
+            self.racer.as_ref().filter(|_| self.candidates.is_some())
+        } else {
+            None
+        };
+        let resp = match racer {
             Some(racer) => {
                 let cands = self.candidates.as_ref().map(|f| f(url)).unwrap_or_default();
                 if cands.is_empty() {
@@ -527,6 +559,7 @@ impl HttpPlaylistSource {
                 .map_err(|e| IngestError::Transport(e.to_string()))?,
         };
         if !resp.is_success() {
+            self.note_fetch(false);
             return Err(IngestError::Transport(format!(
                 "清单 {} 返回 {}",
                 crate::hls::short_url(url),
@@ -534,13 +567,50 @@ impl HttpPlaylistSource {
             )));
         }
         if resp.body.len() > MAX_PLAYLIST_BYTES {
+            self.note_fetch(false);
             return Err(IngestError::Playlist(format!(
                 "清单超过 {} 字节上限",
                 MAX_PLAYLIST_BYTES
             )));
         }
-        resp.text()
-            .map_err(|e| IngestError::Transport(format!("清单解码失败: {e}")))
+        let text = resp
+            .text()
+            .map_err(|e| IngestError::Transport(format!("清单解码失败: {e}")))?;
+        self.note_fetch(true);
+        Ok(text)
+    }
+
+    /// 清单请求头：禁缓存是硬要求。
+    ///
+    /// live 清单一旦被 CDN 边缘/中间代理缓存几秒，我们就会反复拿到同一份旧窗口，
+    /// 表现为「清单不更新（stall）」「分片序号回退 / 清单跳号」。参考
+    /// `refs/bigo-live-recorder` 对清单强制要求 `Cache-Control: no-cache`
+    /// （其恢复测试甚至断言缺这个头会失败）。平台注入的同名头先剔除再补，
+    /// 避免重复头被网关按第一个值处理。
+    fn playlist_headers(&self) -> Headers {
+        let mut headers: Headers = self
+            .headers
+            .iter()
+            .filter(|(k, _)| {
+                !k.eq_ignore_ascii_case("cache-control") && !k.eq_ignore_ascii_case("pragma")
+            })
+            .cloned()
+            .collect();
+        headers.push(("Accept".into(), PLAYLIST_ACCEPT.into()));
+        headers.push(("Cache-Control".into(), "no-cache".into()));
+        headers.push(("Pragma".into(), "no-cache".into()));
+        headers
+    }
+
+    /// 记录一次清单拉取结果，驱动竞速闸门。
+    fn note_fetch(&self, ok: bool) {
+        let mut g = self.race_gate.lock();
+        if ok {
+            g.first_done = true;
+            g.failures = 0;
+        } else {
+            g.failures = g.failures.saturating_add(1);
+        }
     }
 }
 
@@ -1235,6 +1305,53 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use vigilrec_net::{ChunkSink, HttpResponse, NetError, StreamHead};
+
+    /// 清单请求头必须带 `no-cache`，且平台注入的同名头被剔除（不出现重复值）。
+    #[test]
+    fn playlist_headers_force_no_cache_and_dedupe() {
+        let src = HttpPlaylistSource::new(
+            Arc::new(FakeClient::new()),
+            "https://cdn/x.m3u8",
+            vec![
+                ("Cache-Control".to_string(), "max-age=60".to_string()),
+                ("User-Agent".to_string(), "ua".to_string()),
+            ],
+            VariantPolicy::First,
+        );
+        let headers = src.playlist_headers();
+        let all = |name: &str| -> Vec<&str> {
+            headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(
+            all("cache-control"),
+            vec!["no-cache"],
+            "必须覆盖为 no-cache"
+        );
+        assert_eq!(all("pragma"), vec!["no-cache"]);
+        assert_eq!(all("user-agent"), vec!["ua"], "其余平台头原样保留");
+    }
+
+    /// 竞速只在首轮或连续失败后才启用；正常轮询必须单腿（稳定同一边缘）。
+    #[test]
+    fn race_gate_only_opens_on_first_or_after_failures() {
+        assert!(should_race(&RaceGate::default()), "首轮允许竞速选路");
+        assert!(!should_race(&RaceGate {
+            first_done: true,
+            failures: 0
+        }));
+        assert!(!should_race(&RaceGate {
+            first_done: true,
+            failures: RACE_AFTER_FAILURES - 1
+        }));
+        assert!(should_race(&RaceGate {
+            first_done: true,
+            failures: RACE_AFTER_FAILURES
+        }));
+    }
 
     /// 固定应答的假客户端。
     #[derive(Default)]
