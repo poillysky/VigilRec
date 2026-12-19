@@ -320,13 +320,25 @@ impl StopLines {
         self.playlist_refresh_failures >= self.max_playlist_failures
     }
 
-    /// 重解析拿到**不同** URL：清单线清零，不刷新 `last_progress`。
+    /// 重解析拿到**不同** URL：清单线**不清零**，也不刷新 `last_progress`。
     ///
-    /// 对齐参考：换 URL 不等于数据流得进来，只有真正写盘才算进展。
+    /// 换 URL 不等于数据流得进来：CDN 会对同一路流反复下发仅签名不同的
+    /// 新地址（`txSecret`/`txTime`），若把「换到新 URL」当恢复，就会形成
+    /// 「失败 → 换签名 → 清零 → 再失败」的无限空转——既不判停也不产出
+    /// （实测 baoyu 房间如此卡成 0 字节）。真正算恢复的只有两条：
+    /// 清单拉取成功（[`Self::on_playlist_fetched`]）与确实写盘
+    /// （[`Self::on_written`]）。
     pub fn on_playlist_swapped(&mut self) {
-        self.playlist_refresh_failures = 0;
         self.empty_rounds = 0;
         self.pending_retries = 0;
+    }
+
+    /// 清单**真正拉取成功**：清零清单失败线。
+    ///
+    /// 只有它和 [`Self::on_written`] 能把 [`Self::on_playlist_refresh_failure`]
+    /// 累计的失败数清掉；重解析换 URL 不算（见 [`Self::on_playlist_swapped`]）。
+    pub fn on_playlist_fetched(&mut self) {
+        self.playlist_refresh_failures = 0;
     }
 
     /// 单轮结算：更新计数器并给出动作。
@@ -405,9 +417,11 @@ impl StopLines {
                 }
             }
             RoundKind::PlaylistSwapped => {
-                // 换到新 URL：清单线清零，但**不刷新 last_progress**
-                self.playlist_refresh_failures = 0;
+                // 换到新 URL **不是恢复**：清单失败线保留（CDN 会反复下发仅签名
+                // 不同的地址，清零就等于无限重试）；只清空轮/待重试，且仍不刷新
+                // `last_progress`。
                 self.empty_rounds = 0;
+                self.pending_retries = 0;
             }
             RoundKind::Downloaded
             | RoundKind::PendingRetry
@@ -810,12 +824,21 @@ mod tests {
     }
 
     #[test]
-    fn swapped_url_clears_playlist_failures() {
+    fn swapped_url_keeps_playlist_failures_until_fetch_ok() {
+        // CDN 对同一路流反复下发仅签名不同的地址：换 URL 不能把失败线清零，
+        // 否则「失败→换签名→清零→再失败」会无限空转（baoyu 0 字节卡死）。
         let mut s = StopLines::new(0);
         s.observe(RoundKind::PlaylistSameUrl, 0);
         s.observe(RoundKind::PlaylistSameUrl, 0);
         assert_eq!(s.playlist_refresh_failures(), 2);
         s.observe(RoundKind::PlaylistSwapped, 0);
+        assert_eq!(
+            s.playlist_refresh_failures(),
+            2,
+            "换到新 URL 不是恢复，失败线必须保留"
+        );
+        // 只有清单真正拉取成功才清零。
+        s.on_playlist_fetched();
         assert_eq!(s.playlist_refresh_failures(), 0);
     }
 

@@ -66,17 +66,14 @@ impl SessionRunner {
     /// 落地一次「换清单 URL」。
     ///
     /// 对齐参考：换 URL 后缺口覆盖端点作废（新清单可能换基线），序号时间轴
-    /// 重编号；响应式换 URL 还刷新一次停滞时钟（参考在拉取失败路径同样这么
-    /// 做），预热换 URL 不算进展。
-    pub(super) fn apply_playlist_swap(&mut self, url: &str, clock: u64, reactive: bool) {
+    /// 重编号；但**换 URL 本身不是进展**——不刷新停滞时钟、也不清零清单失败
+    /// 线（只有真正拉到清单或写出分片才算恢复，见 `StopLines`）。
+    pub(super) fn apply_playlist_swap(&mut self, url: &str) {
         self.source.set_url(url);
         self.last_playlist_url = Some(url.to_string());
         self.gaps.reset_coverage();
         self.ordered.renumber();
         self.renumber_pending = true;
         self.stops.on_playlist_swapped();
-        if reactive {
-            self.stops.on_written(clock);
-        }
     }
 }

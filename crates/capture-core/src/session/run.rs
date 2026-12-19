@@ -215,7 +215,7 @@ impl SessionRunner {
                             if let Some(handle) = prefetch.take() {
                                 handle.abort();
                             }
-                            self.apply_playlist_swap(&url, clock, false);
+                            self.apply_playlist_swap(&url);
                         }
                         Ok(PlaylistRefresh::NotRecordable(status)) => {
                             tracing::warn!(%status, "预热刷新：流已不可录制，结束会话");
@@ -317,7 +317,9 @@ impl SessionRunner {
                 match self.source.re_resolve().await {
                     PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
                         tracing::info!(url = %url, "重新解析到新清单 URL");
-                        self.apply_playlist_swap(&url, clock, true);
+                        // 只应用新 URL（刷新签名），**不当作恢复**：清单是否真
+                        // 能拉到由下一轮 `fetch` 决定，成功才清零失败线。
+                        self.apply_playlist_swap(&url);
                         continue;
                     }
                     PlaylistRefresh::Swapped(_) => {
@@ -373,6 +375,8 @@ impl SessionRunner {
 
             let fetched = match fetched {
                 Ok(f) => {
+                    // 清单真的拉到了：这才算恢复，清清单失败线。
+                    self.stops.on_playlist_fetched();
                     // 常规轮询才更新基线；重拉的比较在上面单独做。
                     self.last_playlist_url = Some(f.url.clone());
                     // 目标时长是「缺失序号按多少补」的唯一依据，每轮跟着清单走
@@ -396,17 +400,26 @@ impl SessionRunner {
                     tracing::warn!(error = %e, "清单拉取失败");
                     // 对齐参考：拉取失败先清零分片失败线，再走响应式重解析。
                     self.stops.reset_cdn_failures();
+                    // 清单失败线必须在本轮就累计一次：重解析即使返回仅签名不同
+                    // 的新 URL，只要清单还拉不到就**不是恢复**。否则会形成
+                    // 「失败 → 换签名 → 判为新 URL → 清零 → 再失败」的无限空转，
+                    // 既不判停也不产出（实测 baoyu 房间 0 字节卡死）。
+                    let exhausted = self.stops.on_playlist_refresh_failure();
                     match self.source.re_resolve().await {
-                        PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
-                            tracing::info!(url = %url, "清单拉取失败后重新解析到新 URL");
-                            self.apply_playlist_swap(&url, clock, true);
+                        PlaylistRefresh::Swapped(url) => {
+                            if self.is_new_source_url(&url) {
+                                tracing::info!(url = %url, "清单拉取失败后重新解析到新 URL");
+                                self.apply_playlist_swap(&url);
+                            }
+                            if exhausted {
+                                return self.outcome_stopped(StopReason::PlaylistErrors);
+                            }
                             continue;
                         }
-                        PlaylistRefresh::Swapped(_)
-                        | PlaylistRefresh::NoUrl(_)
+                        PlaylistRefresh::NoUrl(_)
                         | PlaylistRefresh::Failed(_)
                         | PlaylistRefresh::Unsupported => {
-                            if self.stops.on_playlist_refresh_failure() {
+                            if exhausted {
                                 return self.outcome_stopped(StopReason::PlaylistErrors);
                             }
                         }
@@ -557,7 +570,7 @@ impl SessionRunner {
                     match self.source.re_resolve().await {
                         PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
                             tracing::info!(url = %url, "重新解析到新清单 URL，继续录制");
-                            self.apply_playlist_swap(&url, clock, true);
+                            self.apply_playlist_swap(&url);
                             continue;
                         }
                         PlaylistRefresh::RoomChanged => {

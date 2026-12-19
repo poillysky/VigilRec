@@ -762,6 +762,90 @@ async fn cdn_failures_trigger_real_re_resolve() {
     );
 }
 
+/// 重解析只换签名、清单仍 403：失败线必须继续累计，最终判 `PlaylistErrors`。
+///
+/// 反例就是 baoyu 房间：CDN 每轮下发一条只换了 `txSecret`/`txTime` 的同一路流，
+/// 旧逻辑「拿到新 URL 就清零」导致无限空转——既不判停也不产出（0 字节卡死）。
+#[tokio::test]
+async fn signed_url_swap_still_counts_as_playlist_failure() {
+    struct SignedUrlProbe {
+        re_resolves: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PlaylistSource for SignedUrlProbe {
+        async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+            Err(IngestError::Transport("清单返回 403".to_string()))
+        }
+
+        async fn re_resolve(&self) -> PlaylistRefresh {
+            let n = self.re_resolves.fetch_add(1, Ordering::SeqCst) + 1;
+            PlaylistRefresh::Swapped(format!(
+                "https://cdn.example.com/live/a.m3u8?txSecret=sig{n}"
+            ))
+        }
+
+        fn current_url(&self) -> Option<String> {
+            Some(format!(
+                "https://cdn.example.com/live/a.m3u8?txSecret=sig{}",
+                self.re_resolves.load(Ordering::SeqCst)
+            ))
+        }
+
+        fn set_url(&self, _url: &str) -> bool {
+            true
+        }
+    }
+
+    struct FailFetcher;
+
+    #[async_trait]
+    impl SegmentFetcher for FailFetcher {
+        async fn fetch(
+            &self,
+            _job: &DownloadJob,
+            _limiter: &DownloadRateLimiter,
+            _cancel: &CancelFlag,
+        ) -> SegmentOutcome {
+            SegmentOutcome::Skipped {
+                reason: "cdn 503".into(),
+                attempts: 3,
+                evicted: false,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = Arc::new(SignedUrlProbe {
+        re_resolves: AtomicUsize::new(0),
+    });
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let writer =
+        SessionWriter::spawn(WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch())
+            .unwrap();
+    let mut cfg = SessionConfig::default().with_permits(2);
+    cfg.poll_interval_ms = 1;
+    let mut r = SessionRunner::new(cfg, src.clone(), Arc::new(FailFetcher), writer, work, 0);
+
+    let outcome = r.run(0).await;
+    match outcome {
+        SessionOutcome::Stopped { reason, .. } => {
+            assert_eq!(
+                reason,
+                StopReason::PlaylistErrors,
+                "换签名不是恢复，连续失败必须判 PlaylistErrors"
+            );
+        }
+        other => panic!("应判停而非 {other:?}"),
+    }
+    assert!(
+        src.re_resolves.load(Ordering::SeqCst) <= 8,
+        "重解析次数必须有界，不能无限空转：{}",
+        src.re_resolves.load(Ordering::SeqCst)
+    );
+}
+
 /// ENDLIST 不等于结束：同一场次换源后继续录，直到确认场次结束。
 ///
 /// 对齐参考 `hls_recovery.go`：带 ENDLIST 的空闲拍先 `re_resolve`，
