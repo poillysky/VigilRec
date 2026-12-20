@@ -49,6 +49,15 @@ fn jitter_resumable(
     .then_some(*reason)
 }
 
+/// 分片并发配置值（`recorder.segment_concurrency`，下限 1）。
+///
+/// 非单连接 HLS/DASH 的外层派发许可与内层 `AdaptiveController` 共用同一数值。
+/// 不把配置注入 `AdaptiveController` 时它固定按默认上限 4 建槽，配置 >4 会被
+/// 悄悄截断；单连接平台不走这里（装配层另钉 1）。
+fn segment_concurrency(cfg: &vigilrec_config::Config) -> usize {
+    cfg.recorder.segment_concurrency.max(1) as usize
+}
+
 /// 给单文件切分阈值加 ±10% 的稳定抖动（按房间 id）。
 ///
 /// `max_duration` 对所有房间相同，若不动，同平台多房间会在同一秒一起切分/
@@ -185,6 +194,10 @@ impl Engine {
             fetcher = fetcher.with_adaptive_controller(Arc::new(
                 vigilrec_capture::hls::AdaptiveController::with_bounds(1, 1),
             ));
+        } else {
+            // 非单连接：自适应并发初始值/上限对齐 `recorder.segment_concurrency`，
+            // 否则默认固定 4 会把配置 >4 的并发上限悄悄截断。
+            fetcher = fetcher.with_adaptive_concurrency(segment_concurrency(c.cfg));
         }
         let fetcher = Arc::new(fetcher);
         self.run_playlist_session(c, "hls", source, fetcher, headers, hls.single_connection)
@@ -211,7 +224,8 @@ impl Engine {
         ));
         let fetcher = Arc::new(
             HttpSegmentFetcher::new(c.client.clone(), headers.clone(), None)
-                .with_downloader(segment_downloader_for(c.cfg, c.room)),
+                .with_downloader(segment_downloader_for(c.cfg, c.room))
+                .with_adaptive_concurrency(segment_concurrency(c.cfg)),
         );
         self.run_playlist_session(c, "dash", source, fetcher, headers, false)
             .await
@@ -237,7 +251,7 @@ impl Engine {
             seg_job_permits: if single_connection {
                 1
             } else {
-                c.cfg.recorder.segment_concurrency.max(1) as usize
+                segment_concurrency(c.cfg)
             },
             write_queue: c.cfg.record.write_queue.max(1) as usize,
             patch_tfdt: true,
@@ -977,7 +991,18 @@ impl AdapterPlaylistResolver {
 
 #[cfg(test)]
 mod split_jitter_tests {
-    use super::jittered_split_secs;
+    use super::{jittered_split_secs, segment_concurrency};
+
+    #[test]
+    fn segment_concurrency_uses_config_and_never_zero() {
+        let mut cfg = vigilrec_config::Config::default();
+        cfg.recorder.segment_concurrency = 8;
+        assert_eq!(segment_concurrency(&cfg), 8, "配置 >4 不能被默认 4 截断");
+        cfg.recorder.segment_concurrency = 2;
+        assert_eq!(segment_concurrency(&cfg), 2);
+        cfg.recorder.segment_concurrency = 0;
+        assert_eq!(segment_concurrency(&cfg), 1, "非法 0 回落下限 1");
+    }
 
     #[test]
     fn jitter_is_stable_per_room_and_within_ten_percent() {

@@ -386,6 +386,40 @@ fn retain_expected_drops_vanished_seq_and_unblocks_later_segments() {
     );
 }
 
+/// 已下载入缓冲的分片，即使已滑出清单窗口也不能被期望校准顶掉。
+///
+/// 复现（弱网慢单连接）：分片下载完成时它的序号早已滑出当前清单窗口；
+/// 收割后 `queued` 已移除、`live` 也没有它，若 `retain_expected` 把它判失效，
+/// 排水时会被跳过，数据永远留在 `ready` 里不写盘（文件零增长、内存上涨）。
+#[test]
+fn retain_expected_never_skips_already_downloaded_segment() {
+    let mut r = ReorderBuffer::new();
+    r.start_at(10);
+    r.expect_all(&[10, 11]);
+    r.push(10, vec![0xA0]);
+    // 本拍清单已滑到 20..，10 不在 live、也不在 queued；但它的数据已到。
+    let dropped = r.retain_expected(|seq| seq >= 20);
+    assert_eq!(dropped, 1, "只顶掉真正没到的 11");
+    assert_eq!(
+        r.drain_ready(),
+        vec![(10, vec![0xA0])],
+        "已下载的 10 必须写出，不能被跳过"
+    );
+    assert_eq!(r.next_seq(), Some(12));
+}
+
+/// `skipped` 标记不得吞掉已经到达缓冲的数据。
+#[test]
+fn drain_ready_prefers_downloaded_over_skipped() {
+    let mut r = ReorderBuffer::new();
+    r.start_at(0);
+    r.expect_all(&[0]);
+    r.push(0, vec![0x77]);
+    r.skip(0);
+    assert_eq!(r.drain_ready(), vec![(0, vec![0x77])]);
+    assert_eq!(r.waiting(), 0);
+}
+
 #[test]
 fn reorder_rebaseline_drops_old_numbering() {
     let mut r = ReorderBuffer::new();
@@ -1261,4 +1295,99 @@ fn drain_all_returns_buffered_segments_in_order() {
     assert_eq!(all, vec![(1, vec![1]), (2, vec![2])]);
     assert_eq!(r.waiting(), 0);
     assert_eq!(r.next_seq(), Some(3));
+}
+
+/// 弱网单连接：分片下载耗时超过清单窗口寿命时，已完成的片仍必须按序落盘。
+///
+/// 复现 2026-12-20 NAS SOOP 两个房间：单连接（`seg_job_permits=1`）+ 慢链路，
+/// 分片下载完成时它的序号早已滑出当前清单窗口；旧实现里 `retain_expected`
+/// 把它判成「不会再到的序号」置入 `skipped`，`drain_ready` 又先查 `skipped`
+/// 再查 `ready`，于是数据永远滞留在内存、文件零增长，直到退出才一次性乱序补写。
+///
+/// 这里中途超时截断 run（不走退出兜底补刷），直接检查真实落盘进度。
+#[tokio::test]
+async fn slow_download_sliding_out_of_window_still_writes() {
+    struct RollingSource {
+        next: Mutex<u64>,
+    }
+    #[async_trait]
+    impl PlaylistSource for RollingSource {
+        async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+            let base = {
+                let mut g = self.next.lock().unwrap();
+                let base = *g;
+                *g += 1;
+                base
+            };
+            // 每轮窗口向前滚一格（窗口 3 片），模拟清单持续滚动。
+            let text = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{base}\n\
+#EXTINF:2.0,\nseg_{base}.ts\n#EXTINF:2.0,\nseg_{}.ts\n#EXTINF:2.0,\nseg_{}.ts\n",
+                base + 1,
+                base + 2
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(FetchedPlaylist::new(
+                "https://cdn.example.com/hls/index.m3u8",
+                playlist(&text),
+            ))
+        }
+    }
+    struct SlowFetcher {
+        payload: Vec<u8>,
+    }
+    #[async_trait]
+    impl SegmentFetcher for SlowFetcher {
+        async fn fetch(
+            &self,
+            _job: &DownloadJob,
+            _limiter: &DownloadRateLimiter,
+            _cancel: &CancelFlag,
+        ) -> SegmentOutcome {
+            // 下载耗时远超窗口滚动速度：完成时该序号已滑出清单窗口。
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            SegmentOutcome::Downloaded {
+                bytes: self.payload.len() as u64,
+                attempts: 1,
+                data: self.payload.clone(),
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let payload = ts_payload(400);
+    let media = dir.path().join("out.mp4");
+    let writer = SessionWriter::spawn(WriterConfig::new(&media).without_tfdt_patch()).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let cfg = SessionConfig {
+        seg_job_permits: 1,
+        poll_interval_ms: 10,
+        ..SessionConfig::default()
+    };
+    let mut r = SessionRunner::new(
+        cfg,
+        Arc::new(RollingSource {
+            next: Mutex::new(0),
+        }),
+        Arc::new(SlowFetcher {
+            payload: payload.clone(),
+        }),
+        writer,
+        work,
+        0,
+    );
+    // 跑 1.2s 后截断：不走 outcome_ended/Cancelled 的 flush_exit 兜底。
+    // 旧实现全程 written=0（下载片均滞留内存），新实现应持续写出。
+    let _ = tokio::time::timeout(Duration::from_millis(1200), r.run(0)).await;
+    assert!(
+        r.written >= 2,
+        "慢下载滑出窗口后仍必须持续按序写出，实际只写了 {} 片（waiting={}）",
+        r.written,
+        r.reorder.waiting()
+    );
+    assert_eq!(r.reorder.waiting(), 0, "不应有已下载分片滞留在重排缓冲");
+    let summary = r.finish().unwrap();
+    assert!(summary.fragments >= 2, "写线程应收到分片: {summary:?}");
+    assert!(summary.bytes >= 800);
 }

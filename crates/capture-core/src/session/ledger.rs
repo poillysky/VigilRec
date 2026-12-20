@@ -83,11 +83,19 @@ impl ReorderBuffer {
     /// 顶掉一个**永远不会到**的序号（永久失效片）。
     ///
     /// 不顶的话后面的片永远等它，整段录制卡死。
+    ///
+    /// **已有数据在缓冲里的序号绝不判失效**：弱网下分片下载耗时超过清单窗口
+    /// 寿命时，片已下载完成、却已经滑出清单窗口；若把它记进 `skipped`，排水
+    /// 时会直接跳过它，数据永远留在 `ready` 里不写盘（只涨内存、文件零增长），
+    /// 直到退出兜底才乱序补写。已到数据一定按序写出。
     pub fn skip(&mut self, seq: u64) {
         if let Some(n) = self.next {
             if seq < n {
                 return;
             }
+        }
+        if self.ready.contains_key(&seq) {
+            return;
         }
         self.expected.remove(&seq);
         self.skipped.insert(seq);
@@ -121,14 +129,18 @@ impl ReorderBuffer {
             if n > horizon {
                 break;
             }
-            if self.skipped.remove(&n) {
+            // **已到数据优先于失效标记**：同一序号既在 `ready` 又在 `skipped`
+            //（先 push 后被误标失效的历史状态）时，数据必须写出，不能被跳过
+            // 后永远滞留在缓冲里。
+            if let Some(bytes) = self.ready.remove(&n) {
                 self.expected.remove(&n);
+                self.skipped.remove(&n);
+                out.push((n, bytes));
                 self.next = Some(n + 1);
                 continue;
             }
-            if let Some(bytes) = self.ready.remove(&n) {
+            if self.skipped.remove(&n) {
                 self.expected.remove(&n);
-                out.push((n, bytes));
                 self.next = Some(n + 1);
                 continue;
             }
@@ -164,13 +176,17 @@ impl ReorderBuffer {
     /// 不写盘，45s 后判 Stall。参考实现在任务内 3 次退避后直接 `Evicted`，
     /// 从不挂全局期望——这里用「清单已无 + 不在飞/待派」作为等价的放弃条件。
     ///
+    /// **已到数据（`ready` 里有该序号）不算「不会再到的序号」**：慢速单连接
+    /// 下载超过清单窗口寿命时，片在滑出窗口后才收割入缓冲；若这里把它顶掉，
+    /// 数据会被跳过而永远不落盘。只要数据已到，就必须留给 `drain_ready` 写出。
+    ///
     /// 返回被顶掉的条数。
     pub fn retain_expected(&mut self, keep: impl Fn(u64) -> bool) -> usize {
         let stale: Vec<u64> = self
             .expected
             .iter()
             .copied()
-            .filter(|seq| !keep(*seq))
+            .filter(|seq| !keep(*seq) && !self.ready.contains_key(seq))
             .collect();
         for seq in &stale {
             self.skip(*seq);
