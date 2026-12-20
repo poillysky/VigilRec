@@ -44,7 +44,7 @@ pub struct AdapterCtx {
     pub known_source_id: Option<String>,
     /// 编排层已记住的主播展示名（`RoomRuntimeView.host_name`）。
     ///
-    /// 用于「展示名不在探测接口里」的平台（chaturbate/camsoda 等）：探测拿不到
+    /// 用于「展示名不在探测接口里」的平台：探测拿不到
     /// 真实昵称时回退到这里，避免用 URL slug 覆盖已记住的真实名字；`None` 时
     /// 各适配器自行回落到标识符。
     pub known_host_name: Option<String>,

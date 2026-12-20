@@ -47,6 +47,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/fs/stat", get(fs_stat))
         .route("/api/fs/cleanup", post(fs_cleanup))
         .route("/api/fs/purge-dir", post(fs_purge_dir))
+        .route("/api/fs/delete", post(fs_delete_file))
         .route("/api/fs/purge-archive", post(fs_purge_archive))
         .route("/api/fs/mkdir", post(fs_mkdir))
         .route("/api/fs/rename", post(fs_rename))
@@ -207,6 +208,35 @@ async fn delete_artifact(
     Ok(Json(json!({ "deleted": id })))
 }
 
+/// 把记录里的路径落到真实文件上。
+///
+/// 索引里存的是写入时进程相对的 `./media/archive/…`；daemon 换个工作目录
+/// （launchd / 其他 cwd 启动）后相对路径就指不到原文件，删除会把「找不到」
+/// 误当「已删」只删记录。这里在相对路径不存在时，按归档根 / staging 根的
+/// 目录名把后半段接回去。
+fn resolve_artifact_path(st: &Arc<AppState>, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() || p.exists() {
+        return p;
+    }
+    let cfg = st.config.store().load_full();
+    let rel = raw.trim_start_matches("./");
+    for root in [cfg.output.archive.as_str(), cfg.output.staging.as_str()] {
+        let root = root.trim().trim_start_matches("./");
+        if root.is_empty() {
+            continue;
+        }
+        if let Some(pos) = rel.find(&format!("{root}/")) {
+            let tail = &rel[pos + root.len() + 1..];
+            let candidate = PathBuf::from(root).join(tail);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    p
+}
+
 /// 单条成品删除的内核（四权守卫 + 侧车清理 + 记录删除 + 目录收尾）。
 ///
 /// 单删、批量删除、按条件清空共用这一条路径；批量时逐条调用，任一条守卫
@@ -217,8 +247,17 @@ async fn delete_one_artifact(st: &Arc<AppState>, id: &str) -> ApiResult<()> {
     let a = repo
         .get_artifact(id)?
         .ok_or_else(|| ApiError::not_found(format!("成品不存在：{id}")))?;
-    let path = PathBuf::from(&a.path);
+    let path = resolve_artifact_path(st, &a.path);
     st.post.delete_artifact(&path).await?;
+    // 记录里的路径是相对路径（`./media/archive/…`），历史上有过「进程 cwd 变了 →
+    // 路径不存在 → 判已删 → 只删记录、文件留盘」的孤儿来源。这里加一道硬闸：
+    // 文件还在就不许删记录，否则用户会看到一条永远删不掉的幽灵文件。
+    if path.exists() {
+        return Err(ApiError::internal(format!(
+            "文件仍在磁盘上，拒绝删除记录：{}",
+            path.display()
+        )));
+    }
     let _ = vigilrec_state::suspect::clear(&path);
     repo.delete_artifact(id)?;
     // 文件删掉后由后端统一收尾：先清同级 `.DS_Store` 等垃圾，再把变空的日期/房间/
@@ -870,6 +909,111 @@ async fn fs_purge_dir(
         "kept_files": report.kept_files,
         "errors": report.errors,
     })))
+}
+
+/// `POST /api/fs/delete`
+///
+/// 删单个媒体文件（含侧车），只允许归档根 / staging 根下的普通文件。
+/// 存在的理由：成品索引缺失（历史删除只删了记录、文件留在盘上）时，
+/// 文件在 UI 里可见但走 `/api/artifacts/{id}` 必然 404（「成品不存在」），
+/// 用户没有任何办法把它删掉。这条路径按路径删，不依赖索引。
+#[derive(Debug, Deserialize)]
+struct FsDeleteBody {
+    /// 目标文件（绝对路径，或相对某个受控根的路径）。
+    path: String,
+}
+
+async fn fs_delete_file(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<FsDeleteBody>,
+) -> ApiResult<Json<Value>> {
+    let cfg = st.config.store().load_full();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut raw_roots: Vec<String> = vec![
+        cfg.output.archive.trim().to_string(),
+        cfg.output.staging.trim().to_string(),
+    ];
+    raw_roots.extend(
+        cfg.output
+            .staging_roots
+            .iter()
+            .map(|r| r.trim().to_string()),
+    );
+    // damaged 是 staging 的同级目录，文件页可见；不放行会「看得到删不掉」。
+    for staging in std::iter::once(&cfg.output.staging).chain(cfg.output.staging_roots.iter()) {
+        let s = staging.trim();
+        if !s.is_empty() {
+            if let Some(parent) = std::path::Path::new(s).parent() {
+                raw_roots.push(parent.join("damaged").to_string_lossy().to_string());
+            }
+        }
+    }
+    for r in raw_roots {
+        if r.trim().is_empty() {
+            continue;
+        }
+        if let Ok(c) = std::fs::canonicalize(&r) {
+            if !roots.contains(&c) {
+                roots.push(c);
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Err(ApiError::bad_request(codes::FS_DELETE_FILE, "未配置归档根"));
+    }
+    let target = st.fs.resolve_existing(&body.path).map_err(|e| match e {
+        crate::fsguard::FsError::NotFound { .. } => {
+            // 文件已经不在了：幂等成功，前端刷新后自然消失。
+            ApiError::not_found(format!("文件不存在：{}", body.path))
+        }
+        other => other.into(),
+    })?;
+    let canon = std::fs::canonicalize(&target).map_err(|e| {
+        ApiError::bad_request(
+            codes::FS_DELETE_FILE,
+            format!("无法解析 {}: {e}", target.display()),
+        )
+    })?;
+    let Some(root) = roots.iter().find(|r| canon.starts_with(r)) else {
+        return Err(ApiError::bad_request(
+            codes::FS_DELETE_FILE,
+            "只能删除归档根 / staging 根下的文件",
+        ));
+    };
+    if !canon.is_file() {
+        return Err(ApiError::bad_request(
+            codes::FS_DELETE_FILE,
+            "目标不是普通文件",
+        ));
+    }
+    let root = root.clone();
+    let file = canon.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        // 侧车（预览图 / nfo / meta）一起删，避免留孤儿小文件。
+        let mut n = 0usize;
+        for p in vigilrec_post::sidecar_images(&file) {
+            if std::fs::remove_file(&p).is_ok() {
+                n += 1;
+            }
+        }
+        match std::fs::remove_file(&file) {
+            Ok(()) => Ok(n + 1),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(n),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("删除任务失败：{e}")))?
+    .map_err(|e| ApiError::internal(format!("删除失败：{e}")))?;
+
+    if let Some(parent) = canon.parent().map(std::path::Path::to_path_buf) {
+        let root2 = root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            vigilrec_capture::janitor::prune_empty_ancestors(&parent, &root2)
+        })
+        .await;
+    }
+    Ok(Json(json!({ "deleted": removed, "path": canon })))
 }
 
 /// `POST /api/fs/purge-archive`

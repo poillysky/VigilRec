@@ -22,7 +22,9 @@ pub struct Douyin;
 
 fn user_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"live\.douyin\.com/([A-Za-z0-9_-]+)").expect("regex"))
+    // web_rid 允许 `.`：`xiaoxiaorichang.` 和 `xiaoxiaorichang` 是两个不同主播，
+    // 截掉尾点会解析到别人；只取 `/` 后的路径段，遇 `?` `#` `/` 停。
+    RE.get_or_init(|| Regex::new(r"live\.douyin\.com/([^/?#]+)").expect("regex"))
 }
 
 /// 主页 HTML 里的唯一号（对齐 `refs/DouyinLiveRecorder-main/src/room.py::get_unique_id`）。
@@ -247,6 +249,19 @@ fn web_rid(url: &str) -> Result<String, SourceError> {
     if !s.is_empty() && !s.contains(['/', ':', '?', ' ']) {
         return Ok(s.to_string());
     }
+    // 用户把直播间 URL 去掉 scheme 贴进来（`xiaoxiaorichang.`、`live.douyin.com/x`）：
+    // 只有带点且能按 host 解析的才当「省略 scheme 的 URL」补全再试，纯裸 ID 原样返回。
+    if s.contains('.') && !s.contains(['/', ':', '?', ' ']) {
+        let with_scheme = format!("https://{s}");
+        if let Ok(u) = url::Url::parse(&with_scheme) {
+            if let Some(host) = u.host_str() {
+                let path = u.path().trim_start_matches('/');
+                if host.eq_ignore_ascii_case("live.douyin.com") && !path.is_empty() {
+                    return Ok(path.to_string());
+                }
+            }
+        }
+    }
     Err(SourceError::Unsupported(format!(
         "无法解析抖音房间号: {url}"
     )))
@@ -275,12 +290,23 @@ struct DyData {
     /// 空 `data` 时的平台提示（如「VR 直播暂不支持」），只用于诊断日志，不参与判定。
     #[serde(default)]
     prompts: String,
+    /// 空 `data` 时平台仍会下发 `enter_room_id`：当前正在直播的数字房间号。
+    ///
+    /// 主播改过抖音号（web_rid）后，用新抖音号打 `enter` 会得到空 `data`，
+    /// 但 `enter_room_id` 指向正在播的房间；拿它再打一次 `enter` 即可拿到流。
+    #[serde(default)]
+    enter_room_id: String,
+    /// 主播「房间级」状态（与单个场次 `data[0].status` 不同）：`2` 表示在播。
+    #[serde(default)]
+    room_status: i64,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct DyUserObj {
     #[serde(default)]
     nickname: String,
+    #[serde(default)]
+    sec_uid: String,
     #[serde(default)]
     avatar_thumb: DyUrlList,
 }
@@ -557,6 +583,16 @@ impl Douyin {
                                         "抖音空 data（平台提示）"
                                     );
                                 }
+                                // 改过抖音号的主播：`enter_room_id` 给出正在播的数字房间号，
+                                // 交回调用方按它重试一次；没有就按离线处理。
+                                if !r.data.enter_room_id.is_empty() {
+                                    return Ok(r);
+                                }
+                                // 空 data 但平台说在播（room_status==2）：把 user 带回给
+                                // probe_web 落「未知」并保留主播信息，不判离线。
+                                if r.data.room_status == 2 {
+                                    return Ok(r);
+                                }
                                 return Err(SourceError::Offline);
                             }
                             return Ok(r);
@@ -575,6 +611,24 @@ impl Douyin {
                 }
             }
         }
+    }
+
+    /// `enter` 取房间数据；主播改过抖音号导致空 `data` 时按 `enter_room_id`
+    /// 重取真实房间（最多 2 次，防环）。probe / resolve 共用，避免条件漂移。
+    async fn enter_with_retry(&self, ctx: &AdapterCtx, rid: &str) -> Result<DyResp, SourceError> {
+        let mut resp = self.enter(ctx, rid).await?;
+        let mut cur_rid = rid.to_string();
+        let mut guard = 0;
+        while resp.data.data.is_empty()
+            && !resp.data.enter_room_id.is_empty()
+            && resp.data.enter_room_id != cur_rid
+            && guard < 2
+        {
+            cur_rid = resp.data.enter_room_id.clone();
+            resp = self.enter(ctx, &cur_rid).await?;
+            guard += 1;
+        }
+        Ok(resp)
     }
 }
 
@@ -704,8 +758,10 @@ impl SourceAdapter for Douyin {
             }
             Self::stream_candidates(&room.stream_url)
         } else {
-            let resp = self.enter(ctx, &rid).await?;
-            let r = &resp.data.data[0];
+            let resp = self.enter_with_retry(ctx, &rid).await?;
+            let Some(r) = resp.data.data.first() else {
+                return Err(SourceError::Offline);
+            };
             if r.status != 2 {
                 return Err(SourceError::Offline);
             }
@@ -760,7 +816,7 @@ impl SourceAdapter for Douyin {
 impl Douyin {
     /// web 通道探测（`live.douyin.com/{rid}`）。
     async fn probe_web(&self, ctx: &AdapterCtx, rid: &str) -> Result<Probe, SourceError> {
-        let resp = match self.enter(ctx, rid).await {
+        let resp = match self.enter_with_retry(ctx, rid).await {
             Ok(r) => r,
             // 下播时接口返回空 `data`，但这与「房间被删/风控空体」无法区分，
             // 不能直接判离线（docs/04 §4：空 data 属未知，需连续确认）。
@@ -780,6 +836,36 @@ impl Douyin {
             }
             Err(e) => return Err(e),
         };
+        self.probe_web_with(ctx, rid, resp).await
+    }
+
+    /// 用一份 `enter` 同构响应（接口或网页兜底）生成 `Probe`。
+    async fn probe_web_with(
+        &self,
+        ctx: &AdapterCtx,
+        rid: &str,
+        resp: DyResp,
+    ) -> Result<Probe, SourceError> {
+        if resp.data.data.is_empty() {
+            // 平台说在播（room_status==2）却没给房间号：保留主播信息、落未知，别判离线。
+            let status = if resp.data.room_status == 2 {
+                crate::types::LiveStatus::Unknown
+            } else {
+                crate::types::LiveStatus::Offline
+            };
+            return Ok(Probe {
+                status,
+                raw_status: Some(format!("room_status={}", resp.data.room_status)),
+                flags: crate::types::ProbeFlags::NONE,
+                title: String::new(),
+                streamer: resp.data.user.nickname.clone(),
+                cover: resp.data.user.avatar_thumb.url_list.first().cloned(),
+                opaque: Some(ProbeData(serde_json::json!({
+                    "rid": rid,
+                    "sec_uid": resp.data.user.sec_uid,
+                }))),
+            });
+        }
         let r = &resp.data.data[0];
         let has_pull = r.stream_url.has_any_pull();
         // web 没流不等于不能录：抖音的 App-only 房间（游戏/VR 等）只经 amemv 通道
@@ -1061,6 +1147,7 @@ fn make_plan(cand: &DyCandidate, headers: &[(String, String)]) -> Option<StreamP
     }
     if !cand.hls.is_empty() {
         return Some(StreamPlan::Hls(HlsPlan {
+            single_connection: false,
             url: cand.hls.clone(),
             alternates: Vec::new(),
             headers: headers.to_vec(),
@@ -1133,6 +1220,13 @@ mod tests {
         let d = Douyin;
         assert!(d.matches("https://live.douyin.com/123456"));
         assert_eq!(web_rid("https://live.douyin.com/abc").unwrap(), "abc");
+        assert_eq!(
+            web_rid("https://live.douyin.com/abc?from=x").unwrap(),
+            "abc"
+        );
+        // 尾点原样保留：`abc.` 与 `abc` 在抖音是两个不同的号。
+        assert_eq!(web_rid("https://live.douyin.com/abc.").unwrap(), "abc.");
+        assert_eq!(web_rid("abc.").unwrap(), "abc.");
         assert_eq!(web_rid("98765").unwrap(), "98765");
         assert!(web_rid("https://other.com/x").is_err());
     }
@@ -1391,5 +1485,24 @@ mod tests {
         assert_eq!(cover_of(&no_cover, None), None);
         // APP `reflow/info` 的 owner.nickname 是唯一名字来源。
         assert_eq!(room.owner.nickname, "主播A");
+    }
+
+    /// 改过抖音号的主播：`enter` 返回空 `data` + `enter_room_id`，字段要能解析出来。
+    #[test]
+    fn enter_room_id_and_room_status_deserialize() {
+        let r: DyResp = serde_json::from_str(
+            r#"{"status_code":0,"data":{"data":[],"enter_room_id":"7555682083511913256",
+               "room_status":2,"user":{"nickname":"周火火","sec_uid":"MS4wLjABAAAAx"}}}"#,
+        )
+        .unwrap();
+        assert!(r.data.data.is_empty());
+        assert_eq!(r.data.enter_room_id, "7555682083511913256");
+        assert_eq!(r.data.room_status, 2);
+        assert_eq!(r.data.user.nickname, "周火火");
+        assert_eq!(r.data.user.sec_uid, "MS4wLjABAAAAx");
+        // 老响应没有这两个字段 → 默认空 / 0。
+        let old: DyResp = serde_json::from_str(r#"{"status_code":0,"data":{"data":[]}}"#).unwrap();
+        assert!(old.data.enter_room_id.is_empty());
+        assert_eq!(old.data.room_status, 0);
     }
 }

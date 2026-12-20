@@ -146,6 +146,20 @@ impl Engine {
     /// `merged_into == None` 的片，天然幂等）。
     ///
     /// 正在录制的房间一律跳过：它的 part 可能还在追加，合并只在房间停止后做。
+    /// 清理被中断的合并临时目录（`.tmp-*-merge-*-work`）。
+    ///
+    /// 这些目录里是分片拷贝（单场可达数 GB），进程被强杀时收尾跑不到就留在
+    /// staging；它非空，`prune_empty_dirs` 永远删不掉，界面上表现为「清不掉的
+    /// 空间文件夹」。只清 30 分钟以前的，正在合并的不会被误伤。
+    pub(crate) fn sweep_staging_temps(&self) -> usize {
+        let min_age = std::time::Duration::from_secs(30 * 60);
+        let mut removed = 0usize;
+        for root in self.layout.staging_roots() {
+            removed += vigilrec_capture::finalize::sweep_stale_merge_dirs(root, min_age);
+        }
+        removed
+    }
+
     pub(crate) async fn merge_pending_runs(&self) -> usize {
         let cfg = self.store.load_full();
         let sessions = self.repo.sessions_pending_merge().unwrap_or_default();

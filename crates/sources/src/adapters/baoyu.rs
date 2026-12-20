@@ -1775,6 +1775,7 @@ impl SourceAdapter for Baoyu {
         if low.ends_with(".m3u8") {
             // 440 番茄等：HLS AES-128 自定义密文 key，还原器随 plan 下发
             return Ok(StreamPlan::Hls(HlsPlan {
+                single_connection: false,
                 url: rd.play_url.clone(),
                 alternates: Vec::new(),
                 headers: vec![("user-agent".into(), BAOYU_UA_STREAM.into())],

@@ -1268,6 +1268,7 @@ impl SourceAdapter for PandaTv {
             format!("{host}/play/{user_id}")
         };
         Ok(StreamPlan::Hls(HlsPlan {
+            single_connection: false,
             url: url.to_string(),
             alternates: Vec::new(),
             headers: vec![("referer".into(), referer), ("origin".into(), host)],
@@ -1321,6 +1322,7 @@ impl SourceAdapter for PandaTv {
             .filter(|s| !s.is_empty())?;
         tracing::debug!(room = %id, "pandatv 轻量刷新清单地址成功");
         Some(StreamPlan::Hls(HlsPlan {
+            single_connection: false,
             url: url.to_string(),
             alternates: Vec::new(),
             headers: vec![("referer".into(), page), ("origin".into(), host(ctx))],

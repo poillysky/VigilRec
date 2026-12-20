@@ -55,6 +55,15 @@ use crate::session::{
 pub trait PlaylistResolver: Send + Sync {
     /// 重新解析一次。
     async fn re_resolve(&self) -> PlaylistRefresh;
+
+    /// 强制「完整解析」：忽略轻量刷新缓存，重新向平台要一次地址。
+    ///
+    /// 默认等同 [`Self::re_resolve`]。平台适配器可覆盖为「不走轻量换址、
+    /// 直接完整 probe」——清单停更时轻量路径常拿回同一个地址，只有完整
+    /// 解析才等价于用户手动「停止再开始」（实测 SOOP 只有后者能续上）。
+    async fn re_resolve_fresh(&self) -> PlaylistRefresh {
+        self.re_resolve().await
+    }
 }
 
 /// 下载一个 init 段（预热与任务内取共用）。
@@ -326,6 +335,28 @@ fn should_race(g: &RaceGate) -> bool {
     !g.first_done || g.failures >= RACE_AFTER_FAILURES
 }
 
+/// 一次性诊断：清单是否属于 LL-HLS（含 `EXT-X-PART` / `EXT-X-PRELOAD-HINT`）。
+///
+/// 我们的解析器只认完整分片（`EXTINF`）。若上游给的是低延迟清单，完整分片要等
+/// `PART` 汇总后才出现，表现为「清单长时间没有新片（stall）」——这正是 SOOP
+/// 间歇停更的一种可能成因。只打一次，避免刷屏。
+fn note_ll_hls_once(text: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NOTED: AtomicBool = AtomicBool::new(false);
+    if NOTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if text.contains("EXT-X-PART") || text.contains("EXT-X-PRELOAD-HINT") {
+        NOTED.store(true, Ordering::Relaxed);
+        tracing::warn!(
+            bytes = text.len(),
+            extinf = text.matches("#EXTINF").count(),
+            parts = text.matches("#EXT-X-PART").count(),
+            "清单含 LL-HLS 标签（EXT-X-PART / EXT-X-PRELOAD-HINT），完整分片需等汇总"
+        );
+    }
+}
+
 /// 已钉住的变体。
 #[derive(Debug, Clone)]
 struct VariantPin {
@@ -577,6 +608,7 @@ impl HttpPlaylistSource {
             .text()
             .map_err(|e| IngestError::Transport(format!("清单解码失败: {e}")))?;
         self.note_fetch(true);
+        note_ll_hls_once(&text);
         Ok(text)
     }
 
@@ -883,6 +915,14 @@ impl PlaylistSource for HttpPlaylistSource {
         // 的 `apply_playlist_swap`（它内部才 `set_url`），判定为同址时基址不变、
         // 下一轮 `fetch()` 继续用旧 URL。故此处只解析、不落地。
         resolver.re_resolve().await
+    }
+
+    /// 强制完整解析（stall 时用）：跳过平台轻量换址缓存，直接重新 probe。
+    async fn re_resolve_fresh(&self) -> PlaylistRefresh {
+        let Some(resolver) = &self.resolver else {
+            return PlaylistRefresh::Unsupported;
+        };
+        resolver.re_resolve_fresh().await
     }
 
     fn set_url(&self, url: &str) -> bool {

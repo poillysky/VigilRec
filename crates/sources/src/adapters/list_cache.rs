@@ -1,7 +1,7 @@
 //! 在线房间列表的统一缓存与刷新策略（**准第一，快第二**）。
 //!
-//! 所有提供列表的平台（chaturbate / cam4 / camsoda / amateurtv / pandatv /
-//! soop / duocai）都走同一条取数路径，不再各写一套 TTL：
+//! 所有提供列表的平台（pandatv / soop / duocai / stripchat / fc2 / bigo / baoyu）
+//! 都走同一条取数路径，不再各写一套 TTL：
 //!
 //! 1. **新鲜**（`age <= ttl`）→ 直接返回，零上游请求；
 //! 2. **过期**（含进程启动时从磁盘恢复的快照）→ **先回源**，成功就用新数据；

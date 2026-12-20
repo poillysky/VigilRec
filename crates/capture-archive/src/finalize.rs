@@ -438,6 +438,62 @@ pub fn remove_session(media: &Path, index: &Path) -> Result<(), PlaceError> {
     Ok(())
 }
 
+/// 清理被中断的合并遗留的 `.tmp-*-merge-*-work` 工作目录。
+///
+/// 合并开始时会在成品目录旁建一个 `.tmp-<pid>-merge-<name>-work/`，里面是分片
+/// 拷贝（单场可达数 GB）。进程被强杀（关窗口、kill -9、断电）时收尾路径跑不到，
+/// 目录就带着内容留在 staging：它非空，`prune_empty_dirs` 永远删不掉它，用户
+/// 在界面上只看到一个「清不掉的空间文件夹」。这里按年龄清（默认 30 分钟），
+/// 正在合并的目录 mtime 是新的，不会被误删。
+pub fn sweep_stale_merge_dirs(root: &Path, min_age: std::time::Duration) -> usize {
+    fn walk(
+        dir: &Path,
+        root: &Path,
+        depth: usize,
+        min_age: std::time::Duration,
+        removed: &mut usize,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".tmp-") && name.contains("-merge-") {
+                let stale = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= min_age);
+                if stale && std::fs::remove_dir_all(&path).is_ok() {
+                    *removed += 1;
+                    tracing::warn!(path = %path.display(), "清理被中断的合并临时目录");
+                    // 临时目录一删，日期/host/平台 这条链可能整串变空，顺手清掉，
+                    // 否则界面上还是留着一层「空文件夹」。
+                    if let Some(parent) = path.parent() {
+                        let _ = prune_empty_dirs(parent, root);
+                    }
+                }
+                continue;
+            }
+            walk(&path, root, depth - 1, min_age, removed);
+        }
+    }
+    let mut removed = 0usize;
+    walk(root, root, 5, min_age, &mut removed);
+    removed
+}
+
 /// 自底向上删空目录（`prune_empty_dirs`），到 `stop_at` 为止（不含）。
 ///
 /// 顺手删 `.DS_Store` 之类的垃圾文件，否则 macOS 上目录永远「非空」删不掉。

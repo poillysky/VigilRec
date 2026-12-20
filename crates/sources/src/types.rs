@@ -134,6 +134,12 @@ pub struct HlsPlan {
     pub proxy: ProxyLeg,
     /// 密钥来源声明（见 [`HlsKeys`]）。
     pub keys: HlsKeys,
+    /// 媒体面「单连接顺序拉片」：清单与分片都走同一条长连接，逐片顺序下载。
+    ///
+    /// 对齐 SOOP 官方 APK 的连接模型（明文 HTTP + 单连接，实测比并发更快更稳，
+    /// 见 docs/04 §4）。置真时采集层把分片并发钉成 1，忽略
+    /// `recorder.segment_concurrency`；其余平台保持 `false` 走自适应并发。
+    pub single_connection: bool,
     pub variant: VariantPolicy,
 }
 

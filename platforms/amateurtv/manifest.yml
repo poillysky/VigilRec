@@ -1,9 +1,0 @@
-schema: 1
-id: amateurtv
-name: Amateur.tv
-version: "1.0.0"
-kind: platform
-description: Amateur.tv（标准 HLS）
-hosts:
-  - amateur.tv
-adapter: builtin

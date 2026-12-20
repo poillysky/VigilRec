@@ -271,7 +271,9 @@ fn tree_bytes(root: &Path) -> u64 {
 ///
 /// 判据：目录名形如 `.tmp-*-work`，且整棵子树最新 mtime 早于
 /// [`STALE_WORK_GRACE_SEC`]（正在合并的目录一直在写文件，mtime 不断刷新，
-/// 不会被误删）。命中后递归删除。
+/// 不会被误删）。命中后递归删除，并自日期目录向上把随之变空的
+/// `日期/host/平台` 链一并删掉（到 staging 根为止，不含根）——否则 staging 里
+/// 会永远留着一层「界面上删不掉的空文件夹」。
 pub fn sweep_stale_work_dirs(staging: &Path, now: i64) -> JanitorReport {
     let mut report = JanitorReport::default();
     let mut dirs = Vec::new();
@@ -296,6 +298,17 @@ pub fn sweep_stale_work_dirs(staging: &Path, now: i64) -> JanitorReport {
             Ok(()) => {
                 report.work_dirs += 1;
                 report.work_bytes += bytes;
+                // work 目录一删，日期/host/平台 这条链可能整串变空。janitor 的
+                // 空目录清扫只覆盖 archive，staging 不顺手清就会永远挂着一层
+                // 「删不掉的空文件夹」（实测 `pandatv/<host>/<date>` 残留）。
+                let mut cur = d.parent().filter(|p| p.starts_with(staging));
+                while let Some(p) = cur {
+                    if p == staging || std::fs::remove_dir(p).is_err() {
+                        break;
+                    }
+                    report.empty_dirs += 1;
+                    cur = p.parent().filter(|up| up.starts_with(staging));
+                }
             }
             Err(e) => report.errors.push(format!("{}: {e}", d.display())),
         }
@@ -1504,6 +1517,32 @@ mod tests {
 
         let second = sweep_stale_work_dirs(&staging, now);
         assert!(!second.touched_anything(), "第二轮必须幂等：{second:?}");
+    }
+
+    #[test]
+    fn stale_work_dir_removal_prunes_empty_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let day = staging.join("pandatv/host/20261220");
+        let stale = day.join(".tmp-1-merge-host_20261220_100703-P01-work");
+        write(&stale.join("group_000/frag_000.mp4"), 1024);
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs((STALE_WORK_GRACE_SEC * 2) as u64);
+        for p in [
+            stale.clone(),
+            stale.join("group_000"),
+            stale.join("group_000/frag_000.mp4"),
+        ] {
+            std::fs::File::open(&p).unwrap().set_modified(old).unwrap();
+        }
+        let report = sweep_stale_work_dirs(&staging, now_ms());
+        assert_eq!(report.work_dirs, 1, "{report:?}");
+        assert!(!stale.exists());
+        assert!(
+            !day.exists(),
+            "工作目录删掉后变空的日期/host/平台 链必须一并清掉，否则界面永远挂着空文件夹"
+        );
+        assert!(staging.exists(), "staging 根本身不能删");
     }
 
     #[test]

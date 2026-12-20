@@ -101,6 +101,10 @@ pub struct SessionRunner {
     /// 上一次成功拉清单的 host。换 host = 换了边缘节点，序号体系可能完全不同，
     /// 必须重置水位线，而不是当成「序号回退」。
     last_source_host: Option<String>,
+    /// stall 抖动在**内层**原地等待的次数（同一 part 继续写，不封口、不切分）。
+    ///
+    /// 预算耗尽才交回判停；单轮真正写出分片即清零。
+    stall_waits: u32,
     /// 已写出的 init 段 URL（同一 init 只写一次；变更点前重写）。
     sent_init: Option<String>,
     /// 当前生效的 init URL（按清单行推进，跨拍沿用）。
@@ -216,6 +220,7 @@ impl SessionRunner {
             last_media_sequence: None,
             last_verify_ms: 0,
             last_source_host: None,
+            stall_waits: 0,
             audio_missing: None,
             sent_init: None,
             cur_init_url: None,

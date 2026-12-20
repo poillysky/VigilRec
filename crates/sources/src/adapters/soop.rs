@@ -30,8 +30,8 @@ use crate::adapter::{AdapterCtx, SourceAdapter};
 use crate::adapters::room_list::RoomSummary;
 use crate::error::SourceError;
 use crate::types::{
-    HlsKeys, HlsPlan, LiveStatus, Probe, ProbeData, ProbeFlags, ProxyLeg, RoomRef, StreamPlan,
-    VariantPolicy,
+    Headers, HlsKeys, HlsPlan, LiveStatus, Probe, ProbeData, ProbeFlags, ProxyLeg, RoomRef,
+    StreamPlan, VariantPolicy,
 };
 
 /// SOOP 适配器。
@@ -707,10 +707,15 @@ fn resolve_broad_no(
 
 /// 调度接口的 `return_type` 与 `CHANNEL.CDN` 命名不一致（refs `mapCDNType`）。
 fn map_cdn_type(cdn: &str) -> String {
-    // 2026-12 实测：上游开始返回 `gcp_cdn`（refs 未覆盖），调度接口对
-    // gcp_cdn / gcp_cdn_pc_web 均回 Not Found，只有 gs_cdn_pc_web 可用——
-    // gcp 与 gs 同源调度，统一归到 gs_cdn_pc_web。
-    if cdn.contains("gs_cdn") || cdn.contains("gcp_cdn") {
+    // 2026-12-20 实测修正：`gcp_cdn` 本身可用，返回 CloudFront 全球节点
+    // （`live-global-cdn-v02.sooplive.com`，`via: *.cloudfront.net`），官方 APK
+    // 播放用的就是这一支（模拟器媒体连接落在 18.65.14.x:80，同 /24）。
+    // 早前「gcp_cdn 回 Not Found」是把 `gcp_cdn_pc_web` 的 404 外推了。
+    // 实测同一房间：gcp 单分片 41 Mbps / 清单 344ms，gs 31 Mbps / 554ms，
+    // 故 gcp 原样使用；只有 `gs_cdn` 才补 `_pc_web` 后缀。
+    if cdn.contains("gcp_cdn") {
+        "gcp_cdn".into()
+    } else if cdn.contains("gs_cdn") {
         "gs_cdn_pc_web".into()
     } else if cdn.contains("lg_cdn") {
         "lg_cdn_pc_web".into()
@@ -857,6 +862,13 @@ async fn post_api(
 }
 
 /// 调度取 `view_url`（refs `fetchViewURL`：RMD 去尾斜杠拼接，不是绝对路径 base）。
+/// 回退档：首选 `return_type` 调度失败（非 2xx / 无 `view_url`）时再试这一档。
+///
+/// 对齐官方 APK：它播放用的是 `gcp_cdn`（CloudFront 全球节点，实测单连接
+/// 10 Mbps 稳定）；`gs_cdn_pc_web`（韩国 gs 源站）留作回退，避免上游调度
+/// 某支线临时 404 时整场取流失败。
+const FALLBACK_RETURN_TYPE: &str = "gs_cdn_pc_web";
+
 async fn fetch_view_url(
     ctx: &AdapterCtx,
     rmd: &str,
@@ -864,10 +876,40 @@ async fn fetch_view_url(
     bno: &str,
     quality: &str,
 ) -> Result<String, SourceError> {
+    let primary = map_cdn_type(cdn);
+    let mut chains = vec![primary.as_str()];
+    if primary != FALLBACK_RETURN_TYPE {
+        chains.push(FALLBACK_RETURN_TYPE);
+    }
+    let mut last: Option<SourceError> = None;
+    for return_type in chains {
+        match fetch_view_url_once(ctx, rmd, return_type, bno, quality).await {
+            Ok(v) => return Ok(v),
+            Err(e @ SourceError::RateLimited { .. }) => return Err(e),
+            Err(e) => {
+                tracing::debug!(
+                    return_type,
+                    error = %e,
+                    "soop assign 失败，尝试下一支线"
+                );
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| SourceError::Upstream("soop assign 无可用支线".into())))
+}
+
+async fn fetch_view_url_once(
+    ctx: &AdapterCtx,
+    rmd: &str,
+    return_type: &str,
+    bno: &str,
+    quality: &str,
+) -> Result<String, SourceError> {
     let url = format!(
         "{}/broad_stream_assign.html?return_type={}&broad_key={}",
         rmd.trim_end_matches('/'),
-        map_cdn_type(cdn),
+        return_type,
         build_broad_key(bno, quality),
     );
     let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
@@ -895,7 +937,7 @@ async fn fetch_view_url(
         .to_string();
     if view_url.is_empty() {
         return Err(SourceError::Upstream(format!(
-            "soop assign 无 view_url（cdn={cdn} quality={quality}）"
+            "soop assign 无 view_url（return_type={return_type} quality={quality}）"
         )));
     }
     Ok(view_url)
@@ -923,16 +965,75 @@ fn plan_headers(cookie: Option<String>) -> Vec<(String, String)> {
     h
 }
 
-fn hls_plan(cookie: Option<String>, url: String) -> StreamPlan {
+/// 组装 HLS 计划：清单地址先尝试明文 HTTP，并声明「单连接顺序拉片」。
+async fn hls_plan(ctx: &AdapterCtx, cookie: Option<String>, url: String) -> StreamPlan {
+    let headers = plan_headers(cookie);
+    let url = media_plain_http(ctx, &url, &headers).await;
     StreamPlan::Hls(HlsPlan {
+        single_connection: true,
         url,
         alternates: Vec::new(),
-        headers: plan_headers(cookie),
+        headers,
         proxy: ProxyLeg::Cdn,
         keys: HlsKeys::PLAIN,
         // 单清晰度清单（无 master），下游不再选档。
         variant: VariantPolicy::HighestBitrate,
     })
+}
+
+/// 明文 HTTP 可用性缓存（`host -> (是否可用, 探测时间)`）。
+///
+/// 探测是每次取流多发的一个清单请求，同一个边缘没必要反复探；按 host 缓存
+/// 10 分钟，过期后重新探测，避免一次网络抖动把该 host 永久钉在 https。
+static PLAIN_HTTP_OK: OnceLock<std::sync::Mutex<HashMap<String, (bool, std::time::Instant)>>> =
+    OnceLock::new();
+const PLAIN_HTTP_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// 把清单地址换成明文 HTTP（对齐官方 APK 的媒体面）。
+///
+/// APK 的分片全部走 `http://…:80`，同一边缘实测比 TLS 快一倍（0.65 s vs
+/// 1.25 s），且省掉握手失败这一整类抖动。风险是少数网络对明文有劫持/阻断，
+/// 所以先用带 `?aid=` 的真实清单地址探一次（4 s 超时）：状态 200 且首行
+/// `#EXTM3U` 才换，否则原样保留 https。分片是相对路径，会跟随清单的 scheme，
+/// 不需要逐片改写。
+async fn media_plain_http(ctx: &AdapterCtx, url: &str, headers: &Headers) -> String {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return url.to_string();
+    };
+    let host = rest.split('/').next().unwrap_or_default().to_string();
+    let cache = PLAIN_HTTP_OK.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some((ok, at)) = cache.lock().ok().and_then(|m| m.get(&host).copied()) {
+        if at.elapsed() < PLAIN_HTTP_TTL {
+            return if ok {
+                format!("http://{rest}")
+            } else {
+                url.to_string()
+            };
+        }
+    }
+    let plain = format!("http://{rest}");
+    let http = ctx.http_for(vigilrec_config::ProfileLeg::Cdn);
+    let ok = match http.get(&plain, headers).await {
+        Ok(resp) => {
+            resp.status == 200
+                && String::from_utf8_lossy(&resp.body)
+                    .trim_start()
+                    .starts_with("#EXTM3U")
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, host = %host, "soop 明文清单探测失败，保留 https");
+            false
+        }
+    };
+    if let Ok(mut m) = cache.lock() {
+        m.insert(host.clone(), (ok, vigilrec_config::clock::mono()));
+    }
+    if ok {
+        tracing::debug!(host = %host, "soop 媒体面切明文 HTTP（对齐 APK）");
+        plain
+    } else {
+        url.to_string()
+    }
 }
 
 /// 已选档位缓存：断流轻量刷新只重打 aid + assign 两发（aid 同场长效，refs
@@ -1322,7 +1423,7 @@ impl SourceAdapter for Soop {
                 },
             );
         }
-        Ok(hls_plan(session_cookie(ctx).await, url))
+        Ok(hls_plan(ctx, session_cookie(ctx).await, url).await)
     }
 
     /// 断流轻量刷新：缓存未过期时只重打 `type=aid` + `assign` 两发换新 aid
@@ -1368,10 +1469,7 @@ impl SourceAdapter for Soop {
             }
         }
         tracing::debug!(room = %channel, "soop 轻量刷新清单地址成功");
-        Some(hls_plan(
-            session_cookie(ctx).await,
-            with_aid(&view_url, &aid),
-        ))
+        Some(hls_plan(ctx, session_cookie(ctx).await, with_aid(&view_url, &aid)).await)
     }
 }
 
@@ -2089,7 +2187,7 @@ mod tests {
     #[test]
     fn maps_cdn_type() {
         assert_eq!(map_cdn_type("gs_cdn"), "gs_cdn_pc_web");
-        assert_eq!(map_cdn_type("gcp_cdn"), "gs_cdn_pc_web");
+        assert_eq!(map_cdn_type("gcp_cdn"), "gcp_cdn");
         assert_eq!(map_cdn_type("lg_cdn"), "lg_cdn_pc_web");
         assert_eq!(map_cdn_type("other_cdn"), "other_cdn");
     }

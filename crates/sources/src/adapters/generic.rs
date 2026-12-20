@@ -176,6 +176,7 @@ pub fn plan_for_url(url: String) -> StreamPlan {
         })
     } else if low.ends_with(".m3u8") {
         StreamPlan::Hls(HlsPlan {
+            single_connection: false,
             url,
             alternates: Vec::new(),
             headers: vec![],

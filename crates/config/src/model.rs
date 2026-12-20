@@ -347,17 +347,24 @@ impl Default for RecorderConfig {
     }
 }
 
-/// FLV 直链（ffmpeg 拉流）协议参数；所有 0/空 表示沿用内置自动值。
+/// FLV 直链拉流参数；所有 0 表示沿用内置自动值（读超时 15s / 读缓冲 64KB /
+/// 重连退避上限 5s），非 0 时归一化夹取：`buf_size_kb ∈ [32, 256]`、
+/// `reconnect_delay_max ∈ [1, 30]`（`normalize.rs`）。
+///
+/// **不要照抄 `refs/ihmily_DouyinLiveRecorder` 的 ffmpeg 数值**：它的
+/// `-bufsize 8000k` 是 muxer 码率缓冲、`-reconnect_delay_max 60` 是 ffmpeg
+/// 连接内重连节流；本项目 FLV 是纯 Rust 零转码直拼（粒度为「攒一批字节再喂
+/// 拼接器」+ 指数退避重连），两者语义不同。可对齐的只有读超时
+/// （refs `-rw_timeout 15000000` = 15s）。
+///
+/// `analyze_sec` / `probe_size_mb` / `max_muxing_queue` / `no_realtime` 是 ffmpeg
+/// 采集遗留参数，纯 Rust 自封装 FLV 无落点，已从模型移除。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FlvConfig {
     pub rw_timeout_sec: i64,
-    pub analyze_sec: i64,
-    pub probe_size_mb: i64,
     pub buf_size_kb: i64,
-    pub max_muxing_queue: i64,
     pub reconnect_delay_max: i64,
-    pub no_realtime: bool,
 }
 
 /// 出站网络（见 04§12.3、22§2.2）。

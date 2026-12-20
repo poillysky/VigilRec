@@ -106,13 +106,12 @@ pub async fn candidates(
             };
             finish_page(items, total, offset, spec.paging)
         }
-        "chaturbate" | "cam4" | "camsoda" | "amateurtv" | "pandatv" | "soop" => {
+        "pandatv" | "soop" => {
             let tab = compose_nsfw_tab(platform, sel);
-            let region = sel.get("region").map(String::as_str).unwrap_or("");
             let adult = sel.get("adult").map(String::as_str).unwrap_or("all");
             let needs_filter = !keyword.is_empty() || (adult != "all" && !adult.is_empty());
             let (rooms, total) = if !needs_filter {
-                fetch_list(ctx, platform, &tab, region, limit, offset).await?
+                fetch_list(ctx, platform, &tab, limit, offset).await?
             } else {
                 let page_size = limit.max(1);
                 let kw = keyword.clone();
@@ -134,17 +133,9 @@ pub async fn candidates(
                     },
                     |p| {
                         let tab = tab.clone();
-                        let region = region.to_string();
                         async move {
-                            fetch_list(
-                                ctx,
-                                platform,
-                                &tab,
-                                &region,
-                                page_size,
-                                p.saturating_mul(page_size),
-                            )
-                            .await
+                            fetch_list(ctx, platform, &tab, page_size, p.saturating_mul(page_size))
+                                .await
                         }
                     },
                 )
@@ -253,22 +244,10 @@ async fn fetch_list(
     ctx: &AdapterCtx,
     platform: &str,
     tab: &str,
-    region: &str,
     limit: u32,
     offset: u32,
 ) -> Result<(Vec<RoomSummary>, u64), SourceError> {
     match platform {
-        "chaturbate" => {
-            crate::adapters::chaturbate::Chaturbate::list_rooms(ctx, tab, region, limit, offset)
-                .await
-        }
-        "cam4" => crate::adapters::cam4::Cam4::list_rooms(ctx, tab, region, limit, offset).await,
-        "camsoda" => {
-            crate::adapters::camsoda::CamSoda::list_rooms(ctx, tab, region, limit, offset).await
-        }
-        "amateurtv" => {
-            crate::adapters::amateurtv::AmateurTv::list_rooms(ctx, tab, region, limit, offset).await
-        }
         "pandatv" => crate::adapters::pandatv::PandaTv::list_rooms(ctx, tab, limit, offset).await,
         "soop" => crate::adapters::soop::Soop::list_rooms(ctx, tab, limit, offset).await,
         _ => Err(SourceError::Unsupported(format!(
@@ -480,6 +459,5 @@ mod tests {
         sel.insert("sort".to_string(), "viewcount".to_string());
         assert_eq!(compose_nsfw_tab("pandatv", &sel), "realtime:viewcount");
         assert_eq!(compose_nsfw_tab("soop", &sel), "realtime:viewcount");
-        assert_eq!(compose_nsfw_tab("chaturbate", &sel), "realtime");
     }
 }

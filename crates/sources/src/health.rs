@@ -132,10 +132,6 @@ mod tests {
             ("stripchat", crate::adapters::stripchat::HOST_DEFAULT),
             ("baoyu", crate::adapters::baoyu::HOST_DEFAULT),
             ("bigo", crate::adapters::bigo::HOST_DEFAULT),
-            ("chaturbate", crate::adapters::chaturbate::HOST_DEFAULT),
-            ("cam4", crate::adapters::cam4::HOST_DEFAULT),
-            ("camsoda", crate::adapters::camsoda::HOST_DEFAULT),
-            ("amateurtv", crate::adapters::amateurtv::HOST_DEFAULT),
             ("pandatv", crate::adapters::pandatv::HOST_DEFAULT),
         ] {
             let cap = crate::capability::find(id).unwrap();

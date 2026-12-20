@@ -414,6 +414,7 @@ mod domain_leg_tests {
             WebRtcPlan,
         };
         let hls = StreamPlan::Hls(HlsPlan {
+            single_connection: false,
             url: "http://x/a.m3u8".into(),
             alternates: Vec::new(),
             headers: vec![],

@@ -575,6 +575,9 @@ export const api = {
       kept_files: number
       errors: string[]
     }>('POST', '/api/fs/purge-dir', { path }),
+  /** `POST /api/fs/delete`：按路径删单个媒体文件（无索引记录的孤儿成品）。 */
+  fsDelete: (path: string) =>
+    request<{ deleted: number; path: string }>('POST', '/api/fs/delete', { path }),
   /** 手动清理 staging：无引用残骸 + 空目录（root 空 = 默认 staging 根）。 */
   fsCleanup: (root: string) =>
     request<{ root: string; files: number; bytes: number; empty_dirs: number; errors: string[] }>(

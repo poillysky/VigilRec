@@ -28,6 +28,16 @@ const PLAYLIST_JUMP_TOLERANCE: u64 = 120;
 /// 复核的最小间隔（墙钟毫秒）：异常源不该把清单请求数翻倍。
 const PLAYLIST_VERIFY_MIN_INTERVAL_MS: u64 = 30_000;
 
+/// stall 抖动在**内层**原地等待的最大次数。
+///
+/// 每次判 `stall`（45s 无写盘）先不封口 part、不结束 run，而是原地退避再试：
+/// SOOP 这类间歇推流的源每 30–60s 断一次很常见，封口重开就会把一场直播切成
+/// 一串小 part。8 次（约 2 分钟）仍无数据才交回判停，按真断流结束。
+const STALL_HOLD_MAX_WAITS: u32 = 8;
+
+/// stall 原地等待的退避上限（毫秒）。
+const STALL_HOLD_BACKOFF_MAX_MS: u64 = 15_000;
+
 /// 取 URL 的 host（小写，含端口）；解析不出返回 `None`。
 ///
 /// 只用来判断「是否换了边缘节点」，为此引 `url` 依赖不值得。
@@ -133,6 +143,56 @@ fn playlist_verify_due(prev: Option<u64>, cur: u64, last_verify_ms: u64, now_ms:
 }
 
 impl SessionRunner {
+    /// 过程抖动内层等待：保持同一 part 继续写，**不封口、不切分、不结束 run**。
+    ///
+    /// `stall` / `playlist_errors` / `pending_retries` 都先在这里吸收；返回 `true`
+    /// 表示已等待、调用方应继续本轮轮询；预算耗尽返回 `false`，交回判停。
+    async fn hold_unhealthy(&mut self, reason: StopReason) -> bool {
+        if self.stall_waits >= STALL_HOLD_MAX_WAITS {
+            return false;
+        }
+        // 「手动停止再开始就能录一会」说明完整重新解析会给出新的清单地址：
+        // 第 1/3/5 次等待走完整 `probe → resolve`（等价人工重启），其余只走
+        // 平台轻量换址，避免所有 HLS 平台抖动时反复打完整接口。
+        self.stall_waits = self.stall_waits.saturating_add(1);
+        let refresh = if matches!(self.stall_waits, 1 | 3 | 5) {
+            self.source.re_resolve_fresh().await
+        } else {
+            self.source.re_resolve().await
+        };
+        if let PlaylistRefresh::Swapped(url) = refresh {
+            let changed = self.last_playlist_url.as_deref() != Some(url.as_str());
+            if changed {
+                tracing::info!(
+                    host = %url_host(&url).unwrap_or_default(),
+                    "抖动等待期间换到新清单地址，继续本 part"
+                );
+                self.apply_playlist_swap(&url);
+            }
+        }
+        let backoff_ms = (1_000u64 << self.stall_waits.min(4)).min(STALL_HOLD_BACKOFF_MAX_MS);
+        tracing::warn!(
+            reason = reason.as_str(),
+            attempts = self.stall_waits,
+            backoff_ms,
+            "过程抖动：同一 part 继续等待，不切分"
+        );
+        if sleep_or_cancel(&self.cancel, backoff_ms).await {
+            return false;
+        }
+        // 等待本身不是数据进展，但必须重置停滞时钟，否则下一轮立刻再次判停。
+        self.stops.on_written(now_ms().max(0) as u64);
+        true
+    }
+
+    /// 抖动原因先尝试内层原地续录；预算耗尽或非抖动原因才返回终局。
+    async fn stop_or_hold(&mut self, reason: StopReason) -> Option<SessionOutcome> {
+        if matches!(reason, StopReason::Stall) && self.hold_unhealthy(reason).await {
+            return None;
+        }
+        Some(self.outcome_stopped(reason))
+    }
+
     /// 本轮清单序号是否可疑（回退 / 大跳号），且已过复核限频。
     ///
     /// 只做判定，不改状态；调用方负责记账 `last_verify_ms` 并用复核结果覆盖。
@@ -242,8 +302,18 @@ impl SessionRunner {
             if self.warm_task.as_ref().is_some_and(|h| h.is_finished()) {
                 if let Some(handle) = self.warm_task.take() {
                     match handle.await {
-                        Ok(PlaylistRefresh::Swapped(url)) if self.is_new_source_url(&url) => {
-                            tracing::info!(url = %url, "预热刷新：清单 URL 已换新");
+                        Ok(PlaylistRefresh::Swapped(url))
+                            if self.is_new_source_url(&url)
+                                || (self.last_playlist_url.as_deref() != Some(url.as_str())
+                                    && self.stops.idle_ms(clock) >= STALL_REFRESH_AFTER_MS) =>
+                        {
+                            // 换到不同 URL（含只换 aid / 签名）**且当前已停更**时直接切：
+                            // SOOP 这类源重新 assign 会给出新的滚动清单，等价于「手动
+                            // 停止再开始」。健康时不切，避免每 30s 换一次边缘。
+                            tracing::info!(
+                                host = %url_host(&url).unwrap_or_default(),
+                                "预热刷新：清单地址换新"
+                            );
                             if let Some(handle) = prefetch.take() {
                                 handle.abort();
                             }
@@ -311,17 +381,25 @@ impl SessionRunner {
             // 同拍既有写盘又有个别失败时，按「有进展」结算——CDN 活着，不该被
             // 抖动期的零星失败推进判停线。
             if stats.progressed > 0 {
+                // 真正写出分片 = 链路恢复，stall 等待预算清零。
+                self.stall_waits = 0;
                 if let Some(reason) = Self::take_verdict(
                     self.settle_round(RoundKind::Downloaded, stats.progressed, stats.bytes, clock),
                     &mut need_refresh,
                 ) {
-                    return self.outcome_stopped(reason);
+                    if let Some(out) = self.stop_or_hold(reason).await {
+                        return out;
+                    }
+                    continue;
                 }
             } else {
                 // 对齐参考：没有「连续空轮 / 连续 pending」提前判死，只有
                 // 「45s 没有任何分片写盘」这一条兜底线。
                 if let StopVerdict::Stop(reason) = self.stops.check_idle(clock) {
-                    return self.outcome_stopped(reason);
+                    if let Some(out) = self.stop_or_hold(reason).await {
+                        return out;
+                    }
+                    continue;
                 }
                 // 每个普通失败喂一次连续 CDN 失败线；达阈值即响应式重解析。
                 for _ in 0..stats.cdn_failures {
@@ -347,17 +425,26 @@ impl SessionRunner {
                 }
                 self.stops.reset_cdn_failures();
                 match self.source.re_resolve().await {
-                    PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
-                        tracing::info!(url = %url, "重新解析到新清单 URL");
-                        // 只应用新 URL（刷新签名），**不当作恢复**：清单是否真
-                        // 能拉到由下一轮 `fetch` 决定，成功才清零失败线。
-                        self.apply_playlist_swap(&url);
-                        continue;
-                    }
-                    PlaylistRefresh::Swapped(_) => {
-                        tracing::warn!("重解析仍返回同一清单 URL，按刷新失败计数");
-                        if self.stops.on_playlist_refresh_failure() {
-                            return self.outcome_stopped(StopReason::PlaylistErrors);
+                    PlaylistRefresh::Swapped(url) => {
+                        if self.last_playlist_url.as_deref() == Some(url.as_str()) {
+                            tracing::warn!("重解析仍返回同一清单 URL，按刷新失败计数");
+                            if self.stops.on_playlist_refresh_failure() {
+                                if let Some(out) =
+                                    self.stop_or_hold(StopReason::PlaylistErrors).await
+                                {
+                                    return out;
+                                }
+                            }
+                        } else {
+                            // 只要地址不同（哪怕只换 aid / 签名）就启用：新地址
+                            // 可能指向另一节点、清单会重新滚动。**不当作恢复**：
+                            // 清单是否能拉到由下一轮 `fetch` 决定，成功才清零失败线。
+                            tracing::info!(
+                                host = %url_host(&url).unwrap_or_default(),
+                                "重新解析到新清单地址"
+                            );
+                            self.apply_playlist_swap(&url);
+                            continue;
                         }
                     }
                     PlaylistRefresh::RoomChanged => {
@@ -383,13 +470,17 @@ impl SessionRunner {
                     PlaylistRefresh::NoUrl(status) => {
                         tracing::warn!(%status, "可录制但未返回播放地址");
                         if self.stops.on_playlist_refresh_failure() {
-                            return self.outcome_stopped(StopReason::PlaylistErrors);
+                            if let Some(out) = self.stop_or_hold(StopReason::PlaylistErrors).await {
+                                return out;
+                            }
                         }
                     }
                     PlaylistRefresh::Failed(e) => {
                         tracing::warn!(%e, "重新解析清单 URL 失败");
                         if self.stops.on_playlist_refresh_failure() {
-                            return self.outcome_stopped(StopReason::PlaylistErrors);
+                            if let Some(out) = self.stop_or_hold(StopReason::PlaylistErrors).await {
+                                return out;
+                            }
                         }
                     }
                     PlaylistRefresh::Unsupported => {}
@@ -479,12 +570,21 @@ impl SessionRunner {
                     let exhausted = self.stops.on_playlist_refresh_failure();
                     match self.source.re_resolve().await {
                         PlaylistRefresh::Swapped(url) => {
-                            if self.is_new_source_url(&url) {
-                                tracing::info!(url = %url, "清单拉取失败后重新解析到新 URL");
+                            // 拉不到清单时，只要地址不同（含只换 aid / 签名）就启用，
+                            // 别死守一个已经失效的地址。
+                            if self.last_playlist_url.as_deref() != Some(url.as_str()) {
+                                tracing::info!(
+                                    host = %url_host(&url).unwrap_or_default(),
+                                    "清单拉取失败后重新解析到新地址"
+                                );
                                 self.apply_playlist_swap(&url);
                             }
                             if exhausted {
-                                return self.outcome_stopped(StopReason::PlaylistErrors);
+                                if let Some(out) =
+                                    self.stop_or_hold(StopReason::PlaylistErrors).await
+                                {
+                                    return out;
+                                }
                             }
                             continue;
                         }
@@ -492,7 +592,11 @@ impl SessionRunner {
                         | PlaylistRefresh::Failed(_)
                         | PlaylistRefresh::Unsupported => {
                             if exhausted {
-                                return self.outcome_stopped(StopReason::PlaylistErrors);
+                                if let Some(out) =
+                                    self.stop_or_hold(StopReason::PlaylistErrors).await
+                                {
+                                    return out;
+                                }
                             }
                         }
                         PlaylistRefresh::RoomChanged => {
@@ -640,8 +744,15 @@ impl SessionRunner {
                         "清单空闲/ENDLIST：重解析播放地址确认是否换源或换场"
                     );
                     match self.source.re_resolve().await {
-                        PlaylistRefresh::Swapped(url) if self.is_new_source_url(&url) => {
-                            tracing::info!(url = %url, "重新解析到新清单 URL，继续录制");
+                        PlaylistRefresh::Swapped(url)
+                            if self.last_playlist_url.as_deref() != Some(url.as_str()) =>
+                        {
+                            // 只要地址不同（含只换 aid / 签名）就切：停更时重新
+                            // assign 往往能换到会滚动的节点，等价于「手动停止再开始」。
+                            tracing::info!(
+                                host = %url_host(&url).unwrap_or_default(),
+                                "重新解析到新清单地址，继续录制"
+                            );
                             self.apply_playlist_swap(&url);
                             continue;
                         }

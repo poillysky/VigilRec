@@ -71,6 +71,15 @@ pub trait PlaylistSource: Send + Sync {
         PlaylistRefresh::Unsupported
     }
 
+    /// 强制**完整**重新解析（清单停更 / stall 时用）。
+    ///
+    /// 默认等同 [`Self::re_resolve`]；`HttpPlaylistSource` 覆盖为直接走平台
+    /// 完整 probe（跳过轻量换址缓存）——轻量路径常拿回同一个地址，只有完整
+    /// 解析才等价用户手动「停止再开始」。
+    async fn re_resolve_fresh(&self) -> PlaylistRefresh {
+        self.re_resolve().await
+    }
+
     /// 换掉内部当前清单 URL（`re_resolve` 返回 `Swapped` 后由会话落地）。
     ///
     /// 返回是否真的变了。

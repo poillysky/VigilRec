@@ -61,19 +61,6 @@ pub const BUNDLED_MANIFESTS: &[(&str, &str)] = &[
         include_str!("../../../platforms/stripchat/manifest.yml"),
     ),
     (
-        "chaturbate",
-        include_str!("../../../platforms/chaturbate/manifest.yml"),
-    ),
-    ("cam4", include_str!("../../../platforms/cam4/manifest.yml")),
-    (
-        "camsoda",
-        include_str!("../../../platforms/camsoda/manifest.yml"),
-    ),
-    (
-        "amateurtv",
-        include_str!("../../../platforms/amateurtv/manifest.yml"),
-    ),
-    (
         "pandatv",
         include_str!("../../../platforms/pandatv/manifest.yml"),
     ),
@@ -1198,6 +1185,7 @@ impl WasmPlanResponse {
         let proxy = parse_proxy(self.proxy.as_deref().unwrap_or("direct"))?;
         match self.kind.as_str() {
             "hls" => Ok(StreamPlan::Hls(HlsPlan {
+                single_connection: false,
                 url: self.url,
                 alternates: self.alternates,
                 headers,
@@ -1580,7 +1568,7 @@ mod tests {
 
     #[test]
     fn bundled_manifests_are_all_valid_1_0_0() {
-        assert_eq!(BUNDLED_MANIFESTS.len(), 14);
+        assert_eq!(BUNDLED_MANIFESTS.len(), 10);
         for (id, text) in BUNDLED_MANIFESTS {
             let m: PluginManifest = serde_yaml::from_str(text).unwrap();
             m.validate().unwrap_or_else(|e| panic!("{id}: {e}"));
@@ -1622,14 +1610,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = PluginManager::load(dir.path().to_path_buf(), None);
         let snap = mgr.snapshot();
-        assert_eq!(snap.len(), 14);
+        assert_eq!(snap.len(), 10);
         for p in &snap {
             assert_eq!(p.manifest.version, "1.0.0");
             assert_eq!(p.source, "bundled");
         }
         assert!(mgr.find("douyin").is_some());
         let reg = mgr.registry();
-        assert_eq!(reg.names().len(), 14);
+        assert_eq!(reg.names().len(), 10);
         assert_eq!(reg.names().last(), Some(&"generic"));
     }
 

@@ -285,6 +285,12 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
             if n > 0 {
                 tracing::info!(count = n, "启动补合并完成");
             }
+            // 被强杀时遗留的合并临时目录（非空，空目录清理管不到）在这里收掉，
+            // 否则界面上会一直挂着「清不掉的空间文件夹」。
+            let swept = engine.sweep_staging_temps();
+            if swept > 0 {
+                tracing::warn!(count = swept, "启动清理遗留合并临时目录完成");
+            }
         }
     });
 

@@ -337,10 +337,7 @@ fn build_candidate(cap: &PlatformCapability) -> CandidateSpec {
     // 统一维度顺序：分级 → 分类 → 地区 → 排序（仅排序，不过滤房间）。
     selectors.sort_by_key(|s| selector_rank(&s.key));
 
-    if matches!(
-        cap.id.as_str(),
-        "stripchat" | "fc2" | "chaturbate" | "cam4" | "camsoda" | "amateurtv" | "pandatv" | "soop"
-    ) {
+    if matches!(cap.id.as_str(), "stripchat" | "fc2" | "pandatv" | "soop") {
         paging = PagingMode::Offset;
     }
 

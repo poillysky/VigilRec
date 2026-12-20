@@ -17,6 +17,7 @@ use vigilrec_sources::{
 
 fn hls() -> StreamPlan {
     StreamPlan::Hls(HlsPlan {
+        single_connection: false,
         url: "http://x/a.m3u8".into(),
         alternates: Vec::new(),
         headers: vec![],

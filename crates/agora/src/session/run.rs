@@ -1069,19 +1069,12 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         idr_wait_since = None;
                                         idr_wait_resub = false;
                                         gap_pli_at = None;
-                                        let part = video.seal_for_rejoin();
+                                        // 短时切轨不封片：沿用热备切换同一条安全路径，
+                                        // 保留当前 part，新轨等首个 IDR 后续写同一文件。
+                                        video.reset_for_switch();
                                         post_start_base.depack = None;
                                         post_start_base.reorder_rtx = None;
                                         mark_post_start!();
-                                        audio.follow(part, video.current_name_secs());
-                                        if let Err(e) = emit_ready_parts(
-                                            &job,
-                                            video.drain_sealed(),
-                                            &mut audio,
-                                            false,
-                                        ) {
-                                            break Err(e);
-                                        }
                                         last_frame_count = video.frames;
                                         last_frame_at = now;
                                         if let (Some(track), true) =
@@ -1096,8 +1089,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         tracing::info!(
                                             old = ?old,
                                             new = new_ssrc,
-                                            part,
-                                            "主播视频切轨（旧轨已停），同连接切新片续录"
+                                            part = video.planner.index(),
+                                            "主播视频切轨（旧轨已停），同 part 续录"
                                         );
                                     } else {
                                         tracing::info!(
@@ -1435,18 +1428,19 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             format!("连续 {rejoin_count} 次重进房仍未恢复画面"),
                         ));
                     }
-                    let part = video.seal_for_rejoin();
-                    // 重进房经 reset_stream_state() 把 depack/reorder 计数清零，
-                    // 旧基线作废（否则收尾 n2 - n 无符号下溢 panic）；清空后新
-                    // 一轨的首个关键帧对齐时由 mark_post_start!() 重取。
+                    // 短时换轨/静默重进房**不封片**：保留当前 part 继续写，直到
+                    // max_duration/max_size 阈值才切。reset_for_switch 记暂停起点，
+                    // 首帧恢复后 fps 分母扣除空档；音频同 part 续写并重设漂移基线，
+                    // 避免重连空档被误算成音频落后。
+                    video.reset_for_switch();
                     post_start_base.depack = None;
                     post_start_base.reorder_rtx = None;
-                    audio.follow(part, video.current_name_secs());
-                    if let Err(e) = emit_ready_parts(&job, video.drain_sealed(), &mut audio, false)
-                    {
-                        break 'rejoin Err(e);
-                    }
-                    tracing::warn!(rejoin_count, part, "Agora 换轨/静默，重新进房续录");
+                    audio.rebase_drift_anchor(vigilrec_config::clock::mono());
+                    tracing::warn!(
+                        rejoin_count,
+                        part = video.planner.index(),
+                        "Agora 换轨/静默，重新进房，同 part 续录"
+                    );
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     continue 'rejoin;
                 }

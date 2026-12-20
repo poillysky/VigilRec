@@ -1,12 +1,8 @@
 //! 平台适配器实现集合。
 pub mod agora;
-pub mod amateurtv;
 pub mod baoyu;
 pub mod baoyu_crypto;
 pub mod bigo;
-pub mod cam4;
-pub mod camsoda;
-pub mod chaturbate;
 pub mod douyin;
 pub mod douyin_abogus;
 pub mod duocai;

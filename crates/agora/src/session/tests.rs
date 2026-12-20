@@ -507,7 +507,9 @@ fn rejoin_resets_stream_state_so_new_gop_waits_for_idr() {
         payload: vec![0x65, 0x88, 0x84],
     });
     assert!(sink.is_started());
-    sink.seal_for_rejoin();
+    let before = sink.planner.index();
+    sink.reset_for_switch();
+    assert_eq!(sink.planner.index(), before, "换轨/重连必须留在同一 part");
     assert!(!sink.is_started(), "新连接必须重新等首个 IDR");
     let _ = std::fs::remove_dir_all(&dir);
 }

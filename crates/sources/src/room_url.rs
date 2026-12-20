@@ -47,7 +47,10 @@ pub fn normalize_room_url(platform: &str, raw: &str) -> Result<String, String> {
         } else if has_custom_scheme {
             false
         } else {
-            t.contains('.') && {
+            // 省略 scheme 的链接必须带路径段（`live.douyin.com/123`）才算 URL；
+            // 纯裸 ID 可能自带 `.`（抖音号尾点 `xiaoxiaorichang.`、`王富贵儿商贸.`），
+            // 不能因为带点就补 `https://` 当 host，否则会存成解析不出的非法 URL。
+            t.contains('.') && t.contains('/') && {
                 let with_scheme = format!("https://{trimmed}");
                 matches!(
                     url::Url::parse(&with_scheme)
@@ -120,6 +123,15 @@ mod tests {
         assert_eq!(
             normalize_room_url("douyin", "live.douyin.com/123").unwrap(),
             "https://live.douyin.com/123"
+        );
+        // 裸抖音号可带尾点（中文名/英文 ID），不能被误补成 https URL。
+        assert_eq!(
+            normalize_room_url("douyin", "xiaoxiaorichang.").unwrap(),
+            "xiaoxiaorichang."
+        );
+        assert_eq!(
+            normalize_room_url("douyin", "王富贵儿商贸.").unwrap(),
+            "王富贵儿商贸."
         );
         assert!(normalize_room_url("generic", "60829777").is_err());
         assert_eq!(

@@ -11,15 +11,6 @@
       "manifest_sha256": "aacc2489dfa0639cd87e451d92d14a9a0a9c56295ab22b30551ac4970149f349"
     },
     {
-      "id": "amateurtv",
-      "name": "Amateur.tv",
-      "version": "1.0.0",
-      "kind": "platform",
-      "adapter": "builtin",
-      "manifest_url": "amateurtv/manifest.yml",
-      "manifest_sha256": "489fbdf2fabc43f27df4f40c02cdcb61b9ada87ec661ced2555b3bb444a5491a"
-    },
-    {
       "id": "baoyu",
       "name": "鲍鱼盒子",
       "version": "1.0.0",
@@ -36,33 +27,6 @@
       "adapter": "builtin",
       "manifest_url": "bigo/manifest.yml",
       "manifest_sha256": "9b99585222fe9514e92b8d1514f3e27b4356a3ae252580714b18828b1c817279"
-    },
-    {
-      "id": "cam4",
-      "name": "Cam4",
-      "version": "1.0.0",
-      "kind": "platform",
-      "adapter": "builtin",
-      "manifest_url": "cam4/manifest.yml",
-      "manifest_sha256": "eb051a16e645882be27c065c4758633b54b3916f1eabc2c81e9115c2d610a824"
-    },
-    {
-      "id": "camsoda",
-      "name": "CamSoda",
-      "version": "1.0.0",
-      "kind": "platform",
-      "adapter": "builtin",
-      "manifest_url": "camsoda/manifest.yml",
-      "manifest_sha256": "f444ee7aad9c5daffc4b05ed68642b16b0fafbebb36b3b17c41d8abb54d9cd6d"
-    },
-    {
-      "id": "chaturbate",
-      "name": "Chaturbate",
-      "version": "1.0.0",
-      "kind": "platform",
-      "adapter": "builtin",
-      "manifest_url": "chaturbate/manifest.yml",
-      "manifest_sha256": "709c8eb7292bde625baab926b33444ea007b815c557b3b8d9e4776fd2354bd52"
     },
     {
       "id": "douyin",

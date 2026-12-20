@@ -1,6 +1,24 @@
 use super::helpers::*;
 use super::*;
 
+/// 离线探测文本是否可回填：排除空串、频道号（等于房间 ID / URL 尾段）与平台离线占位文案。
+///
+/// 离线态多数平台只回频道 ID 或「主播当前离线。」占位，但抖音等平台离线仍给真实
+/// 昵称/标题；仅在运行态为空时用它们回填，已有值绝不被离线结果覆盖。
+fn offline_text_usable(text: &str, room_url: &str, room_id: &str) -> bool {
+    let s = text.trim();
+    if s.is_empty() || s == room_id || s.contains("当前离线") {
+        return false;
+    }
+    let tail = room_url
+        .trim()
+        .trim_end_matches('/')
+        .rsplit(['/', '?'])
+        .next()
+        .unwrap_or("");
+    s != tail
+}
+
 /// 由探测结果派生 `online_kind` 字符串；门票房命中 POINT 位时细分出 `point`（积分），
 /// 否则用 `LiveStatus::online_kind()` 的默认值（`ticket`/`lobby`/…）。
 fn online_kind_with_point(probe: &vigilrec_sources::Probe) -> String {
@@ -499,6 +517,19 @@ impl Engine {
                 let name = probe.display_title();
                 if !name.is_empty() {
                     v.room_name = name;
+                }
+            } else {
+                // 离线时只补空值：抖音等离线仍给真实主播名/标题，重启后首探就能
+                // 显示名字，不至于列表首行退化成房间 ID 短哈希。
+                if v.host_name.trim().is_empty()
+                    && offline_text_usable(&probe.streamer, &room.url, room_id)
+                {
+                    v.host_name = probe.streamer.trim().to_string();
+                }
+                if v.room_name.trim().is_empty()
+                    && offline_text_usable(&probe.title, &room.url, room_id)
+                {
+                    v.room_name = probe.title.trim().to_string();
                 }
             }
             // 封面照旧只在拿到非空 URL 时覆盖：周期探测是重启后封面回填的

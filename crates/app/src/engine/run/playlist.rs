@@ -40,11 +40,11 @@ fn jitter_resumable(
     let vigilrec_capture::SessionOutcome::Stopped { reason, .. } = outcome else {
         return None;
     };
+    // `Stall` 不在这里：短时 stall 已在会话内层原地等待（同一 part 继续写，
+    // 不封口），能走到这里的 stall 已经超过内层预算，属于真断流，应结束 run。
     matches!(
         *reason,
-        vigilrec_capture::StopReason::Stall
-            | vigilrec_capture::StopReason::PlaylistErrors
-            | vigilrec_capture::StopReason::PendingRetries
+        vigilrec_capture::StopReason::PlaylistErrors | vigilrec_capture::StopReason::PendingRetries
     )
     .then_some(*reason)
 }
@@ -174,12 +174,20 @@ impl Engine {
             source = source.with_resolver(resolver);
         }
         let source = Arc::new(source);
-        let fetcher = Arc::new(
+        let mut fetcher =
             HttpSegmentFetcher::new(c.client.clone(), headers.clone(), hls.keys.decoder)
                 .with_downloader(segment_downloader_for(c.cfg, c.room))
-                .with_racer(racer),
-        );
-        self.run_playlist_session(c, "hls", source, fetcher, headers)
+                .with_racer(racer);
+        if hls.single_connection {
+            // 平台要求「一条长连接顺序拉片」（SOOP 对齐官方 APK，docs/04 §4）：
+            // 自适应并发钉成 1，不做多连接抢带宽。明文 HTTP + 单连接实测
+            // 比 4 路并发快（62 vs 40 Mbps），且没有并发争抢导致的抖动。
+            fetcher = fetcher.with_adaptive_controller(Arc::new(
+                vigilrec_capture::hls::AdaptiveController::with_bounds(1, 1),
+            ));
+        }
+        let fetcher = Arc::new(fetcher);
+        self.run_playlist_session(c, "hls", source, fetcher, headers, hls.single_connection)
             .await
     }
 
@@ -205,7 +213,7 @@ impl Engine {
             HttpSegmentFetcher::new(c.client.clone(), headers.clone(), None)
                 .with_downloader(segment_downloader_for(c.cfg, c.room)),
         );
-        self.run_playlist_session(c, "dash", source, fetcher, headers)
+        self.run_playlist_session(c, "dash", source, fetcher, headers, false)
             .await
     }
 
@@ -221,10 +229,16 @@ impl Engine {
         source: Arc<dyn vigilrec_capture::PlaylistSource>,
         fetcher: Arc<dyn vigilrec_capture::SegmentFetcher>,
         headers: Vec<(String, String)>,
+        single_connection: bool,
     ) -> Result<Recorded, StreamEnd> {
         let room_id = c.room_id;
         let session_cfg = SessionConfig {
-            seg_job_permits: c.cfg.recorder.segment_concurrency.max(1) as usize,
+            // 单连接模式（SOOP 对齐 APK）只允许一个分片在飞，顺序拉片。
+            seg_job_permits: if single_connection {
+                1
+            } else {
+                c.cfg.recorder.segment_concurrency.max(1) as usize
+            },
             write_queue: c.cfg.record.write_queue.max(1) as usize,
             patch_tfdt: true,
             limit_kbps: 0,
@@ -913,6 +927,26 @@ impl vigilrec_capture::hls::PlaylistResolver for AdapterPlaylistResolver {
         if let Some(StreamPlan::Hls(h)) = self.adapter.refresh_stream(&self.ctx, &roomref).await {
             return vigilrec_capture::PlaylistRefresh::Swapped(h.url);
         }
+        self.slow_resolve().await
+    }
+
+    /// 跳过轻量换址，直接完整 `probe → resolve`。
+    ///
+    /// 清单停更（stall）时用：轻量路径复用缓存里的调度参数，常拿回同一个
+    /// 地址；完整 probe 会重取播放页并重新 assign，等价用户手动重启。
+    async fn re_resolve_fresh(&self) -> vigilrec_capture::PlaylistRefresh {
+        self.slow_resolve().await
+    }
+}
+
+impl AdapterPlaylistResolver {
+    /// 「probe → resolve」慢路径（完整解析）。
+    async fn slow_resolve(&self) -> vigilrec_capture::PlaylistRefresh {
+        let roomref = RoomRef {
+            platform: &self.platform,
+            url: &self.url,
+            name: &self.name,
+        };
         match self.adapter.probe(&self.ctx, &roomref).await {
             Ok(p) if p.live() => {
                 let current_room = p
@@ -971,17 +1005,20 @@ mod split_jitter_tests {
             fragments: 1,
             bytes: 1,
         };
-        for r in [
-            StopReason::Stall,
-            StopReason::PlaylistErrors,
-            StopReason::PendingRetries,
-        ] {
+        for r in [StopReason::PlaylistErrors, StopReason::PendingRetries] {
             assert_eq!(
                 jitter_resumable(&stopped(r)),
                 Some(r),
                 "{r:?} 应 run 内续录"
             );
         }
+        // stall 已在内层原地等待（同一 part 继续写）；能冒到这里的 stall 是
+        // 超过内层预算的真断流，不再 run 内续录。
+        assert_eq!(
+            jitter_resumable(&stopped(StopReason::Stall)),
+            None,
+            "stall 由内层吸收，冒到外层按真断流结束"
+        );
         assert_eq!(
             jitter_resumable(&stopped(StopReason::EmptyPlaylists)),
             None,

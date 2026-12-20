@@ -6,12 +6,8 @@
  */
 import type { StaticImageData } from 'next/image'
 import type { PlatformField } from '@/lib/api/types'
-import amateurtv from '@/assets/amateurtv.png'
 import baoyu from '@/assets/baoyu.png'
 import bigo from '@/assets/bigo.png'
-import cam4 from '@/assets/cam4.png'
-import camsoda from '@/assets/camsoda.png'
-import chaturbate from '@/assets/chaturbate.png'
 import douyin from '@/assets/douyin.png'
 import duocai from '@/assets/duocai.png'
 import fc2 from '@/assets/fc2.png'
@@ -42,10 +38,6 @@ export const PLATFORM_CATEGORY_LABELS: Record<PlatformCategoryKey, string> = {
 const CATEGORY_BY_ID: Record<string, PlatformCategoryKey> = {
   douyin: 'domestic',
   stripchat: 'overseas',
-  chaturbate: 'overseas',
-  cam4: 'overseas',
-  camsoda: 'overseas',
-  amateurtv: 'overseas',
   pandatv: 'overseas',
   soop: 'overseas',
   bigo: 'overseas',
@@ -85,10 +77,6 @@ const PLATFORM_LOGO: Record<string, LogoModule> = {
   duocai,
   bigo,
   fc2,
-  chaturbate,
-  cam4,
-  camsoda,
-  amateurtv,
   pandatv,
   soop,
 }

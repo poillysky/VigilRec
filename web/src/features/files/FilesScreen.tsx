@@ -317,27 +317,44 @@ export function FilesScreen() {
       const [all, artifacts] = await Promise.all([walk(dirAbs), api.listArtifacts(undefined, 2000)])
       const byPath = new Map<string, ArtifactRecord>()
       for (const a of artifacts.artifacts) byPath.set(a.path.replace(/^\.?\//, ''), a)
-      const hit: ArtifactRecord[] = []
+      let deleted = 0
+      const failures: string[] = []
       for (const e of all) {
         if (e.is_dir) continue
         const rel = e.path.replace(/^\/+/, '')
         const found =
           byPath.get(rel) ??
           [...byPath.entries()].find(([k]) => rel === k || rel.endsWith(`/${k}`))?.[1]
-        if (found) hit.push(found)
-      }
-      if (hit.length === 0) {
-        const p = await purgeShell(dirAbs)
-        if (p && p.kept_files > 0) toast(`目录里还有 ${p.kept_files} 个非索引文件，未删除`, 'warn')
-        else toast('文件夹已清理', 'success')
-      } else {
-        for (const a of hit) await api.deleteArtifact(a.id)
-        const p = await purgeShell(dirAbs)
-        if (p && p.kept_files > 0) {
-          toast(`已删除 ${hit.length} 个成品；还有 ${p.kept_files} 个非索引文件，文件夹保留`, 'warn')
-        } else {
-          toast(`已删除 ${hit.length} 个文件，文件夹已清理`, 'success')
+        try {
+          if (found) {
+            try {
+              await api.deleteArtifact(found.id)
+            } catch (err) {
+              const msg = (err as Error).message
+              if (!msg.includes('成品不存在')) throw err
+              await api.fsDelete(e.path)
+            }
+          } else {
+            // 索引里没有这条文件（历史删除残留 / 手工放入）：按路径直接删。
+            await api.fsDelete(e.path)
+          }
+          deleted += 1
+        } catch (err) {
+          const msg = (err as Error).message
+          if (msg.includes('文件不存在')) {
+            deleted += 1
+          } else {
+            failures.push(`${e.name}: ${msg}`)
+          }
         }
+      }
+      const p = await purgeShell(dirAbs)
+      if (failures.length > 0) {
+        toast(`已删除 ${deleted} 个，${failures.length} 个失败：${failures[0]}`, 'error')
+      } else if (p && p.kept_files > 0) {
+        toast(`已删除 ${deleted} 个文件；目录里还有 ${p.kept_files} 个非视频文件，文件夹保留`, 'warn')
+      } else {
+        toast(`已删除 ${deleted} 个文件，文件夹已清理`, 'success')
       }
     } catch (e) {
       toast((e as Error).message, 'error')
@@ -591,8 +608,8 @@ export function FilesScreen() {
           </div>
         }
       >
-        <p className="text-[15px] text-[var(--ink)]">
-          将删除「{confirmDir?.name}」下的全部成品文件。索引外的文件会保留；若没有索引外文件，空文件夹会一并清理。不可恢复。
+        <p className="text-center text-[15px] text-[var(--ink)]">
+          确认删除
         </p>
       </AppCenterModal>
     </div>
@@ -660,13 +677,28 @@ function ArtifactViewer({
   }, [path, root])
 
   async function remove(): Promise<void> {
-    if (!artifact) {
-      toast('未在索引里找到这条录像', 'warn')
-      return
-    }
     setBusy(true)
+    // 索引里没有这条录像（历史删除只删了记录、文件留盘）：按路径直接删文件，
+    // 否则用户会碰到「成品不存在」但文件怎么都删不掉。
+    const deleteByPath = async (): Promise<void> => {
+      await api.fsDelete(path)
+      toast('已删除文件', 'success')
+      await refreshRooms()
+      onBack()
+    }
     try {
-      await api.deleteArtifact(artifact.id)
+      if (!artifact) {
+        await deleteByPath()
+        return
+      }
+      try {
+        await api.deleteArtifact(artifact.id)
+      } catch (e) {
+        const msg = (e as Error).message
+        if (!msg.includes('成品不存在')) throw e
+        await deleteByPath()
+        return
+      }
       setConfirmDelete(false)
       toast('已删除', 'success')
       await refreshRooms()
@@ -847,18 +879,16 @@ function ArtifactViewer({
           </div>
         </div>
 
-        {artifact && (
-          <div className="ios-group">
-            <button
-              type="button"
-              className="flex h-12 w-full items-center justify-center gap-1.5 text-[16px] font-medium text-red-500 active:bg-[var(--ios-fill)]"
-              onClick={() => setConfirmDelete(true)}
-            >
-              <Trash2 size={16} />
-              删除录像
-            </button>
-          </div>
-        )}
+        <div className="ios-group">
+          <button
+            type="button"
+            className="flex h-12 w-full items-center justify-center gap-1.5 text-[16px] font-medium text-red-500 active:bg-[var(--ios-fill)]"
+            onClick={() => setConfirmDelete(true)}
+          >
+            <Trash2 size={16} />
+            删除录像
+          </button>
+        </div>
       </div>
 
       <AppCenterModal
@@ -888,8 +918,8 @@ function ArtifactViewer({
           </div>
         }
       >
-        <p className="text-[15px] text-[var(--ink)]">
-          删除后文件不可恢复（索引记录一并移除）。确定删除？
+        <p className="text-center text-[15px] text-[var(--ink)]">
+          确认删除
         </p>
       </AppCenterModal>
     </AppPush>

@@ -303,7 +303,11 @@ impl SessionRunner {
                 } else {
                     tracing::debug!(seq, prev, missing, pad_ms, "清单跳号（限频）");
                 }
-            } else if seq <= prev {
+            } else if seq == prev {
+                // 同一序号重复出现（边缘回退到同一窗口）：没有缺口、不需要补洞，
+                // 也不是回退，降到 debug，避免每次边缘抖动都打一条 WARN。
+                tracing::debug!(seq, prev, "清单重复序号（忽略）");
+            } else if seq < prev {
                 if warn_due(&mut self.last_regress_warn) {
                     tracing::warn!(seq, prev, "分片序号回退：清单时间轴按 0 增长处理（不倒退）");
                 } else {

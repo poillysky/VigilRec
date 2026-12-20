@@ -1106,6 +1106,11 @@ impl SourceAdapter for Fc2 {
         };
 
         Ok(StreamPlan::Hls(HlsPlan {
+            // 单连接顺序拉片：对齐 `refs/fc2-live-dl-go/hls/hls_downloader.go::Read`
+            // ——`fillQueue` goroutine 只负责抓清单/URL（`urlsChan` 容量 10 做背压），
+            // 真正的分片下载在 Read 主循环里 `for { case url := <-urlsChan: hls.download(...) }`
+            // 串行执行，没有并发预取。
+            single_connection: true,
             url,
             alternates: Vec::new(),
             // 分片在 `media-worker*.live.fc2.com`，URL 自带 `?time=&hash=` 签名，

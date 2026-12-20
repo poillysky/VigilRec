@@ -813,6 +813,10 @@ impl SourceAdapter for Stripchat {
         };
 
         Ok(StreamPlan::Hls(HlsPlan {
+            // 对齐 `refs/StripchatRecorder` 的录制模型：它用 ffmpeg `-c copy` 拉 HLS，
+            // 本质是**单连接顺序取片**。doppiocdn 的多 TLD/边缘抖动下，单连接顺序
+            // 反而更稳（并发会在同一节点上互相压），与 SOOP/pandatv 的 A/B 结论一致。
+            single_connection: true,
             url: final_url,
             alternates: Vec::new(),
             headers: vec![

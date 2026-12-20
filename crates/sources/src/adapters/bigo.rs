@@ -1753,7 +1753,9 @@ impl SourceAdapter for Bigo {
                 "BIGO 网页优先：使用网页播放地址录制，原生票据仅作兜底"
             );
             let alternates = candidates.into_iter().skip(1).collect();
+            // 单连接顺序拉片，见下方网页兜底分支的同名注释。
             return Ok(StreamPlan::Hls(HlsPlan {
+                single_connection: true,
                 url,
                 alternates,
                 headers: media_headers(site_id, ctx.platform_cfg()),
@@ -1772,7 +1774,10 @@ impl SourceAdapter for Bigo {
         let url = url.ok_or_else(|| SourceError::Upstream("BIGO 播放地址为空或非法".into()))?;
         let alternates = candidates.into_iter().skip(1).collect();
 
+        // 网页 HLS 走单连接顺序拉片（对齐 `refs/bigo-live-recorder` 的
+        // `hlsReader.read`：逐片 `readHLSSegment` 后顺序发给下游，无并发预取）。
         Ok(StreamPlan::Hls(HlsPlan {
+            single_connection: true,
             url,
             alternates,
             headers: media_headers(site_id, ctx.platform_cfg()),

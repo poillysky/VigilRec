@@ -1048,6 +1048,37 @@ pub fn merge_group(
         Err(e) => return Err(e),
     };
 
+    // preserved 直拼遇到「组内断流空洞」时，补片会把成片撑得比期望长（实测期望
+    // 2681.7s / 成片 3157.2s → `TooLong`），这类组靠重试永远不会收敛，只会把
+    // staging 焊死。这里预校验一次：时长与期望不符就丢掉直拼产物、降级
+    // compressed（每片归零后拼接）重来，保证出片且时长与素材一致。
+    let (produced, reencoded, expected) = if plan.is_some()
+        && matches!(
+            probe::verify_output(&cfg.ffprobe, &produced, expected, cfg.timeout),
+            Ok(VerifyOutcome::TooLong { .. } | VerifyOutcome::TooShort { .. })
+        ) {
+        let _ = std::fs::remove_file(&produced);
+        tracing::warn!(
+            parts = inputs.len(),
+            expected_secs = expected,
+            "preserved 直拼时长与期望不符（空洞补片），降级 compressed 重新合并"
+        );
+        run_concat(
+            cfg,
+            &inputs,
+            work_dir,
+            media_expected.unwrap_or(wall_expected),
+            &ConcatPolicy {
+                need_reencode,
+                same_resolution,
+                plan: None,
+                video_only,
+            },
+        )?
+    } else {
+        (produced, reencoded, expected)
+    };
+
     let sources: Vec<SourcePart> = kept
         .iter()
         .map(|p| SourcePart {

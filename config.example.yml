@@ -76,13 +76,9 @@ recorder:
   staging_template: '{platform}/{host}/{date}/{host}_{date}_{time}'
   audio_only: false
   flv:
-    rw_timeout_sec: 0
-    analyze_sec: 0
-    probe_size_mb: 0
-    buf_size_kb: 0
-    max_muxing_queue: 0
-    reconnect_delay_max: 0
-    no_realtime: false
+    rw_timeout_sec: 15
+    buf_size_kb: 256
+    reconnect_delay_max: 30
 net:
   browser_profile: chrome
   # ECH 借用启用名单（docs/02 §1.2.1）：[] = 关闭 ECH（默认，对齐 refs

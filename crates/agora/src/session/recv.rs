@@ -137,11 +137,13 @@ pub(crate) struct PartStat {
     pub(super) frames: u64,
     pub(super) rtp_first: u32,
     pub(super) rtp_last: u32,
+    /// 本片内因换轨/重进房等暂停的墙钟秒数（同 part 续写时不计入帧率分母）。
+    pub(super) paused_secs: f64,
 }
 
 impl PartStat {
     pub(super) fn wall_span_secs(&self) -> f64 {
-        self.end.duration_since(self.start).as_secs_f64()
+        (self.end.duration_since(self.start).as_secs_f64() - self.paused_secs).max(0.0)
     }
 }
 
@@ -174,6 +176,12 @@ pub(super) struct VideoSink {
     pub(super) cur_frames: u64,
     pub(super) cur_rtp_first: Option<u32>,
     pub(super) cur_rtp_last: Option<u32>,
+    /// 本片暂停累计秒数（换轨/重进房同 part 续写时累计，从 fps 分母里扣除）。
+    pub(super) cur_paused_secs: f64,
+    /// 当前暂停起点（换轨/重连等待新 IDR 时设置，首帧恢复时结算）。
+    pub(super) paused_since: Option<std::time::Instant>,
+    /// 整场暂停累计秒数（收尾 SessionStat 的 fps 兜底用）。
+    pub(super) session_paused_secs: f64,
     pub(super) frames: u64,
     pub(super) bytes: u64,
     pub(super) rtp_first: Option<u32>,
@@ -232,6 +240,9 @@ impl VideoSink {
             cur_frames: 0,
             cur_rtp_first: None,
             cur_rtp_last: None,
+            cur_paused_secs: 0.0,
+            paused_since: None,
+            session_paused_secs: 0.0,
             frames: 0,
             bytes: 0,
             rtp_first: None,
@@ -366,6 +377,7 @@ impl VideoSink {
                 frames: self.cur_frames,
                 rtp_first: self.cur_rtp_first.unwrap_or(0),
                 rtp_last: self.cur_rtp_last.unwrap_or(0),
+                paused_secs: self.cur_paused_secs,
             }),
             _ => None,
         };
@@ -399,6 +411,7 @@ impl VideoSink {
         self.cur_frames = 0;
         self.cur_rtp_first = None;
         self.cur_rtp_last = None;
+        self.cur_paused_secs = 0.0;
     }
 
     pub(super) fn write_unit(&mut self, unit: &[u8]) {
@@ -425,10 +438,16 @@ impl VideoSink {
         if self.wall_first.is_none() {
             self.wall_first = Some(now);
         }
-        let delta_ms = self
-            .wall_last
-            .map(|t| u64::try_from(now.duration_since(t).as_millis()).unwrap_or(0))
-            .unwrap_or(0);
+        // 换轨/重连暂停期间不计入切分时长：否则空档过阈值会在恢复首帧时立刻
+        // 切出一个几乎空的新片，违背「短抖动继续原 part 到满阈值」的规则。
+        let paused = self.paused_since.is_some();
+        let delta_ms = if paused {
+            0
+        } else {
+            self.wall_last
+                .map(|t| u64::try_from(now.duration_since(t).as_millis()).unwrap_or(0))
+                .unwrap_or(0)
+        };
         self.wall_last = Some(now);
         self.last_packet_at = Some(now);
         // 切分计时按**墙钟**推进，不能只在有 ready 包时才累加：重排缓冲/丢包修复
@@ -459,6 +478,8 @@ impl VideoSink {
             let written: u64 = dep.units.iter().map(|u| u.len() as u64).sum();
             // 到点且本包是 IDR：在写入之前换文件，保证新片以本 IDR 起头。
             if let Some(trigger) = self.planner.advance(0, written, is_idr) {
+                // 切分点前若有换轨/重连暂停，先把空档记到旧片（新片不能背旧账）。
+                self.settle_pause(now);
                 // 挂起的非 VCL 不能带进旧片：旧片会以「SPS/PPS/SEI 无图 AU」收尾，
                 // ffmpeg 解码时报 missing picture。新片头会重写 AUD+SPS+PPS，直接丢。
                 self.pending.clear();
@@ -489,6 +510,9 @@ impl VideoSink {
                 }
             }
             if wrote_vcl {
+                // 换轨/重连暂停结束：第一帧恢复时把空档从本片有效跨度里扣掉，
+                // 音轨在缺口期间也没写样本，两边保持同一有效时间轴。
+                self.settle_pause(now);
                 // 本包真正落盘，归入当前分片的统计（首包决定 start，末包决定 end）。
                 self.cur_start.get_or_insert(now);
                 self.cur_end = Some(now);
@@ -548,6 +572,15 @@ impl VideoSink {
         sealed
     }
 
+    /// 结算一段换轨/重连暂停：把空档累计到当前片与整场统计。
+    fn settle_pause(&mut self, now: std::time::Instant) {
+        if let Some(t) = self.paused_since.take() {
+            let gap = now.duration_since(t).as_secs_f64();
+            self.cur_paused_secs += gap;
+            self.session_paused_secs += gap;
+        }
+    }
+
     pub(super) fn last_seen(&self) -> Option<std::time::Instant> {
         self.last_packet_at
     }
@@ -560,51 +593,27 @@ impl VideoSink {
         self.depack.is_started()
     }
 
-    /// 换轨重进房时清空「属于上一条连接」的状态。
+    /// 换轨 / 重进房但**不换分片**（热备切换、同连接换 ssrc、短时静默重连共用）。
     ///
-    /// Go 每次 rejoin 都是新建一个 recorder，解包器、重排窗口、静默计时全部
-    /// 从零开始；这里复用 sink 续 part 序号，但必须把这些状态一并复位：
-    /// 否则新连接的首包会被旧的 `got_keyframe` 当成可写，把引用旧 GOP 的
-    /// P 帧写进新片（花屏），旧重排序号也会立刻误报丢包。
-    pub(super) fn reset_stream_state(&mut self) {
-        self.depack = H264Depacketizer::new();
-        self.reorder = RtpReorder::new(DEFAULT_REORDER_WINDOW);
-        self.pending.clear();
-        // 新连接建立时旧轨时间已无意义：不重置会让静默判定在首个 RTP 到达前
-        // 就触发「重新订阅」甚至再次 rejoin。
-        self.last_packet_at = Some(vigilrec_config::clock::mono());
-    }
-
-    /// 双连接热备切换：换连接但**不换分片**。
-    ///
-    /// 与 `seal_for_rejoin` 的区别：这里保持同一个裸流文件，只把解包器复位到
-    /// 「等待新连接的 IDR」，并保留已缓存的 SPS/PPS。切换点前后仍是同一条
-    /// Annex-B 流（新连接的首个 IDR 自带参数集），下游无需感知。
+    /// 保持同一个裸流文件，只把解包器复位到「等待新连接的 IDR」，并保留已缓存
+    /// 的 SPS/PPS。新连接的首个 IDR 自带参数集，同编码/画幅下仍是同一条
+    /// Annex-B 流；分辨率变化按 `ParamWatcher` 告警、归档侧 TS 归一化吸收。
+    /// 同时记下暂停起点，首帧恢复时把空档从 fps 分母扣除（与音频侧无样本对齐）。
     pub(super) fn reset_for_switch(&mut self) {
+        if self.paused_since.is_none() {
+            self.paused_since = Some(vigilrec_config::clock::mono());
+        }
         self.depack.reset_for_new_stream();
         self.reorder = RtpReorder::new(DEFAULT_REORDER_WINDOW);
         self.pending.clear();
         self.last_packet_at = Some(vigilrec_config::clock::mono());
     }
 
-    /// 重进房前把旧轨封片并开新片，返回新片序号。
-    ///
-    /// 新连接的第一帧是新的 SPS/PPS，绝不能续写旧片——否则同一文件里混入
-    /// 两套参数集，播放器会在切换点花屏。音频侧由调用方 `follow` 到新序号。
-    pub(super) fn seal_for_rejoin(&mut self) -> u32 {
-        self.planner.request(SplitTrigger::Rejoin);
-        let _ = self.planner.force_seal();
-        // 旧连接尾巴上的非 VCL 不能落盘，否则旧片以无图 AU 结束。
-        self.pending.clear();
-        self.close_current(SplitReason::Discontinuity);
-        self.open_current();
-        self.reset_stream_state();
-        self.planner.index()
-    }
-
     pub(super) fn wall_span(&self) -> f64 {
         match (self.wall_first, self.wall_last) {
-            (Some(a), Some(b)) => b.duration_since(a).as_secs_f64(),
+            (Some(a), Some(b)) => {
+                (b.duration_since(a).as_secs_f64() - self.session_paused_secs).max(0.0)
+            }
             _ => 0.0,
         }
     }
@@ -859,6 +868,13 @@ impl AudioSink {
         self.last_payload = Some(pkt.payload.clone());
         self.last_samples = samples;
         self.bytes = self.bytes.saturating_add(pkt.payload.len() as u64);
+    }
+
+    /// 同 part 跨重连续写时重设漂移基线：把重连空档从墙钟基准里扣掉，
+    /// 后续热备切换继续按 ±30ms 夹逼，不把整段空档算成音频落后。
+    pub(super) fn rebase_drift_anchor(&mut self, now: std::time::Instant) {
+        let written = Duration::from_secs_f64(self.written_samples as f64 / 48_000.0);
+        self.anchor = Some(now.checked_sub(written).unwrap_or(now));
     }
 
     /// 当前分片音轨相对墙钟的偏差（毫秒，正=音频超前，负=落后）。

@@ -202,6 +202,8 @@ pub mod codes {
     // fs.*
     pub const FS_OUTSIDE_ROOTS: &str = "fs.outside_roots";
     pub const FS_PURGE_DIR: &str = "fs.purge_dir";
+    /// 单文件删除（无索引记录的孤儿成品）。
+    pub const FS_DELETE_FILE: &str = "fs.delete_file";
     pub const FS_PURGE_ARCHIVE: &str = "fs.purge_archive";
     pub const FS_PURGE_DIR_SCOPE: &str = "fs.purge_dir_scope";
     pub const FS_NOT_FOUND: &str = "fs.not_found";
