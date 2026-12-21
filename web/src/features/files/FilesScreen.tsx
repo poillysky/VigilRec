@@ -77,6 +77,8 @@ export function FilesScreen() {
   const [thumbRatios, setThumbRatios] = useState<Record<string, number>>({})
   const [deletingDir, setDeletingDir] = useState(false)
   const [confirmDir, setConfirmDir] = useState<DirEntry | null>(null)
+  const [deletingFile, setDeletingFile] = useState(false)
+  const [confirmFile, setConfirmFile] = useState<DirEntry | null>(null)
   const [cleaning, setCleaning] = useState(false)
   /** 最近一次成功加载的目录栈：loadDir 失败时用它回滚地址栈。 */
   const lastGoodStack = useRef<Stack>({ kind: 'dir', root: 'archive', segments: [] })
@@ -435,6 +437,38 @@ export function FilesScreen() {
     }
   }
 
+  /** 删除单个文件：索引内成品走成品删除，非索引/异常文件按路径兜底删除。 */
+  async function deleteFile(target: DirEntry): Promise<void> {
+    setDeletingFile(true)
+    try {
+      const artifact = artifactByEntry.get(target.path) ?? matchArtifact(artifacts, target.path)
+      const deleteByPath = async (): Promise<void> => {
+        try {
+          await api.fsDelete(target.path)
+        } catch (err) {
+          if (!(err as Error).message.includes('文件不存在')) throw err
+        }
+      }
+      if (!artifact) {
+        await deleteByPath()
+      } else {
+        try {
+          await api.deleteArtifact(artifact.id)
+        } catch (err) {
+          if (!(err as Error).message.includes('成品不存在')) throw err
+          await deleteByPath()
+        }
+      }
+      toast('已删除', 'success')
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      await loadDir(currentPath, stack.root, stack.kind === 'dir' ? stack.segments : [])
+      setDeletingFile(false)
+      setConfirmFile(null)
+    }
+  }
+
   function enter(e: DirEntry): void {
     if (e.is_dir) {
       const next: Stack = {
@@ -605,6 +639,20 @@ export function FilesScreen() {
                     )}
                   </span>
                 </button>
+                {!e.is_dir && (
+                  <>
+                    <span aria-hidden="true" className="h-5 w-px shrink-0 bg-[var(--hairline)]" />
+                    <button
+                      type="button"
+                      aria-label={`删除 ${e.name}`}
+                      disabled={deletingFile}
+                      onClick={() => setConfirmFile(e)}
+                      className="shrink-0 rounded-full bg-red-50 px-2.5 py-1 text-[12px] font-medium text-red-500 transition-colors active:bg-red-100 disabled:opacity-50"
+                    >
+                      删除
+                    </button>
+                  </>
+                )}
                 {e.is_dir && (
                   <>
                     <span aria-hidden="true" className="h-5 w-px shrink-0 bg-[var(--hairline)]" />
@@ -669,6 +717,41 @@ export function FilesScreen() {
               }}
             >
               {deletingDir ? '删除中…' : '删除'}
+            </button>
+          </div>
+        }
+      >
+        <p className="text-center text-[15px] text-[var(--ink)]">
+          确认删除
+        </p>
+      </AppCenterModal>
+
+      <AppCenterModal
+        open={confirmFile !== null}
+        title={confirmFile ? `删除文件「${confirmFile.name}」` : '删除文件'}
+        onClose={() => {
+          if (!deletingFile) setConfirmFile(null)
+        }}
+        footer={
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={deletingFile}
+              className="h-11 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[16px] font-medium text-[var(--ink)] disabled:opacity-50"
+              onClick={() => setConfirmFile(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="h-11 flex-1 rounded-[10px] bg-red-500 text-[16px] font-semibold text-white disabled:opacity-50"
+              disabled={deletingFile}
+              onClick={() => {
+                const target = confirmFile
+                if (target) void deleteFile(target)
+              }}
+            >
+              {deletingFile ? '删除中…' : '删除'}
             </button>
           </div>
         }
