@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ChevronRight, FileVideo, FolderMinus, Loader2, Play, Search, Trash2, Wand2, X } from 'lucide-react'
+import { ChevronRight, FileVideo, FolderMinus, Loader2, Play, RefreshCw, Search, Trash2, Wand2, X } from 'lucide-react'
 import { api } from '@/lib/api/client'
 import type { ArtifactRecord, DirEntry, FsProbeResult } from '@/lib/api/types'
 import { useAppStore } from '@/lib/stores/app'
@@ -18,6 +18,28 @@ import folderIcon from '@/assets/folder.png'
 
 const FILES_TAB: TabRoute = '/files'
 const FILES_ROOT_HREF = makeHref(FILES_TAB)
+
+/** 当前目录静默刷新间隔：新录制生成的目录/文件要能自动出现，不必手动刷新页面。 */
+const DIR_AUTO_REFRESH_MS = 3000
+
+/** 目录项是否完全一致：静默轮询结果不变时复用旧数组，避免无谓重渲染。 */
+function sameEntries(a: DirEntry[], b: DirEntry[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]
+    const y = b[i]
+    if (
+      x.path !== y.path ||
+      x.name !== y.name ||
+      x.is_dir !== y.is_dir ||
+      x.size !== y.size ||
+      x.mtime_ms !== y.mtime_ms
+    ) {
+      return false
+    }
+  }
+  return true
+}
 
 type RootKey = 'archive' | 'staging'
 type Stack =
@@ -41,8 +63,10 @@ export function FilesScreen() {
   const [stagingRoots, setStagingRoots] = useState<string[]>([])
   const [stack, setStack] = useState<Stack>({ kind: 'dir', root: 'archive', segments: [] })
   const [entries, setEntries] = useState<DirEntry[]>([])
+  const entriesRef = useRef<DirEntry[]>([])
   const [currentPath, setCurrentPath] = useState('')
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const loadSeqRef = useRef(0)
   const [q, setQ] = useState('')
   /** 逐文件规格缓存：rel → 文本 / 'loading' / 'error' */
@@ -92,9 +116,10 @@ export function FilesScreen() {
   )
 
   const loadDir = useCallback(
-    async (path: string, key: RootKey, segments: string[]) => {
+    async (path: string, key: RootKey, segments: string[], opts?: { silent?: boolean }) => {
+      const silent = opts?.silent === true
       const seq = ++loadSeqRef.current
-      setLoading(true)
+      if (!silent) setLoading(true)
       try {
         const out = await api.fsList(path)
         if (seq !== loadSeqRef.current) return
@@ -102,27 +127,33 @@ export function FilesScreen() {
         if (out.roots?.length) setRoots(out.roots)
         if (out.archive_root) setArchiveRoot(out.archive_root)
         if (out.staging_roots?.length) setStagingRoots(out.staging_roots)
-        setEntries(
-          out.entries
-            .filter((e) => !e.name.startsWith('.'))
-            .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name)),
-        )
+        const nextEntries = out.entries
+          .filter((e) => !e.name.startsWith('.'))
+          .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
+        const changed = !sameEntries(entriesRef.current, nextEntries)
+        if (changed) {
+          entriesRef.current = nextEntries
+          setEntries(nextEntries)
+        }
         lastGoodStack.current = { kind: 'dir', root: key, segments }
-        if (!path) setStack({ kind: 'dir', root: key, segments })
+        if (!path && !silent) setStack({ kind: 'dir', root: key, segments })
         // 每次进目录都刷新成品索引：新录完的成品要能马上匹配到 id 取缩略图，
-        // 不能只在挂载时拉一次（否则要手动刷新页面）。
-        void api
-          .listArtifacts(undefined, 2000)
-          .then((out) => setArtifacts(out.artifacts))
-          .catch(() => undefined)
+        // 不能只在挂载时拉一次（否则要手动刷新页面）；静默轮询仅在目录有变化时拉。
+        if (!silent || changed) {
+          void api
+            .listArtifacts(undefined, 2000)
+            .then((out) => setArtifacts(out.artifacts))
+            .catch(() => undefined)
+        }
       } catch (e) {
         if (seq !== loadSeqRef.current) return
+        if (silent) return
         // 列目录失败：把地址栈退回上一个成功加载的目录，否则面包屑是失败路径、
         // 列表却还是旧目录的内容（地址栏也跟着新 stack 走）。
         setStack(lastGoodStack.current)
         toast((e as Error).message, 'error')
       } finally {
-        if (seq === loadSeqRef.current) setLoading(false)
+        if (seq === loadSeqRef.current && !silent) setLoading(false)
       }
     },
     [toast],
@@ -151,11 +182,11 @@ export function FilesScreen() {
         // 没有可浏览根时直接回落空态；否则保持 loading，由 stack 同步 effect 拉目标目录。
         if (!ar && sr.length === 0) {
           setCurrentPath(out.path)
-          setEntries(
-            out.entries
-              .filter((e) => !e.name.startsWith('.'))
-              .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name)),
-          )
+          const nextEntries = out.entries
+            .filter((e) => !e.name.startsWith('.'))
+            .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
+          entriesRef.current = nextEntries
+          setEntries(nextEntries)
           setLoading(false)
         }
       } catch (e) {
@@ -191,6 +222,18 @@ export function FilesScreen() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadDir(path, stack.root, stack.segments)
   }, [basePath, currentPath, loadDir, stack])
+
+  // 当前目录静默轮询：录制刚开始生成的平台/房间/日期目录（以及暂存里的新文件）
+  // 自动出现在列表里，不再需要手动刷新整个页面；轮询失败不弹错、不退栈。
+  useEffect(() => {
+    if (!paneVisible || loading || stack.kind !== 'dir' || !basePath || !currentPath) return
+    const path = [basePath.replace(/\/+$/, ''), ...stack.segments].filter(Boolean).join('/')
+    if (path !== currentPath) return
+    const timer = window.setInterval(() => {
+      void loadDir(path, stack.root, stack.segments, { silent: true })
+    }, DIR_AUTO_REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [paneVisible, loading, stack, basePath, currentPath, loadDir])
 
   // 逐文件规格探测（只探当前目录前 12 个，串行避免打爆 ffprobe）
   useEffect(() => {
@@ -382,6 +425,16 @@ export function FilesScreen() {
     goDir({ kind: 'dir', root: key, segments: [] })
   }
 
+  async function refreshNow(): Promise<void> {
+    if (refreshing || !currentPath || stack.kind !== 'dir') return
+    setRefreshing(true)
+    try {
+      await loadDir(currentPath, stack.root, stack.segments, { silent: true })
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
   function enter(e: DirEntry): void {
     if (e.is_dir) {
       const next: Stack = {
@@ -445,26 +498,38 @@ export function FilesScreen() {
       </header>
 
       <div className="shrink-0 px-4 pb-2">
-        <div className="mt-2 flex min-w-0 items-center gap-0.5 overflow-x-auto whitespace-nowrap text-[12px] text-[var(--mute)]">
+        <div className="mt-2 flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[12px] text-[var(--mute)]">
+          <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
+            <button
+              type="button"
+              className={cn('shrink-0', segments.length === 0 && 'text-[var(--ink)]')}
+              onClick={() => goto(0)}
+            >
+              {stack.root === 'archive' ? '归档' : '暂存'}
+            </button>
+            {segments.map((seg, i) => (
+              <span key={`${seg}-${i}`} className="flex shrink-0 items-center gap-0.5">
+                <ChevronRight size={12} className="opacity-50" />
+                <button
+                  type="button"
+                  onClick={() => goto(i + 1)}
+                  className={i === segments.length - 1 ? 'text-[var(--ink)]' : undefined}
+                >
+                  {seg}
+                </button>
+              </span>
+            ))}
+          </div>
           <button
             type="button"
-            className={cn('shrink-0', segments.length === 0 && 'text-[var(--ink)]')}
-            onClick={() => goto(0)}
+            aria-label="刷新"
+            disabled={refreshing}
+            onClick={() => void refreshNow()}
+            className="flex h-6 shrink-0 items-center gap-1 rounded px-1 text-[12px] text-[var(--mute)] active:bg-[var(--ios-fill)] disabled:opacity-60"
           >
-            {stack.root === 'archive' ? '归档' : '暂存'}
+            <RefreshCw size={13} className={refreshing ? 'animate-spin' : undefined} />
+            刷新
           </button>
-          {segments.map((seg, i) => (
-            <span key={`${seg}-${i}`} className="flex shrink-0 items-center gap-0.5">
-              <ChevronRight size={12} className="opacity-50" />
-              <button
-                type="button"
-                onClick={() => goto(i + 1)}
-                className={i === segments.length - 1 ? 'text-[var(--ink)]' : undefined}
-              >
-                {seg}
-              </button>
-            </span>
-          ))}
         </div>
       </div>
 
