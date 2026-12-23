@@ -158,6 +158,8 @@ pub(super) struct VideoSink {
     /// 的热落盘文件全挂着首片时间，和收尾后的 `-P02.mp4` 对不上。
     pub(super) cur_name_secs: i64,
     pub(super) planner: SegmentPlanner,
+    /// 是否允许到点切分：音频静默期间由主循环置 false，避免切出无音频分片。
+    pub(super) split_allowed: bool,
     pub(super) depack: H264Depacketizer,
     pub(super) reorder: RtpReorder,
     pub(super) watcher: ParamWatcher,
@@ -226,6 +228,7 @@ impl VideoSink {
             start_secs,
             cur_name_secs: start_secs,
             planner: SegmentPlanner::new(limits),
+            split_allowed: true,
             depack: H264Depacketizer::new(),
             reorder: RtpReorder::new(DEFAULT_REORDER_WINDOW),
             watcher: ParamWatcher::new(),
@@ -286,6 +289,11 @@ impl VideoSink {
     /// 当前正在写的分片的命名时刻（供音频跟随同一片时间）。
     pub(super) fn current_name_secs(&self) -> i64 {
         self.cur_name_secs
+    }
+
+    /// 设置是否允许到点切分（主循环按音频活跃度控制）。
+    pub(super) fn set_split_allowed(&mut self, allowed: bool) {
+        self.split_allowed = allowed;
     }
 
     pub(super) fn open_current(&mut self) {
@@ -477,7 +485,11 @@ impl VideoSink {
             let dep = self.depack.push(&p.payload);
             let written: u64 = dep.units.iter().map(|u| u.len() as u64).sum();
             // 到点且本包是 IDR：在写入之前换文件，保证新片以本 IDR 起头。
-            if let Some(trigger) = self.planner.advance(0, written, is_idr) {
+            // 音频静默期间不接受切分（只累计字节，等音频恢复后的下一个 IDR）。
+            if let Some(trigger) = self
+                .planner
+                .advance(0, written, is_idr && self.split_allowed)
+            {
                 // 切分点前若有换轨/重连暂停，先把空档记到旧片（新片不能背旧账）。
                 self.settle_pause(now);
                 // 挂起的非 VCL 不能带进旧片：旧片会以「SPS/PPS/SEI 无图 AU」收尾，

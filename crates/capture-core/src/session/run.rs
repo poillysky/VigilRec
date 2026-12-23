@@ -28,14 +28,7 @@ const PLAYLIST_JUMP_TOLERANCE: u64 = 120;
 /// 复核的最小间隔（墙钟毫秒）：异常源不该把清单请求数翻倍。
 const PLAYLIST_VERIFY_MIN_INTERVAL_MS: u64 = 30_000;
 
-/// stall 抖动在**内层**原地等待的最大次数。
-///
-/// 每次判 `stall`（45s 无写盘）先不封口 part、不结束 run，而是原地退避再试：
-/// SOOP 这类间歇推流的源每 30–60s 断一次很常见，封口重开就会把一场直播切成
-/// 一串小 part。8 次（约 2 分钟）仍无数据才交回判停，按真断流结束。
-const STALL_HOLD_MAX_WAITS: u32 = 8;
-
-/// stall 原地等待的退避上限（毫秒）。
+/// stall 原地等待的退避上限（毫秒）；默认次数由 `SessionConfig::default()` 给 8 次。
 const STALL_HOLD_BACKOFF_MAX_MS: u64 = 15_000;
 
 /// 取 URL 的 host（小写，含端口）；解析不出返回 `None`。
@@ -148,7 +141,7 @@ impl SessionRunner {
     /// `stall` / `playlist_errors` / `pending_retries` 都先在这里吸收；返回 `true`
     /// 表示已等待、调用方应继续本轮轮询；预算耗尽返回 `false`，交回判停。
     async fn hold_unhealthy(&mut self, reason: StopReason) -> bool {
-        if self.stall_waits >= STALL_HOLD_MAX_WAITS {
+        if self.stall_waits >= self.cfg.stall_hold_max_waits {
             return false;
         }
         // 「手动停止再开始就能录一会」说明完整重新解析会给出新的清单地址：
@@ -170,7 +163,8 @@ impl SessionRunner {
                 self.apply_playlist_swap(&url);
             }
         }
-        let backoff_ms = (1_000u64 << self.stall_waits.min(4)).min(STALL_HOLD_BACKOFF_MAX_MS);
+        let base_ms = self.cfg.stall_hold_backoff_base_ms.max(1);
+        let backoff_ms = (base_ms << self.stall_waits.min(4)).min(STALL_HOLD_BACKOFF_MAX_MS);
         tracing::warn!(
             reason = reason.as_str(),
             attempts = self.stall_waits,

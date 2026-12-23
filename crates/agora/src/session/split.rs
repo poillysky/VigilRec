@@ -17,18 +17,18 @@ use super::recv::{AudioSink, PartStat, SessionStat};
 ///
 /// 流式模式下必须在“封口时”就算出路径，且与之后登记台账用的路径完全相同，
 /// 否则 `record_part_boundary` 找不到已打开的会话行。
-pub(super) fn part_dest(job: &AgoraJob, part_no: u32, started_ms: i64) -> PathBuf {
-    if part_no == 0 || job.part0.as_os_str().is_empty() {
-        return job.part0.clone();
+pub(super) fn part_dest_from(part0: &Path, part_no: u32, started_ms: i64) -> PathBuf {
+    if part_no == 0 || part0.as_os_str().is_empty() {
+        return part0.to_path_buf();
     }
     // 文件名必须用这一片**真实开始时刻**，不能用 `part_no * max_segment_sec`
     // 推算：录制中断/长 GOP 等会让每片实际时长偏离阈值，推算出的时间会与
     // 真实录制时间越漂越远（实测偏移 40+ 分钟），按时间找文件/排序全乱。
-    next_part_media_path(&job.part0, started_ms, part_no)
+    next_part_media_path(part0, started_ms, part_no)
 }
 
 pub(super) fn part_ref(job: &AgoraJob, part_no: u32, started_ms: i64) -> PartRef {
-    let media_path = part_dest(job, part_no, started_ms);
+    let media_path = part_dest_from(&job.part0, part_no, started_ms);
     let index_path = media_path.with_extension("idx");
     PartRef {
         run_id: 0,
@@ -40,26 +40,134 @@ pub(super) fn part_ref(job: &AgoraJob, part_no: u32, started_ms: i64) -> PartRef
     }
 }
 
-/// 把已封口分片 mux 到最终 mp4 并通知 engine（边录边合并的关键）。
-///
-/// 只有挂了 `on_part` 才走这条路；没挂时保持整场收尾再封装，便于离线测试。
-pub(super) fn emit_ready_parts(
+fn part_ref_from(part0: &Path, part_no: u32, started_ms: i64) -> PartRef {
+    let media_path = part_dest_from(part0, part_no, started_ms);
+    PartRef {
+        run_id: 0,
+        part_no,
+        index_path: media_path.with_extension("idx"),
+        media_path,
+        started_ms,
+        container: "mp4".to_string(),
+    }
+}
+
+/// 后台顺序 mux 队列的一项任务。
+pub(super) struct MuxRequest {
+    raw: ReadyPart,
+    audio_path: PathBuf,
+    final_seal: bool,
+    last_in_batch: bool,
+}
+
+pub(super) type MuxTx = tokio::sync::mpsc::UnboundedSender<MuxRequest>;
+pub(super) type MuxDoneRx = tokio::sync::mpsc::UnboundedReceiver<Result<PartBoundary, DriveError>>;
+
+/// 启动单消费者后台 mux 队列：ffmpeg 在 `spawn_blocking` 里跑，收流主循环
+/// 只投递任务并异步接收 `PartBoundary`，绝不在收包循环里同步等 ffmpeg。
+pub(super) fn spawn_mux_worker(
+    part0: PathBuf,
+    ffmpeg: String,
+    audio_mode: AudioMode,
+) -> (MuxTx, MuxDoneRx) {
+    let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<MuxRequest>();
+    let (done_tx, done_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Result<PartBoundary, DriveError>>();
+    vigilrec_task::TaskSet::process_global().spawn("agora-part-mux", async move {
+        while let Some(req) = req_rx.recv().await {
+            let part0 = part0.clone();
+            let ffmpeg = ffmpeg.clone();
+            let joined = tokio::task::spawn_blocking(move || {
+                run_mux_request(&ffmpeg, audio_mode, &part0, req)
+            })
+            .await;
+            let out = match joined {
+                Ok(v) => v,
+                Err(e) => Err(StreamEnd::infra(
+                    MediaEnd::Fatal,
+                    "agora.mux",
+                    format!("分片封装后台任务异常：{e}"),
+                )),
+            };
+            let failed = out.is_err();
+            if done_tx.send(out).is_err() || failed {
+                break;
+            }
+        }
+    });
+    (req_tx, done_rx)
+}
+
+fn run_mux_request(
+    ffmpeg: &str,
+    audio_mode: AudioMode,
+    part0: &Path,
+    req: MuxRequest,
+) -> Result<PartBoundary, DriveError> {
+    let raw = req.raw;
+    let audio_path = req.audio_path;
+    let mut dest = part_dest_from(part0, raw.part_no, raw.started_ms);
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let fps = segment_fps(
+        raw.stat.frames,
+        raw.stat.wall_span_secs(),
+        raw.stat.rtp_first,
+        raw.stat.rtp_last,
+    );
+    mux_part(ffmpeg, audio_mode, &raw.path, Some(&audio_path), &dest, fps)?;
+    // 关闭合并时 part0 走单片模板（无 `-P` 后缀）：一旦还要继续出下一片，
+    // 先把 part0 改名 `-P01`，否则续片会出现 `-P02` 空档。
+    if raw.part_no == 0 && !req.final_seal {
+        let (media, _index) =
+            vigilrec_state::layout::promote_part0_files(&dest, &dest.with_extension("idx"));
+        dest = media;
+    }
+    // 成品封装完成后立即清理裸流/Ogg，避免 staging 越堆越多。
+    let _ = std::fs::remove_file(&raw.path);
+    let _ = std::fs::remove_file(&audio_path);
+    let sealed = PartSealed {
+        run_id: 0,
+        part_no: raw.part_no,
+        media_path: dest.clone(),
+        index_path: dest.with_extension("idx"),
+        started_ms: raw.started_ms,
+        ended_ms: raw.ended_ms,
+        bytes: raw
+            .bytes
+            .max(std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0)),
+        duration_ms: u64::try_from(raw.ended_ms.saturating_sub(raw.started_ms)).unwrap_or(0),
+        container: "mp4".to_string(),
+        split_reason: raw.split_reason,
+    };
+    if req.final_seal && req.last_in_batch {
+        Ok(PartBoundary::final_seal(sealed))
+    } else {
+        let next_start = raw.ended_ms.saturating_add(1);
+        Ok(PartBoundary::rotate(
+            sealed,
+            part_ref_from(part0, raw.part_no.saturating_add(1), next_start),
+        ))
+    }
+}
+
+/// 把已封口分片投递到后台 mux 队列（边录边合并，绝不阻塞收流循环）。
+pub(super) fn enqueue_ready_parts(
     job: &AgoraJob,
     raws: Vec<ReadyPart>,
     audio: &mut AudioSink,
     final_seal: bool,
-) -> Result<u32, DriveError> {
-    let Some(hook) = job.on_part.as_ref() else {
-        return Ok(0);
-    };
+    tx: &MuxTx,
+    pending: &mut usize,
+) -> Result<(), DriveError> {
+    if job.on_part.is_none() || raws.is_empty() {
+        return Ok(());
+    }
     let total = raws.len();
-    let mut done = 0u32;
     for (i, raw) in raws.into_iter().enumerate() {
-        // 音频分片按 1 起的视频片号命名，台账 part_no 从 0 起，这里必须 +1，
-        // 否则首片取不到 Ogg → 封出无声 P01、且 Ogg 永远删不掉。
+        // 音频分片按 1 起的视频片号命名，台账 part_no 从 0 起，这里必须 +1。
         let audio_path = audio.take_path_for(raw.part_no.saturating_add(1));
-        // 全平台音轨闸门：没有可用音频分片（未订阅到音频/只有 Ogg 头）时
-        // 不允许按纯视频封装出无音频文件，直接报错结束本轮录制。
         let Some(audio_path) = audio_path.filter(|p| {
             let usable = std::fs::metadata(p).is_ok_and(|m| m.len() > 1024);
             if !usable {
@@ -74,54 +182,68 @@ pub(super) fn emit_ready_parts(
                 format!("Agora 分片 {} 缺少音频轨，拒绝产出无音频文件", raw.part_no),
             ));
         };
-        let mut dest = part_dest(job, raw.part_no, raw.started_ms);
-        if let Some(parent) = dest.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let fps = segment_fps(
-            raw.stat.frames,
-            raw.stat.wall_span_secs(),
-            raw.stat.rtp_first,
-            raw.stat.rtp_last,
-        );
-        mux_part(job, &raw.path, Some(&audio_path), &dest, fps)?;
-        // 关闭合并时 part0 走单片模板（无 `-P` 后缀）：一旦还要继续出下一片，
-        // 先把 part0 改名 `-P01`，否则续片会出现 `-P02` 空档。
-        if raw.part_no == 0 && !final_seal {
-            let (media, _index) =
-                vigilrec_state::layout::promote_part0_files(&dest, &dest.with_extension("idx"));
-            dest = media;
-        }
-        // 分片已经封成 mp4 并交给 engine，裸流/临时 Ogg 再留着只会在 sta 里
-        // 越堆越多（用户看到的“p1..pN.h264 不删”）。成品校验通过后立刻删。
-        let _ = std::fs::remove_file(&raw.path);
-        let _ = std::fs::remove_file(&audio_path);
-        let sealed = PartSealed {
-            run_id: 0,
-            part_no: raw.part_no,
-            media_path: dest.clone(),
-            index_path: dest.with_extension("idx"),
-            started_ms: raw.started_ms,
-            ended_ms: raw.ended_ms,
-            bytes: raw
-                .bytes
-                .max(std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0)),
-            duration_ms: u64::try_from(raw.ended_ms.saturating_sub(raw.started_ms)).unwrap_or(0),
-            container: "mp4".to_string(),
-            split_reason: raw.split_reason,
+        let request = MuxRequest {
+            raw,
+            audio_path,
+            final_seal,
+            last_in_batch: i + 1 == total,
         };
-        if final_seal && i + 1 == total {
-            hook(&PartBoundary::final_seal(sealed));
-        } else {
-            let next_start = raw.ended_ms.saturating_add(1);
-            hook(&PartBoundary::rotate(
-                sealed,
-                part_ref(job, raw.part_no.saturating_add(1), next_start),
-            ));
-        }
-        done = done.saturating_add(1);
+        tx.send(request).map_err(|_| {
+            StreamEnd::infra(
+                MediaEnd::Fatal,
+                "agora.mux",
+                "分片封装后台队列已关闭".to_string(),
+            )
+        })?;
+        *pending = pending.saturating_add(1);
     }
-    Ok(done)
+    Ok(())
+}
+
+/// 消费一条后台 mux 完成事件；出错时返回给收流主循环统一收尾。
+pub(super) fn handle_mux_done(
+    msg: Option<Result<PartBoundary, DriveError>>,
+    pending: &mut usize,
+    on_part: Option<&PartHook>,
+) -> Result<(), DriveError> {
+    let Some(msg) = msg else {
+        if *pending == 0 {
+            return Ok(());
+        }
+        return Err(StreamEnd::infra(
+            MediaEnd::Fatal,
+            "agora.mux",
+            "分片封装后台队列意外断开".to_string(),
+        ));
+    };
+    *pending = pending.saturating_sub(1);
+    let boundary = msg?;
+    if let Some(hook) = on_part {
+        hook(&boundary);
+    }
+    Ok(())
+}
+
+/// 收尾时等在途 mux 全部完成并上报 hook，避免 `record()` 返回后还有迟到回调。
+pub(super) async fn drain_mux(
+    pending: &mut usize,
+    done_rx: &mut MuxDoneRx,
+    on_part: Option<&PartHook>,
+) -> Result<(), DriveError> {
+    let timeout = Duration::from_secs(MUX_TIMEOUT_SECS.saturating_add(60));
+    while *pending > 0 {
+        match tokio::time::timeout(timeout, done_rx.recv()).await {
+            Ok(msg) => handle_mux_done(msg, pending, on_part)?,
+            Err(_) => {
+                return Err(StreamEnd::infra(
+                    MediaEnd::Fatal,
+                    "agora.mux",
+                    "收尾等待分片后台封装超时".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 逐片封装（视频裸流 + 同序号 Ogg），返回与 `parts` 同序的 mp4 临时路径。
@@ -167,7 +289,14 @@ pub(super) fn mux_all_parts(
                 format!("Agora 分片 {no} 缺少音频轨，拒绝产出无音频文件"),
             ));
         };
-        mux_part(job, raw, Some(audio), &tmp, part_fps(stats, i, global_fps))?;
+        mux_part(
+            &job.ffmpeg,
+            job.audio_mode,
+            raw,
+            Some(audio),
+            &tmp,
+            part_fps(stats, i, global_fps),
+        )?;
         inputs.push(tmp);
     }
     Ok(inputs)
@@ -185,7 +314,7 @@ pub(super) fn place_segments(
             .saturating_mul(i64::try_from(job.max_segment_sec).unwrap_or(i64::MAX))
             .saturating_mul(1000);
         let started = job.started_ms.saturating_add(offset_ms);
-        let mut dest = part_dest(job, part_no, started);
+        let mut dest = part_dest_from(&job.part0, part_no, started);
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -296,7 +425,8 @@ pub(super) fn part_fps(stats: &[PartStat], i: usize, fallback: Option<f64>) -> O
 
 /// 把一片裸流（+ 同序号 Ogg）封成 mp4，`-c:v copy` 不动画面。
 pub(super) fn mux_part(
-    job: &AgoraJob,
+    ffmpeg: &str,
+    audio_mode: AudioMode,
     raw: &Path,
     audio: Option<&PathBuf>,
     out: &Path,
@@ -333,7 +463,7 @@ pub(super) fn mux_part(
     args.push("-c:v".into());
     args.push("copy".into());
     if audio.is_some() {
-        match job.audio_mode {
+        match audio_mode {
             AudioMode::Aac => {
                 args.push("-c:a".into());
                 args.push("aac".into());
@@ -347,10 +477,10 @@ pub(super) fn mux_part(
         }
     }
     // 分片是合并的中间产物，不写 `+faststart`：faststart 会把几百 MB 分片
-    // 整文件重写一遍，在接收循环里同步 mux 时能卡住收包十几到几十秒，导致
-    // 后续分片起始时间漂移、清单出现空洞。归档成品由 merge 阶段统一加 faststart。
+    // 整文件重写一遍；后台顺序 mux 下也没必要拖慢封口节奏。归档成品由 merge
+    // 阶段统一加 faststart。
     args.push(out.to_string_lossy().into_owned());
-    run_ffmpeg(&job.ffmpeg, &args)
+    run_ffmpeg(ffmpeg, &args)
 }
 
 pub(super) fn run_ffmpeg(ffmpeg: &str, args: &[String]) -> Result<(), DriveError> {

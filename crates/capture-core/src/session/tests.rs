@@ -686,6 +686,7 @@ async fn session_stops_when_nothing_written_for_stall_window() {
     // 对齐参考：没有「连续空轮」提前判死，只有 45s 无写盘；测试把窗口压小。
     let cfg = SessionConfig {
         stall_timeout_ms: 100,
+        stall_hold_max_waits: 0,
         ..Default::default()
     }
     .with_permits(2);
@@ -943,7 +944,11 @@ async fn endlist_swap_continues_then_ends_on_room_changed() {
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let mut r = SessionRunner::new(
-        SessionConfig::default().with_permits(2),
+        SessionConfig {
+            poll_interval_ms: 20,
+            ..SessionConfig::default()
+        }
+        .with_permits(2),
         src.clone(),
         Arc::new(FakeFetcher {
             payload: ts_payload(400),
@@ -1030,7 +1035,13 @@ async fn re_resolve_same_master_is_not_mistaken_for_new_url() {
         SessionWriter::spawn(WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch())
             .unwrap();
     let mut r = SessionRunner::new(
-        SessionConfig::default().with_permits(2),
+        SessionConfig {
+            stall_timeout_ms: 100,
+            poll_interval_ms: 5,
+            stall_hold_max_waits: 0,
+            ..Default::default()
+        }
+        .with_permits(2),
         src.clone(),
         Arc::new(FailFetcher),
         writer,
@@ -1072,6 +1083,11 @@ async fn re_resolve_new_master_is_recognized_as_swap() {
     #[async_trait]
     impl PlaylistSource for SwapProbe {
         async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+            // 换源已落地（set_url 已把基址改成 master_v2）后直接结束，测试只验换源识别，
+            // 不再空耗 45s×N 的 stall 判死时间。
+            if self.re_resolves.load(Ordering::SeqCst) > 0 {
+                return Err(IngestError::Ended);
+            }
             let n = self.fetches.fetch_add(1, Ordering::SeqCst);
             // 前两次（首轮+首次失败轮）给含分片的正常清单，之后给空清单让测试自然收尾。
             let text = if n < 2 {
@@ -1140,7 +1156,7 @@ async fn re_resolve_new_master_is_recognized_as_swap() {
         0,
     );
 
-    let _ = r.run(0).await;
+    assert!(r.run(0).await.is_ended());
     // 换源被识别 → set_url 把基址改成新 master。若被误判同 URL（旧 bug），
     // 基址永远停留在旧 master_v1，re_resolve 也被判失败而非触发 swap 落地。
     assert_eq!(

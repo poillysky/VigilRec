@@ -12,7 +12,8 @@ use crate::signal::{build_ap_response, join_message_json, UidMode};
 use super::recv::{AudioSink, VideoSink};
 use super::run::{idr_wait_action, next_wake, signal_read_timeout_error, IdrWaitAction};
 use super::signal::{ap_multipart, parse_server_ortc, uid_modes_from, DEFAULT_CANDIDATE_PRIORITY};
-use vigilrec_contract::MediaEnd;
+use super::split::{drain_mux, enqueue_ready_parts};
+use vigilrec_contract::{MediaEnd, PartSealed};
 
 use super::*;
 use async_trait::async_trait;
@@ -324,6 +325,44 @@ fn split_writes_new_part_header_before_idr() {
 }
 
 #[test]
+fn split_is_deferred_while_audio_is_silent() {
+    let dir = test_dir("split-gate");
+    let mut sink = VideoSink::new(
+        dir.clone(),
+        "host".into(),
+        1_700_000_000,
+        SegmentLimits::new(0, 40),
+        None,
+        None,
+    );
+    let mut seq = 0u16;
+    let mut push = |sink: &mut VideoSink, payload: Vec<u8>, ts: u32| {
+        seq = seq.wrapping_add(1);
+        sink.push(RtpPacket {
+            sequence: seq,
+            timestamp: ts,
+            ssrc: 7,
+            marker: true,
+            payload,
+        })
+    };
+    push(&mut sink, vec![0x67, 0x64, 0x00, 0x1f], 0);
+    push(&mut sink, vec![0x68, 0xce, 0x3c, 0x80], 0);
+    push(&mut sink, vec![0x65, 0x88, 0x84], 0);
+    push(&mut sink, vec![0x41, 1, 2, 3], 3_000);
+    // 已超过字节上限，但音频静默：IDR 到达也不切，继续写当前片。
+    sink.set_split_allowed(false);
+    push(&mut sink, vec![0x65, 0x99, 0x88], 6_000);
+    assert!(sink.sealed.is_empty(), "音频静默期间不应切出新片");
+    // 音频恢复后，下一个 IDR 按原片头规则切分。
+    sink.set_split_allowed(true);
+    push(&mut sink, vec![0x65, 0xaa, 0x88], 9_000);
+    assert_eq!(sink.sealed.len(), 1, "音频恢复后应在 IDR 处切分");
+    assert_eq!(sink.finish().parts.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn param_sets_are_flushed_with_next_picture() {
     let dir = test_dir("parambuf");
     let mut sink = VideoSink::new(
@@ -539,6 +578,74 @@ fn audio_parts_keep_index_for_pairing() {
     let idx: Vec<u32> = parts.iter().map(|(n, _)| *n).collect();
     assert_eq!(idx, vec![1, 2]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn enqueue_ready_parts_rejects_missing_audio_before_queueing() {
+    let dir = test_dir("enqueue-missing-audio");
+    let job = AgoraJob::new(SessionPlan::default(), dir.clone(), "host")
+        .with_output(dir.join("part0.mp4"), 1_700_000_000_000)
+        .with_part_hook(Box::new(|_| {}));
+    let mut audio = AudioSink::new(dir.clone(), "host".into(), 1_700_000_000, None);
+    let raw_path = dir.join("raw.h264");
+    std::fs::write(&raw_path, vec![1u8; 2048]).unwrap();
+    let raws = vec![ReadyPart {
+        part_no: 0,
+        path: raw_path,
+        started_ms: 1_700_000_000_000,
+        ended_ms: 1_700_000_001_000,
+        bytes: 2048,
+        stat: PartStat {
+            start: std::time::Instant::now(),
+            end: std::time::Instant::now(),
+            frames: 30,
+            rtp_first: 0,
+            rtp_last: 3000,
+            paused_secs: 0.0,
+        },
+        split_reason: SplitReason::Threshold,
+    }];
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pending = 0usize;
+    let err = enqueue_ready_parts(&job, raws, &mut audio, false, &tx, &mut pending)
+        .expect_err("缺音频分片必须拒绝投递");
+    assert_eq!(err.code, "agora.missing_audio");
+    assert_eq!(pending, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn drain_mux_waits_and_forwards_boundaries_in_order() {
+    use std::sync::{Arc, Mutex};
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = Arc::clone(&seen);
+    let hook: PartHook = Box::new(move |b: &PartBoundary| {
+        if let Some(s) = &b.sealed {
+            seen2.lock().unwrap().push(s.part_no);
+        }
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    for part_no in 0..2u32 {
+        let sealed = PartSealed {
+            run_id: 0,
+            part_no,
+            media_path: PathBuf::from(format!("/tmp/{part_no}.mp4")),
+            index_path: PathBuf::from(format!("/tmp/{part_no}.idx")),
+            started_ms: 0,
+            ended_ms: 1000,
+            bytes: 10,
+            duration_ms: 1000,
+            container: "mp4".into(),
+            split_reason: SplitReason::Threshold,
+        };
+        tx.send(Ok(PartBoundary::final_seal(sealed))).unwrap();
+    }
+    drop(tx);
+    let mut pending = 2usize;
+    drain_mux(&mut pending, &mut rx, Some(&hook)).await.unwrap();
+    assert_eq!(pending, 0);
+    assert_eq!(seen.lock().unwrap().as_slice(), &[0, 1]);
 }
 
 /// 只写了 Ogg 头（OpusHead/OpusTags/空页，~126B）、一帧音频都没采到的空片，

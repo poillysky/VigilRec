@@ -227,6 +227,10 @@ pub struct SessionConfig {
     pub pending_limit: u32,
     /// 单分片跨轮失败永久跳过阈值（`record.segment_fail_limit`）。
     pub segment_fail_limit: u32,
+    /// stall 抖动内层原地等待最大次数（默认 8；测试可压为 0 直接判停）。
+    pub stall_hold_max_waits: u32,
+    /// stall 原地等待退避基数毫秒（默认 1000ms，按次数指数递增并封顶 15s）。
+    pub stall_hold_backoff_base_ms: u64,
 }
 
 impl Default for SessionConfig {
@@ -242,6 +246,8 @@ impl Default for SessionConfig {
             empty_round_limit: MAX_EMPTY_PLAYLISTS,
             pending_limit: MAX_CONSECUTIVE_PENDING_RETRIES,
             segment_fail_limit: MAX_SEGMENT_FAILURES,
+            stall_hold_max_waits: 8,
+            stall_hold_backoff_base_ms: 1_000,
         }
     }
 }

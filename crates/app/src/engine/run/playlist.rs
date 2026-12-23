@@ -270,6 +270,7 @@ impl Engine {
             pending_limit: u32::try_from(c.cfg.record.pending_limit.max(1)).unwrap_or(u32::MAX),
             segment_fail_limit: u32::try_from(c.cfg.record.segment_fail_limit.max(1))
                 .unwrap_or(u32::MAX),
+            ..SessionConfig::default()
         };
         // 单文件切分阈值（§18-3）：`recorder.max_duration`/`max_size_mb`。
         // 两项都为 0 时 `SplitLimits::unlimited()` 为真，tracker 永不封口，

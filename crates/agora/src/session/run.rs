@@ -27,7 +27,10 @@ use super::signal::{
     establish_session, fetch_ap_ticket_with_retry, send_text, uid_modes_for, warm_connection,
     TicketReq, WarmSession, HOT_STANDBY_SECS,
 };
-use super::split::{concat_muxed, emit_ready_parts, mux_all_parts, place_segments};
+use super::split::{
+    concat_muxed, drain_mux, enqueue_ready_parts, handle_mux_done, mux_all_parts, place_segments,
+    spawn_mux_worker, MuxDoneRx,
+};
 use super::{NACK_INTERVAL_MS, NACK_MAX_PAIRS};
 
 /// token 剩余寿命超过它就不安排「进房 35s 提前刷新」。
@@ -38,6 +41,31 @@ use super::{NACK_INTERVAL_MS, NACK_MAX_PAIRS};
 /// 「平台仍返回同一枚 token」的 WARN。剩余寿命充足时改为依赖网关的
 /// `will_expire` 事件（长 token 通常不会发）。
 const EARLY_REFRESH_LONG_TOKEN_SECS: i64 = 300;
+
+/// 音频最近一次收包在多少秒内才算「活跃」，用于切分闸门。
+///
+/// 主播静音/上游停发音频时音频 Ogg 不会增长；若此时正好到 `max_duration` 阈值，
+/// 切出的新 part 会整片无音频并触发全平台音轨闸门。静默期间延迟切分，等音频
+/// 恢复后的下一个 IDR 再切。
+const AUDIO_SPLIT_GATE_SECS: u64 = 2;
+
+async fn recv_mux_done(
+    rx: &mut MuxDoneRx,
+    pending: usize,
+) -> Option<Result<PartBoundary, DriveError>> {
+    if pending == 0 {
+        std::future::pending().await
+    } else {
+        rx.recv().await
+    }
+}
+
+fn audio_active_for_split(audio: &AudioSink) -> bool {
+    audio.last_seen().is_some_and(|t| {
+        vigilrec_config::clock::mono().duration_since(t)
+            <= Duration::from_secs(AUDIO_SPLIT_GATE_SECS)
+    })
+}
 
 /// 是否/何时安排一次提前刷新。
 ///
@@ -112,6 +140,10 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
         start_secs,
         job.live_audio_tx.clone(),
     );
+    // 后台顺序 mux 队列：ffmpeg 封装绝不阻塞收包/心跳循环，避免队列满丢音频包。
+    let (mux_tx, mut mux_done_rx) =
+        spawn_mux_worker(job.part0.clone(), job.ffmpeg.clone(), job.audio_mode);
+    let mut pending_mux = 0usize;
     let mut rejoin_count = 0u32;
 
     // 「开录后」基线：首个关键帧对齐那一刻的累计计数。depack/reorder 的计数
@@ -315,6 +347,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     Refresh(Option<Result<SessionPlan, String>>),
                     Ticket(Option<(String, Result<String, String>)>),
                     Warm(Option<Box<Result<WarmSession, DriveError>>>),
+                    Mux(Option<Result<PartBoundary, DriveError>>),
                     EarlyRefresh,
                     Tick,
                     Cancel,
@@ -329,6 +362,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     r = refresh_rx.recv() => Ev::Refresh(r),
                     t = ticket_rx.recv() => Ev::Ticket(t),
                     w = warm_rx.recv() => Ev::Warm(w.map(Box::new)),
+                    m = recv_mux_done(&mut mux_done_rx, pending_mux) => Ev::Mux(m),
                     () = async move {
                         match early_refresh_at {
                             Some(t) => tokio::time::sleep_until(t).await,
@@ -346,6 +380,12 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
 
                 match ev {
                     Ev::Cancel => break Ok(RoundEnd::Stop),
+                    Ev::Mux(msg) => {
+                        if let Err(e) = handle_mux_done(msg, &mut pending_mux, job.on_part.as_ref())
+                        {
+                            break Err(e);
+                        }
+                    }
                     Ev::Text(Err(e)) => {
                         // WS 断开是上游常态（edge 轮换、链路抖动、主播重推流都会
                         // 触发，典型报文是 TLS unexpected-eof）。按重进房续录，
@@ -816,17 +856,20 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         if current_video_ssrc != Some(pkt.ssrc) {
                                             continue;
                                         }
+                                        video.set_split_allowed(audio_active_for_split(&audio));
                                         if video.push(pkt).is_some() {
                                             split_seen = true;
                                             audio.follow(
                                                 video.planner.index(),
                                                 video.current_name_secs(),
                                             );
-                                            if let Err(e) = emit_ready_parts(
+                                            if let Err(e) = enqueue_ready_parts(
                                                 &job,
                                                 video.drain_sealed(),
                                                 &mut audio,
                                                 false,
+                                                &mux_tx,
+                                                &mut pending_mux,
                                             ) {
                                                 emit_err = Some(e);
                                                 break;
@@ -947,6 +990,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             if current_video_ssrc != Some(pkt.ssrc) {
                                 continue;
                             }
+                            video.set_split_allowed(audio_active_for_split(&audio));
                             let split = video.push(pkt);
                             // 检测到洞即武装：NACK 已由下方周期请求重传，这里给
                             // 100ms 宽限（RTX 大概率秒到；实测 RTX 常不回包，300ms
@@ -977,10 +1021,15 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             if split.is_some() {
                                 // 音频跟着视频的片序号切，边界必须一致。
                                 audio.follow(video.planner.index(), video.current_name_secs());
-                                // 封口片立刻 mux + 登记，滚动合并才能按片数推进。
-                                if let Err(e) =
-                                    emit_ready_parts(&job, video.drain_sealed(), &mut audio, false)
-                                {
+                                // 投递后台 mux，完成后由主循环上报，不阻塞收包。
+                                if let Err(e) = enqueue_ready_parts(
+                                    &job,
+                                    video.drain_sealed(),
+                                    &mut audio,
+                                    false,
+                                    &mux_tx,
+                                    &mut pending_mux,
+                                ) {
                                     break Err(e);
                                 }
                             }
@@ -1571,14 +1620,16 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
         rtp_last = ?rtp_last,
         "会话帧账目（写入帧数 / 源头RTP跨度 / 丢包恢复计数 / 开录后增量）"
     );
-    // 末片也要当场交给 engine（尾组不足 N 片时由合并收尾逻辑处理）。
+    // 末片也要交给 engine（尾组不足 N 片时由合并收尾逻辑处理）。
     if job.on_part.is_some() {
         // 必须先把当前 Ogg 封口：末片没有下一次 rotate 去触发 `follow`，
-        // Ogg 还在打开的 writer 里、不在 `parts` 中，`emit_ready_parts`
-        // 按序号取不到它就只剩 `take_path_for -> None`，尾片被封成无声 mp4。
+        // Ogg 还在打开的 writer 里、不在 `parts` 中，按序号取不到它就只剩
+        // `take_path_for -> None`。
         audio.close();
-        emit_ready_parts(&job, sealed, &mut audio, true)?;
+        enqueue_ready_parts(&job, sealed, &mut audio, true, &mux_tx, &mut pending_mux)?;
     }
+    // 等所有在途后台封装完成并上报完毕再返回，避免调用方提前收口台账。
+    drain_mux(&mut pending_mux, &mut mux_done_rx, job.on_part.as_ref()).await?;
     let (audio_parts, audio_bytes) = audio.finish();
     outcome?;
 
