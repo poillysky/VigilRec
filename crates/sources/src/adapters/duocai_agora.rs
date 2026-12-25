@@ -132,8 +132,13 @@ const RELOGIN_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
 static LAST_RELOGIN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
+/// 串行化 `relogin`：冷却判断与真登录之间若放锁，并发的调用方会同时看到
+/// 「不在冷却」→ 一起打游客登录（惊群）→ 服务端节流 45s 全链路 500。
+static RELOGIN_GATE: Mutex<()> = Mutex::new(());
+
 /// 强制重登一次并覆写磁盘（仅在被服务器拒绝后调用；60s 内复用当前身份）。
 pub fn relogin() -> Result<DuocaiIdentity, SourceError> {
+    let _gate = RELOGIN_GATE.lock().unwrap_or_else(|e| e.into_inner());
     {
         let at = LAST_RELOGIN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = *at {
@@ -173,6 +178,8 @@ pub fn sign_duocai_agora(channel: &str, uid: &str) -> Result<Cred, SourceError> 
         Err(first) => {
             // 持久身份被拒：重登一次（覆写磁盘）再签（sign_cached 内部 9648→9875）。
             let _fresh = relogin()?;
+            // 先清掉已失效缓存：否则 sign_cached 命中 24h TTL 的旧 entry，重登白做。
+            crate::kiwi::invalidate_cached(&id_file, channel, uid);
             crate::kiwi::sign_cached(&id_file, SIGN_TIMEOUT, channel, uid).map_err(|second| {
                 SourceError::Upstream(format!(
                     "多彩 Agora 签发失败（重登后仍失败）: first={first}; second={second}"

@@ -670,6 +670,15 @@ pub fn promote_part0_files(media: &Path, index: &Path) -> (PathBuf, PathBuf) {
     let dir = media.parent().unwrap_or_else(|| Path::new(""));
     let ext = media.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
     let promoted = dir.join(format!("{raw}-P01.{ext}"));
+    // 目标已存在（上次失败残留/同名旧片）时不能直接 rename——Unix rename 会
+    // 静默覆盖旧 P01，把已有媒体打死。放弃改名，退回原路径继续。
+    if promoted.exists() {
+        tracing::warn!(
+            path = %promoted.display(),
+            "part0 的 -P01 目标已存在，放弃改名（首个续片编号仍从 P02 起）"
+        );
+        return (media.to_path_buf(), index.to_path_buf());
+    }
     if let Err(e) = std::fs::rename(media, &promoted) {
         tracing::warn!(
             error = %e,
@@ -680,7 +689,12 @@ pub fn promote_part0_files(media: &Path, index: &Path) -> (PathBuf, PathBuf) {
     }
     let promoted_index = index_path(&promoted);
     if index.exists() {
-        let _ = std::fs::rename(index, &promoted_index);
+        if let Err(e) = std::fs::rename(index, &promoted_index) {
+            // 媒体已改名但 .idx 没跟上：回滚媒体改名，保证 (media, index) 仍成对。
+            tracing::warn!(error = %e, path = %index.display(), "part0 的 .idx 改名失败，回滚");
+            let _ = std::fs::rename(&promoted, media);
+            return (media.to_path_buf(), index.to_path_buf());
+        }
     }
     (promoted, promoted_index)
 }

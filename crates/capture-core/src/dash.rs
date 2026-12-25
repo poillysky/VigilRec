@@ -60,6 +60,8 @@ struct LiveState {
     next_seq: u64,
     /// 是否已经派发过首批分片（决定 init 段挂在哪一轮）。
     started: bool,
+    /// 当前增量状态归属的 Representation key：换档时必须重挂新轨 init，保留单调 seq。
+    stream_key: Option<String>,
 }
 
 impl LiveState {
@@ -303,7 +305,11 @@ impl PlaylistSource for HttpDashSource {
                         ));
                     }
                     tracing::warn!("钉住的 DASH 表示连续缺失，重新选轨");
-                    pick_stream(&streams, self.variant).ok_or_else(|| no_stream_error(&streams))?
+                    let s = pick_stream(&streams, self.variant)
+                        .ok_or_else(|| no_stream_error(&streams))?;
+                    // 重选轨后立即钉住新轨，避免下一轮 pin 仍指旧轨又切回形成 A↔B 抖动。
+                    self.pin_stream(s);
+                    s
                 }
             },
             None => {
@@ -329,6 +335,15 @@ impl PlaylistSource for HttpDashSource {
                     .live
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let key = dash_stream_key(picked);
+                if state.stream_key.as_deref() != Some(key.as_str()) {
+                    // 换了 Representation：旧轨 init 不再适用，必须让本批首片带新轨 init；
+                    // seq 仍跨轨单调，避免与 session 的 dedupe/ordered 冲突。
+                    // 保留 seen/order 跨轨 URL(+byteRange) 去重，防止把新轨窗口里已录过的
+                    // 重叠分片当成新片再下一遍拼在后面造成内容重复。
+                    state.started = false;
+                    state.stream_key = Some(key);
+                }
                 state.take_new(&picked.segments)
             };
             let mut stream = picked.clone();
@@ -597,6 +612,40 @@ mod tests {
         assert!(
             b.playlist.segments[0].init.is_none(),
             "init 只在首个非空批次出现，否则成品会重复写 ftyp+moov"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_representation_switch_reemits_init_with_monotonic_seq() {
+        let first = live_mpd("2024-01-01T00:00:04Z"); // s-1, s-2
+        let second = live_mpd("2024-01-01T00:00:06Z"); // s-2（重叠）, s-3（新）
+        let client = Arc::new(FakeClient::new().with_script(&first).with_script(&second));
+        let src = HttpDashSource::new(
+            client,
+            "https://cdn/live.mpd",
+            Vec::new(),
+            VariantPolicy::HighestBitrate,
+        );
+        let a = src.fetch().await.unwrap();
+        assert_eq!(a.playlist.segments.len(), 2);
+        // 模拟钉住的 Representation 重选后切到新轨：保留跨轨 URL 去重，只对真正
+        // 未录过的分片重发并挂新轨 init（重叠的 s-2 不能重复拼进成品）。
+        src.live.lock().unwrap().stream_key = Some("other-stream|1".to_string());
+        let switched = src.fetch().await.unwrap();
+        assert_eq!(
+            switched.playlist.segments.len(),
+            1,
+            "重叠分片必须去重不重录"
+        );
+        assert_eq!(switched.playlist.segments[0].url, "https://cdn/s-3.m4s");
+        assert_eq!(
+            switched.playlist.segments[0].seq, 2,
+            "换轨后 seq 必须接着旧轨单调递增，不能回退重号"
+        );
+        assert_eq!(
+            switched.playlist.segments[0].init.as_deref(),
+            Some("https://cdn/init.mp4"),
+            "换 Representation 后新分片批次首片必须重挂新 init"
         );
     }
 }

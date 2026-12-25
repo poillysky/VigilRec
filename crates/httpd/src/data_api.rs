@@ -153,7 +153,7 @@ async fn probe_artifact(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    use vigilrec_media_ffmpeg::probe_with_timeout;
+    use vigilrec_media_ffmpeg::probe_display_with_timeout;
 
     let repo = st.repo()?;
     let a = repo
@@ -165,8 +165,14 @@ async fn probe_artifact(
     }
     let ffprobe = st.config.store().load_full().recorder.ffprobe_path.clone();
     let timeout = std::time::Duration::from_secs(FS_PROBE_TIMEOUT_SECS);
-    match probe_with_timeout(&ffprobe, &path, timeout) {
-        Ok(p) => {
+    // 同 fs_probe：ffprobe 阻塞调用不能占 async worker。
+    let probe_path = path.clone();
+    let probe = tokio::task::spawn_blocking(move || {
+        probe_display_with_timeout(&ffprobe, &probe_path, timeout)
+    })
+    .await;
+    match probe {
+        Ok(Ok(p)) => {
             let video = p.video().map(|v| {
                 json!({
                     "width": v.width,
@@ -184,7 +190,7 @@ async fn probe_artifact(
                 "audio": p.audio().map(|a| a.codec_name.clone()),
             })))
         }
-        Err(_) => Ok(Json(json!({
+        _ => Ok(Json(json!({
             "path": path,
             "video": Value::Null,
             "bitrate": Value::Null,
@@ -923,11 +929,10 @@ struct FsDeleteBody {
     path: String,
 }
 
-async fn fs_delete_file(
-    State(st): State<Arc<AppState>>,
-    Json(body): Json<FsDeleteBody>,
-) -> ApiResult<Json<Value>> {
-    let cfg = st.config.store().load_full();
+/// 文件操作（删除 / 重命名）允许的根：归档根 + staging 根 + 各 staging 的
+/// damaged 同级目录。比 `PathGuard` 的根窄（那里还放行了 media 根与 data_dir，
+/// 那是给文件浏览用的，不该允许改）。
+fn fs_allowed_roots(cfg: &vigilrec_config::Config) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut raw_roots: Vec<String> = vec![
         cfg.output.archive.trim().to_string(),
@@ -958,6 +963,25 @@ async fn fs_delete_file(
             }
         }
     }
+    roots
+}
+
+/// 会话台账里的媒体/索引路径可能是相对路径（默认 `./media/staging/...`），
+/// 与前端传入的 canonical 绝对路径比较前统一转成规范绝对路径。
+fn canonical_session_path(raw: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(raw.trim());
+    if p.as_os_str().is_empty() {
+        return None;
+    }
+    std::fs::canonicalize(p).ok()
+}
+
+async fn fs_delete_file(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<FsDeleteBody>,
+) -> ApiResult<Json<Value>> {
+    let cfg = st.config.store().load_full();
+    let roots = fs_allowed_roots(&cfg);
     if roots.is_empty() {
         return Err(ApiError::bad_request(codes::FS_DELETE_FILE, "未配置归档根"));
     }
@@ -985,6 +1009,25 @@ async fn fs_delete_file(
             codes::FS_DELETE_FILE,
             "目标不是普通文件",
         ));
+    }
+    // 正在录制的 staging 文件（status=Recording）不能删：录制器还在往里写，
+    // 删了收尾会把一个空路径当成品 → 静默产废片。
+    {
+        let repo = st.repo()?;
+        let sessions = repo
+            .list_sessions()
+            .map_err(|e| ApiError::internal(format!("读取会话台账失败：{e}")))?;
+        let hit = sessions.iter().filter(|s| s.is_active()).any(|s| {
+            [s.media_path.as_str(), s.index_path.as_str()]
+                .iter()
+                .any(|raw| canonical_session_path(raw).is_some_and(|p| p == canon))
+        });
+        if hit {
+            return Err(ApiError::bad_request(
+                codes::FS_DELETE_FILE,
+                "目标正在录制中，不能删除",
+            ));
+        }
     }
     let root = root.clone();
     let file = canon.clone();
@@ -1109,6 +1152,55 @@ async fn fs_rename(
     State(st): State<Arc<AppState>>,
     Json(body): Json<RenameBody>,
 ) -> ApiResult<Json<Value>> {
+    // `PathGuard` 的根还含 media 根 / data_dir（给文件浏览用的），不能拿来做写操作
+    // 白名单：这里收紧到与 `/api/fs/delete` 同一份（归档根 + staging 根）。
+    let cfg = st.config.store().load_full();
+    let roots = fs_allowed_roots(&cfg);
+    if roots.is_empty() {
+        return Err(ApiError::bad_request(codes::FS_INVALID, "未配置归档根"));
+    }
+    let src = st.fs.resolve_existing(&body.from)?;
+    let dst = st.fs.resolve(&body.to)?;
+    // 目标可能尚不存在：拿最深的已存在祖先 canonical 后再比根。
+    let dst_real = {
+        let mut cur = dst.as_path();
+        loop {
+            if let Ok(c) = cur.canonicalize() {
+                break c;
+            }
+            match cur.parent() {
+                Some(p) if p != cur => cur = p,
+                _ => break dst.clone(),
+            }
+        }
+    };
+    if !roots.iter().any(|r| src.starts_with(r)) || !roots.iter().any(|r| dst_real.starts_with(r)) {
+        return Err(ApiError::bad_request(
+            codes::FS_INVALID,
+            "只能重命名归档根 / staging 根下的文件",
+        ));
+    }
+    // 与删除接口同口径：正在录制的文件（或含活跃录制文件的目录）不能改名——
+    // 录制器仍写旧 fd，收尾按原路径找不到文件 → 成品丢失。
+    {
+        let repo = st.repo()?;
+        let sessions = repo
+            .list_sessions()
+            .map_err(|e| ApiError::internal(format!("读取会话台账失败：{e}")))?;
+        let hit = sessions.iter().filter(|s| s.is_active()).any(|s| {
+            [s.media_path.as_str(), s.index_path.as_str()]
+                .iter()
+                .any(|raw| {
+                    canonical_session_path(raw).is_some_and(|p| p == src || p.starts_with(&src))
+                })
+        });
+        if hit {
+            return Err(ApiError::bad_request(
+                codes::FS_INVALID,
+                "目标正在录制中，不能重命名",
+            ));
+        }
+    }
     let moved = st.fs.rename(&body.from, &body.to)?;
     Ok(Json(json!({ "path": moved })))
 }
@@ -1138,7 +1230,7 @@ async fn fs_probe(
     State(st): State<Arc<AppState>>,
     Query(q): Query<FsProbeQuery>,
 ) -> ApiResult<Json<Value>> {
-    use vigilrec_media_ffmpeg::probe_with_timeout;
+    use vigilrec_media_ffmpeg::probe_display_with_timeout;
 
     // root/rel 拼成绝对路径后交给守卫解析（越根会被 FsError 拦下）。
     let requested = match (q.root.as_deref(), q.rel.as_deref()) {
@@ -1160,8 +1252,15 @@ async fn fs_probe(
     let ffprobe = st.config.store().load_full().recorder.ffprobe_path.clone();
     let timeout = std::time::Duration::from_secs(FS_PROBE_TIMEOUT_SECS);
 
-    match probe_with_timeout(&ffprobe, &path, timeout) {
-        Ok(p) => {
+    // ffprobe 是阻塞子进程调用（最长 15s）——不能在 async worker 里直接跑，
+    // 否则会占住 tokio 线程、拖慢同 worker 的其它请求。丢给 blocking 池。
+    let probe_path = path.clone();
+    let probe = tokio::task::spawn_blocking(move || {
+        probe_display_with_timeout(&ffprobe, &probe_path, timeout)
+    })
+    .await;
+    match probe {
+        Ok(Ok(p)) => {
             let video = p.video();
             // 裸流（`.h264`/`.h265`）没有时间戳，ffprobe 只能按 SPS 或默认 25fps
             // 猜一个标称帧率；它和成品 mp4 的实测平均帧率（如 12~15fps）差一半，
@@ -1187,7 +1286,7 @@ async fn fs_probe(
             })))
         }
         // 非媒体文件、探测失败都属于「无规格」，不当作接口错误——前端显示「—」。
-        Err(_) => Ok(Json(json!({
+        _ => Ok(Json(json!({
             "path": path,
             "video": Value::Null,
             "bitrate": Value::Null,

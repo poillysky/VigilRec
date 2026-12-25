@@ -124,6 +124,8 @@ pub struct ProcOutput {
     pub stdout: String,
     /// stderr 尾部（最多 [`STDERR_TAIL_LINES`] 行）。
     pub stderr_tail: String,
+    /// stderr 全文（质量检测等需要解析全部检测行的调用方用；日志仍只用 tail）。
+    pub stderr_full: String,
 }
 
 /// 取 stderr 尾部 N 行，截断时前缀 `…`。
@@ -139,6 +141,15 @@ pub fn stderr_tail(text: &str) -> String {
     }
     let tail = &lines[lines.len() - STDERR_TAIL_LINES..];
     format!("…\n{}", tail.join("\n"))
+}
+
+/// 把一个可选管道读到 EOF。
+fn read_all<R: Read>(pipe: Option<R>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut p) = pipe {
+        let _ = p.read_to_end(&mut buf);
+    }
+    buf
 }
 
 /// 执行外部命令并等待（带超时）。
@@ -160,32 +171,41 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<ProcOutpu
         }
     })?;
 
+    // 读管道必须与 wait 并行：子进程把管道写满（约 64KiB）后会阻塞在 write 上
+    // 永不退出，等它退出后再读就是死锁（只能拖到超时被误杀）。读线程在子进程
+    // 退出/被杀、管道关闭后自然结束。
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || read_all(out_pipe));
+    let err_reader = std::thread::spawn(move || read_all(err_pipe));
+
     let start = vigilrec_config::clock::mono();
-    loop {
+    let timed_out = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break false,
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(ProcError::Timeout {
-                        secs: timeout.as_secs(),
-                    });
+                    break true;
                 }
                 std::thread::sleep(POLL_INTERVAL);
             }
-            Err(e) => return Err(ProcError::Wait(e.to_string())),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(ProcError::Wait(e.to_string()));
+            }
         }
-    }
-
-    // 进程已退出，管道里剩下的数据是有限的（read_to_end 不会无限等）。
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_end(&mut stdout);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_end(&mut stderr);
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if timed_out {
+        return Err(ProcError::Timeout {
+            secs: timeout.as_secs(),
+        });
     }
 
     let status = child.wait().map_err(|e| ProcError::Wait(e.to_string()))?;
@@ -199,6 +219,7 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<ProcOutpu
     Ok(ProcOutput {
         stdout: String::from_utf8_lossy(&stdout).to_string(),
         stderr_tail: stderr_tail(&err_text),
+        stderr_full: err_text,
     })
 }
 
@@ -249,6 +270,16 @@ mod tests {
         cmd.arg("-c").arg("echo hello");
         let out = run_with_timeout(cmd, Duration::from_secs(5)).unwrap();
         assert_eq!(out.stdout.trim(), "hello");
+    }
+
+    #[test]
+    fn large_output_does_not_deadlock() {
+        // 200KB 远超管道缓冲（~64KiB）：必须边等边读，否则子进程卡在 write 上
+        // 直到超时被误杀。
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("yes a | head -c 200000");
+        let out = run_with_timeout(cmd, Duration::from_secs(10)).unwrap();
+        assert_eq!(out.stdout.len(), 200_000, "大输出必须完整收回");
     }
 
     #[test]

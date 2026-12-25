@@ -264,7 +264,7 @@ export function statusText(
       return '需登录'
     }
     if (code === 'PROBE_FAILED') return '不可达'
-    if (code === 'PERMISSION_DENIED') return '权限错误'
+    if (code === 'PERMISSION_DENIED') return '无权录制'
   }
   // 首轮探测还没回来：不能显示「离线」，否则每次重启都会把在播房间短暂标成离线
   if (!rt.live_status || rt.live_status === 'unknown') {

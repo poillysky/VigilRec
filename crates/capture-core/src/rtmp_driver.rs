@@ -405,6 +405,13 @@ impl Drop for Tunnel {
 /// 只有「一个字节都没写出来」时按错误返回，让上层走错误分类（重试/退避）。
 ///
 /// 结束类别（下播/瞬时/真故障）由每个产生点当场给出，编排层不再按码反查。
+/// 单轮至少写出 16 KiB 有效 TS 才算健康；几个字节就断不能清零失败预算。
+const MIN_HEALTHY_ROUND_BYTES: u64 = 16 * 1024;
+
+fn round_is_healthy(round_bytes: u64) -> bool {
+    round_bytes >= MIN_HEALTHY_ROUND_BYTES
+}
+
 pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
     // 现场排障：把平台给的原始地址与出口腿记一次，才能区分「CDN 拒 IP」和
     // 「我们连错地址」。每场 run 只打一条，不刷屏。
@@ -512,6 +519,7 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
             const AUDIO_PROBE_LIMIT: usize = 256 * 1024;
             let mut audio_probe: Vec<u8> = Vec::new();
             let mut audio_checked = false;
+            let mut audio_confirmed = false;
             let mut last_tick = now_ms();
             let round_start = last_tick;
             let mut round_bytes = 0u64;
@@ -533,6 +541,7 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
                             match vigilrec_media::audio::ts_audio_track_present(&audio_probe) {
                                 Some(true) => {
                                     audio_checked = true;
+                                    audio_confirmed = true;
                                     audio_probe.clear();
                                 }
                                 Some(false) => {
@@ -549,9 +558,18 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
                                 }
                                 None => {
                                     if audio_probe.len() >= AUDIO_PROBE_LIMIT {
-                                        // 窗口内一直没解析到 PAT/PMT：交给封口阶段兜底。
-                                        audio_checked = true;
-                                        audio_probe.clear();
+                                        // 窗口内一直没解析到 PAT/PMT：无法确认音频轨，
+                                        // 绝不先写文件再赌封口阶段兜底。
+                                        tracing::error!(
+                                            bytes = audio_probe.len(),
+                                            "RTMP 流首段未解析到 PAT/PMT，无法确认音频轨"
+                                        );
+                                        break 'outer Err(StreamEnd::infra(
+                                            MediaEnd::Fatal,
+                                            "rtmp.missing_audio",
+                                            "RTMP 流无法确认音频轨（首段无 PAT/PMT），拒绝录制无音频文件"
+                                                .to_string(),
+                                        ));
                                     }
                                 }
                             }
@@ -559,6 +577,10 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
                         // 只写完整 TS 包；不足一包的尾巴留到下一次读（或下一片开头），
                         // 保证轮转点永远在 188 字节边界上。
                         pending.extend_from_slice(&buf[..n]);
+                        // 音频轨未确认前只缓冲不建文件：文件一旦出现就同时带音轨。
+                        if !audio_confirmed {
+                            continue;
+                        }
                         // part0 首块校验：ffmpeg 正常输出一定是合法 mpegts；若拿到
                         // 错误响应/垃圾字节，宁可把本片留成 0 字节由合并侧清理，
                         // 也不写出一个不可播的 `.ts`。轮转片天然接着合法流，不重复判。
@@ -715,15 +737,14 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
                 part_sec = tracker.part_duration_sec(),
                 "RTMP 单轮连接结束"
             );
-            if round_bytes > 0 {
+            // 有效媒体量才算健康：只吐出 1 个 TS 包就断的「假活跃轮」不能清零预算、
+            // 也不能跳过重签，否则会拿死 sign 无限重连空转。
+            if round_is_healthy(round_bytes) {
                 empty_rounds = 0;
                 written_any = true;
             } else {
                 empty_rounds = empty_rounds.saturating_add(1);
-                // CDN 对同一 sign 的重复连接基本必拒。空轮立即重签：拿新 sign 后
-                // 在**同一 part** 内续写，这是单片能撑到 max_duration 的关键。
-                // 直连（无隧道）直接把 input_url 换成新地址——之前只在有隧道时
-                // 重签，直连一断就反复用旧 sign 重连，必失败。
+                // 失败轮（空轮或微量即断轮）都触发重签刷新；拿新 sign 后在同一 part 内续写。
                 if let Some(refresh) = &job.refresh {
                     match refresh().await {
                         Ok(new_url) => {
@@ -735,10 +756,13 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
                                                 format!("rtmp://127.0.0.1:{tun_port}{path}");
                                             tracing::info!("RTMP 断流重签成功，同一 part 续写");
                                         } else {
+                                            // 旧本地隧道只通旧 CDN 节点，继续打它必然失败；
+                                            // 直接改用新 URL 尝试新节点，由失败预算与退避兜底。
+                                            input_url = new_url.clone();
                                             tracing::warn!(
                                                 %host,
                                                 new_host = %h,
-                                                "RTMP 重签换了 CDN 节点，隧道无法复用"
+                                                "RTMP 重签换了 CDN 节点，旧隧道不可复用，改用新地址直连重试"
                                             );
                                         }
                                     }
@@ -753,10 +777,12 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
                     }
                 }
                 if empty_rounds >= 6 {
+                    // 连续坏轮属于可恢复抖动（网络/CDN 拒握手），报 Transient 让调度退避重试，
+                    // 不判 Fatal/PermanentError 永久打死房间。
                     break 'outer Err(StreamEnd::infra(
-                        MediaEnd::Fatal,
+                        MediaEnd::Transient,
                         "rtmp_idle",
-                        format!("RTMP 连续 {empty_rounds} 轮未写出任何字节: {}", job.url),
+                        format!("RTMP 连续 {empty_rounds} 轮未拿到有效媒体: {}", job.url),
                     ));
                 }
             }
@@ -773,7 +799,7 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
             Ok(())
         } else {
             Err(StreamEnd::infra(
-                MediaEnd::Fatal,
+                MediaEnd::Transient,
                 "rtmp_idle",
                 format!("RTMP 未写出任何字节: {}", job.url),
             ))
@@ -814,6 +840,17 @@ pub async fn record_rtmp(job: RtmpJob) -> Result<RtmpResult, StreamEnd> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trickle_rounds_are_not_healthy() {
+        assert!(!round_is_healthy(0));
+        assert!(
+            !round_is_healthy(188),
+            "1 个 TS 包就断属假活跃，不能清零预算"
+        );
+        assert!(!round_is_healthy(16 * 1024 - 188));
+        assert!(round_is_healthy(16 * 1024));
+    }
 
     #[test]
     fn parse_rtmp_keeps_query_and_builds_tcurl() {

@@ -79,6 +79,15 @@ impl SessionRunner {
         let mut ready: std::collections::VecDeque<(u64, Vec<u8>)> =
             self.reorder.drain_ready().into();
         while let Some((seq, data)) = ready.pop_front() {
+            // EXT-X-DISCONTINUITY 不再切 part：统一 TS staging 的逐片归零 / tfdt 平移
+            // 能吸收源端时间戳重置（清单的时长与 timeline_start_ms 仍连续），照常写
+            // 当前 part 到阈值再切；只留一条观测日志。
+            if self.written > 0 && self.seg_discontinuities.contains(&seq) {
+                tracing::info!(
+                    seq,
+                    "遇到 EXT-X-DISCONTINUITY 断点：统一 TS staging 可承接，继续同 part 不切分"
+                );
+            }
             match self.send_fragment(seq, data, durations, None) {
                 SendResult::Sent | SendResult::Dropped => {}
                 SendResult::Split => return true,
@@ -162,6 +171,10 @@ impl SessionRunner {
         // `.idx` 首行（fMP4 会话的第一条记录就是 init）也能直接读到 part
         // 起点，合并侧不必为了跳过 init 去扫整份台账。
         let init_url = self.seg_init.get(&seq).cloned().flatten();
+        // init 先只取出字节、不落盘：必须等媒体片通过片首/音轨闸门后，init 与
+        // 首媒体片一起写出，避免 staging 先出现只有 init 的文件。
+        let mut init_bytes: Option<Vec<u8>> = None;
+        let mut init_to_send: Option<String> = None;
         if let Some(url) = init_url {
             if self.sent_init.as_deref() != Some(url.as_str()) {
                 let Some(bytes) = self.init_cache.get(&url).map(<[u8]>::to_vec) else {
@@ -169,26 +182,20 @@ impl SessionRunner {
                     tracing::warn!(seq, url = %url, "init 段尚未缓存，分片暂不能写出");
                     return SendResult::Retry(seq, data);
                 };
-                let frag = Fragment::init(0, bytes).with_timeline_start_ms(Some(timeline_start_ms));
-                let sent = match wait_ms {
-                    Some(ms) => self.writer.send_wait(frag, ms),
-                    None => self.writer.try_send(frag),
-                };
-                if !sent {
-                    return SendResult::Retry(seq, data);
-                }
-                self.sent_init = Some(url);
+                init_bytes = Some(bytes);
+                init_to_send = Some(url);
             }
         }
+        let has_init = self.sent_init.is_some() || init_bytes.is_some();
         // 片首闸门：part 的第一份媒体决定整片可播性。坏片首（错误页、
         // 只有容器头、init 段误当媒体）不落盘，推水位线占住时长后等下一片
         // 作为新片首；不中断会话，也不给整组合并留下坏开头。
-        if self.written == 0 && !part_head_playable(&data, self.sent_init.is_some()) {
+        if self.written == 0 && !part_head_playable(&data, has_init) {
             tracing::warn!(
                 seq,
                 bytes = data.len(),
                 kind = ?sniff_head(&data),
-                has_init = self.sent_init.is_some(),
+                has_init,
                 "片首容器不可播，丢弃等待下一片作为新片首"
             );
             self.ordered.commit(seq);
@@ -203,10 +210,11 @@ impl SessionRunner {
         // 无音频文件。
         if self.written == 0 {
             let audio_state = {
-                let init = self
-                    .sent_init
-                    .as_deref()
-                    .and_then(|u| self.init_cache.get(u));
+                let init = init_bytes.as_deref().or_else(|| {
+                    self.sent_init
+                        .as_deref()
+                        .and_then(|u| self.init_cache.get(u))
+                });
                 vigilrec_media::audio::audio_track_in_session(init, &data)
             };
             if audio_state == Some(false) {
@@ -219,6 +227,20 @@ impl SessionRunner {
                 // 复用取消通道让 run 循环退出；上层据 audio_missing_error 定性。
                 self.cancel.cancel();
                 return SendResult::Dropped;
+            }
+        }
+        // 闸门全过：先写 init（如有变化），紧接着写首个媒体片，文件出现时已有音视频。
+        if let Some(bytes) = init_bytes.take() {
+            let frag = Fragment::init(0, bytes).with_timeline_start_ms(Some(timeline_start_ms));
+            let sent = match wait_ms {
+                Some(ms) => self.writer.send_wait(frag, ms),
+                None => self.writer.try_send(frag),
+            };
+            if !sent {
+                return SendResult::Retry(seq, data);
+            }
+            if let Some(url) = init_to_send.take() {
+                self.sent_init = Some(url);
             }
         }
         // 优先用分片下载时记下的 EXTINF；清单兜底只覆盖「当拍就写完」的快路径。
@@ -244,6 +266,7 @@ impl SessionRunner {
         self.commit_timeline(seq, timeline_start_ms, duration_ms);
         self.ordered.commit(seq);
         self.seg_durations.remove(&seq);
+        self.seg_discontinuities.remove(&seq);
         self.written += 1;
         self.written_bytes += data_len;
         // 计入切分追踪：达阈值即请求封口（片上界不会超，因为一片写满后才判）。
@@ -259,6 +282,7 @@ impl SessionRunner {
                         bytes = t.part_bytes(),
                         "达单文件切分阈值，封口当前 part"
                     );
+                    self.split_sealed_reason = vigilrec_contract::SplitReason::Threshold.as_str();
                     return SendResult::Split;
                 }
             }
@@ -375,6 +399,7 @@ impl SessionRunner {
             fragments: self.written,
             bytes: self.written_bytes,
             last_seq: self.ordered.last_written().unwrap_or(0),
+            reason: self.split_sealed_reason,
         }
     }
 

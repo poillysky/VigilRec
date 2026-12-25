@@ -271,17 +271,25 @@ impl RtpReorder {
             return Vec::new();
         };
         // 窗口内缓存为空（连续收包被即时取走）时没有洞可报。
-        let Some(&max) = self.buf.keys().next_back() else {
+        if self.buf.is_empty() {
             return Vec::new();
-        };
+        }
+        // 不能用「数值最大」的 key 当终点：u16 序号 65535→0 回绕时数值最大的是
+        // 回绕前的小号之后，按它循环会漏掉回绕后的洞。改用距 next 的最大合法距离。
+        let far = self
+            .buf
+            .keys()
+            .map(|&s| s.wrapping_sub(next))
+            .filter(|&d| d > 0 && d < 0x8000)
+            .max()
+            .unwrap_or(0);
         let mut missing = Vec::new();
-        // 从 next 到窗口内最大序号：中间没进 `buf` 的都是洞。
-        let mut seq = next;
-        while seq != max.wrapping_add(1) {
+        // 从 next 到窗口内最远序号：中间没进 `buf` 的都是洞。
+        for i in 0..=far {
+            let seq = next.wrapping_add(i);
             if !self.buf.contains_key(&seq) {
                 missing.push(seq);
             }
-            seq = seq.wrapping_add(1);
         }
         missing
     }
@@ -918,6 +926,16 @@ mod tests {
         r.push(pkt(65534));
         r.push(pkt(0));
         assert_eq!(r.missing_seqs(), vec![65535]);
+    }
+
+    #[test]
+    fn missing_seqs_reports_wrapped_holes_past_zero() {
+        // 缓存里同时挂着回绕前后的序号：不能用数值最大的 key 当终点。
+        let mut r = RtpReorder::new(60);
+        r.push(pkt(65530));
+        r.push(pkt(65535));
+        r.push(pkt(2));
+        assert_eq!(r.missing_seqs(), vec![65531, 65532, 65533, 65534, 0, 1]);
     }
 
     #[test]

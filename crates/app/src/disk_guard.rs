@@ -52,7 +52,9 @@ pub const PROBE_INTERVAL_MS: i64 = 10_000;
 pub fn referenced_all(sessions: &[SessionRecord]) -> HashSet<PathBuf> {
     let mut out = HashSet::new();
     for s in sessions {
-        if s.media_path.trim().is_empty() {
+        // `Failed` 是已隔离判死的废片（缺音轨 / 0 字节等）：不能把它的路径放进
+        // 引用集，否则 janitor 会永远保护这些死文件，staging 清不干净。
+        if s.status == SessionStatus::Failed || s.media_path.trim().is_empty() {
             continue;
         }
         let media = std::path::Path::new(&s.media_path);
@@ -67,14 +69,24 @@ pub fn referenced_all(sessions: &[SessionRecord]) -> HashSet<PathBuf> {
             let Some(dir) = media.parent() else {
                 continue;
             };
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                for e in rd.flatten() {
-                    out.insert(vigilrec_capture::normalize(&e.path()));
-                }
-            }
+            insert_dir_tree(dir, &mut out);
         }
     }
     out
+}
+
+/// 递归把目录下的全部条目并入引用集（含隐藏工作子目录，如直链分块的 `.direct/*.part`）。
+fn insert_dir_tree(dir: &std::path::Path, out: &mut HashSet<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        out.insert(vigilrec_capture::normalize(&p));
+        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            insert_dir_tree(&p, out);
+        }
+    }
 }
 
 /// 跑一轮：有会话表就「探盘 + 按需清扫」，读不到就只探盘。
@@ -254,6 +266,17 @@ mod tests {
                 "缺引用：{p}"
             );
         }
+    }
+
+    #[test]
+    fn failed_session_media_not_referenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("dead.mp4");
+        std::fs::write(&media, b"x").unwrap();
+        let mut s = session(1, None, media.to_str().unwrap());
+        s.status = SessionStatus::Failed;
+        let refs = referenced_all(&[s]);
+        assert!(refs.is_empty(), "Failed 废片不能被引用集保护：{refs:?}");
     }
 
     #[test]

@@ -842,6 +842,8 @@ async fn run_flv(manager: Arc<RelayManager>, job: RelayJob, _cancel: CancelFlag)
             client: http,
             url: flv.url.clone(),
             headers: flv.headers.clone(),
+            ffmpeg_path: config.recorder.ffmpeg_path.clone(),
+            ts_output: false,
             resolver: None,
             media,
             max_duration_sec: 0,

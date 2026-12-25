@@ -148,7 +148,7 @@ fn fc2_headers(ctx: &AdapterCtx) -> Vec<(String, String)> {
 const SESSION_REFRESH_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// 进程内最新 Cookie（config 值 → 续期后覆盖）。重启后回到 config 值。
-static SESSION_COOKIE: OnceLock<Mutex<Option<(String, i64)>>> = OnceLock::new();
+static SESSION_COOKIE: OnceLock<Mutex<Option<(String, i64, String)>>> = OnceLock::new();
 /// 最近一次续期**尝试**时间，避免失败时每轮探测都打登录页。
 static LAST_REFRESH_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 /// 最近一次**登录有效性**判定：`0=未检查`、`1=有效`、`-1=无效`。
@@ -207,20 +207,25 @@ async fn ws_serial_guard() -> tokio::sync::MutexGuard<'static, ()> {
 }
 
 /// 当前生效的 Cookie：优先进程内续期结果，否则配置值。
+///
+/// 第三项是这份续期结果所派生的**配置 cookie**（seed）：用户改了
+/// `config.yml` 的 cookie 后，旧续期结果必须自动失效，否则永远压过新配置。
 pub(crate) fn effective_cookie(ctx: &AdapterCtx) -> String {
-    if let Some((cookie, _)) = SESSION_COOKIE
+    let cfg_cookie = ctx
+        .platform_cfg()
+        .map(|c| c.cookie.trim().to_string())
+        .unwrap_or_default();
+    if let Some((cookie, _, seed)) = SESSION_COOKIE
         .get_or_init(|| Mutex::new(None))
         .lock()
         .ok()
         .and_then(|g| g.clone())
     {
-        if !cookie.is_empty() {
+        if !cookie.is_empty() && seed == cfg_cookie {
             return cookie;
         }
     }
-    ctx.platform_cfg()
-        .map(|c| c.cookie.trim().to_string())
-        .unwrap_or_default()
+    cfg_cookie
 }
 
 /// 把 `Set-Cookie` 合并进现有 Cookie 串，返回（新串, 是否有变化）。
@@ -292,8 +297,12 @@ async fn refresh_session(ctx: &AdapterCtx) -> bool {
         Ok(resp) => {
             let (cookie, changed) = merge_set_cookie(&effective_cookie(ctx), &resp.headers);
             if changed {
+                let seed = ctx
+                    .platform_cfg()
+                    .map(|c| c.cookie.trim().to_string())
+                    .unwrap_or_default();
                 if let Ok(mut slot) = SESSION_COOKIE.get_or_init(|| Mutex::new(None)).lock() {
-                    *slot = Some((cookie, vigilrec_net::now_ms()));
+                    *slot = Some((cookie, vigilrec_net::now_ms(), seed));
                 }
                 tracing::info!("FC2 Cookie 已续期（Set-Cookie 已合并）");
             }

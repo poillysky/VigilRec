@@ -172,7 +172,7 @@ pub fn plan_for_url(url: String) -> StreamPlan {
         StreamPlan::Rtmp(RtmpPlan {
             url,
             headers: vec![],
-            proxy: ProxyLeg::Direct,
+            proxy: ProxyLeg::Cdn,
         })
     } else if low.ends_with(".m3u8") {
         StreamPlan::Hls(HlsPlan {
@@ -180,7 +180,7 @@ pub fn plan_for_url(url: String) -> StreamPlan {
             url,
             alternates: Vec::new(),
             headers: vec![],
-            proxy: ProxyLeg::Direct,
+            proxy: ProxyLeg::Cdn,
             keys: HlsKeys::PLAIN,
             variant: VariantPolicy::HighestBitrate,
         })
@@ -188,14 +188,14 @@ pub fn plan_for_url(url: String) -> StreamPlan {
         StreamPlan::Dash(DashPlan {
             url,
             headers: vec![],
-            proxy: ProxyLeg::Direct,
+            proxy: ProxyLeg::Cdn,
             variant: VariantPolicy::HighestBitrate,
         })
     } else if low.ends_with(".flv") {
         StreamPlan::Flv(FlvPlan {
             url,
             headers: vec![],
-            proxy: ProxyLeg::Direct,
+            proxy: ProxyLeg::Cdn,
         })
     } else {
         let container = if low.ends_with(".ts") {
@@ -206,7 +206,7 @@ pub fn plan_for_url(url: String) -> StreamPlan {
         StreamPlan::Direct(DirectPlan {
             url,
             headers: vec![],
-            proxy: ProxyLeg::Direct,
+            proxy: ProxyLeg::Cdn,
             container,
         })
     }

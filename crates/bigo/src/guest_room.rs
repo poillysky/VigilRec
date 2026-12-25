@@ -33,7 +33,7 @@ use vigilrec_media::CancelFlag;
 
 use crate::crypto::Rc4State;
 use crate::native::{
-    decode_native_audio, decode_native_video, read_native_packet, CancelToken, NativeMediaConn,
+    decode_guest_audio, decode_native_video, read_native_packet, CancelToken, NativeMediaConn,
     NativeMediaFrame, NativePacket, NativeVideoPart, NativeVideoRouter, URI_NATIVE_AUDIO,
     URI_NATIVE_VIDEO,
 };
@@ -277,7 +277,7 @@ impl GuestAudioDemux {
                 frames: Vec::new(),
             }));
         }
-        let decoded = match decode_native_audio(&packet.data) {
+        let decoded = match decode_guest_audio(&packet.data) {
             Ok(decoded) => decoded,
             Err(BigoError::InvalidAacFrame) => {
                 return Ok(Some(GuestAudioChunk {
@@ -600,6 +600,7 @@ impl GuestTrack {
                 recorder.rotate(now_ms, SplitReason::Discontinuity)?;
             }
             recorder.set_audio_only(false);
+            recorder.set_opus(self.opus);
             self.audio_only = false;
         }
 
@@ -610,7 +611,14 @@ impl GuestTrack {
             if config != AudioConfig::UNKNOWN {
                 if self.audio_cfg == AudioConfig::UNKNOWN {
                     self.audio_cfg = config;
-                    self.opus = config.0[0] == 7;
+                    let next_opus = config.0[0] == 7;
+                    if recorder.started() && recorder.opus() != next_opus {
+                        // 视频已先起写（PMT 已是 AAC），首次音频确定是 Opus：必须切新文件，
+                        // 不能在同一文件中途把 AAC PMT 改成 Opus（或反之）。
+                        recorder.rotate(now_ms, SplitReason::Discontinuity)?;
+                        recorder.set_audio_only(self.audio_only);
+                    }
+                    self.opus = next_opus;
                     recorder.set_opus(self.opus);
                 } else if config != self.audio_cfg {
                     recorder.rotate(now_ms, SplitReason::Discontinuity)?;

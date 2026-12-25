@@ -163,10 +163,12 @@ pub fn shift_tfdt_file(path: &Path, offset_ms: u64) -> Result<(), TfdtError> {
         return Err(TfdtError::NoTimescale);
     }
 
-    // 第二遍：逐个 moof 读入 → 算新值 → 写回。单个 moof 内「先算后写」，
-    // 所以溢出时报错同样不会留下半改的数据。
+    // 第二遍：逐个 moof 读入 → 算新值，全部校验通过后才统一写回。
+    // 逐个「算完就写」会在第 N 个 moof 报错时留下前 N-1 个已改的数据，
+    // 违背「Err 时一个字节都没改」的契约。
     let mut seen = 0usize;
     let mut patched = 0usize;
+    let mut pending: Vec<(u64, Vec<u8>)> = Vec::new();
     for (off, size) in moofs {
         if size > MOOF_MAX_BYTES {
             return Err(TfdtError::BadBox(format!(
@@ -178,14 +180,19 @@ pub fn shift_tfdt_file(path: &Path, offset_ms: u64) -> Result<(), TfdtError> {
         seen += counts.tfdt_seen;
         patched += counts.patched;
         if counts.patched > 0 {
-            file.seek(SeekFrom::Start(off)).map_err(io)?;
-            file.write_all(&buf).map_err(io)?;
+            pending.push((off, buf));
         }
     }
+    // 先把计数收敛成错误，出错前一个字节都不落盘。
     settle(ShiftCounts {
         tfdt_seen: seen,
         patched,
-    })
+    })?;
+    for (off, buf) in pending {
+        file.seek(SeekFrom::Start(off)).map_err(io)?;
+        file.write_all(&buf).map_err(io)?;
+    }
+    Ok(())
 }
 
 /// 读文件区间（最多 `size` 字节）。

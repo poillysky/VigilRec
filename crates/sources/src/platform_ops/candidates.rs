@@ -70,6 +70,36 @@ pub async fn candidates(
                     },
                 )
                 .await?;
+                if rooms.is_empty() && !keyword.is_empty() {
+                    // 在线列表搜不到：按输入精确复核离线/隐藏主播（实测 username
+                    // `476952`：broadcasts 404 但 `user-ids` 有 id，在线列表永远搜不到）。
+                    // 命中补成一条离线候选，添加后保持监控等待开播。
+                    if let Ok(Some((uname, is_live, cover))) =
+                        crate::adapters::stripchat::lookup_candidate(ctx, raw_q).await
+                    {
+                        let url =
+                            format!("{}/{}", crate::adapters::stripchat::sc_ref_host(ctx), uname);
+                        let item = CandidateRoom {
+                            key: uname.clone(),
+                            platform: platform.to_string(),
+                            url,
+                            name: uname,
+                            title: String::new(),
+                            cover,
+                            online: is_live,
+                            viewers: 0,
+                            adult: false,
+                            promoted: false,
+                            badges: Vec::new(),
+                        };
+                        return Ok(CandidatePage {
+                            items: vec![item],
+                            total: 1,
+                            next_offset: None,
+                            has_more: false,
+                        });
+                    }
+                }
                 (
                     rooms.iter().map(|r| map_stripchat(platform, r)).collect(),
                     total,

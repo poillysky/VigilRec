@@ -596,7 +596,13 @@ mod tests {
             "fsw",
             dir.path().join("staging"),
             dir.path().join("archive"),
-            Watermark::new(15, 5, 0),
+            // 本测试只验「真实探盘能拿到两处空间 + 根列表」，水位阈值归零避免
+            // 受宿主真实剩余空间影响（测试机磁盘 <5% 时判 Stop 才是正确行为）。
+            Watermark {
+                warn_pct: 0,
+                stop_pct: 0,
+                reserve_bytes: 0,
+            },
             cfg(600, 0),
         );
         let (level, s, a, roots, errors) = lc.level();
@@ -604,8 +610,7 @@ mod tests {
         assert!(s.is_some() && a.is_some());
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].root, dir.path().join("staging"));
-        // 临时目录通常有空间，不该判 Stop
-        assert_ne!(level, WaterLevel::Stop);
+        assert_eq!(level, WaterLevel::Ok);
         let _ = lc;
     }
 
@@ -638,7 +643,13 @@ mod tests {
             "fsw",
             dir.path().join("staging"),
             dir.path().join("archive"),
-            Watermark::new(15, 5, 0),
+            // 本测试验周期与 force_sweep，不能受宿主真实磁盘水位影响（如宿主机
+            // 剩余空间 <15% 时 urgent 每轮都触发，与 sweep_interval 无关）。
+            Watermark {
+                warn_pct: 0,
+                stop_pct: 0,
+                reserve_bytes: 0,
+            },
             cfg(0, 0),
         );
         let now = janitor::now_ms();
@@ -726,7 +737,12 @@ mod tests {
                 d,
                 dir.path().join(d).join("staging"),
                 dir.path().join(d).join("archive"),
-                Watermark::new(15, 5, 0),
+                // 阈值归零：只验多域汇总，不受宿主真实磁盘水位影响。
+                Watermark {
+                    warn_pct: 0,
+                    stop_pct: 0,
+                    reserve_bytes: 0,
+                },
                 cfg(0, 0),
             ));
         }

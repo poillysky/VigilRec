@@ -159,6 +159,10 @@ impl Config {
         c.net.proxies.cdn = mask_userinfo(&c.net.proxies.cdn);
         c.net.proxies.browse = mask_userinfo(&c.net.proxies.browse);
         c.net.proxies.upload = mask_userinfo(&c.net.proxies.upload);
+        // 备份代理同样是 URL，可能内嵌 user:pass
+        for u in &mut c.net.proxy_backups {
+            *u = mask_userinfo(u);
+        }
         // 分腿独立认证整段掩码（不露长度与前缀：部分脱敏等于泄露密码形态）
         for cred in [
             &mut c.net.proxy_auth.api,

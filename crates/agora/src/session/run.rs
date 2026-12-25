@@ -16,7 +16,7 @@ use crate::signal::{
     leave_json, parse_signal, ping_json, rand_hex, renew_token_json, video_high_stream_json,
     SignalError, SignalEvent, StreamId, SubscribeRequest, PING_INTERVAL_SECS, READ_TIMEOUT_SECS,
 };
-use vigilrec_contract::{MediaEnd, StreamEnd};
+use vigilrec_contract::{MediaEnd, PartBoundary, PartRef, PartSealed, StreamEnd};
 use vigilrec_net::NetError;
 
 use super::*;
@@ -60,6 +60,106 @@ async fn recv_mux_done(
     }
 }
 
+/// 删除本场裸视频 `.h264`、剩余音频 `.ogg` 与封装中间文件（`.agora-part-*.mp4`、concat 列表）。
+/// 只动调用方传入的本次路径与 Agora 自有隐藏临时名，不碰同目录其它成品 mp4。
+fn clean_agora_intermediates(
+    work_dir: &std::path::Path,
+    raw_parts: &[std::path::PathBuf],
+    audio_parts: &[(u32, std::path::PathBuf)],
+) {
+    for p in raw_parts {
+        let _ = std::fs::remove_file(p);
+    }
+    for (_, p) in audio_parts {
+        let _ = std::fs::remove_file(p);
+    }
+    if let Ok(rd) = std::fs::read_dir(work_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if (name.starts_with(".agora-part-") && name.ends_with(".mp4"))
+                || name == ".agora-concat.txt"
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn live_part_sealed(raw: &ReadyPart) -> PartSealed {
+    PartSealed {
+        run_id: 0,
+        part_no: raw.part_no,
+        media_path: raw.path.clone(),
+        index_path: raw.path.with_extension("idx"),
+        started_ms: raw.started_ms,
+        ended_ms: raw.ended_ms,
+        bytes: raw.bytes,
+        duration_ms: u64::try_from(raw.ended_ms.saturating_sub(raw.started_ms)).unwrap_or(0),
+        container: "ts".to_string(),
+        split_reason: raw.split_reason,
+    }
+}
+
+fn live_part_ref(path: std::path::PathBuf, started_ms: i64, part_no: u32) -> PartRef {
+    PartRef {
+        run_id: 0,
+        part_no,
+        index_path: path.with_extension("idx"),
+        media_path: path,
+        started_ms,
+        container: "ts".to_string(),
+    }
+}
+
+/// 实时 TS 分片封口直接上报 engine：缺音频的片立即删除并拒绝产出无音轨文件。
+fn emit_live_boundary(
+    job: &AgoraJob,
+    mut raw: ReadyPart,
+    audio_ok: bool,
+    final_seal: bool,
+    next_ref: Option<PartRef>,
+) -> Result<(), DriveError> {
+    if !audio_ok {
+        let _ = std::fs::remove_file(&raw.path);
+        return Err(StreamEnd::infra(
+            MediaEnd::Transient,
+            "agora.missing_audio",
+            format!("Agora 分片 {} 缺少音频轨，拒绝产出无音轨分片", raw.part_no),
+        ));
+    }
+    // 关闭合并时 part0 走单片模板（无 `-P` 后缀）：一旦还要继续出下一片，
+    // 先把 part0 改名 `-P01`，否则续片会出现 `-P02` 空档。封口回调会把
+    // 台账 media_path 同步成新名。
+    if raw.part_no == 0 && !final_seal {
+        let (media, _index) =
+            vigilrec_state::layout::promote_part0_files(&raw.path, &raw.path.with_extension("idx"));
+        raw.path = media;
+    }
+    let sealed = live_part_sealed(&raw);
+    let boundary = if final_seal {
+        PartBoundary::final_seal(sealed)
+    } else {
+        let Some(next) = next_ref else {
+            return Err(StreamEnd::infra(
+                MediaEnd::Fatal,
+                "agora.part",
+                "Agora 实时分片切分缺少下一片路径".to_string(),
+            ));
+        };
+        PartBoundary::rotate(sealed, next)
+    };
+    if let Some(hook) = &job.on_part {
+        hook(&boundary);
+    }
+    Ok(())
+}
+
 fn audio_active_for_split(audio: &AudioSink) -> bool {
     audio.last_seen().is_some_and(|t| {
         vigilrec_config::clock::mono().duration_since(t)
@@ -98,15 +198,19 @@ pub(super) enum RoundEnd {
 }
 
 pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
-    tokio::fs::create_dir_all(&job.work_dir)
-        .await
-        .map_err(|e| {
-            StreamEnd::infra(
-                MediaEnd::Fatal,
-                "agora.io",
-                format!("创建工作目录失败：{e}"),
-            )
-        })?;
+    // 引擎流式录制（on_part）走实时单文件 TS：可见日期目录由 TS hub 首帧时建。
+    let live_ts = job.on_part.is_some() && !job.is_live();
+    if !live_ts {
+        tokio::fs::create_dir_all(&job.work_dir)
+            .await
+            .map_err(|e| {
+                StreamEnd::infra(
+                    MediaEnd::Fatal,
+                    "agora.io",
+                    format!("创建工作目录失败：{e}"),
+                )
+            })?;
+    }
     // 云代理开关（`agora.cloud_proxy`）直接由 establish_session 在 AP 选路时
     // 使用（service_ids=[11,18] + TURN relay + 失败回退直连），不再单独探测。
 
@@ -120,27 +224,57 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     // 落盘器跨「重进房」复用：换轨时只换连接，已经写出的 part 序号与音轨
     // 序列必须继续，否则同一场直播会被拆成多个 run，归档也拼不回去。
     let start_secs = vigilrec_config::obs::now_wall_ms() as i64 / 1000;
-    let mut video = VideoSink::new(
-        job.work_dir.clone(),
-        job.host.clone(),
-        start_secs,
-        job.limits(),
-        job.live_video_tx.clone(),
-        job.live_fps_hint.clone(),
-    );
+    let ts_hub = if live_ts {
+        Some(Arc::new(super::ts::TsHub::new()))
+    } else {
+        None
+    };
+    let mut video = if let Some(hub) = &ts_hub {
+        VideoSink::new_ts(
+            job.work_dir.clone(),
+            job.host.clone(),
+            start_secs,
+            job.limits(),
+            job.live_video_tx.clone(),
+            job.live_fps_hint.clone(),
+            super::recv::TsTarget {
+                hub: Arc::clone(hub),
+                part0: job.part0.clone(),
+            },
+        )
+    } else {
+        VideoSink::new(
+            job.work_dir.clone(),
+            job.host.clone(),
+            start_secs,
+            job.limits(),
+            job.live_video_tx.clone(),
+            job.live_fps_hint.clone(),
+        )
+    };
     // 首片已在 `VideoSink::new` 里打开；这里补挂进度镜像并立即公布一次，
     // 否则首片要等到第一次切片后面板才有字节数（不切片就永远是 0）。
     video.progress_path = job.progress_path.clone();
     if let Some(cur) = video.cur.clone() {
         video.publish_progress(&cur);
     }
-    let mut audio = AudioSink::new(
-        job.work_dir.clone(),
-        job.host.clone(),
-        start_secs,
-        job.live_audio_tx.clone(),
-    );
-    // 后台顺序 mux 队列：ffmpeg 封装绝不阻塞收包/心跳循环，避免队列满丢音频包。
+    let mut audio = if let Some(hub) = &ts_hub {
+        AudioSink::new_ts(
+            job.work_dir.clone(),
+            job.host.clone(),
+            start_secs,
+            job.live_audio_tx.clone(),
+            Arc::clone(hub),
+        )
+    } else {
+        AudioSink::new(
+            job.work_dir.clone(),
+            job.host.clone(),
+            start_secs,
+            job.live_audio_tx.clone(),
+        )
+    };
+    // 非流式旧路径仍使用后台顺序 mux 队列（live_ts 直接上报 TS 分片，不投递）。
     let (mux_tx, mut mux_done_rx) =
         spawn_mux_worker(job.part0.clone(), job.ffmpeg.clone(), job.audio_mode);
     let mut pending_mux = 0usize;
@@ -190,6 +324,8 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     let mut warm_inflight = false;
     let mut warm_task: Option<tokio::task::JoinHandle<()>> = None;
     let (warm_tx, mut warm_rx) = tokio::sync::mpsc::channel::<Result<WarmSession, DriveError>>(1);
+    // 首个后台分片 mux 失败原因：只记错不中断整场收流（单片坏掉不该停掉后续直播）。
+    let mut mux_err: Option<DriveError> = None;
     let outcome: Result<(), DriveError> = loop {
         let attempt: Result<(), DriveError> = 'rejoin: loop {
             // ── 建连（AP 选路 → join_v3 → 首轮 on_add → answer → 订阅）──
@@ -383,7 +519,10 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     Ev::Mux(msg) => {
                         if let Err(e) = handle_mux_done(msg, &mut pending_mux, job.on_part.as_ref())
                         {
-                            break Err(e);
+                            tracing::warn!(error = %e, "分片后台封装失败，跳过该片继续收流录制");
+                            if mux_err.is_none() {
+                                mux_err = Some(e);
+                            }
                         }
                     }
                     Ev::Text(Err(e)) => {
@@ -515,6 +654,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                     );
                                     audio_preset = false;
                                     current_audio_ssrc = Some(ssrc32);
+                                    audio.reset_rtp_clock();
                                     audio_ended = false;
                                     last_audio_stream = Some(stream_id.clone());
                                     outbox.push_back(
@@ -546,6 +686,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                             "主播音频切轨（旧轨已停），同连接切换 ssrc"
                                         );
                                         current_audio_ssrc = Some(ssrc32);
+                                        audio.reset_rtp_clock();
                                         audio_ended = false;
                                         audio_silent_logged = false;
                                         audio_resub_backoff_secs = 10;
@@ -835,6 +976,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 // 保持同一个裸流分片：解包器复位到「等新连接的 IDR」，
                                 // 保留已缓存的 SPS/PPS，切换前后是同一条 Annex-B 流。
                                 video.reset_for_switch();
+                                audio.reset_rtp_clock();
                                 // 热备切换把 reorder 计数清零（RtpReorder::new），
                                 // 「开录后」基线失效；清空后下面的 mark_post_start!() 重取。
                                 post_start_base.depack = None;
@@ -859,18 +1001,54 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         video.set_split_allowed(audio_active_for_split(&audio));
                                         if video.push(pkt).is_some() {
                                             split_seen = true;
+                                            let had_audio = audio.current_has_audio();
                                             audio.follow(
                                                 video.planner.index(),
                                                 video.current_name_secs(),
                                             );
-                                            if let Err(e) = enqueue_ready_parts(
-                                                &job,
-                                                video.drain_sealed(),
-                                                &mut audio,
-                                                false,
-                                                &mux_tx,
-                                                &mut pending_mux,
-                                            ) {
+                                            let emit_res = if live_ts {
+                                                let next_ref = video.current_ts_path().map(|p| {
+                                                    live_part_ref(
+                                                        p,
+                                                        video.current_part_started_ms(),
+                                                        video.planner.index().saturating_sub(1),
+                                                    )
+                                                });
+                                                let mut res = Ok(());
+                                                let mut emitted = false;
+                                                for raw in video.drain_sealed() {
+                                                    emitted = true;
+                                                    res = emit_live_boundary(
+                                                        &job,
+                                                        raw,
+                                                        had_audio,
+                                                        false,
+                                                        next_ref.clone(),
+                                                    );
+                                                    if res.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                                if res.is_ok() && !emitted && !had_audio {
+                                                    res = Err(StreamEnd::infra(
+                                                        MediaEnd::Transient,
+                                                        "agora.missing_audio",
+                                                        "Agora 分片缺少音频轨，拒绝产出无音轨分片"
+                                                            .to_string(),
+                                                    ));
+                                                }
+                                                res
+                                            } else {
+                                                enqueue_ready_parts(
+                                                    &job,
+                                                    video.drain_sealed(),
+                                                    &mut audio,
+                                                    false,
+                                                    &mux_tx,
+                                                    &mut pending_mux,
+                                                )
+                                            };
+                                            if let Err(e) = emit_res {
                                                 emit_err = Some(e);
                                                 break;
                                             }
@@ -1020,16 +1198,51 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             }
                             if split.is_some() {
                                 // 音频跟着视频的片序号切，边界必须一致。
+                                let had_audio = audio.current_has_audio();
                                 audio.follow(video.planner.index(), video.current_name_secs());
-                                // 投递后台 mux，完成后由主循环上报，不阻塞收包。
-                                if let Err(e) = enqueue_ready_parts(
-                                    &job,
-                                    video.drain_sealed(),
-                                    &mut audio,
-                                    false,
-                                    &mux_tx,
-                                    &mut pending_mux,
-                                ) {
+                                let emit_res = if live_ts {
+                                    let next_ref = video.current_ts_path().map(|p| {
+                                        live_part_ref(
+                                            p,
+                                            video.current_part_started_ms(),
+                                            video.planner.index().saturating_sub(1),
+                                        )
+                                    });
+                                    let mut res = Ok(());
+                                    let mut emitted = false;
+                                    for raw in video.drain_sealed() {
+                                        emitted = true;
+                                        res = emit_live_boundary(
+                                            &job,
+                                            raw,
+                                            had_audio,
+                                            false,
+                                            next_ref.clone(),
+                                        );
+                                        if res.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    if res.is_ok() && !emitted && !had_audio {
+                                        res = Err(StreamEnd::infra(
+                                            MediaEnd::Transient,
+                                            "agora.missing_audio",
+                                            "Agora 分片缺少音频轨，拒绝产出无音轨分片".to_string(),
+                                        ));
+                                    }
+                                    res
+                                } else {
+                                    // 投递后台 mux，完成后由主循环上报，不阻塞收包。
+                                    enqueue_ready_parts(
+                                        &job,
+                                        video.drain_sealed(),
+                                        &mut audio,
+                                        false,
+                                        &mux_tx,
+                                        &mut pending_mux,
+                                    )
+                                };
+                                if let Err(e) = emit_res {
                                     break Err(e);
                                 }
                             }
@@ -1057,6 +1270,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 }
                                 let old = current_audio_ssrc;
                                 current_audio_ssrc = Some(pkt.ssrc);
+                                audio.reset_rtp_clock();
                                 audio_preset = false;
                                 audio_ended = false;
                                 crate::signal::remember_audio_ssrc(pkt.ssrc);
@@ -1079,9 +1293,9 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 audio_silent_logged = false;
                                 audio_resub_backoff_secs = 10;
                             }
-                            // 视频首帧（IDR）之前不写音频：否则音轨会比画面早
-                            // 几秒开始，封装后整场音画不同步。
-                            if !started {
+                            // 视频首帧（IDR）之前、或换轨/重连暂停等新 IDR 期间不写音频：
+                            // 否则音轨会比画面早或晚一段，封装后整场音画不同步。
+                            if !started || video.is_paused() {
                                 continue;
                             }
                             if skip_audio_packets > 0 {
@@ -1121,6 +1335,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                         // 短时切轨不封片：沿用热备切换同一条安全路径，
                                         // 保留当前 part，新轨等首个 IDR 后续写同一文件。
                                         video.reset_for_switch();
+                                        audio.reset_rtp_clock();
                                         post_start_base.depack = None;
                                         post_start_base.reorder_rtx = None;
                                         mark_post_start!();
@@ -1479,12 +1694,12 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     }
                     // 短时换轨/静默重进房**不封片**：保留当前 part 继续写，直到
                     // max_duration/max_size 阈值才切。reset_for_switch 记暂停起点，
-                    // 首帧恢复后 fps 分母扣除空档；音频同 part 续写并重设漂移基线，
-                    // 避免重连空档被误算成音频落后。
+                    // 首帧恢复后 fps 分母扣除空档；音频同 part 在暂停期同步停写并重定
+                    // RTP 时钟基线，避免重连空档造成音画错位。
                     video.reset_for_switch();
                     post_start_base.depack = None;
                     post_start_base.reorder_rtx = None;
-                    audio.rebase_drift_anchor(vigilrec_config::clock::mono());
+                    audio.reset_rtp_clock();
                     tracing::warn!(
                         rejoin_count,
                         part = video.planner.index(),
@@ -1621,19 +1836,61 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
         "会话帧账目（写入帧数 / 源头RTP跨度 / 丢包恢复计数 / 开录后增量）"
     );
     // 末片也要交给 engine（尾组不足 N 片时由合并收尾逻辑处理）。
-    if job.on_part.is_some() {
+    // 收流以错误结束（典型：重进房后主播已下播，`no_publisher`）但此前已录到
+    // 分片时，同样要把末片封装并上报，否则下面按错误清理中间产物会把已录到
+    // 的整片一起删掉、归档里什么都没有。只影响封装，不吞掉原错误（见 `outcome?`）。
+    let has_recorded_parts = !parts.is_empty();
+    if live_ts {
+        if (outcome.is_ok() || has_recorded_parts) && mux_err.is_none() && !sealed.is_empty() {
+            let audio_ok = audio.current_has_audio();
+            for raw in sealed {
+                if let Err(e) = emit_live_boundary(&job, raw, audio_ok, true, None) {
+                    if mux_err.is_none() {
+                        mux_err = Some(e);
+                    }
+                    break;
+                }
+            }
+        }
+    } else if job.on_part.is_some() && (outcome.is_ok() || has_recorded_parts) && mux_err.is_none()
+    {
         // 必须先把当前 Ogg 封口：末片没有下一次 rotate 去触发 `follow`，
         // Ogg 还在打开的 writer 里、不在 `parts` 中，按序号取不到它就只剩
         // `take_path_for -> None`。
         audio.close();
-        enqueue_ready_parts(&job, sealed, &mut audio, true, &mux_tx, &mut pending_mux)?;
+        if let Err(e) =
+            enqueue_ready_parts(&job, sealed, &mut audio, true, &mux_tx, &mut pending_mux)
+        {
+            mux_err = Some(e);
+        }
     }
-    // 等所有在途后台封装完成并上报完毕再返回，避免调用方提前收口台账。
-    drain_mux(&mut pending_mux, &mut mux_done_rx, job.on_part.as_ref()).await?;
+    // 等所有在途后台封装完成并上报完毕再返回，避免调用方提前收口台账或后台改文件。
+    if let Err(e) = drain_mux(&mut pending_mux, &mut mux_done_rx, job.on_part.as_ref()).await {
+        if mux_err.is_none() {
+            mux_err = Some(e);
+        }
+    }
     let (audio_parts, audio_bytes) = audio.finish();
+    let streamed = job.on_part.is_some();
+    // 非流式旧路径：清理本次会话全部裸 `.h264` 与剩余 `.ogg` 残骸；实时 TS
+    // 分片本身就是成品，绝不能删。
+    if !live_ts && pending_mux == 0 && (streamed || outcome.is_err() || mux_err.is_some()) {
+        clean_agora_intermediates(&job.work_dir, &parts, &audio_parts);
+    }
+    // 收流阶段的根错误优先返回，不被尾片闸门错误掩盖。
     outcome?;
+    if let Some(e) = mux_err {
+        return Err(e);
+    }
 
     if parts.is_empty() {
+        if live_ts && frames > 0 {
+            return Err(StreamEnd::infra(
+                MediaEnd::Transient,
+                "agora.missing_audio",
+                "Agora 会话有视频帧但始终没有音频轨，拒绝产出无音轨文件".to_string(),
+            ));
+        }
         return Err(StreamEnd::infra(
             MediaEnd::StreamEnded,
             "agora.empty",
@@ -1644,26 +1901,23 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
     // 不能把所有 Ogg 直接拼起来（ffmpeg 的 ogg demuxer 会
     // `failed to create or replace stream`，音轨只剩第一片）。
     let expected = session.wall_span;
-    let streamed = job.on_part.is_some();
     let (output, segments) = if streamed {
-        // 每片在封口时就 mux 并登记给 engine 了，收尾只剩清理。
-        for (_, p) in &audio_parts {
-            let _ = std::fs::remove_file(p);
-        }
         (None, Vec::new())
     } else {
-        let muxed = mux_all_parts(&job, &parts, &part_stats, &audio_parts, session)?;
-        for (_, p) in &audio_parts {
-            let _ = std::fs::remove_file(p);
-        }
-        // 配了切片阈值时，逐片就是最终 part——不再用 `-f segment` 二次切分：
-        // 二次切分出来的分片 `avg_frame_rate` 会抖动（短片段甚至被探成 10/60fps），
-        // 归档合并会误判「格式不一致」而拒绝合并，尾组永远留在 staging。
-        if job.max_segment_sec > 0 && !job.part0.as_os_str().is_empty() {
-            (None, place_segments(&job, &muxed)?)
-        } else {
-            (Some(concat_muxed(&job, &muxed, &parts[0])?), Vec::new())
-        }
+        let built = (|| -> Result<_, DriveError> {
+            let muxed = mux_all_parts(&job, &parts, &part_stats, &audio_parts, session)?;
+            // 配了切片阈值时，逐片就是最终 part——不再用 `-f segment` 二次切分：
+            // 二次切分出来的分片 `avg_frame_rate` 会抖动（短片段甚至被探成 10/60fps），
+            // 归档合并会误判「格式不一致」而拒绝合并，尾组永远留在 staging。
+            if job.max_segment_sec > 0 && !job.part0.as_os_str().is_empty() {
+                Ok((None, place_segments(&job, &muxed)?))
+            } else {
+                Ok((Some(concat_muxed(&job, &muxed, &parts[0])?), Vec::new()))
+            }
+        })();
+        // 非 streamed 封装成功或失败都要清掉输入裸 `.h264`、剩余 `.ogg` 与封装中间临时文件。
+        clean_agora_intermediates(&job.work_dir, &parts, &audio_parts);
+        built?
     };
     let part_count = u32::try_from(parts.len()).unwrap_or(u32::MAX);
     Ok(AgoraResult {
@@ -1753,4 +2007,32 @@ pub(super) fn is_transient_connect(code: &str) -> bool {
             | "agora.ws"
             | "agora.read_timeout"
     )
+}
+
+#[cfg(test)]
+mod intermediate_cleanup_tests {
+    #[test]
+    fn clean_agora_intermediates_removes_only_dead_temp_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let w = dir.path();
+        let raw1 = w.join("a_1.h264");
+        let raw2 = w.join("a_2.h264");
+        let ogg = w.join("a_1.ogg");
+        let inter = w.join(".agora-part-2.mp4");
+        let list = w.join(".agora-concat.txt");
+        let good_mp4 = w.join("a_1.mp4");
+        let normal_seg = w.join("a_1-P02.mp4");
+        for p in [&raw1, &raw2, &ogg, &inter, &list, &good_mp4, &normal_seg] {
+            std::fs::write(p, b"data").expect("write test file");
+        }
+        let audio_parts = vec![(1u32, ogg.clone())];
+        super::clean_agora_intermediates(w, &[raw1.clone(), raw2.clone()], &audio_parts);
+        for gone in [&raw1, &raw2, &ogg, &inter, &list] {
+            assert!(!gone.exists(), "中间/裸流残骸应删：{}", gone.display());
+        }
+        assert!(
+            good_mp4.exists() && normal_seg.exists(),
+            "正常 mp4 绝不能动"
+        );
+    }
 }

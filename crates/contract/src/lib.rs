@@ -27,7 +27,7 @@ pub enum SplitReason {
     Threshold,
     /// 过程抖动（清单停滞/刷新失败/CDN 重试），主播未下播，run 内续录。
     Jitter,
-    /// 流不连续（`EXT-X-DISCONTINUITY` / `EXT-X-MAP` 变化 / 换轨）。
+    /// 流不连续（真换轨/换编码，如 BIGO 编码变化 / Agora 换轨）。
     Discontinuity,
     /// 断流/停止/用户停止（run 结束）。
     Interrupted,

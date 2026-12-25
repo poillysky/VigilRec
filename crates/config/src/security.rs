@@ -174,6 +174,18 @@ pub fn strip_userinfo(raw: &str) -> String {
     }
 }
 
+/// 日志用 URL 脱敏：在 [`strip_userinfo`] 之上再把 query 整段抹掉。
+///
+/// 签名 URL 的 token 常放在 query（`?sign=...&expire=...`），只剥 userinfo
+/// 仍会把它写进日志/告警。保留 scheme/host/path 便于定位。
+pub fn redact_url(raw: &str) -> String {
+    let s = strip_userinfo(raw);
+    match s.split_once('?') {
+        Some((head, _)) => format!("{head}?…"),
+        None => s,
+    }
+}
+
 /// 从 URL 的 userinfo 里取出密码（用于「代理凭证单独加密」的迁移路径）。
 pub fn userinfo_password(raw: &str) -> Option<String> {
     let (_, rest) = raw.trim().split_once("//")?;

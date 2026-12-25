@@ -580,6 +580,108 @@ fn audio_parts_keep_index_for_pairing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn background_mux_is_atomic_and_preserves_sources_on_failure() {
+    use super::split::{run_mux_request, MuxRequest};
+    use crate::finalize::AudioMode;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = test_dir("atomic-mux");
+    let part0 = dir.join("part0.mp4");
+    let raw_path = dir.join("raw_0.h264");
+    let ogg_path = dir.join("audio_1.ogg");
+    std::fs::write(&raw_path, vec![0u8; 4096]).unwrap();
+    std::fs::write(&ogg_path, vec![0u8; 2048]).unwrap();
+    let stat = PartStat {
+        start: std::time::Instant::now(),
+        end: std::time::Instant::now(),
+        frames: 30,
+        rtp_first: 0,
+        rtp_last: 3000,
+        paused_secs: 0.0,
+    };
+    let make_req = || MuxRequest {
+        raw: ReadyPart {
+            part_no: 0,
+            path: raw_path.clone(),
+            started_ms: 1_700_000_000_000,
+            ended_ms: 1_700_000_001_000,
+            bytes: 4096,
+            stat,
+            split_reason: SplitReason::Threshold,
+        },
+        audio_path: ogg_path.clone(),
+        final_seal: true,
+        last_in_batch: true,
+    };
+
+    // 1) ffmpeg 失败：临时半成品清掉、正式 mp4 不出现、源 h264/ogg 全保留。
+    let fail_sh = dir.join("fail-ffmpeg.sh");
+    std::fs::write(&fail_sh, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fail_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = run_mux_request(
+        fail_sh.to_str().unwrap(),
+        AudioMode::Copy,
+        &part0,
+        make_req(),
+    );
+    assert!(err.is_err());
+    assert!(raw_path.exists() && ogg_path.exists(), "失败必须保留源素材");
+    assert!(!part0.exists(), "失败不得留下正式半成品");
+    assert!(
+        !std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("muxtmp")),
+        "失败不得残留 muxtmp 临时文件"
+    );
+
+    // 2) 成功：临时文件原子 rename 成正式目标（内容来自 mock 产物），源清理。
+    let ok_sh = dir.join("ok-ffmpeg.sh");
+    std::fs::write(
+        &ok_sh,
+        "#!/bin/sh\nfor last; do :; done\nprintf 'MOCKMP4' > \"$last\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ok_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let boundary = run_mux_request(ok_sh.to_str().unwrap(), AudioMode::Copy, &part0, make_req())
+        .expect("mock 成功应原子落位");
+    assert!(boundary.sealed.is_some());
+    assert_eq!(std::fs::read(&part0).unwrap(), b"MOCKMP4");
+    assert!(!raw_path.exists() && !ogg_path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audio_sink_pads_rtp_gap_and_rebases_across_streams() {
+    let dir = test_dir("audio-rtp-pad");
+    let mut audio = AudioSink::new(dir.clone(), "host".into(), 1_700_000_000, None);
+    // 20ms Opus 静音包（960 样本）。
+    let pkt = |seq: u16, ts: u32| RtpPacket {
+        sequence: seq,
+        timestamp: ts,
+        ssrc: 20000,
+        marker: false,
+        payload: vec![0xfc, 0xff, 0xfe],
+    };
+    audio.push(&pkt(1, 1_000));
+    // ts 跳 50 个包（漏了 49 个包 = 49*960 样本空洞）：应补 49 帧静音。
+    audio.push(&pkt(51, 1_000 + 960 * 50));
+    assert_eq!(
+        audio.written_samples,
+        51 * 960,
+        "Ogg 音轨必须按 RTP 时钟补出丢包/静音空洞，不能把后续音频提前"
+    );
+    // 换连接/换 ssrc 后基准随机跳变：只重定基，不补跨连接历史洞。
+    audio.reset_rtp_clock();
+    audio.push(&pkt(1, 9_000_000));
+    assert_eq!(audio.written_samples, 52 * 960);
+    let (parts, _) = audio.finish();
+    assert_eq!(parts.len(), 1, "有真实样本的分片应保留");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn enqueue_ready_parts_rejects_missing_audio_before_queueing() {
     let dir = test_dir("enqueue-missing-audio");
@@ -611,6 +713,10 @@ fn enqueue_ready_parts_rejects_missing_audio_before_queueing() {
         .expect_err("缺音频分片必须拒绝投递");
     assert_eq!(err.code, "agora.missing_audio");
     assert_eq!(pending, 0);
+    assert!(
+        dir.join("raw.h264").exists(),
+        "缺音频拒绝投递时必须保留源视频裸流，不能删素材"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

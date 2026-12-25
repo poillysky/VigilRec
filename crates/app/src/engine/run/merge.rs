@@ -5,6 +5,29 @@ use super::super::*;
 
 use vigilrec_task::TaskSet;
 
+/// 删除隔离判死分片的媒体与 `.idx`，并向上收掉因此变空的目录（到 `stop` 为止、不含 `stop`）。
+fn purge_failed_part_files(media: &Path, index: &Path, dir: &Path, stop: &Path) {
+    if let Err(e) = std::fs::remove_file(media) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(media = %media.display(), error = %e, "删除隔离废片失败");
+        }
+    }
+    if let Err(e) = std::fs::remove_file(index) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(index = %index.display(), error = %e, "删除隔离废片索引失败");
+        }
+    }
+    let _ = vigilrec_capture::prune_empty_dirs(dir, stop);
+}
+
+/// 去掉分片命名末尾的 `-P01` 编号后缀（用于 part0 改名后找回同基名台账行）。
+fn strip_part_no_suffix(stem: &str) -> &str {
+    match stem.rsplit_once("-P") {
+        Some((head, num)) if num.len() >= 2 && num.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => stem,
+    }
+}
+
 impl Engine {
     pub(crate) fn run_sessions(
         &self,
@@ -16,7 +39,23 @@ impl Engine {
         let run_id = sessions
             .iter()
             .find(|s| s.media_path == key)
-            .map(|s| s.run_id)?;
+            .map(|s| s.run_id)
+            .or_else(|| {
+                // part0 被改名 `-P01` 后台账 media_path 已更新，按同目录去 `-P` 基名找回 run_id。
+                let stem = paths.media.file_stem()?.to_string_lossy();
+                let base = strip_part_no_suffix(&stem);
+                let dir = paths.media.parent()?;
+                sessions
+                    .iter()
+                    .find(|s| {
+                        let p = Path::new(&s.media_path);
+                        p.parent() == Some(dir)
+                            && p.file_stem().is_some_and(|st| {
+                                strip_part_no_suffix(&st.to_string_lossy()) == base
+                            })
+                    })
+                    .map(|s| s.run_id)
+            })?;
         self.repo.sessions_of_run(run_id).ok()
     }
 
@@ -30,7 +69,13 @@ impl Engine {
         paths: &vigilrec_state::SessionPaths,
     ) -> usize {
         match self.run_sessions(room_id, paths) {
-            Some(recs) => recs.len(),
+            // `Failed` 是已隔离判死的废片（缺音轨/空片等），没有可归档内容，
+            // 不计入待归档片数；否则「单片缺音轨删除后只剩 1 条 Failed 行」会被
+            // 当成还有待归档片，落进 artifact_missing 永久错误。
+            Some(recs) => recs
+                .iter()
+                .filter(|s| s.status != SessionStatus::Failed)
+                .count(),
             None => collect_run_parts(&paths.media).len(),
         }
     }
@@ -124,6 +169,22 @@ impl Engine {
                     }
                     continue;
                 }
+                // 后台音轨预检（本函数在 spawn_blocking 中执行）：明确无音轨的片判 Failed
+                // 隔离并立即删除媒体与 .idx（台账保留 Failed 记录），不留死文件、不进合并组。
+                if let Some(reason) = missing_audio(&cfg.recorder.ffprobe_path, &media) {
+                    tracing::warn!(media = %media.display(), part_no = s.part_no, "{reason}：判 failed 并删除隔离废片");
+                    if let Err(e) = self.repo.set_session_status(s.id, SessionStatus::Failed) {
+                        tracing::error!(session_id = s.id, error = %e, "缺音轨分片标记 Failed 失败");
+                    }
+                    let dir = media.parent().unwrap_or(&paths.dir);
+                    let stop = paths
+                        .dir
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| paths.dir.clone());
+                    purge_failed_part_files(&media, &PathBuf::from(&s.index_path), dir, &stop);
+                    continue;
+                }
                 // 时长口径与协议无关：优先用容器探测值；但平台把**绝对时间戳**
                 // 写进 FLV tag 时 ffprobe 会报 15175s / 30406s 这类整场绝对秒数，
                 // 远超本片墙钟跨度。超过「墙钟 × 2 + 60s」的一律判为不可信，
@@ -135,7 +196,7 @@ impl Engine {
                     _ => recorded,
                 };
                 // rollover 表示「这一片自己的时间轴相对前一发动了跳变」，合并时
-                // 必须切组（HLS 的 `EXT-X-DISCONTINUITY`/`EXT-X-MAP` 变化）。
+                // 必须切组（真换轨/换编码；HLS 的 `EXT-X-DISCONTINUITY` 已不再产生该动因）。
                 let rollover = matches!(
                     s.split_reason.as_deref(),
                     Some("discontinuity" | "interrupted")
@@ -173,6 +234,12 @@ impl Engine {
             // 时间轴用前一片结束时刻接续，仅用于分组判定。
             for media in collect_run_parts(&paths.media) {
                 if !media.is_file() {
+                    continue;
+                }
+                if vigilrec_media::audio::audio_track_present_file(&media) == Some(false) {
+                    tracing::warn!(media = %media.display(), "目录兜底发现明确无音轨废片，删除并跳过");
+                    let _ = std::fs::remove_file(&media);
+                    let _ = std::fs::remove_file(media.with_extension("idx"));
                     continue;
                 }
                 let duration_sec =
@@ -293,7 +360,24 @@ impl Engine {
                 media: part0_media.clone(),
                 index: part0_media.with_extension("idx"),
             };
-            let parts = self.build_run_part_files(&cfg, &room_id, &paths);
+            // 分片预检含 ffprobe 子进程：放到 spawn_blocking 跑，不占 async worker。
+            let engine = std::sync::Arc::clone(&self);
+            let cfg_c = cfg.clone();
+            let rid_c = room_id.clone();
+            let paths_c = paths.clone();
+            let parts: Vec<vigilrec_capture::PartFile> = match tokio::task::spawn_blocking(
+                move || -> Vec<vigilrec_capture::PartFile> {
+                    engine.build_run_part_files(&cfg_c, &rid_c, &paths_c)
+                },
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!(room = %room_id, error = %e, "滚动合并分片预检任务异常，跳过本轮");
+                    continue;
+                }
+            };
             if parts.is_empty() {
                 continue;
             }
@@ -320,10 +404,10 @@ impl Engine {
         run_id: u64,
         boundary: &PartBoundary,
         part0_media: &std::path::Path,
-        cancel: &CancelFlag,
+        _cancel: &CancelFlag,
     ) {
         // 1. 封口上一片（part0 的行在 run 开始时已建；续录片的行在开写时建）。
-        let mut audio_rejected = false;
+
         if let Some(sealed) = &boundary.sealed {
             let existing = self.repo.sessions_of_run(run_id).ok().and_then(|v| {
                 v.into_iter()
@@ -370,6 +454,9 @@ impl Engine {
                     s.split_reason = Some(sealed.split_reason.as_str().to_string());
                     s.media_path = sealed_media;
                     s.index_path = sealed_index;
+                    // 续片开写行登记的是 provisional `prev.ended+1`；封口必须用本片
+                    // 真实首帧时刻回写，否则 preserved 时间轴会把开写延迟算成断流空洞。
+                    s.started_at = sealed.started_ms;
                 }) {
                     let err_s = e.to_string();
                     tracing::error!(
@@ -416,16 +503,18 @@ impl Engine {
                         ],
                     );
                 }
-                // 全平台音轨闸门：封口片必须含音轨。缺音轨时删除该无音频文件、
-                // 会话判 Failed（不参与合并/归档）、记错误并取消本轮录制，绝不产出
-                // 无音频成品。
-                if let Some(reason) = missing_audio(&cfg.recorder.ffprobe_path, &sealed.media_path)
+                // 音轨兜底：热路径只做纯 Rust 头探测（零 ffprobe 子进程、不卡收流）。
+                // 明确无音轨时分片判 Failed 隔离、立即删除媒体与 .idx，不调
+                // 主 cancel；继续登记下一片录制。头部判不出的交后台 spawn_blocking 预检。
+                if vigilrec_media::audio::audio_track_present_file(&sealed.media_path)
+                    == Some(false)
                 {
-                    tracing::error!(
+                    let reason = format!("媒体缺少音轨：{}", sealed.media_path.display());
+                    tracing::warn!(
                         room_id,
                         part_no = sealed.part_no,
                         path = %sealed.media_path.display(),
-                        "{reason}"
+                        "{reason}：判 failed 并删除隔离废片，继续录制后续分片"
                     );
                     if let Err(e) = self.repo.set_session_status(id, SessionStatus::Failed) {
                         tracing::error!(
@@ -435,28 +524,20 @@ impl Engine {
                             "缺音轨分片标记 Failed 失败"
                         );
                     }
-                    let _ = std::fs::remove_file(&sealed.media_path);
-                    let _ = std::fs::remove_file(&sealed.index_path);
-                    let end = StreamEnd::archive(MediaEnd::Fatal, "missing_audio", reason.clone());
-                    self.record_layer_failure(&end);
                     self.push_event_detail(
-                        EventLevel::Error,
+                        EventLevel::Warn,
                         NotifyCategory::Recording,
                         "room.part.missing_audio",
                         room_id,
                         &[("reason", reason.as_str())],
                     );
-                    cancel.cancel();
-                    audio_rejected = true;
+                    let stop = layout.staging_root_of(&sealed.media_path);
+                    let dir = sealed.media_path.parent().unwrap_or(stop);
+                    purge_failed_part_files(&sealed.media_path, &sealed.index_path, dir, stop);
                 } else {
                     self.hooks.on_part_sealed(room_id, sealed);
                 }
             }
-        }
-        if audio_rejected {
-            // 本轮已因缺音轨取消：不再登记刚开写的新片（避免留下空台账），
-            // 也不触发滚动合并；之前已正常封口的好片留给下次收尾/启动补合并。
-            return;
         }
         // 2. 登记刚开写的新片（此刻还没写完，保持 Recording）。
         //    split_reason 描述的是「这一片为什么结束」；刚开写的新片还没结束，

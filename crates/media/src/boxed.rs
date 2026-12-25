@@ -98,8 +98,8 @@ pub fn scan_boxes(buf: &[u8], start: usize, end: usize) -> Vec<BoxRef> {
         } else if size == 0 {
             size = end - i;
         }
-        // size 小于头长度或越界 → 残缺，停止
-        if size < header_len || i + size > end {
+        // size 小于头长度或越界 → 残缺，停止（checked 防 usize 加法溢出）
+        if size < header_len || i.checked_add(size).is_none_or(|next| next > end) {
             break;
         }
         out.push(BoxRef {

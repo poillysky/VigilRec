@@ -403,7 +403,12 @@ impl Engine {
 
             // —— 组装本 part 的写线程与 runner ——
             let writer_cfg = writer_config(&session_cfg, &cur_paths.media);
-            let writer = SessionWriter::spawn(writer_cfg).map_err(|e| {
+            let writer = vigilrec_capture::ts_writer::TsWriter::spawn(
+                writer_cfg,
+                c.cfg.recorder.ffmpeg_path.clone(),
+                vigilrec_capture::ts_writer::TsInputKind::Auto,
+            )
+            .map_err(|e| {
                 StreamEnd::storage(
                     MediaEnd::Fatal,
                     "io_failed",
@@ -558,6 +563,7 @@ impl Engine {
             total_missing += part_missing;
             total_gaps += u64::from(part_gaps);
 
+            let mut sealed_reason: Option<&'static str> = None;
             let (fragments, bytes, last_seq, sealed) = match &outcome {
                 vigilrec_capture::SessionOutcome::Ended { fragments, bytes } => {
                     (*fragments, *bytes, None, false)
@@ -571,14 +577,24 @@ impl Engine {
                     (*fragments, *bytes, None, false)
                 }
                 vigilrec_capture::SessionOutcome::Cancelled { fragments, bytes } => {
-                    interrupt_reason = Some("cancelled".to_string());
+                    // runner 首片缺音轨复用了内部 cancel 退出，不能当用户手动停止：
+                    // 标成 missing_audio 让循环外走可退避错误返回，而不是 Ok(0 片) 清零失败线。
+                    interrupt_reason = Some(if audio_missing.is_some() {
+                        "missing_audio".to_string()
+                    } else {
+                        "cancelled".to_string()
+                    });
                     (*fragments, *bytes, None, false)
                 }
                 vigilrec_capture::SessionOutcome::SplitSealed {
                     fragments,
                     bytes,
                     last_seq,
-                } => (*fragments, *bytes, Some(*last_seq), true),
+                    reason,
+                } => {
+                    sealed_reason = Some(*reason);
+                    (*fragments, *bytes, Some(*last_seq), true)
+                }
             };
             let bytes = summary.as_ref().map(|s| s.bytes).unwrap_or(bytes);
             total_fragments += fragments;
@@ -636,50 +652,41 @@ impl Engine {
                 pending_started_ms = Some(part_started_ms);
             }
 
-            // 全平台音轨闸门（封口兜底）：首个媒体片提前拒绝，或整 part 收工后
-            // 确认文件缺音轨。命中即删无音频文件、会话判 Failed、直接报错，
-            // 不进入合并/归档。
-            let audio_issue = audio_missing.or_else(|| {
-                let media = &cur_paths.media;
-                if media.is_file() && std::fs::metadata(media).map(|m| m.len()).unwrap_or(0) > 0 {
-                    missing_audio(&c.cfg.recorder.ffprobe_path, media)
-                } else {
-                    None
-                }
-            });
-            if let Some(reason) = audio_issue {
-                tracing::error!(
+            // 音轨兜底：part 收工只做纯 Rust 头探测（不跑 ffprobe、不卡热路径）。
+            // 明确无音轨时该 part 判 Failed 隔离、立即删除媒体与 .idx，继续切/录下一 part，
+            // 不因局部静音段中断整场录制，也不在 staging 留死文件。首片起录就无音轨仍由 runner 的 audio_missing 提前拦截。
+            let part_missing_audio = audio_missing.is_some()
+                || (cur_paths.media.is_file()
+                    && std::fs::metadata(&cur_paths.media)
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                        > 0
+                    && vigilrec_media::audio::audio_track_present_file(&cur_paths.media)
+                        == Some(false));
+            if part_missing_audio {
+                let reason = format!("媒体缺少音轨：{}", cur_paths.media.display());
+                tracing::warn!(
                     room_id,
                     part_no,
                     path = %cur_paths.media.display(),
-                    "{reason}"
-                );
-                let _ = self.repo.finish_session(
-                    session.id,
-                    Self::ts_ms(),
-                    bytes,
-                    fragments,
-                    SessionStatus::Failed,
+                    "{reason}：判 failed 并删除隔离废片，继续后续分片录制"
                 );
                 let _ = std::fs::remove_file(&cur_paths.media);
                 let _ = std::fs::remove_file(&cur_paths.index);
-                let end = StreamEnd::archive(MediaEnd::Fatal, "missing_audio", reason.clone());
-                self.record_layer_failure(&end);
                 self.push_event_detail(
-                    EventLevel::Error,
+                    EventLevel::Warn,
                     NotifyCategory::Recording,
                     "room.part.missing_audio",
                     room_id,
                     &[("reason", reason.as_str())],
                 );
-                return Err(end);
             }
 
             // —— 结算本 part 的会话台账 ——
             // 抖动空片没有任何可归档内容：判 `failed`，这样合并侧会按已判死
             // 过滤掉它，不会把同一路径下的新片重复计入。
             let ended_at = Self::ts_ms();
-            let part_status = if jitter_empty {
+            let part_status = if jitter_empty || part_missing_audio {
                 SessionStatus::Failed
             } else {
                 SessionStatus::Completed
@@ -718,42 +725,47 @@ impl Engine {
                 // 「开启合并 + 发生切分」口径），并同步会话台账的 media/index 路径。
                 if !part0_renamed {
                     part0_renamed = true;
-                    // part0 已按 staging 模板渲染，直接在此基名上追加 `-P01`。
-                    let stem = vigilrec_state::layout::session_stem_from(&part_base, Some(1));
-                    let media = cur_paths.dir.join(format!("{stem}.{container}"));
-                    let index = cur_paths.dir.join(format!("{stem}.idx"));
-                    if let Err(e) = std::fs::rename(&cur_paths.media, &media) {
-                        return Err(StreamEnd::storage(
-                            MediaEnd::Fatal,
-                            "io_failed",
-                            format!(
-                                "part0 改名为 -P01 失败 {} -> {}: {e}",
-                                cur_paths.media.display(),
-                                media.display()
-                            ),
-                        )
-                        .with_recovery(Recovery::PausePermanent));
+                    // part0 可能已在缺音轨分支被判 Failed 并删除：此时没有文件可改名，
+                    // 跳过改名与台账回写（否则 rename 必败 → io_failed + PausePermanent
+                    // 把房间永久暂停）。剩余分片由后续 part 正常归档。
+                    if cur_paths.media.exists() {
+                        // part0 已按 staging 模板渲染，直接在此基名上追加 `-P01`。
+                        let stem = vigilrec_state::layout::session_stem_from(&part_base, Some(1));
+                        let media = cur_paths.dir.join(format!("{stem}.{container}"));
+                        let index = cur_paths.dir.join(format!("{stem}.idx"));
+                        if let Err(e) = std::fs::rename(&cur_paths.media, &media) {
+                            return Err(StreamEnd::storage(
+                                MediaEnd::Fatal,
+                                "io_failed",
+                                format!(
+                                    "part0 改名为 -P01 失败 {} -> {}: {e}",
+                                    cur_paths.media.display(),
+                                    media.display()
+                                ),
+                            )
+                            .with_recovery(Recovery::PausePermanent));
+                        }
+                        // 索引跟着媒体一起改；缺失（异常断流）时忽略。
+                        let old_index = cur_paths.index.clone();
+                        if old_index.exists() {
+                            let _ = std::fs::rename(&old_index, &index);
+                        }
+                        // 回写 part0 会话台账，使 DB 里的 media_path/index_path 指向新名。
+                        if let Some(pid) = part0_session_id {
+                            let media_s = media.to_string_lossy().to_string();
+                            let index_s = index.to_string_lossy().to_string();
+                            let _ = self.repo.update_session(pid, |s| {
+                                s.media_path = media_s;
+                                s.index_path = index_s;
+                            });
+                        }
+                        cur_paths = vigilrec_state::SessionPaths {
+                            dir: cur_paths.dir.clone(),
+                            media,
+                            index,
+                        };
+                        part0_final = cur_paths.media.clone();
                     }
-                    // 索引跟着媒体一起改；缺失（异常断流）时忽略。
-                    let old_index = cur_paths.index.clone();
-                    if old_index.exists() {
-                        let _ = std::fs::rename(&old_index, &index);
-                    }
-                    // 回写 part0 会话台账，使 DB 里的 media_path/index_path 指向新名。
-                    if let Some(pid) = part0_session_id {
-                        let media_s = media.to_string_lossy().to_string();
-                        let index_s = index.to_string_lossy().to_string();
-                        let _ = self.repo.update_session(pid, |s| {
-                            s.media_path = media_s;
-                            s.index_path = index_s;
-                        });
-                    }
-                    cur_paths = vigilrec_state::SessionPaths {
-                        dir: cur_paths.dir.clone(),
-                        media,
-                        index,
-                    };
-                    part0_final = cur_paths.media.clone();
                 }
 
                 resume_after = Some(last_seq);
@@ -806,7 +818,7 @@ impl Engine {
                 // 抖动续录也属于「同一场还在录」，同样跳过启动闸门。
                 self.rooms.set_split_continue(room_id, true);
                 next_split_reason = if sealed {
-                    SplitReason::Threshold.as_str()
+                    sealed_reason.unwrap_or(SplitReason::Threshold.as_str())
                 } else {
                     SplitReason::Jitter.as_str()
                 };
@@ -859,6 +871,13 @@ impl Engine {
         // → 无限 0 字节循环（每轮都刷一条 unplayable）。改为走错误通道让外层按
         // `no_media_live` 指数退避，把"秒停重试"变成"退避重试"。
         // 仅在非主动取消时触发（用户 stop / 磁盘低水位优雅收尾不算）。
+        if interrupt_reason.as_deref() == Some("missing_audio") {
+            return Err(StreamEnd::infra(
+                MediaEnd::Transient,
+                "missing_audio",
+                "媒体缺少音轨，拒绝产出无音频文件（交调度退避重开）".to_string(),
+            ));
+        }
         let cancelled = interrupt_reason.as_deref() == Some("cancelled");
         let (code, kind) = self.hooks.zero_fragment_end(&c.room.platform);
         if let Some(err) = zero_fragment_error(

@@ -22,7 +22,9 @@ pub use duocai_login::{
     sms_vcode_send, DuocaiIdentity, APNS_CONST, DEVICE_UUID, DUOCAI_DEFAULT_UID,
 };
 pub use route::{ROUTE_ID_KIWI_CDN, ROUTE_ID_KIWI_GO};
-pub use signer::{identity_path, load_identity, sign_cached, Cred, Identity, Signer, APP_ID};
+pub use signer::{
+    identity_path, invalidate_cached, load_identity, sign_cached, Cred, Identity, Signer, APP_ID,
+};
 
 /// 运行时参数：环境变量优先、内置常量兜底。
 ///

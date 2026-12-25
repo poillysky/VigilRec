@@ -45,7 +45,8 @@ use crate::gap::GapLedger;
 use crate::limiter::{CancelFlag, DownloadRateLimiter};
 use crate::ordered::{InitCache, OrderedSegments};
 use crate::stopline::{SegmentFailures, StopLines, MAX_PLAYLIST_REFRESH_FAILURES};
-use crate::writer::{SessionWriter, WriterProgress};
+use crate::ts_writer::PartWriter;
+use crate::writer::WriterProgress;
 
 mod ledger;
 mod resume;
@@ -77,7 +78,7 @@ pub struct SessionRunner {
     cfg: SessionConfig,
     source: Arc<dyn PlaylistSource>,
     fetcher: Arc<dyn SegmentFetcher>,
-    writer: SessionWriter,
+    writer: Box<dyn PartWriter>,
     ordered: OrderedSegments,
     stops: StopLines,
     gaps: GapLedger,
@@ -111,6 +112,10 @@ pub struct SessionRunner {
     cur_init_url: Option<String>,
     /// seq → 入队时的 init URL。
     seg_init: std::collections::HashMap<u64, Option<String>>,
+    /// 清单标了 `EXT-X-DISCONTINUITY` 的 seq 集合（只记日志，不再切 part）。
+    seg_discontinuities: std::collections::HashSet<u64>,
+    /// 下一次 `SplitSealed` 的封口动因（`SplitReason::as_str()` 静态串）。
+    split_sealed_reason: &'static str,
     /// 首个媒体片缺音轨的原因（`Some` = 已拒绝写盘并取消本会话）。
     ///
     /// 全平台不允许产出无音频文件：首个媒体片写盘前就确认无音轨时记在这里，
@@ -178,11 +183,11 @@ pub struct SessionRunner {
 }
 
 impl SessionRunner {
-    pub fn new(
+    pub fn new<W: PartWriter + 'static>(
         cfg: SessionConfig,
         source: Arc<dyn PlaylistSource>,
         fetcher: Arc<dyn SegmentFetcher>,
-        writer: SessionWriter,
+        writer: W,
         work_dir: impl Into<PathBuf>,
         opened_ms: u64,
     ) -> Self {
@@ -215,6 +220,7 @@ impl SessionRunner {
             cancel: CancelFlag::new(),
             work_dir: work_dir.into(),
             headers: Vec::new(),
+            writer: Box::new(writer),
             reorder: ReorderBuffer::new(),
             last_playlist_url: None,
             last_media_sequence: None,
@@ -225,6 +231,8 @@ impl SessionRunner {
             sent_init: None,
             cur_init_url: None,
             seg_init: std::collections::HashMap::new(),
+            seg_discontinuities: std::collections::HashSet::new(),
+            split_sealed_reason: vigilrec_contract::SplitReason::Threshold.as_str(),
             first_playlist: true,
             generation: 0,
             renumber_pending: false,
@@ -245,7 +253,6 @@ impl SessionRunner {
             cfg,
             source,
             fetcher,
-            writer,
         }
     }
     /// 挂请求头（Referer 等）。

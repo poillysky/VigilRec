@@ -284,6 +284,24 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
           ? `${account.label}${account.detail ? ` · ${account.detail}` : ''}`
           : '未检查'
         : '未检查'
+  // 会员权益紧随「账号已登录」显示（未开通/到期/剩余天数都在同一个状态后缀里）。
+  const memberDays = account?.member_days ?? 0
+  const memberState =
+    account?.kind === 'member'
+      ? memberDays > 0
+        ? `会员剩余 ${memberDays} 天`
+        : account.member_expire_at
+          ? `会员到期 ${account.member_expire_at}`
+          : '未开通会员'
+      : ''
+  // 账号登录 / 游客登录都展示剩余观影次数（服务端 view_times，会员免次）。
+  const viewState =
+    account && (account.kind === 'member' || account.kind === 'guest')
+      ? account.is_vip
+        ? '剩余不限'
+        : `剩余 ${account.view_times ?? 0} 次`
+      : ''
+  const authSuffix = [memberState, viewState].filter(Boolean).join(' · ')
 
   const valueOf = (key: string): string => {
     if (draft[key] !== undefined) return draft[key]
@@ -679,6 +697,7 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
                       <InfoRow
                         label="当前状态"
                         value={authState || '未检查'}
+                        suffix={authSuffix || undefined}
                         tone={account?.is_login ? 'ok' : undefined}
                       />
                     )}

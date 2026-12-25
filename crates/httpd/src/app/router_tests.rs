@@ -189,6 +189,13 @@ async fn config_is_masked() {
     assert!(body.contains("\"config\""));
 }
 
+#[tokio::test]
+async fn put_config_rejects_empty_object() {
+    let r = router();
+    let (status, body) = put_on(r, "/api/config", "{}").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
 // ── 04§12.5 域 Profile / 指标导出 设置页（台账 L0-12） ──────────
 
 #[tokio::test]

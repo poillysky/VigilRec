@@ -19,6 +19,7 @@
 //! 进程重启先读盘，未过期直接复用；服务端报 1035 时 `invalidate` 后强制重登。
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -147,7 +148,7 @@ fn tokens() -> &'static vigilrec_net::TokenManager {
 /// **显式选择优先**：用户点过「游客登录」后，业务请求改用游客 token——否则
 /// 按钮只是写了一份没人用的 token，界面与身份都不变（点击像没反应）。
 fn account_key(ctx: &AdapterCtx) -> String {
-    account_key_with(ctx, selected_guest(ctx))
+    account_key_with(ctx, guest_active(ctx))
 }
 
 /// 纯函数形态（便于单测显式选择，不依赖全局状态）。
@@ -175,6 +176,21 @@ fn selected_guest(ctx: &AdapterCtx) -> bool {
     ctx.platform_cfg()
         .and_then(|c| c.active_identity())
         .is_some_and(|v| v.eq_ignore_ascii_case("guest"))
+}
+
+/// 进程级「账号非会员额度用尽 → 自动切游客」标志。
+///
+/// 账号登录但未开通会员时观看次数有上限，归 0（服务端 1003）后自动改走游客
+/// 身份（游客 3 次额度、用尽继续换新游客号无限循环）。重新点「账号登录」
+/// 成功（[`Baoyu::login_now`]）会清除该标志切回账号身份。
+fn auto_guest_flag() -> &'static AtomicBool {
+    static F: AtomicBool = AtomicBool::new(false);
+    &F
+}
+
+/// 当前是否走游客身份：显式选择游客，或非会员账号额度用尽自动降级。
+fn guest_active(ctx: &AdapterCtx) -> bool {
+    selected_guest(ctx) || auto_guest_flag().load(Ordering::Relaxed)
 }
 
 fn now_ms() -> i64 {
@@ -208,7 +224,7 @@ async fn baoyu_token(
         .unwrap_or_default();
     // 游客模式（显式选择或压根没配账号）下刷新只走游客登录，避免把会员
     // token 写进 `baoyu-guest` 槽。
-    let guest_mode = selected_guest(ctx) || member_key(ctx).is_none();
+    let guest_mode = guest_active(ctx) || member_key(ctx).is_none();
     // 登录/游客态是平台接口，走 api 腿（不是 cdn 腿）。
     let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
     // 接口域名在闭包外算好：`AdapterCtx` 不能跨 await 移进 'static 闭包。
@@ -236,8 +252,13 @@ async fn baoyu_token(
                         // 游客 token 同时写入游客槽并返回给当前槽位使用（extra.member
                         // =false，token_state 不会误判成会员；重启后显式选择仍保留）。
                         if let Ok(rec) = guest_login(&http, &host).await {
-                            tokens().store(GUEST_SLOT, rec.clone()).await;
-                            return Ok(rec);
+                            tokens().store(GUEST_SLOT, rec).await;
+                            // 不能把游客 token 当 Ok 返回给 get_or_refresh：它会写进
+                            // 会员槽（st.record），把会员 token 顶掉。返回 Err，由
+                            // `baoyu_token` 的 Err 分支去 GUEST_SLOT 兜底。
+                            return Err(vigilrec_net::TokenError::Refresh(
+                                "会员登录失败，已回退游客".into(),
+                            ));
                         }
                     }
                 }
@@ -247,10 +268,19 @@ async fn baoyu_token(
                 .map_err(|e| vigilrec_net::TokenError::Refresh(e.to_string()))
         })
     });
-    tokens()
-        .get_or_refresh(&account, force, refresh)
-        .await
-        .map_err(|e| SourceError::Auth(format!("baoyu 登录失败: {e}")))
+    match tokens().get_or_refresh(&account, force, refresh).await {
+        Ok(rec) => Ok(rec),
+        Err(e) => {
+            // 会员登录失败时刷新闭包已把游客 token 落到 GUEST_SLOT（绝不写会员槽）。
+            // 这里读游客槽兜底：能看多少算多少，好过整条断。
+            if let Some(rec) = tokens().peek(GUEST_SLOT).await {
+                if rec.is_usable(vigilrec_net::now_ms()) {
+                    return Ok(rec);
+                }
+            }
+            Err(SourceError::Auth(format!("baoyu 登录失败: {e}")))
+        }
+    }
 }
 
 /// 作废当前槽位（1035 时调用，允许立即重登）。
@@ -262,25 +292,68 @@ async fn invalidate_baoyu_token(ctx: &AdapterCtx) {
 /// 与 [`baoyu_token`] 内的 `guest_mode` 判断保持一致：自动换号只在游客模式下启用
 /// （会员号免次、不应被自动换掉）。
 fn baoyu_is_guest_mode(ctx: &AdapterCtx) -> bool {
-    selected_guest(ctx) || member_key(ctx).is_none()
+    guest_active(ctx) || member_key(ctx).is_none()
 }
 
-/// 当前实际生效身份是否游客（会员登录失败回退游客时也按游客处理，避免误放行
-/// 会员专属房型）。只读 token 缓存，不触发网络登录。
-async fn baoyu_guest_active(ctx: &AdapterCtx) -> bool {
-    match Baoyu::token_state(ctx).await {
-        Ok(s) => s.active != "member",
-        Err(_) => baoyu_is_guest_mode(ctx),
+/// 会员权益（`/api/my/profile` 的 `is_vip`）进程级缓存：`(token, 查询时刻 ms, 是否 VIP)`。
+/// probe/resolve 每轮都要判房型门禁，不能每轮都打接口；60s TTL + token 变更即失效。
+const VIP_CACHE_TTL_MS: i64 = 60_000;
+
+static VIP_CACHE: OnceLock<Mutex<(String, i64, bool)>> = OnceLock::new();
+
+fn vip_cache() -> &'static Mutex<(String, i64, bool)> {
+    VIP_CACHE.get_or_init(|| Mutex::new((String::new(), 0, false)))
+}
+
+/// 当前是否有效会员（VIP 免次、不限房型）。
+///
+/// 游客 / 未登录 / 非会员账号一律 `false`（非会员账号即使账号登录也只可录普通房）。
+/// 会员免次只看 `is_vip`，不把「账号已登录」误当会员放行。接口失败沿用上次
+/// 同 token 的缓存值，避免网络抖动误伤会员。
+async fn baoyu_is_vip(ctx: &AdapterCtx) -> bool {
+    let Ok(st) = Baoyu::token_state(ctx).await else {
+        return false;
+    };
+    if st.active != "member" {
+        return false;
+    }
+    let Some(slot) = member_key(ctx) else {
+        return false;
+    };
+    let Some(rec) = tokens().peek(&slot).await else {
+        return false;
+    };
+    let now = now_ms();
+    {
+        let c = vip_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if c.0 == rec.token && now.saturating_sub(c.1) < VIP_CACHE_TTL_MS {
+            return c.2;
+        }
+    }
+    match Baoyu::account_profile(ctx, "member").await {
+        Some(p) => {
+            let mut c = vip_cache().lock().unwrap_or_else(|e| e.into_inner());
+            *c = (rec.token.clone(), now, p.is_vip);
+            p.is_vip
+        }
+        None => {
+            let c = vip_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if c.0 == rec.token {
+                c.2
+            } else {
+                false
+            }
+        }
     }
 }
 
-/// 在线房型 → 探测状态：会员不限全部按 Public；游客仅 type=0（免费/普通）可播，
+/// 在线房型 → 探测状态：会员不限全部按 Public；非会员仅 type=0（免费/普通）可播，
 /// 其它房型按无权限的在线态返回（Ticket / PerMinute / Private），不让自动调度开录。
-fn baoyu_room_status(live: bool, room_type: i64, guest: bool) -> LiveStatus {
+fn baoyu_room_status(live: bool, room_type: i64, non_member: bool) -> LiveStatus {
     if !live {
         return LiveStatus::Offline;
     }
-    if !guest || room_type <= 0 {
+    if !non_member || room_type <= 0 {
         return LiveStatus::Public;
     }
     match room_type {
@@ -291,7 +364,7 @@ fn baoyu_room_status(live: bool, room_type: i64, guest: bool) -> LiveStatus {
 }
 
 /// 用子平台房间列表里的一行组装探针结果（不调用 `room/detail`）。
-fn baoyu_probe_from_list(plat: i64, rid: &str, it: &PlatRoomItem, guest: bool) -> Probe {
+fn baoyu_probe_from_list(plat: i64, rid: &str, it: &PlatRoomItem, non_member: bool) -> Probe {
     let mut name = it.name.trim().to_string();
     if name.is_empty() {
         name = format!("鲍鱼{plat}-{rid}");
@@ -307,7 +380,7 @@ fn baoyu_probe_from_list(plat: i64, rid: &str, it: &PlatRoomItem, guest: bool) -
         Some(it.cover.clone())
     };
     Probe {
-        status: baoyu_room_status(it.online, it.room_type, guest),
+        status: baoyu_room_status(it.online, it.room_type, non_member),
         raw_status: None,
         flags: crate::types::ProbeFlags::NONE,
         title,
@@ -467,6 +540,20 @@ fn guest_auto_reswitch(ctx: &AdapterCtx) -> bool {
             )
         })
         .unwrap_or(true)
+}
+
+/// 非会员账号额度用尽（1003）→ 自动切游客身份（置进程级标志 + 清列表缓存，
+/// 游客列表口径不同）。下次取 token 即走游客槽；点「账号登录」成功后清除。
+async fn auto_switch_guest() {
+    if auto_guest_flag().swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::info!(
+        platform = "baoyu",
+        "账号未开通会员且观看次数已用尽，自动切换游客登录"
+    );
+    plat_cache().clear().await;
+    sub_platform_cache().clear().await;
 }
 
 /// 换号冷却窗口（毫秒）：`platforms_cfg.baoyu.extra.reswitch_window_sec`（缺省 10s）。
@@ -748,19 +835,15 @@ async fn room_detail(
         }
         // 1003 观看次数不足：额度按【账号】计（room/detail 扣次数），换 IP 无效；
         // 换一个全新 device_id 的游客号即可拿新额度（见 docs 02 §5.3 实测）。
-        // 这里复用游客自动换号：invalidate 当前槽 → force 刷新（新 device_id 走
-        // 新游客登录）→ 用新 token 重试一次。仅游客模式执行（会员号不该被换掉，
-        // 会员免次也不会 1003；真 1003 说明会员也到限，走退避即可）。
-        //
-        // **2026-12-15 新规则（老大要求）**：游客模式下 1003 → 换一次号；换号后
-        // **还是 1003** → 直接判 `SourceError::Denied`（权限错误），不再重试该
-        // 房间（经 `Recovery::Stop` → 调度 set_armed(false) 移出待办）。一次
-        // 换号后仍被拒，说明这条房间怎么换号都走不通，再重试只会烧游客号。
-        //
-        // 换号仍过频率闸（[`claim_reswitch`]）：`invalidate` 清零了 TokenManager
-        // 的最小刷新间隔，没有这道闸，高频探测会每 1~2 分钟注册一个新游客号。
-        // 窗口内第二次 1003 不进换号（此前换成退避等下一轮）。
-        if r.code_of() == 1003 && baoyu_is_guest_mode(ctx) && guest_auto_reswitch(ctx) {
+        // - 账号登录未开通会员：观看次数有上限，归 0（1003）→ 自动切游客登录
+        //   （会员免次不会 1003，真 1003 即非会员额度用尽）；
+        // - 游客登录：3 次额度用尽 → 换新游客号继续，无限循环（受频率闸约束：
+        //   全局 10s 窗口 + 同房间 `rate_limit_sec` 冷却），被挡时退避等下一轮
+        //   探测再换，不再把房间判死。
+        if r.code_of() == 1003 && guest_auto_reswitch(ctx) {
+            if !baoyu_is_guest_mode(ctx) {
+                auto_switch_guest().await;
+            }
             if !claim_reswitch_room(ctx, &ckey) {
                 return Err(api_error(&r, rate_limit_backoff(ctx)));
             }
@@ -781,15 +864,8 @@ async fn room_detail(
                     detail_cache_put(&ckey, data.clone());
                     return Ok(data);
                 }
-                // 换号后仍 1003 → 权限错误，不再重试这个房间。
-                if r.code_of() == 1003 {
-                    return Err(SourceError::Denied(format!(
-                        "鲍鱼盒子观看次数不足（换号后仍 1003）: {detail_txt}",
-                        detail_txt = r.msg.trim()
-                    )));
-                }
             }
-            // 换号失败 / 换号后是别的错误 → 退回常规分类（api_error）
+            // 换号后仍 1003 / 换号失败 → 退避，下一轮探测继续换号（无限循环）。
             return Err(api_error(&r, rate_limit_backoff(ctx)));
         }
         return Err(api_error(&r, rate_limit_backoff(ctx)));
@@ -1025,18 +1101,19 @@ where
         let tok2 = baoyu_token(ctx, true).await?;
         (r, out) = call(tok2.token.clone()).await?;
     }
-    // 游客 1003（观看次数不足）：与 room_detail 同一套换号规则——invalidate
-    // 当前槽 → force 刷新（新 device_id 走新游客登录）→ 新 token 重试一次。
-    // 会员不换号（会员免次，真 1003 说明会员也到限，交给 api_error 退避）。
-    if r.code_of() == 1003
-        && baoyu_is_guest_mode(ctx)
-        && guest_auto_reswitch(ctx)
-        && claim_reswitch(ctx)
-    {
-        invalidate_baoyu_token(ctx).await;
-        if let Ok(tok2) = baoyu_token(ctx, true).await {
-            record_reswitch();
-            (r, out) = call(tok2.token.clone()).await?;
+    // 1003（观看次数不足）：与 room_detail 同一套规则——账号未开通会员先自动
+    // 切游客；游客身份 invalidate 当前槽 → force 刷新（新 device_id 走新游客
+    // 登录）→ 新 token 重试一次；仍 1003 交给 api_error 退避，下一轮继续换。
+    if r.code_of() == 1003 && guest_auto_reswitch(ctx) {
+        if !baoyu_is_guest_mode(ctx) {
+            auto_switch_guest().await;
+        }
+        if claim_reswitch(ctx) {
+            invalidate_baoyu_token(ctx).await;
+            if let Ok(tok2) = baoyu_token(ctx, true).await {
+                record_reswitch();
+                (r, out) = call(tok2.token.clone()).await?;
+            }
         }
     }
     if !is_ok_code(r.code_of()) {
@@ -1278,6 +1355,8 @@ impl Baoyu {
         // 身份持久化（active_identity=member）由 HTTP 层在成功后写入 config.yml。
         let slot = member_key(ctx).ok_or_else(|| SourceError::Auth("未填写用户名".into()))?;
         tokens().store(&slot, rec).await;
+        // 用户重新点「账号登录」成功 → 退出自动切游客状态，回到账号身份。
+        auto_guest_flag().store(false, Ordering::Relaxed);
         // 身份变了，列表口径也变（游客看不到会员房），丢掉旧的整份列表快照。
         plat_cache().clear().await;
         sub_platform_cache().clear().await;
@@ -1297,13 +1376,14 @@ impl Baoyu {
         let host = by_host(ctx);
         let rec = guest_login(&http, &host).await?;
         tokens().store(GUEST_SLOT, rec).await;
+        auto_guest_flag().store(false, Ordering::Relaxed);
         // 身份变了，列表口径也变，丢掉旧的整份列表快照。
         plat_cache().clear().await;
         sub_platform_cache().clear().await;
         Ok(true)
     }
 
-    /// 当前 token 状态（给前端画「会员已登录 / 游客模式 / 未登录」）。
+    /// 当前 token 状态（给前端画「账号已登录 / 游客模式 / 未登录」；不判断平台侧会员权益是否有效）。
     ///
     /// 只看缓存不触发登录：这个方法是页面打开时调用的，自动登录会让「打开
     /// 弹窗」这个动作产生网络请求与顶号风险。`member` 判据是 token 里存的
@@ -1320,7 +1400,7 @@ impl Baoyu {
         let now = now_ms();
         // member 判据 = 未过期 **且** extra.member==true。只查过期的话，
         // 会员登录失败回退游客时误入会员槽的 30min 游客 token（若历史版本
-        // 写入过）会被误显示为「会员已登录」。防御性校验，与注释口径一致。
+        // 写入过）会被误显示为「账号已登录」。防御性校验，与注释口径一致。
         let member_ok = member.as_ref().is_some_and(|r| {
             r.is_usable(now)
                 && r.extra
@@ -1330,7 +1410,7 @@ impl Baoyu {
                     == Some(true)
         });
         let guest_ok = guest.as_ref().is_some_and(|r| r.is_usable(now));
-        let explicit_guest = selected_guest(ctx);
+        let explicit_guest = guest_active(ctx);
         Ok(TokenState {
             member: member_ok,
             guest: guest_ok,
@@ -1360,6 +1440,67 @@ impl Baoyu {
                 .unwrap_or(0)
             },
         })
+    }
+
+    /// 读当前生效账号的会员/额度资料（`GET /api/my/profile`，对齐 APK `PersonalHttp::getPersonalInfo`）。
+    ///
+    /// 用当前生效身份对应的缓存 token（会员槽 / 游客槽）直接查，**不触发登录**：
+    /// 调用方是打开平台详情时的 `account_state`，不能让「看一眼状态」产生登录/顶号。
+    /// 无可用 token 或接口失败一律返回 `None`（附加信息，不阻断登录态快照）。
+    pub async fn account_profile(ctx: &AdapterCtx, active: &str) -> Option<AccountProfile> {
+        let slot = match active {
+            "member" => member_key(ctx)?,
+            "guest" => GUEST_SLOT.to_string(),
+            _ => return None,
+        };
+        let rec = tokens().peek(&slot).await?;
+        if !rec.is_usable(now_ms()) {
+            return None;
+        }
+        let http = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+        let host = by_host(ctx);
+        let r = call_api(
+            &http,
+            &host,
+            "/api/my/profile",
+            "{}",
+            &rec.token,
+            Method::Get,
+        )
+        .await
+        .ok()?;
+        if !is_ok_code(r.code_of()) {
+            tracing::debug!(
+                platform = "baoyu",
+                code = r.code_of(),
+                msg = %r.msg,
+                "my/profile 账号资料查询失败"
+            );
+            return None;
+        }
+        Some(account_profile_from_data(r.data.as_ref()?))
+    }
+}
+
+/// `/api/my/profile` 里「当前状态」展示要用的账号资料。
+#[derive(Debug, Clone, Default)]
+pub struct AccountProfile {
+    /// VIP 到期时间原文（空 = 非会员/无到期时间）。
+    pub expire_at: String,
+    /// 剩余 VIP 天数（0 = 非会员/未知）。
+    pub vip_days: i64,
+    /// 是否 VIP（会员免次）。
+    pub is_vip: bool,
+    /// 剩余观影次数（服务端 `view_times`，即 day_views - used_views）。
+    pub view_times: i64,
+}
+
+fn account_profile_from_data(v: &serde_json::Value) -> AccountProfile {
+    AccountProfile {
+        expire_at: str_of(v.get("vip_time")).trim().to_string(),
+        vip_days: int_of(v.get("vip_days")).unwrap_or(0),
+        is_vip: int_of(v.get("is_vip")).unwrap_or(0) != 0,
+        view_times: int_of(v.get("view_times")).unwrap_or(0),
     }
 }
 
@@ -1516,7 +1657,7 @@ enum CachedRoom {
     Hit(PlatRoomItem),
     /// 列表完整且没有该房间 → 已离线，可立即判定，无需慢速 detail。
     Absent,
-    /// 列表不可用/不完整 → 回退单房间 `room/detail`。
+    /// 列表不可用/不完整 → 判未知（保留上次状态，不回落 detail）。
     Unknown,
 }
 
@@ -1530,14 +1671,14 @@ async fn plat_room_cached(ctx: &AdapterCtx, plat: i64, rid: &str) -> CachedRoom 
         .get_or_load(&key, || fetch_plat_rooms(ctx, plat))
         .await
     else {
-        // 失败不写缓存：下一轮探测会重试，期间逐房间 detail 兜底。
-        tracing::debug!(plat, "子平台房间列表获取失败，回退逐房间探测");
+        // 失败不写缓存：下一轮探测会重试，期间该房间判 Unknown（不回落 detail）。
+        tracing::debug!(plat, "子平台房间列表获取失败，判未知等待下一轮");
         return CachedRoom::Unknown;
     };
     // `get_or_load` 回源失败时会退回 `max_stale`（30min）内的旧快照，调用方
     // 无从分辨。旧快照不含新上播的房间——拿它判 `Absent` 会把刚开播的房间
-    // 误报成离线（probe 直接 Offline、不打 detail 兜底）。所以 Absent 只认
-    // 新鲜快照；stale 时降级 Unknown，走逐房间 detail 路径。
+    // 误报成离线。所以 Absent 只认新鲜快照；stale 时降级 Unknown（判未知
+    // 保留上次状态）。
     let fresh = plat_cache().fresh(&key).await.is_some();
     match items.iter().find(|it| it.room_id == want || it.id == want) {
         Some(it) => CachedRoom::Hit(it.clone()),
@@ -1606,9 +1747,9 @@ impl SourceAdapter for Baoyu {
         // 在线状态与房型 `type`，足够判在播与游客房型门禁。绝不再逐房间打
         // `room/detail`：游客额度按次扣，且门票/付费房 detail 对游客直接 1003，
         // 会把「房型不可录」误判成「观看次数不足」去反复换游客号。
-        let guest = baoyu_guest_active(ctx).await;
+        let non_member = !baoyu_is_vip(ctx).await;
         match plat_room_cached(ctx, plat, &rid).await {
-            CachedRoom::Hit(it) => Ok(baoyu_probe_from_list(plat, &rid, &it, guest)),
+            CachedRoom::Hit(it) => Ok(baoyu_probe_from_list(plat, &rid, &it, non_member)),
             // 列表完整但不含该房间 = 已离线/下架。
             CachedRoom::Absent => Ok(Probe {
                 status: LiveStatus::Offline,
@@ -1644,28 +1785,26 @@ impl SourceAdapter for Baoyu {
                 .ok_or_else(|| SourceError::Upstream("probe 缺少 rid".into()))?
                 .to_string();
 
-        // 游客只能录普通房（type=0），会员不限。先用列表带下来的房型拦截，
-        // **不要先调 room_detail**：门票/计时等非普通房对游客 detail 必返 1003，
-        // 先打 detail 会白白触发一次「换游客号」（额度根本没被普通房消耗）。
+        // 非会员（账号未开通会员或游客）只能录普通房（type=0），会员不限房型。
+        // 非普通房按「当前不可录」收尾（`Offline`，不解除武装、不写错误），与
+        // strip 私密/票务一致：监控保持开启显示「等待开播」，房型恢复普通后下一轮
+        // 探测变 `Public` 自动继续录制。
+        // 先用列表带下来的房型拦截，**不要先调 room_detail**：门票/计时等非普通房
+        // 对非会员 detail 必返 1003，先打 detail 会白白触发一次「换游客号」
+        // （额度根本没被普通房消耗）。
         let probe_type =
             d.0.get(crate::types::OPAQUE_PLAT_ROOM_TYPE)
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-        let guest = baoyu_guest_active(ctx).await;
-        if guest && probe_type > 0 {
-            return Err(SourceError::Denied(format!(
-                "鲍鱼游客只能开录普通房间（当前房型 {}），请切换会员账号",
-                probe_type
-            )));
+        let non_member = !baoyu_is_vip(ctx).await;
+        if non_member && probe_type > 0 {
+            return Err(SourceError::Offline);
         }
         let data = room_detail(ctx, plat, &rid).await?;
         let rd = RoomDetail::from_value(&data);
         let room_type = rd.room_type.max(probe_type);
-        if guest && room_type > 0 {
-            return Err(SourceError::Denied(format!(
-                "鲍鱼游客只能开录普通房间（当前房型 {}），请切换会员账号",
-                room_type
-            )));
+        if non_member && room_type > 0 {
+            return Err(SourceError::Offline);
         }
         let rcode = data.get("code").and_then(|c| c.as_i64());
         // room_detail 返回的是 data 段，这里重新拉整响应判断 code 不便；实际 code 已在 room_detail 校验。
@@ -1948,6 +2087,32 @@ mod tests {
         assert_eq!(str_of(Some(&serde_json::json!(123))), "123");
         assert_eq!(str_of(Some(&serde_json::json!(true))), "1");
         assert_eq!(str_of(None), "");
+    }
+
+    #[test]
+    fn account_profile_from_data_parses_profile_fields() {
+        let v = serde_json::json!({
+            "vip_time": "2026-01-01 00:00:00",
+            "vip_days": 30,
+            "is_vip": 1,
+            "view_times": "3",
+        });
+        let p = account_profile_from_data(&v);
+        assert_eq!(p.expire_at, "2026-01-01 00:00:00");
+        assert_eq!(p.vip_days, 30);
+        assert!(p.is_vip);
+        assert_eq!(p.view_times, 3);
+        // 游客/非会员：vip_time=null、vip_days=0，但 view_times 仍有值。
+        let guest = account_profile_from_data(&serde_json::json!({
+            "vip_time": null,
+            "vip_days": 0,
+            "is_vip": 0,
+            "view_times": 3,
+        }));
+        assert!(guest.expire_at.is_empty());
+        assert_eq!(guest.vip_days, 0);
+        assert!(!guest.is_vip);
+        assert_eq!(guest.view_times, 3);
     }
 
     /// 会员与游客必须落**不同槽位**：游客 token 寿命 30min、会员 6h，

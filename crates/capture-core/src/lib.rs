@@ -26,6 +26,7 @@ pub mod segment;
 pub mod session;
 pub mod stopline;
 pub mod ts_probe;
+pub mod ts_writer;
 pub mod writer;
 
 pub use actor::{

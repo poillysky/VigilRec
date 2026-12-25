@@ -93,6 +93,11 @@ struct Inner {
     tasks: Mutex<BTreeMap<u64, Arc<Entry>>>,
     closed: AtomicBool,
     spawned: AtomicU64,
+    /// `shutdown` 串行化：并发调用者等前一个结束，避免「第二个看着空表立刻
+    /// 返回 clean」而任务其实还在跑。
+    shutdown_lock: tokio::sync::Mutex<()>,
+    /// 有任务结束（含 panic/abort）时 notify_waiters，让 shutdown 的等待能被唤醒。
+    task_done: tokio::sync::Notify,
 }
 
 /// 极简取消标志（与 `media::CancelFlag` 同语义，避免 Infra 之间互相依赖）。
@@ -140,6 +145,7 @@ struct TaskGuard {
 impl Drop for TaskGuard {
     fn drop(&mut self) {
         self.inner.tasks.lock().remove(&self.id);
+        self.inner.task_done.notify_waiters();
     }
 }
 
@@ -159,6 +165,8 @@ impl TaskSet {
             tasks: Mutex::new(BTreeMap::new()),
             closed: AtomicBool::new(false),
             spawned: AtomicU64::new(0),
+            shutdown_lock: tokio::sync::Mutex::new(()),
+            task_done: tokio::sync::Notify::new(),
         });
         let mut sets = registry().lock();
         // 顺手清理已消失的组，避免长跑进程里 Weak 越积越多。
@@ -267,44 +275,62 @@ impl TaskSet {
     /// 会把关闭时间放大到不可接受。
     pub async fn shutdown(&self, timeout: Duration) -> ShutdownOutcome {
         let started = vigilrec_config::clock::mono();
+        // 并发 shutdown：串行化，后来者等前一个真正结束（否则它看到 done 已被
+        // 取走会「跳过所有任务」并返回 clean，可任务还在跑）。
+        let _shutdown_guard = self.inner.shutdown_lock.lock().await;
         self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.cancel.cancel();
-
-        let entries: Vec<(u64, Arc<Entry>)> = {
-            let tasks = self.inner.tasks.lock();
-            tasks.iter().map(|(id, e)| (*id, Arc::clone(e))).collect()
-        };
-        if entries.is_empty() {
-            return ShutdownOutcome {
-                finished: 0,
-                aborted: Vec::new(),
-                elapsed_ms: 0,
-            };
-        }
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut finished = 0usize;
         let mut aborted = Vec::new();
-        for (id, entry) in entries {
-            let Some(rx) = entry.done.lock().take() else {
-                // 已被另一处等待取走（重复 shutdown），视为已处理。
-                continue;
+        loop {
+            let entries: Vec<(u64, Arc<Entry>)> = {
+                let tasks = self.inner.tasks.lock();
+                tasks.iter().map(|(id, e)| (*id, Arc::clone(e))).collect()
             };
-            match tokio::time::timeout_at(deadline, rx).await {
-                // 发送端主动发送或直接丢弃（panic / abort）都算结束。
-                Ok(_) => finished += 1,
-                Err(_) => {
-                    if let Some(handle) = entry.abort.lock().take() {
-                        handle.abort();
+            if entries.is_empty() {
+                break;
+            }
+            let mut awaited = 0usize;
+            for (_id, entry) in entries {
+                let Some(rx) = entry.done.lock().take() else {
+                    // 已被另一处等待取走（重复 shutdown），视为已处理。
+                    continue;
+                };
+                awaited += 1;
+                match tokio::time::timeout_at(deadline, rx).await {
+                    // 发送端主动发送或直接丢弃（panic / abort）都算结束。
+                    Ok(_) => finished += 1,
+                    Err(_) => {
+                        if let Some(handle) = entry.abort.lock().take() {
+                            handle.abort();
+                        }
+                        tracing::warn!(
+                            group = %self.inner.group,
+                            task = %entry.name,
+                            "任务未在关闭预算内退出，已中止"
+                        );
+                        aborted.push(entry.name.clone());
                     }
-                    self.inner.tasks.lock().remove(&id);
-                    tracing::warn!(
-                        group = %self.inner.group,
-                        task = %entry.name,
-                        "任务未在关闭预算内退出，已中止"
-                    );
-                    aborted.push(entry.name.clone());
                 }
+            }
+            // 超预算/无新进展：退出等待。否则再扫一遍，接住 shutdown 启动或
+            // 等待期间新 spawn 登记的任务（上一轮快照可能漏掉它们）。
+            if !aborted.is_empty() || awaited == 0 {
+                break;
+            }
+        }
+        if !aborted.is_empty() {
+            // abort 是异步的：等被中止的任务真正退出（登记表清空）再返回，
+            // 最多再给 200ms；否则「已中止」只代表发出了 abort。
+            let grace = tokio::time::Instant::now() + Duration::from_millis(200);
+            loop {
+                let notified = self.inner.task_done.notified();
+                if self.inner.tasks.lock().is_empty() || tokio::time::Instant::now() >= grace {
+                    break;
+                }
+                let _ = tokio::time::timeout_at(grace, notified).await;
             }
         }
 
@@ -407,6 +433,27 @@ mod tests {
         assert_eq!(out.aborted, vec!["stuck".to_string()]);
         assert!(out.elapsed_ms < 1_000, "超时预算不能被串行放大");
         assert_eq!(set.active(), 0, "被中止的任务也要摘除登记");
+    }
+
+    #[tokio::test]
+    async fn shutdown_catches_task_spawned_while_waiting() {
+        let set = TaskSet::new("t-late-spawn");
+        let (tx, rx) = oneshot::channel::<()>();
+        set.spawn("first", async move {
+            let _ = rx.await;
+        });
+        let s2 = set.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            s2.spawn("late", async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            });
+            let _ = tx.send(());
+        });
+        let out = set.shutdown(Duration::from_millis(500)).await;
+        assert!(out.is_clean(), "应等到晚启动的任务也正常结束：{out:?}");
+        assert_eq!(out.finished, 2);
+        assert_eq!(set.active(), 0);
     }
 
     #[tokio::test]

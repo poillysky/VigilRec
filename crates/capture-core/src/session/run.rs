@@ -47,6 +47,7 @@ struct JobReport {
     duration_ms: u64,
     is_tail: bool,
     generation: u64,
+    job: DownloadJob,
     /// `(init URL, 取回的字节；`None` = 取回失败)`。
     init: Option<(String, Option<Vec<u8>>)>,
     outcome: SegmentOutcome,
@@ -106,6 +107,7 @@ async fn run_job(
                         duration_ms,
                         is_tail,
                         generation,
+                        job,
                         init: None,
                         outcome: SegmentOutcome::Cancelled,
                     };
@@ -121,9 +123,29 @@ async fn run_job(
         duration_ms,
         is_tail,
         generation,
+        job,
         init,
         outcome,
     }
+}
+
+/// 按清单顺序为每个分片计算当时生效的 init URL（纯函数，便于单测）。
+fn playlist_init_map(
+    playlist: &vigilrec_media::m3u8::MediaPlaylist,
+    previous_init: Option<String>,
+) -> (
+    std::collections::BTreeMap<u64, Option<String>>,
+    Option<String>,
+) {
+    let mut cur = previous_init;
+    let mut map = std::collections::BTreeMap::new();
+    for seg in &playlist.segments {
+        if let Some(init) = &seg.init {
+            cur = Some(init.clone());
+        }
+        map.insert(seg.seq, cur.clone());
+    }
+    (map, cur)
 }
 
 /// 判定清单序号是否可疑且已过复核限频（纯函数，便于单测）。
@@ -133,6 +155,38 @@ fn playlist_verify_due(prev: Option<u64>, cur: u64, last_verify_ms: u64, now_ms:
     };
     let suspicious = cur < prev || cur.saturating_sub(prev) > PLAYLIST_JUMP_TOLERANCE;
     suspicious && now_ms.saturating_sub(last_verify_ms) >= PLAYLIST_VERIFY_MIN_INTERVAL_MS
+}
+
+/// 换边缘后新清单末尾 seq 落后已写水位不超过该片数，视为同一序号体系的
+/// 滑动窗口略滞后：保留水位线等边缘追平；超过才视为源侧重编号并重新定基。
+///
+/// 实测 stripchat 在 `doppiocdn.com` / `.org` 两侧切换时，新边缘窗口末尾
+/// 正好等于已写水位（如 last=858 / watermark=858），原逻辑按 `last < next`
+/// 立即 rebaseline 会把 856~858、963~965、978~980 重新下载写一遍（idx 出现
+/// 重复分片、时长被拉长）。
+const RENUMBER_REBASE_MIN_LAG: u64 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenumberAction {
+    /// 保留现有去重水位与序号缓冲，让追平后的新片自然通过。
+    KeepWatermark,
+    /// 源侧编号体系真的变了：按新清单首片重新定基。
+    Rebaseline,
+}
+
+fn renumber_action(last: u64, last_written: Option<u64>, next: Option<u64>) -> RenumberAction {
+    let watermark = last_written.or_else(|| next.map(|n| n.saturating_sub(1)));
+    let Some(w) = watermark else {
+        return RenumberAction::KeepWatermark;
+    };
+    if last >= w {
+        return RenumberAction::KeepWatermark;
+    }
+    if w.saturating_sub(last) > RENUMBER_REBASE_MIN_LAG {
+        RenumberAction::Rebaseline
+    } else {
+        RenumberAction::KeepWatermark
+    }
 }
 
 impl SessionRunner {
@@ -276,6 +330,7 @@ impl SessionRunner {
         let mut pending_jobs: std::collections::VecDeque<DownloadJob> =
             std::collections::VecDeque::new();
 
+        let mut last_stall_written = self.written;
         loop {
             if self.cancel.is_cancelled() {
                 return self.outcome_cancelled();
@@ -297,13 +352,16 @@ impl SessionRunner {
                 if let Some(handle) = self.warm_task.take() {
                     match handle.await {
                         Ok(PlaylistRefresh::Swapped(url))
-                            if self.is_new_source_url(&url)
-                                || (self.last_playlist_url.as_deref() != Some(url.as_str())
-                                    && self.stops.idle_ms(clock) >= STALL_REFRESH_AFTER_MS) =>
+                            if (self.is_new_source_url(&url)
+                                || self.last_playlist_url.as_deref() != Some(url.as_str()))
+                                && self.stops.idle_ms(clock) >= STALL_REFRESH_AFTER_MS =>
                         {
-                            // 换到不同 URL（含只换 aid / 签名）**且当前已停更**时直接切：
+                            // 换到不同 URL（含只换 aid / 签名）**且当前已停更**才切：
                             // SOOP 这类源重新 assign 会给出新的滚动清单，等价于「手动
-                            // 停止再开始」。健康时不切，避免每 30s 换一次边缘。
+                            // 停止再开始」。健康时一律不切：pandatv 等源每次预热刷新都
+                            // 返回新签名 URL，无条件切会每 30s 重选 CDN 边缘，换边缘清空
+                            // 待派发队列 + 序号重排，导致分片丢失、清单跳号补洞。
+                            // 旧签名真过期时 fetch 失败分支会重新解析并无条件换址兜底。
                             tracing::info!(
                                 host = %url_host(&url).unwrap_or_default(),
                                 "预热刷新：清单地址换新"
@@ -361,8 +419,7 @@ impl SessionRunner {
             let mut stats = HarvestStats::default();
             while let Some(joined) = in_flight.try_join_next() {
                 let Ok(report) = joined else { continue };
-                queued.remove(&report.seq);
-                let one = self.handle_report(report);
+                let one = self.handle_report(report, &mut queued, &mut pending_jobs, true);
                 stats.progressed = stats.progressed.saturating_add(one.progressed);
                 stats.bytes = stats.bytes.saturating_add(one.bytes);
                 stats.cdn_failures = stats.cdn_failures.saturating_add(one.cdn_failures);
@@ -372,13 +429,15 @@ impl SessionRunner {
             if stats.cancelled {
                 return self.outcome_cancelled();
             }
-            // 同拍既有写盘又有个别失败时，按「有进展」结算——CDN 活着，不该被
-            // 抖动期的零星失败推进判停线。
-            if stats.progressed > 0 {
-                // 真正写出分片 = 链路恢复，stall 等待预算清零。
+            // 只有「真的交给写线程落盘了分片」才算进展：下载进了重排但写队列满
+            // 一直 Retry 的片不能刷停滞时钟，否则写线程卡死/满盘时永远判不了 stall。
+            let wrote_delta = self.written.saturating_sub(last_stall_written);
+            last_stall_written = self.written;
+            if wrote_delta > 0 {
                 self.stall_waits = 0;
+                let seg_n = u32::try_from(wrote_delta).unwrap_or(u32::MAX);
                 if let Some(reason) = Self::take_verdict(
-                    self.settle_round(RoundKind::Downloaded, stats.progressed, stats.bytes, clock),
+                    self.settle_round(RoundKind::Downloaded, seg_n, stats.bytes, clock),
                     &mut need_refresh,
                 ) {
                     if let Some(out) = self.stop_or_hold(reason).await {
@@ -390,6 +449,14 @@ impl SessionRunner {
                 // 对齐参考：没有「连续空轮 / 连续 pending」提前判死，只有
                 // 「45s 没有任何分片写盘」这一条兜底线。
                 if let StopVerdict::Stop(reason) = self.stops.check_idle(clock) {
+                    // 长时间无写盘：挂起的下载任务（连接半开/慢）会占满并发许可，
+                    // 把整条会话饿死到 `segment_timeout`（默认 60s），窗口滑过
+                    // 后恢复只能大跳号补洞。这里先中止在飞任务、清空待派发队列
+                    // 释放许可；下一轮按最新清单窗口重派，把最坏停滞压到一个
+                    // stall 周期（45s）而不是 5 分钟。
+                    in_flight.abort_all();
+                    queued.clear();
+                    pending_jobs.clear();
                     if let Some(out) = self.stop_or_hold(reason).await {
                         return out;
                     }
@@ -520,16 +587,14 @@ impl SessionRunner {
                             tracing::info!(
                                 from = prev_host,
                                 to = now_host,
-                                "清单 host 变化（换边缘），重置序号水位线"
+                                "清单 host 变化（换边缘），检查序号基线"
                             );
                             self.generation = self.generation.wrapping_add(1);
-                            if let Some(first) = f.playlist.segments.first().map(|s| s.seq) {
-                                self.reorder.rebaseline(first);
-                                self.ordered.rebaseline(first);
-                            }
                             queued.clear();
                             pending_jobs.clear();
-                            self.last_media_sequence = None;
+                            // 不在此处按窗口首 seq 盲目降低水位：多数 CDN 换边缘序号并不回退，
+                            // 降水位会把已写分片重下重写进当前 part。交给下面的 last < next 复核。
+                            self.renumber_pending = true;
                         }
                     }
                     self.last_source_host = host;
@@ -627,16 +692,34 @@ impl SessionRunner {
                 self.renumber_pending = false;
                 let first = fetched.playlist.segments.first().map(|s| s.seq);
                 let last = fetched.playlist.segments.last().map(|s| s.seq);
-                if let (Some(first), Some(last), Some(next)) =
-                    (first, last, self.reorder.next_seq())
-                {
-                    if last < next {
-                        tracing::info!(first, last, next, "清单编号回退，重置序号水位线");
-                        self.generation = self.generation.wrapping_add(1);
-                        self.reorder.rebaseline(first);
-                        self.ordered.rebaseline(first);
-                        queued.clear();
-                        pending_jobs.clear();
+                if let (Some(first), Some(last)) = (first, last) {
+                    let last_written = self.ordered.last_written();
+                    match renumber_action(last, last_written, self.reorder.next_seq()) {
+                        RenumberAction::Rebaseline => {
+                            tracing::info!(
+                                first,
+                                last,
+                                watermark = last_written,
+                                "清单编号明显回退，重置序号水位线"
+                            );
+                            self.generation = self.generation.wrapping_add(1);
+                            self.reorder.rebaseline(first);
+                            self.ordered.rebaseline(first);
+                            // 时间轴接着当前累计端点走：新编号首片不应被当成回退告警/补洞。
+                            self.timeline_prev_seq = if first > 0 { Some(first - 1) } else { None };
+                            queued.clear();
+                            pending_jobs.clear();
+                        }
+                        RenumberAction::KeepWatermark => {
+                            if last_written.is_some_and(|w| last < w) {
+                                tracing::info!(
+                                    first,
+                                    last,
+                                    watermark = last_written,
+                                    "新边缘窗口略滞后于已写水位，保留水位线等待追平"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -664,12 +747,17 @@ impl SessionRunner {
             // init 变更点按**整份清单**推进（含已处理过的条目），并立即后台预热。
             // 参考实现同样在扫描时更新 `cur_init_url` 并 spawn 预取，等任务真正
             // 写盘时缓存基本已就绪，不占轮询节拍。
+            let (init_by_seq, next_init) =
+                playlist_init_map(&fetched.playlist, self.cur_init_url.clone());
             for seg in &fetched.playlist.segments {
+                if seg.discontinuity {
+                    self.seg_discontinuities.insert(seg.seq);
+                }
                 if let Some(init) = &seg.init {
-                    self.cur_init_url = Some(init.clone());
                     self.fetcher.prefetch_init(init);
                 }
             }
+            self.cur_init_url = next_init;
 
             // 首份非空清单只从直播边缘（最后一片）开始：窗口里的前几片是
             // **开录之前**就已经播完的内容。全量下载会让「正在录制」在头两秒
@@ -677,7 +765,12 @@ impl SessionRunner {
             // 缺口账本仍用**整份清单**做首轮基线（见上面的 `gaps.observe`），
             // 所以跳过的前缀不会被误报成录制缺口；重排缓冲也会从首个真正
             // 入队的序号起步，不会死等前面那些片。
-            let edge_skip = if self.first_playlist && !fetched.playlist.segments.is_empty() {
+            // 静态 VOD（DASH 静态 MPD 标 playlist_type=VOD）要完整下载；
+            // HLS 首份清单即便带 ENDLIST 仍按既有约定从直播边缘起录（参考 fetch_loop）。
+            let edge_skip = if self.first_playlist
+                && fetched.playlist.playlist_type.as_deref() != Some("VOD")
+                && !fetched.playlist.segments.is_empty()
+            {
                 self.first_playlist = false;
                 let last = fetched.playlist.segments.last().map(|s| s.seq);
                 if let Some(seq) = last {
@@ -795,7 +888,7 @@ impl SessionRunner {
                 // BIGO 保护头是分片级属性，必须随任务带给 fetcher 还原。
                 job.bigo_web_protection = seg.bigo_web_protection;
                 // init / 尾片 / 世代都在入队时快照；跨拍收割后仍然准确。
-                job.init_url = self.cur_init_url.clone();
+                job.init_url = init_by_seq.get(&seg.seq).cloned().flatten();
                 job.generation = self.generation;
                 // 对齐参考：尾片是**整份清单的最后一条**，不是本拍最后一条新任务。
                 job.is_tail = playlist_last == Some(seg.seq);
@@ -828,7 +921,7 @@ impl SessionRunner {
                 let Some(permit) = self.gate.try_acquire() else {
                     still_pending.push_back(job);
                     // 许可已满：后面的也派不出去，整体留到下一拍
-                    still_pending.extend(pending_jobs.drain(..));
+                    still_pending.append(&mut pending_jobs);
                     break;
                 };
                 let fetcher = self.fetcher.clone();
@@ -881,7 +974,36 @@ impl SessionRunner {
     }
 
     /// 收割一个任务回报，更新账本并给出本拍统计。
-    fn handle_report(&mut self, report: JobReport) -> HarvestStats {
+    fn handle_init_failure(
+        &mut self,
+        seq: u64,
+        duration_ms: u64,
+        allow_retry: bool,
+        queued: &mut std::collections::HashSet<u64>,
+        pending_jobs: &mut std::collections::VecDeque<DownloadJob>,
+        retry_job: DownloadJob,
+    ) {
+        if self.failures.record_failure(seq) {
+            if self
+                .ordered
+                .skip_permanent(seq, duration_ms as f64 / 1000.0)
+            {
+                self.gaps.note_loss(1);
+            }
+            self.reorder.skip(seq);
+        } else if allow_retry {
+            queued.insert(seq);
+            pending_jobs.push_front(retry_job);
+        }
+    }
+
+    fn handle_report(
+        &mut self,
+        report: JobReport,
+        queued: &mut std::collections::HashSet<u64>,
+        pending_jobs: &mut std::collections::VecDeque<DownloadJob>,
+        allow_retry: bool,
+    ) -> HarvestStats {
         let mut stats = HarvestStats::default();
         if report.generation != self.generation {
             tracing::debug!(
@@ -894,6 +1016,8 @@ impl SessionRunner {
         }
         let seq = report.seq;
         let duration_ms = report.duration_ms;
+        let retry_job = report.job;
+        queued.remove(&seq);
         match report.outcome {
             SegmentOutcome::Downloaded { data, .. } => {
                 if let Some((url, bytes)) = report.init {
@@ -911,29 +1035,28 @@ impl SessionRunner {
                                 len = bytes.len(),
                                 "init 段不是合法 ISO BMFF，按获取失败处理"
                             );
-                            self.failures.record_failure(seq);
-                            if self
-                                .ordered
-                                .skip_permanent(seq, duration_ms as f64 / 1000.0)
-                            {
-                                self.gaps.note_loss(1);
-                            }
-                            self.reorder.skip(seq);
+                            self.handle_init_failure(
+                                seq,
+                                duration_ms,
+                                allow_retry,
+                                queued,
+                                pending_jobs,
+                                retry_job,
+                            );
                             stats.cdn_failures = stats.cdn_failures.saturating_add(1);
                             return stats;
                         }
                         None => {
-                            // 没有 moov 的媒体片写不进去：按普通下载失败处理，
-                            // 喂 CDN 失败线（参考 init 失败同样是 DownloadFailed）。
+                            // 没有 moov 的媒体片写不进去：按普通下载失败处理（共享重试预算）。
                             tracing::warn!(seq, url = %url, "init 段获取失败，分片按下载失败处理");
-                            self.failures.record_failure(seq);
-                            if self
-                                .ordered
-                                .skip_permanent(seq, duration_ms as f64 / 1000.0)
-                            {
-                                self.gaps.note_loss(1);
-                            }
-                            self.reorder.skip(seq);
+                            self.handle_init_failure(
+                                seq,
+                                duration_ms,
+                                allow_retry,
+                                queued,
+                                pending_jobs,
+                                retry_job,
+                            );
                             stats.cdn_failures = stats.cdn_failures.saturating_add(1);
                             return stats;
                         }
@@ -989,7 +1112,12 @@ impl SessionRunner {
                     }
                     self.reorder.skip(seq);
                 } else {
-                    // 普通下载失败（非永久）：降级为 debug，避免 403/重试风暴刷屏。
+                    // 非永久失败退回本地待派发队列：不赌下一轮清单还带它（DASH 增量清单
+                    // 或滑窗后的 HLS 里原片可能已经不在清单里，只在清单找就永远重试不到）。
+                    if allow_retry {
+                        queued.insert(seq);
+                        pending_jobs.push_front(retry_job);
+                    }
                     tracing::debug!(seq, reason = %reason, tail = report.is_tail, "分片下载失败(可重试)");
                 }
                 stats.cdn_failures = stats.cdn_failures.saturating_add(1);
@@ -1028,8 +1156,10 @@ impl SessionRunner {
         }
         while let Some(joined) = in_flight.join_next().await {
             let Ok(report) = joined else { continue };
-            queued.remove(&report.seq);
-            if self.handle_report(report).cancelled {
+            if self
+                .handle_report(report, queued, pending_jobs, false)
+                .cancelled
+            {
                 return Some(self.outcome_cancelled());
             }
         }
@@ -1055,7 +1185,40 @@ impl SessionRunner {
 mod playlist_guard_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{playlist_verify_due, url_host, PLAYLIST_JUMP_TOLERANCE};
+    use super::{
+        playlist_init_map, playlist_verify_due, renumber_action, url_host, RenumberAction,
+        PLAYLIST_JUMP_TOLERANCE, RENUMBER_REBASE_MIN_LAG,
+    };
+
+    #[test]
+    fn init_map_snapshots_per_segment_position() {
+        let p = vigilrec_media::m3u8::parse_media_playlist(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"a.mp4\"\n#EXTINF:2.0,\ns10.m4s\n#EXTINF:2.0,\ns11.m4s\n\
+#EXT-X-MAP:URI=\"b.mp4\"\n#EXTINF:2.0,\ns12.m4s\n#EXTINF:2.0,\ns13.m4s\n",
+            "https://cdn.example.com/",
+            None,
+        )
+        .unwrap();
+        let (map, cur) = playlist_init_map(&p, None);
+        assert_eq!(
+            map.get(&10).and_then(|v| v.as_deref()),
+            Some("https://cdn.example.com/a.mp4")
+        );
+        assert_eq!(
+            map.get(&11).and_then(|v| v.as_deref()),
+            Some("https://cdn.example.com/a.mp4")
+        );
+        assert_eq!(
+            map.get(&12).and_then(|v| v.as_deref()),
+            Some("https://cdn.example.com/b.mp4")
+        );
+        assert_eq!(
+            map.get(&13).and_then(|v| v.as_deref()),
+            Some("https://cdn.example.com/b.mp4")
+        );
+        assert_eq!(cur.as_deref(), Some("https://cdn.example.com/b.mp4"));
+    }
 
     #[test]
     fn url_host_strips_scheme_and_path() {
@@ -1085,5 +1248,46 @@ mod playlist_guard_tests {
         assert!(!playlist_verify_due(Some(100), 90, 60_000, 60_500));
         // 首轮没有基线，不复核。
         assert!(!playlist_verify_due(None, 1, 0, 60_000));
+    }
+
+    #[test]
+    fn renumber_keeps_watermark_when_edge_window_only_lags() {
+        // stripchat 实测：换边缘后新窗口末尾恰等于已写水位，不应重定基
+        assert_eq!(
+            renumber_action(858, Some(858), Some(859)),
+            RenumberAction::KeepWatermark
+        );
+        assert_eq!(
+            renumber_action(965, Some(965), Some(966)),
+            RenumberAction::KeepWatermark
+        );
+        // 落后少量（窗口略旧）也保留水位等追平
+        assert_eq!(
+            renumber_action(850, Some(858), Some(859)),
+            RenumberAction::KeepWatermark
+        );
+        // 新边缘已含未写的新序号，更不需要重置
+        assert_eq!(
+            renumber_action(870, Some(858), Some(859)),
+            RenumberAction::KeepWatermark
+        );
+        // 编号体系真的大幅回退 → 重定基
+        assert_eq!(
+            renumber_action(100, Some(858), Some(859)),
+            RenumberAction::Rebaseline
+        );
+        assert_eq!(
+            renumber_action(858 - RENUMBER_REBASE_MIN_LAG - 1, Some(858), Some(859)),
+            RenumberAction::Rebaseline
+        );
+        // 无 last_written 时退回 reorder.next_seq 推断水位
+        assert_eq!(
+            renumber_action(50, None, Some(100)),
+            RenumberAction::Rebaseline
+        );
+        assert_eq!(
+            renumber_action(99, None, Some(100)),
+            RenumberAction::KeepWatermark
+        );
     }
 }

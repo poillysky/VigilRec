@@ -30,11 +30,19 @@ pub async fn account_state(
                 duocai::DuoCai::token_state(ctx).await?
             };
             apply_token_state(&mut snap, &st);
-            if platform == "baoyu" && snap.kind == "guest" {
-                snap.detail = format!(
-                    "今日已换号 {} 次",
-                    crate::adapters::baoyu::today_reswitch_count()
-                );
+            if platform == "baoyu" {
+                if snap.kind == "member" || snap.kind == "guest" {
+                    if let Some(p) = Baoyu::account_profile(ctx, st.active).await {
+                        snap.member_expire_at = p.expire_at;
+                        snap.member_days = p.vip_days;
+                        snap.is_vip = p.is_vip;
+                        snap.view_times = p.view_times;
+                    }
+                }
+                if snap.kind == "guest" {
+                    snap.detail =
+                        format!("换号 {} 次", crate::adapters::baoyu::today_reswitch_count());
+                }
             }
         }
         "pandatv" => {
@@ -86,7 +94,7 @@ fn apply_token_state(snap: &mut AccountSnapshot, st: &TokenState) {
         "member" => {
             snap.is_login = true;
             snap.kind = "member".into();
-            snap.label = "会员已登录".into();
+            snap.label = "账号已登录".into();
         }
         "guest" => {
             snap.is_login = true;
@@ -108,7 +116,7 @@ pub async fn account_login(ctx: &AdapterCtx, platform: &str) -> Result<LoginOutc
             Ok(LoginOutcome {
                 ok,
                 message: if ok {
-                    "会员登录成功，token 已缓存复用".into()
+                    "账号登录成功，token 已缓存复用".into()
                 } else {
                     "登录未成功".into()
                 },

@@ -114,6 +114,8 @@ pub enum NetError {
     Proxy(String),
     #[error("限流等待被取消: {0}")]
     RateLimited(String),
+    #[error("响应体超过上限: {max} 字节")]
+    BodyTooLarge { max: usize },
 }
 
 impl NetError {
@@ -165,6 +167,23 @@ impl HttpResponse {
 #[async_trait::async_trait]
 pub trait HttpClient: Send + Sync {
     async fn get(&self, url: &str, headers: &Headers) -> Result<HttpResponse, NetError>;
+
+    /// 带上限的 GET：响应体超过 `max_bytes` 立即中止，返回 [`NetError::BodyTooLarge`]。
+    ///
+    /// 默认实现读完再判（给 mock 用；`NetClient` 覆盖成真的流式截止）。
+    async fn get_limited(
+        &self,
+        url: &str,
+        headers: &Headers,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, NetError> {
+        let resp = self.get(url, headers).await?;
+        if resp.body.len() > max_bytes {
+            return Err(NetError::BodyTooLarge { max: max_bytes });
+        }
+        Ok(resp)
+    }
+
     async fn post(
         &self,
         url: &str,
@@ -377,6 +396,22 @@ impl NetClient {
         }))
     }
 
+    /// 同 `get_limited`，但**不跟随重定向**（返回 3xx + Location）。
+    ///
+    /// 供用户可控 URL（如 `/api/cover?u=`）逐跳校验目标后再取下一跳，防止公网
+    /// URL 302 到 `127.0.0.1` / 内网绕过 SSRF 防护。
+    pub async fn get_limited_no_redirect(
+        &self,
+        url: &str,
+        headers: &Headers,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, NetError> {
+        let req =
+            apply_headers(self.inner.get(url), headers).redirect(wreq::redirect::Policy::none());
+        let r = self.execute(req, url, true).await?;
+        read_limited_body(r, url, max_bytes).await
+    }
+
     /// 把全局腿客户端钉到某个平台，使请求走平台分组令牌桶（08§5.3）。
     ///
     /// 不修改 `LegRegistry` 里的共享实例——那会把 A 房间的平台键污染到 B 房间；
@@ -587,7 +622,7 @@ impl NetClient {
                     if retryable_status && idempotent && attempt < max_attempts {
                         let backoff = jitter_backoff(attempt);
                         tracing::warn!(
-                            url = %vigilrec_config::security::strip_userinfo(url),
+                            url = %vigilrec_config::security::redact_url(url),
                             status,
                             attempt,
                             backoff_ms = backoff.as_millis() as u64,
@@ -609,7 +644,7 @@ impl NetClient {
                     if e.is_retryable() && idempotent && attempt < max_attempts {
                         let backoff = jitter_backoff(attempt);
                         tracing::warn!(
-                            url = %vigilrec_config::security::strip_userinfo(url),
+                            url = %vigilrec_config::security::redact_url(url),
                             error = %e,
                             attempt,
                             backoff_ms = backoff.as_millis() as u64,
@@ -652,7 +687,7 @@ impl NetClient {
         match self.execute_once(&self.inner, req, url).await {
             Err(NetError::EchHandshake(detail)) => {
                 if let (Some(base), Some(retry)) = (self.ech_base.as_deref(), fallback) {
-                    let safe = vigilrec_config::security::strip_userinfo(url);
+                    let safe = vigilrec_config::security::redact_url(url);
                     tracing::warn!(
                         url = %safe,
                         error = %detail,
@@ -704,7 +739,7 @@ impl NetClient {
                 {
                     ech.evict(host).await;
                 }
-                let safe = vigilrec_config::security::strip_userinfo(url);
+                let safe = vigilrec_config::security::redact_url(url);
                 match fallback {
                     Some(retry) => {
                         tracing::warn!(
@@ -730,7 +765,7 @@ impl NetClient {
     ) -> NetError {
         // URL 里可能带 user:pass@（代理腿/鉴权 URL），错误串会一路进日志与
         // 告警 detail，先剥 userinfo（22§135）。
-        let safe = vigilrec_config::security::strip_userinfo(url);
+        let safe = vigilrec_config::security::redact_url(url);
         let detail = format!("{safe} ← {err_text}");
         if is_ech_leg {
             NetError::EchHandshake(detail)
@@ -849,6 +884,44 @@ fn apply_headers(mut req: wreq::RequestBuilder, headers: &Headers) -> wreq::Requ
     req
 }
 
+/// 流式读取响应体并施加字节上限（`get_limited` / `get_limited_no_redirect` 共用）。
+async fn read_limited_body(
+    r: wreq::Response,
+    url: &str,
+    max_bytes: usize,
+) -> Result<HttpResponse, NetError> {
+    use futures::StreamExt;
+    let status = r.status().as_u16();
+    let mut out_headers: Headers = Vec::new();
+    for (k, v) in r.headers().iter() {
+        out_headers.push((k.as_str().to_string(), v.to_str().unwrap_or("").to_string()));
+    }
+    if let Some(len) = r.content_length() {
+        if len > max_bytes as u64 {
+            return Err(NetError::BodyTooLarge { max: max_bytes });
+        }
+    }
+    let mut body = Vec::new();
+    let mut stream = r.bytes_stream();
+    while let Some(item) = stream.next().await {
+        let chunk = item.map_err(|e| {
+            // URL 可能带签名 query（`?sign=...`），错误串会进日志/负缓存/前端，
+            // 必须走 redact_url 脱敏。
+            let safe = vigilrec_config::security::redact_url(url);
+            NetError::Request(format!("读响应体失败 {safe} ← {}", format_send_error(&e)))
+        })?;
+        if body.len() + chunk.len() > max_bytes {
+            return Err(NetError::BodyTooLarge { max: max_bytes });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(HttpResponse {
+        status,
+        body,
+        headers: out_headers,
+    })
+}
+
 async fn to_resp(r: wreq::Response) -> Result<HttpResponse, NetError> {
     let status = r.status().as_u16();
     let mut out_headers: Headers = Vec::new();
@@ -874,6 +947,17 @@ impl HttpClient for NetClient {
         // GET 幂等，允许请求级重试。
         let req = apply_headers(self.inner.get(url), headers);
         to_resp(self.execute(req, url, true).await?).await
+    }
+
+    async fn get_limited(
+        &self,
+        url: &str,
+        headers: &Headers,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, NetError> {
+        let req = apply_headers(self.inner.get(url), headers);
+        let r = self.execute(req, url, true).await?;
+        read_limited_body(r, url, max_bytes).await
     }
 
     async fn post(
@@ -1310,7 +1394,11 @@ mod tests {
         let ech = NetClient::classify_send_error(true, false, "TLS handshake failure", url);
         assert!(matches!(ech, NetError::EchHandshake(_)));
         let text = ech.to_string();
-        assert!(text.contains("ech.example/path?token=abc"), "实际: {text}");
+        assert!(text.contains("ech.example/path?…"), "实际: {text}");
+        assert!(
+            !text.contains("token=abc"),
+            "query 里的 token 也必须被抹掉: {text}"
+        );
         assert!(!text.contains("user:secret"), "userinfo 必须被剥离: {text}");
         assert!(!text.contains("secret@"), "userinfo 必须被剥离: {text}");
         assert!(text.contains("TLS handshake failure"));

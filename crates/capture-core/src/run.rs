@@ -7,7 +7,7 @@
 //! | 动因 | 标志 | 语义 | 收尾后 |
 //! |---|---|---|---|
 //! | 阈值切分（写满了） | [`SplitReason::Threshold`] | 这个文件到了 `max_duration` / `max_size_mb`，流本身还是连续的 | part 封口留 staging，等合并；**run 未结束** |
-//! | 流不连续（换轨/换 init） | [`SplitReason::Discontinuity`] | `EXT-X-DISCONTINUITY` 或 `EXT-X-MAP` 变了，时间轴接不上 | 也是新 part，但**必须切断合并组** |
+//! | 流不连续（真换轨/换编码） | [`SplitReason::Discontinuity`] | 编码/画幅真变了（BIGO 编码变化 / Agora 换轨）；HLS 清单的 `EXT-X-DISCONTINUITY` 只是时间戳重置，不在此列（继续同 part） | 也是新 part，但**必须切断合并组** |
 //! | 断流/停止 | [`SplitReason::Interrupted`] | run 真正结束 | 触发合并清理 |
 //!
 //! 前两种都要开新 part，但**只有第二种必须强制分组**：阈值切分的两个 part 时间轴是
@@ -259,8 +259,8 @@ impl PartFile {
     ///
     /// 判据三条，全部满足才连续：
     ///
-    /// 1. `self` 不是 rollover（`EXT-X-DISCONTINUITY` / `EXT-X-MAP` 变化封口的
-    ///    part **自身**时间轴相对前一片有跳变，直拼会让播放器「边播边停」；
+    /// 1. `self` 不是 rollover（真换轨/换编码封口的 part **自身**时间轴相对
+    ///    前一片有跳变，直拼会让播放器「边播边停」；
     ///    注意只判 `self`——rollover 之后跟着的普通 part 与前一片是连续的，
     ///    若连 `next.rollover` 也判不连续，rollover 会把自己后面那一片也
     ///    切成孤立组，产出大量 1 片小组）；

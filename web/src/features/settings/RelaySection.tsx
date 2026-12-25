@@ -13,14 +13,12 @@ const RELAY_FIELDS: ConfigField[] = [
     path: 'relay.public_url',
     label: '对外访问地址',
     kind: 'text',
-    hint: '可选',
     placeholder: 'https://example.com',
   },
   {
     path: 'relay.bind',
     label: '独立监听地址',
     kind: 'text',
-    hint: '留空随机端口',
     placeholder: '127.0.0.1:0',
   },
 ]

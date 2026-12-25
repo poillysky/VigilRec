@@ -169,12 +169,142 @@ pub fn normalize_args_video_only_with_tag(
 /// 触发整段重编码甚至超时。TS 包固定 188 字节、同步字节 `0x47`。
 fn looks_like_mpegts(path: &Path) -> bool {
     use std::io::Read;
-    let mut buf = [0u8; 188 * 3];
+    // 64KiB：ID3v2 前导可能大于 1KiB，只读 1KiB 会扫不到后面的 TS 同步字节。
+    let mut buf = vec![0u8; 64 * 1024];
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
     let n = f.read(&mut buf).unwrap_or(0);
-    n >= 188 && buf[0] == 0x47 && (n < 376 || buf[188] == 0x47) && (n < 564 || buf[376] == 0x47)
+    if n < 188 {
+        return false;
+    }
+    mpegts_start_index(&buf[..n]).is_some()
+}
+
+/// 找 MPEG-TS 起始偏移：跳过前导 ID3v2 标签，兼容 192 字节（每包前 4 字节时戳）格式。
+fn mpegts_start_index(buf: &[u8]) -> Option<usize> {
+    let n = buf.len();
+    if n < 188 {
+        return None;
+    }
+    let start = if n >= 10 && &buf[..3] == b"ID3" {
+        let size = (usize::from(buf[6] & 0x7f) << 21)
+            | (usize::from(buf[7] & 0x7f) << 14)
+            | (usize::from(buf[8] & 0x7f) << 7)
+            | usize::from(buf[9] & 0x7f);
+        (10 + size + if buf[5] & 0x10 != 0 { 10 } else { 0 }).min(n)
+    } else {
+        0
+    };
+    (start..n.min(start + 192)).find(|&i| {
+        buf[i] == 0x47
+            && ((i + 188 >= n || buf[i + 188] == 0x47) && (i + 376 >= n || buf[i + 376] == 0x47)
+                || (i + 192 < n && buf[i + 192] == 0x47 && (i + 384 >= n || buf[i + 384] == 0x47)))
+    })
+}
+
+/// TS 包步长：188 标准；192（M2TS，每包前 4 字节时戳）按同步字节间距判定。
+fn mpegts_stride(buf: &[u8], start: usize) -> usize {
+    if start + 192 < buf.len() && buf[start + 192] == 0x47 {
+        192
+    } else {
+        188
+    }
+}
+
+/// TS 的音频轨是否需要 `aac_adtstoasc`（仅 ADTS AAC stream_type=0x0f）。
+///
+/// Agora 实时 TS 的音轨是 Opus（stream_type=0x06 + registration descriptor），
+/// 强行套 `aac_adtstoasc` 会让 ffmpeg 直接报 codec 不支持、remux 失败。这里
+/// 按 PAT/PMT 里的真实 stream_type 判断；找不到节目表时保守回落旧行为。
+fn ts_audio_needs_adts_bsf(path: &Path) -> bool {
+    use std::io::Read;
+    if !looks_like_mpegts(path) {
+        return false;
+    }
+    let mut buf = vec![0u8; 1024 * 1024];
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return true;
+    };
+    let n = f.read(&mut buf).unwrap_or(0);
+    let Some(start) = mpegts_start_index(&buf[..n]) else {
+        return true;
+    };
+    let mut pmt_pid: Option<u16> = None;
+    let stride = mpegts_stride(&buf[..n], start);
+    let mut off = start;
+    while off + 188 <= n {
+        let pkt = &buf[off..off + 188];
+        if pkt[0] != 0x47 {
+            break;
+        }
+        let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
+        let pusi = pkt[1] & 0x40 != 0;
+        let afc = (pkt[3] >> 4) & 0x03;
+        if pusi && (pid == 0 || Some(pid) == pmt_pid) && afc & 0x01 != 0 {
+            let mut p = 4usize;
+            if afc & 0x02 != 0 {
+                if 4 + 1 > pkt.len() {
+                    break;
+                }
+                p += 1 + usize::from(pkt[4]);
+            }
+            if p < pkt.len() {
+                let pl = &pkt[p..];
+                let pointer = usize::from(pl[0]);
+                let sec_start = 1 + pointer;
+                if sec_start < pl.len() {
+                    let sec = &pl[sec_start..];
+                    if pid == 0 && sec.len() >= 8 && sec[0] == 0x00 {
+                        let section_len =
+                            ((usize::from(sec[1] & 0x0f) << 8) | usize::from(sec[2])) + 3;
+                        let end = section_len.min(sec.len());
+                        let mut i = 8usize;
+                        while i + 4 <= end.saturating_sub(4) {
+                            let prog = (u16::from(sec[i]) << 8) | u16::from(sec[i + 1]);
+                            let pid2 = (u16::from(sec[i + 2] & 0x1f) << 8) | u16::from(sec[i + 3]);
+                            if prog != 0 {
+                                pmt_pid = Some(pid2);
+                                break;
+                            }
+                            i += 4;
+                        }
+                    } else if Some(pid) == pmt_pid && sec.len() >= 12 && sec[0] == 0x02 {
+                        let section_len =
+                            ((usize::from(sec[1] & 0x0f) << 8) | usize::from(sec[2])) + 3;
+                        let end = section_len.min(sec.len());
+                        let prog_info_len =
+                            (usize::from(sec[10] & 0x0f) << 8) | usize::from(sec[11]);
+                        let mut i = 12usize.saturating_add(prog_info_len);
+                        let mut saw_non_aac_audio = false;
+                        while i + 5 <= end.saturating_sub(4) {
+                            let st = sec[i];
+                            let es_len =
+                                (usize::from(sec[i + 3] & 0x0f) << 8) | usize::from(sec[i + 4]);
+                            let next = i.saturating_add(5).saturating_add(es_len);
+                            if next > end.saturating_sub(4) {
+                                break;
+                            }
+                            if st == 0x0f {
+                                return true;
+                            }
+                            if st == 0x06 || st == 0x03 || st == 0x04 {
+                                saw_non_aac_audio = true;
+                            }
+                            i = next;
+                        }
+                        if saw_non_aac_audio {
+                            return false;
+                        }
+                        // PMT 已解析但没有 ADTS AAC 音频：无需 AAC bsf。
+                        return false;
+                    }
+                }
+            }
+        }
+        off += stride;
+    }
+    true
 }
 
 /// 归零参数的可变部分只有 `-movflags`：`compressed` 口径要 `+faststart`（普通 mp4），
@@ -192,7 +322,7 @@ fn normalize_args_with_movflags(
         output,
         video_tag,
         movflags,
-        with_audio && looks_like_mpegts(input),
+        with_audio && ts_audio_needs_adts_bsf(input),
         with_audio,
     )
 }
@@ -447,9 +577,18 @@ pub fn remux_args(input: &Path, output: &Path) -> Vec<String> {
         "-video_track_timescale".into(),
         VIDEO_TIMESCALE.to_string(),
     ];
-    if looks_like_mpegts(input) {
+    let out_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if matches!(out_ext.as_str(), "mp4" | "mov") && ts_audio_needs_adts_bsf(input) {
         // 同 normalize：仅 TS/ADTS AAC 源 `-c copy` 进 mp4 需要转 ASC 头。
         args.extend(["-bsf:a".into(), "aac_adtstoasc".into()]);
+    }
+    if matches!(out_ext.as_str(), "mp4" | "mov") {
+        // 归档成品统一 faststart：moov 前置、音视频索引正常，可直接快速起播。
+        args.extend(["-movflags".into(), "+faststart".into()]);
     }
     // **必须显式钉 muxer**：只写 `-movflags +faststart` 时 ffmpeg 按**输入流**
     // 选封装，FLV 进 → FLV 出（`remux.mp4` 里装的还是 `FLV\x01`，播放器按 mp4
@@ -473,6 +612,7 @@ fn muxer_args(output: &Path) -> Vec<String> {
         "mp4" => "mp4",
         "mov" => "mov",
         "flv" => "flv",
+        "ts" => "mpegts",
         _ => return Vec::new(),
     };
     vec!["-f".into(), name.into()]
@@ -1046,6 +1186,78 @@ mod tests {
             !contains_pair(&args, "-bsf:a", "aac_adtstoasc"),
             "MP4/Opus 归一化不能带 AAC bsf：{args:?}"
         );
+    }
+
+    #[test]
+    fn ts_audio_bsf_only_for_adts_aac_not_opus() {
+        fn packet(pid: u16, payload: &[u8]) -> Vec<u8> {
+            let mut p = vec![0xffu8; 188];
+            p[0] = 0x47;
+            p[1] = ((pid >> 8) as u8 & 0x1f) | 0x40;
+            p[2] = pid as u8;
+            p[3] = 0x10;
+            p[4..4 + payload.len()].copy_from_slice(payload);
+            p
+        }
+        let pat = [
+            0u8, 0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xf0, 0x00, 0, 0, 0, 0,
+        ];
+        let build = |stream_type: u8| -> Vec<u8> {
+            let mut pmt = vec![
+                0u8,
+                0x02,
+                0xb0,
+                0x12,
+                0x00,
+                0x01,
+                0xc1,
+                0x00,
+                0x00,
+                0xe1,
+                0x00,
+                0xf0,
+                0x00,
+                stream_type,
+                0xe1,
+                0x01,
+                0xf0,
+                0x00,
+                0,
+                0,
+                0,
+                0,
+            ];
+            let _ = &mut pmt;
+            let mut out = packet(0, &pat);
+            out.extend_from_slice(&packet(0x1000, &pmt));
+            out
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let aac = dir.path().join("aac.ts");
+        std::fs::write(&aac, build(0x0f)).unwrap();
+        assert!(ts_audio_needs_adts_bsf(&aac), "ADTS AAC 仍需 aac_adtstoasc");
+        let opus = dir.path().join("opus.ts");
+        std::fs::write(&opus, build(0x06)).unwrap();
+        assert!(
+            !ts_audio_needs_adts_bsf(&opus),
+            "TS+Opus 绝不能套 aac_adtstoasc"
+        );
+    }
+
+    #[test]
+    fn looks_like_mpegts_skips_id3_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("id3.ts");
+        let mut bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut ts = vec![0u8; 188 * 3];
+        ts[0] = 0x47;
+        ts[188] = 0x47;
+        ts[376] = 0x47;
+        bytes.extend_from_slice(&ts);
+        std::fs::write(&p, bytes).unwrap();
+        assert!(looks_like_mpegts(&p), "ID3 前导的 TS 也要认出来");
+        let args = normalize_args(&p, Path::new("out.mp4"));
+        assert!(contains_pair(&args, "-bsf:a", "aac_adtstoasc"));
     }
 
     /// 缺音轨降级：纯视频归一化只映射视频轨、不映射音频、不带 AAC bsf。

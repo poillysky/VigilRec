@@ -63,21 +63,10 @@ pub(super) struct RunCtx<'a> {
 ///
 /// 只决定**临时文件**的扩展名；归档容器的最终判定在 finalize（嗅探真实字节）。
 /// 纯函数，单测覆盖全部 `StreamPlan` 变体。
-fn staging_container_for(plan: &StreamPlan) -> &'static str {
-    match plan {
-        StreamPlan::Flv(_) => "flv",
-        StreamPlan::Direct(direct) => match direct.container {
-            vigilrec_sources::Container::Ts => "ts",
-            _ => "mp4",
-        },
-        StreamPlan::Hls(_) | StreamPlan::Dash(_) | StreamPlan::WebRtc(_) => "mp4",
-        // RTMP 由 ffmpeg 产出 mpegts，落盘为 `.ts`（收尾 -c copy 换 mp4）。
-        StreamPlan::Rtmp(_) => "ts",
-        // BIGO 原生直接封装 MPEG-TS，天然就是 `.ts`。
-        StreamPlan::Native(_) => "ts",
-        // 分轨同样每路一个 MPEG-TS 文件。
-        StreamPlan::NativeGuest(_) => "ts",
-    }
+fn staging_container_for(_plan: &StreamPlan) -> &'static str {
+    // 全部平台统一以 MPEG-TS 作为 staging 热落盘容器：单一可见文件、append-only、
+    // 崩溃恢复只需对齐 188 字节整包；归档时统一零转码 remux 成 faststart MP4。
+    "ts"
 }
 
 impl Engine {
@@ -557,8 +546,10 @@ impl Engine {
                 return Err(source_error_end(&e, format!("解析失败：{e}")));
             }
         };
-        // 解析成功：上游连续失败计数清零（后续若会话失败是另一类问题）。
-        self.rooms.reset_resolve_fail(room_id);
+        // 解析成功只代表拿到地址，不代表能录到流（RTMP 常见「拿得到 URL 但 6 轮空流
+        // rtmp_idle」）。这里不清零软失败计数：否则每次重开 streak 都回到 1，永远升不到
+        // 调度器的 60s→120s→240s→300s 指数退避。留到「真正录到媒体正常收尾」（run 外层
+        // Ok 分支）或「确认离线」时才清零。
         self.runtime.update(room_id, |v: &mut RoomRuntimeView| {
             v.stream_plan = Some(plan_tag(&plan));
         });
@@ -668,13 +659,17 @@ impl Engine {
                 staging_container,
             )
         };
-        if let Err(e) = std::fs::create_dir_all(&paths.dir) {
-            return Err(StreamEnd::storage(
-                MediaEnd::Fatal,
-                "io_failed",
-                format!("创建会话目录失败 {}: {e}", paths.dir.display()),
-            )
-            .with_recovery(Recovery::PausePermanent));
+        // WebRTC（Agora）实时封装的 `.ts` 分片由 Agora TS hub 在首帧写入时
+        // 创建日期目录；这里提前建会在首帧前留下空壳目录。
+        if !matches!(&plan, StreamPlan::WebRtc(_)) {
+            if let Err(e) = std::fs::create_dir_all(&paths.dir) {
+                return Err(StreamEnd::storage(
+                    MediaEnd::Fatal,
+                    "io_failed",
+                    format!("创建会话目录失败 {}: {e}", paths.dir.display()),
+                )
+                .with_recovery(Recovery::PausePermanent));
+            }
         }
 
         self.metrics.room_started();
@@ -803,6 +798,20 @@ impl Engine {
                     }
                 } else {
                     tracing::debug!(room_id, context = %end.message, "0 字节会话，跳过 finalize 直接退避");
+                    // 会话目录可能只剩空壳目录（例如 Agora 中途失败后中间产物已清，
+                    // 或 0 字节会话）：不进 finalize 就没人清，文件页会挂着空平台/房间
+                    // 目录。自日期目录向上清到该 staging 根为止。
+                    if let Err(e) = vigilrec_capture::prune_empty_dirs(
+                        &paths.dir,
+                        layout.staging_root_of(&paths.dir),
+                    ) {
+                        tracing::debug!(
+                            room_id,
+                            dir = %paths.dir.display(),
+                            error = %e,
+                            "0 字节会话清理空目录失败"
+                        );
+                    }
                 }
                 // 类别已由产生点给出（`end.kind`），这里不再按码反查。
                 // 只有「媒体层没流了」需要重探平台：算正常下播还是真故障，

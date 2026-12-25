@@ -6,8 +6,8 @@
 //!
 //! 分帧规则（abridged）：
 //!
-//! - 长度 < 127：单字节表示长度。
-//! - 长度 ≥ 127：首字节 `0x7f`，后跟 **3 字节小端**长度。
+//! - 长度 < 127：单字节表示**载荷字节数 ÷ 4**（abridged 的长度单位是 4 字节字数）。
+//! - 字数 ≥ 127：首字节 `0x7f`，后跟 **3 字节小端字数**。
 //!
 //! **载荷长度必须是 4 的倍数**，这不是分帧要求而是 MTProto 的要求
 //! （加密块按 16 字节对齐，明文按 4 字节对齐）。分帧层不补齐——补齐是
@@ -97,14 +97,16 @@ impl Frame {
     /// 编码成线上字节（不含传输声明）。
     pub fn encode(&self) -> Vec<u8> {
         let len = self.payload.len();
+        debug_assert_eq!(len % 4, 0, "abridged 载荷长度必须是 4 的倍数（当前 {len}）");
+        // abridged 的长度按「4 字节字数」计（官方：packet length / 4）。
+        let words = len / 4;
         let mut out = Vec::with_capacity(len + 4);
-        if len < 127 {
-            out.push(u8::try_from(len).unwrap_or(127));
+        if words < 127 {
+            out.push(u8::try_from(words).unwrap_or(127));
         } else {
             out.push(0x7f);
-            let l = u32::try_from(len).unwrap_or(u32::MAX);
-            let b = l.to_le_bytes();
-            out.extend_from_slice(&b[..3]);
+            let w = u32::try_from(words).unwrap_or(u32::MAX);
+            out.extend_from_slice(&w.to_le_bytes()[..3]);
         }
         out.extend_from_slice(&self.payload);
         out
@@ -120,13 +122,16 @@ pub fn decode_frame(buf: &[u8]) -> Result<Option<(Frame, usize)>, TransportError
         return Ok(None);
     };
     let (len, header) = if first < 127 {
-        (usize::from(first), 1usize)
+        (usize::from(first) * 4, 1usize)
     } else if first == 0x7f {
         if buf.len() < 4 {
             return Ok(None);
         }
         let l = u32::from_le_bytes([buf[1], buf[2], buf[3], 0]);
-        (usize::try_from(l).unwrap_or(usize::MAX), 4usize)
+        (
+            usize::try_from(l).unwrap_or(usize::MAX).saturating_mul(4),
+            4usize,
+        )
     } else {
         // 0x7e / 0x7f 之外的首字节 ≥127 是非法长度（abridged 没有三字节以上的分支）。
         return Err(TransportError::FrameTooLarge {
@@ -218,27 +223,30 @@ mod tests {
     #[test]
     fn short_frame_uses_one_length_byte() {
         let f = Frame::new(vec![1, 2, 3, 4]);
-        assert_eq!(f.encode(), vec![4, 1, 2, 3, 4]);
+        // 载荷 4 字节 = 1 个 4 字节字数 → 长度字节是 1，不是 4。
+        assert_eq!(f.encode(), vec![1, 1, 2, 3, 4]);
     }
 
     #[test]
     fn long_frame_uses_three_length_bytes() {
-        let f = Frame::new(vec![0u8; 300]);
+        let f = Frame::new(vec![0u8; 600]);
         let enc = f.encode();
         assert_eq!(enc[0], 0x7f);
-        assert_eq!(enc[1..4], [0x2c, 0x01, 0x00]);
-        assert_eq!(enc.len(), 4 + 300);
+        // 600 / 4 = 150 = 0x96
+        assert_eq!(enc[1..4], [0x96, 0x00, 0x00]);
+        assert_eq!(enc.len(), 4 + 600);
     }
 
     #[test]
     fn boundary_126_stays_short_and_127_goes_long() {
-        assert_eq!(Frame::new(vec![0u8; 126]).encode()[0], 126);
-        assert_eq!(Frame::new(vec![0u8; 127]).encode()[0], 0x7f);
+        // 字数 126 = 504 字节；字数 127 = 508 字节。
+        assert_eq!(Frame::new(vec![0u8; 504]).encode()[0], 126);
+        assert_eq!(Frame::new(vec![0u8; 508]).encode()[0], 0x7f);
     }
 
     #[test]
     fn decode_returns_none_until_the_whole_frame_arrives() {
-        let f = Frame::new(vec![9u8; 10]);
+        let f = Frame::new(vec![9u8; 12]);
         let enc = f.encode();
         assert_eq!(decode_frame(&enc[..3]).expect("不报错"), None);
         assert_eq!(decode_frame(&[]).expect("不报错"), None);
@@ -268,7 +276,7 @@ mod tests {
     #[test]
     fn decode_rejects_an_oversized_declaration() {
         let mut buf = vec![0x7f];
-        let l = u32::try_from(MAX_FRAME_BYTES + 1).expect("放得下");
+        let l = u32::try_from(MAX_FRAME_BYTES / 4 + 1).expect("放得下");
         buf.extend_from_slice(&l.to_le_bytes()[..3]);
         let err = decode_frame(&buf).expect_err("应该报错");
         assert!(matches!(err, TransportError::FrameTooLarge { .. }));
@@ -276,8 +284,8 @@ mod tests {
 
     #[test]
     fn decode_consumes_exactly_one_frame() {
-        let a = Frame::new(vec![1u8; 5]);
-        let b = Frame::new(vec![2u8; 5]);
+        let a = Frame::new(vec![1u8; 4]);
+        let b = Frame::new(vec![2u8; 4]);
         let mut buf = a.encode();
         buf.extend_from_slice(&b.encode());
         let (first, used) = decode_frame(&buf).expect("不报错").expect("够长");

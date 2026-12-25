@@ -94,7 +94,7 @@ pub const HOST_DEFAULT: &str = "https://stripchat.com";
 /// referer/origin 用的根域（对齐 girlscam `request()`：CloudFront 对 `zh.` 子域的
 /// Referer/Origin 直接回 404 空页，这也是之前 stripchat「未解析/网络错误」的根因）。
 /// 若配置把 host 指到子域（如 `zh.stripchat.com`），这里仍剥到根域 `https://stripchat.com`。
-fn sc_ref_host(ctx: &AdapterCtx) -> String {
+pub(crate) fn sc_ref_host(ctx: &AdapterCtx) -> String {
     let host = sc_host(ctx);
     match host.split_once("://") {
         Some((scheme, rest)) => {
@@ -269,6 +269,9 @@ struct CamModel {
     preview_url_full: String,
     #[serde(rename = "previewUrlThumbSmall")]
     preview_url: String,
+    /// 主播头像（离线候选无直播封面时用它兜底）。
+    #[serde(rename = "avatarUrl")]
+    avatar_url: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -561,10 +564,19 @@ impl SourceAdapter for Stripchat {
             }
             Err(e) => return Err(e),
         };
-        // 404/410 或精确错误体 = 账号不存在/已删号 → `NotFound`（终态）：编排层会摘掉该
-        // 房间并停止轮询，不再把它当「上游协议/结构变化」每轮报红。
+        // broadcasts 404/410 不一定是删号：离线/隐藏主播也会 404（实测 username
+        // `476952`：`user-ids` 返回 id，但 `broadcasts` 404）。用 `user-ids` 复核：
+        // 账号仍在 → `Offline`（保持监控等待开播）；`user-ids` 也明确不存在 →
+        // `NotFound` 终态（编排层摘房间）。
         let Some(item) = item else {
-            return Ok(Probe::offline(username, LiveStatus::NotFound));
+            return match lookup_user_id(ctx, &username).await {
+                Ok(Some(_)) => Ok(Probe::offline(username, LiveStatus::Offline)),
+                Ok(None) => Ok(Probe::offline(username, LiveStatus::NotFound)),
+                Err(e) => {
+                    tracing::debug!(error = %e, "stripchat user-ids 复核失败，落 unknown");
+                    Ok(Probe::offline(username, LiveStatus::Unknown))
+                }
+            };
         };
 
         let uid = item.model_id.or(known_id).unwrap_or(0);
@@ -1297,6 +1309,93 @@ pub async fn lookup_user_id(ctx: &AdapterCtx, room_url: &str) -> Result<Option<i
         .ok_or_else(|| SourceError::Upstream("user-ids 响应缺 id 字段".into()))
 }
 
+/// 候选搜索兜底：按输入（用户名或房间 URL）精确查主播，离线也可命中。
+///
+/// 返回 `(当前用户名, 是否在播, 封面)`；`None` 表示平台明确查无此人。
+/// 在线列表搜不到时用它把离线主播补成一条候选（添加后保持监控等待开播）。
+pub(crate) async fn lookup_candidate(
+    ctx: &AdapterCtx,
+    input: &str,
+) -> Result<Option<(String, bool, Option<String>)>, SourceError> {
+    let username = sc_username(input)?;
+    let (name, is_live, model_id, item_cover) = match fetch_broadcast(ctx, &username).await? {
+        Some(it) => {
+            let name = if it.username.trim().is_empty() {
+                username.clone()
+            } else {
+                it.username.trim().to_string()
+            };
+            let cover = Some(it.preview_url.clone()).filter(|s| !s.trim().is_empty());
+            (name, it.is_live, it.model_id, cover)
+        }
+        None => {
+            // broadcasts 404：离线/隐藏主播仍可能账号存在（见 probe 同口径复核）。
+            match lookup_user_id(ctx, &username).await? {
+                Some(id) => (username.clone(), false, Some(id), None),
+                None => return Ok(None),
+            }
+        }
+    };
+    let mut cover = item_cover;
+    if cover.is_none() {
+        // 离线/隐藏主播没有直播封面：cam 的 `user.user.avatarUrl` 是主播头像图，
+        // 不在线时用它兜底（在线但不在当前分区时用直播封面）。`476952` 这类
+        // cam 403 的账号再试 profile 的 `avatarUrl`；仍为空则保持 None。
+        if let Some(uid) = model_id {
+            if let Ok(c) = fetch_cam(ctx, uid).await {
+                cover = c
+                    .user
+                    .as_ref()
+                    .and_then(|u| u.user.as_ref())
+                    .or(c.model.as_ref())
+                    .and_then(|m| {
+                        let avatar = m.avatar_url.trim();
+                        let preview = if m.preview_url_full.trim().is_empty() {
+                            m.preview_url.trim()
+                        } else {
+                            m.preview_url_full.trim()
+                        };
+                        let pick = if is_live {
+                            if preview.is_empty() {
+                                avatar
+                            } else {
+                                preview
+                            }
+                        } else if avatar.is_empty() {
+                            preview
+                        } else {
+                            avatar
+                        };
+                        (!pick.is_empty()).then(|| pick.to_string())
+                    });
+            }
+            if cover.is_none() {
+                cover = fetch_profile_avatar(ctx, uid).await;
+            }
+        }
+    }
+    Ok(Some((name, is_live, cover)))
+}
+
+/// 读 `GET /api/front/v2/users/{uid}/profile` 的 `avatarUrl`（主播头像图）。
+/// cam 403 的隐藏账号兜底用；没有头像或请求失败返回 `None`。
+async fn fetch_profile_avatar(ctx: &AdapterCtx, uid: i64) -> Option<String> {
+    let path = format!("/api/front/v2/users/{uid}/profile");
+    let url = format!("{}{}", sc_host(ctx), path);
+    let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let resp = api.get(&url, &sc_api_headers(ctx, &path)).await.ok()?;
+    if !resp.is_success() {
+        return None;
+    }
+    let j: serde_json::Value = serde_json::from_slice(&resp.body).ok()?;
+    let avatar = j
+        .pointer("/item/avatarUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim();
+    (!avatar.is_empty()).then(|| avatar.to_string())
+}
+
 /// 竞速 CDN TLD 拉 `{model_id}_auto.m3u8` master，返回最先成功且含 STREAM-INF 的文本。
 ///
 /// 两阶段抢答统一走 [`CdnRacer`]（4s 首选 / 12s 全量 / ECH 延迟 2s / 404 quorum=2）：
@@ -1396,7 +1495,11 @@ async fn fetch_auto_playlist(
         .await
         .map_err(|e| match e {
             vigilrec_net::CdnError::NotFound(url) => {
-                SourceError::Upstream(format!("stripchat CDN 资源不存在: {url}"))
+                // URL 的 query 里带 aclAuth token，不能原样进错误/日志。
+                SourceError::Upstream(format!(
+                    "stripchat CDN 资源不存在: {}",
+                    vigilrec_config::security::redact_url(&url)
+                ))
             }
             _ => SourceError::Upstream(format!(
                 "stripchat 所有 CDN TLD 均无 master (model {model_id})"

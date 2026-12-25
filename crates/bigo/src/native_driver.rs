@@ -208,6 +208,11 @@ impl IoWrite for TsSink {
     }
 }
 
+/// 首音频前最多缓存的视频帧数。
+const MAX_PENDING_FRAMES: usize = 300;
+/// 首音频前最多缓存的视频字节。
+const MAX_PENDING_BYTES: usize = 16 << 20;
+
 /// 当前分片的封装状态。
 pub(crate) struct NativeRecorder {
     /// 本次 run 的入口路径（用作后续 part 命名的基准）。
@@ -222,6 +227,15 @@ pub(crate) struct NativeRecorder {
     namer: Option<PartNamer>,
     /// 纯音频输出（分轨的语音轨）。
     audio_only: bool,
+    /// 当前音频是否 Opus：跨 `rotate` 切分持久保留，防止新 mux 退回默认 AAC PMT 写 Opus 负载。
+    opus: bool,
+    /// 当前片开写前缓存的视频帧（从关键帧起）。
+    pending_video: Vec<NativeMediaFrame>,
+    /// 当前片开写前缓存的音频帧。
+    pending_audio: Vec<NativeMediaFrame>,
+    pending_video_bytes: usize,
+    pending_audio_bytes: usize,
+    waiting_key: bool,
     progress: Option<ProgressSlot>,
     total_bytes: u64,
     total_fragments: u64,
@@ -294,6 +308,12 @@ impl NativeRecorder {
             on_part: spec.on_part,
             namer: spec.namer,
             audio_only: spec.audio_only,
+            opus: false,
+            pending_video: Vec::new(),
+            pending_audio: Vec::new(),
+            pending_video_bytes: 0,
+            pending_audio_bytes: 0,
+            waiting_key: false,
             progress: spec.progress,
             total_bytes: 0,
             total_fragments: 0,
@@ -302,10 +322,104 @@ impl NativeRecorder {
     }
 
     pub(crate) fn write(&mut self, frame: &NativeMediaFrame) -> Result<(), NativeTsError> {
-        self.mux
+        // 纯音频分轨（语音嘉宾 / 纯语音阶段）本身就有音轨，直接写。
+        if self.audio_only {
+            return self
+                .mux
+                .as_mut()
+                .ok_or_else(|| NativeTsError::Io("BIGO 原生封装器已关闭".into()))?
+                .write_frame(frame);
+        }
+        // 已经开写当前片：后续帧直接写，无需再缓存。
+        if self.mux.as_ref().is_some_and(|m| m.started()) {
+            return self
+                .mux
+                .as_mut()
+                .ok_or_else(|| NativeTsError::Io("BIGO 原生封装器已关闭".into()))?
+                .write_frame(frame);
+        }
+        // 音轨闸门：当前片还没开始写时，必须同时等到「首个音频帧 + 首个视频
+        // 关键帧」后一起写（音频在前、视频在后），文件一旦出现就带音轨且画面完整。
+        if frame.video {
+            if !frame.key {
+                // 还没等到首个关键帧：P/B 帧无法解码，直接丢。
+                // 已有待写关键帧时，其后的 P/B 帧一起缓存，避免首音频到达前的 GOP 缺帧。
+                if self.pending_video.is_empty() {
+                    return Ok(());
+                }
+            }
+            if self.pending_video.len() >= MAX_PENDING_FRAMES
+                || self.pending_video_bytes.saturating_add(frame.data.len()) > MAX_PENDING_BYTES
+            {
+                self.pending_video.clear();
+                self.pending_video_bytes = 0;
+                self.waiting_key = true;
+                return Ok(());
+            }
+            self.pending_video_bytes = self.pending_video_bytes.saturating_add(frame.data.len());
+            self.pending_video.push(frame.clone());
+            if self.pending_audio.is_empty() {
+                return Ok(());
+            }
+        } else {
+            if self.pending_audio_bytes.saturating_add(frame.data.len()) > MAX_PENDING_BYTES {
+                self.pending_audio.clear();
+                self.pending_audio_bytes = 0;
+            }
+            self.pending_audio_bytes = self.pending_audio_bytes.saturating_add(frame.data.len());
+            self.pending_audio.push(frame.clone());
+            if self.pending_video.is_empty() {
+                return Ok(());
+            }
+        }
+        self.start_with_audio_and_video()
+    }
+
+    /// 把缓存的音频帧与视频关键帧一起写入当前片（先音后画，保证首块含双轨）。
+    fn start_with_audio_and_video(&mut self) -> Result<(), NativeTsError> {
+        let Some(video_first) = self.pending_video.first() else {
+            return Ok(());
+        };
+        let video_codec = crate::native::native_video_type(video_first.codec).unwrap_or(0x1b);
+        let audio = std::mem::take(&mut self.pending_audio);
+        let video = std::mem::take(&mut self.pending_video);
+        self.pending_audio_bytes = 0;
+        self.pending_video_bytes = 0;
+        self.waiting_key = false;
+        let mux = self
+            .mux
             .as_mut()
-            .ok_or_else(|| NativeTsError::Io("BIGO 原生封装器已关闭".into()))?
-            .write_frame(frame)
+            .ok_or_else(|| NativeTsError::Io("BIGO 原生封装器已关闭".into()))?;
+        mux.set_video_codec(video_codec);
+        if mux.started() {
+            for f in audio.iter().chain(video.iter()) {
+                mux.write_frame(f)?;
+            }
+            return Ok(());
+        }
+        // 封装器以「首帧 pts」为时间轴基准：若音频首帧 pts 比视频关键帧大，
+        // 固定先写音频会让视频首帧算成负 pts 被 ordered 分支直接丢弃（首 IDR 丢失）。
+        // 按两路首帧 pts 较小者先写，保证首帧时间基准不晚于另一路。
+        let audio_first = audio
+            .first()
+            .zip(video.first())
+            .is_none_or(|(a, v)| a.pts <= v.pts);
+        if audio_first {
+            for f in audio {
+                mux.write_frame(&f)?;
+            }
+            for f in video {
+                mux.write_frame(&f)?;
+            }
+        } else {
+            for f in video {
+                mux.write_frame(&f)?;
+            }
+            for f in audio {
+                mux.write_frame(&f)?;
+            }
+        }
+        Ok(())
     }
 
     /// 当前分片是否已经写过可播内容。
@@ -321,6 +435,13 @@ impl NativeRecorder {
     /// 切换当前分片的纯音频属性（分轨里某 uid 中途开摄像头时用）。
     pub(crate) fn set_audio_only(&mut self, value: bool) {
         self.audio_only = value;
+        if value {
+            self.pending_video.clear();
+            self.pending_audio.clear();
+            self.pending_video_bytes = 0;
+            self.pending_audio_bytes = 0;
+            self.waiting_key = false;
+        }
         if let Some(mux) = self.mux.as_mut() {
             mux.set_audio_only(value);
         }
@@ -328,9 +449,14 @@ impl NativeRecorder {
 
     /// 切换音频 codec（Opus / AAC）。
     pub(crate) fn set_opus(&mut self, value: bool) {
+        self.opus = value;
         if let Some(mux) = self.mux.as_mut() {
             mux.set_opus(value);
         }
+    }
+
+    pub(crate) fn opus(&self) -> bool {
+        self.opus
     }
 
     pub(crate) fn split_due(&self, frame: &NativeMediaFrame, interval: Duration) -> bool {
@@ -360,6 +486,11 @@ impl NativeRecorder {
     /// 的起始点、节目表、连续计数器与参数集缓存。下一帧从新的关键帧重新起头，
     /// 媒体时间轴由共享时钟接续——不再每次断连就切一个新分片。
     fn reset_after_reconnect(&mut self) {
+        self.pending_video.clear();
+        self.pending_audio.clear();
+        self.pending_video_bytes = 0;
+        self.pending_audio_bytes = 0;
+        self.waiting_key = false;
         if let Some(mux) = self.mux.as_mut() {
             mux.reset();
         }
@@ -474,7 +605,13 @@ impl NativeRecorder {
         mux.set_ordered(true);
         mux.set_start_with_audio(true);
         mux.set_audio_only(self.audio_only);
+        mux.set_opus(self.opus);
         self.mux = Some(mux);
+        self.pending_video.clear();
+        self.pending_audio.clear();
+        self.pending_video_bytes = 0;
+        self.pending_audio_bytes = 0;
+        self.waiting_key = false;
         // 切分基准由新分片自己的首帧重新锚定（新时钟从零开始）。
         self.part_started_ms = started_ms;
         Ok(())
@@ -482,6 +619,12 @@ impl NativeRecorder {
 
     /// 收尾，返回 `(总字节, 总片数)`。
     pub(crate) fn close(&mut self) -> (u64, u64) {
+        // 始终没有凑齐音视频的缓存不能落盘（否则会出现无音轨/无画面文件）。
+        self.pending_video.clear();
+        self.pending_audio.clear();
+        self.pending_video_bytes = 0;
+        self.pending_audio_bytes = 0;
+        self.waiting_key = false;
         let media_ms = self.mux.as_ref().map_or(0, |mux| mux.media_duration_ms());
         if let Some(mux) = self.mux.take() {
             let mut sink = mux.into_inner();
@@ -963,6 +1106,20 @@ mod tests {
             reset: false,
         };
         recorder.write(&key).unwrap();
+        assert!(
+            !recorder.has_current_part(),
+            "首音频到达前视频只缓存，不创建无音轨文件"
+        );
+        let audio = NativeMediaFrame {
+            data: vec![0xff, 0xf1, 0x50, 0x80, 0x01, 0x1f, 0xfc, 0x21],
+            pts: 1_000,
+            dts: 1_000,
+            video: false,
+            key: false,
+            codec: 6,
+            reset: false,
+        };
+        recorder.write(&audio).unwrap();
         assert!(recorder.has_current_part());
 
         recorder.reset_after_reconnect();
@@ -982,5 +1139,32 @@ mod tests {
         let events = captured.lock().unwrap();
         assert_eq!(events.len(), 1, "只有收尾封口，没有 rotate");
         assert!(events[0].opened.is_none());
+    }
+}
+
+#[cfg(test)]
+mod opus_flag_tests {
+    use super::{NativeRecorder, RecorderSpec};
+
+    #[test]
+    fn opus_flag_persists_in_recorder_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = RecorderSpec {
+            part0: dir.path().join("t.ts"),
+            started_ms: 0,
+            run_id: 1,
+            namer: None,
+            on_part: None,
+            progress: None,
+            audio_only: false,
+        };
+        let mut rec = NativeRecorder::new_with(spec).expect("new recorder");
+        assert!(!rec.opus());
+        rec.set_opus(true);
+        assert!(
+            rec.opus(),
+            "set_opus 必须持久写入 recorder 供后续 rotate 使用"
+        );
+        let _ = rec.close();
     }
 }

@@ -553,7 +553,9 @@ async fn session_seals_part_when_size_threshold_reached() {
             fragments,
             bytes,
             last_seq,
+            reason,
         } => {
+            assert_eq!(*reason, "threshold", "默认阈值切分动因为 threshold");
             assert_eq!(*fragments, 2, "应在第 2 片后封口");
             assert_eq!(*bytes, 800);
             assert_eq!(*last_seq, 1, "last_seq 应为第 2 片的序号");
@@ -635,6 +637,118 @@ async fn first_playlist_starts_at_live_edge() {
     );
     let summary = r.finish().unwrap();
     assert_eq!(summary.fragments, 1, "落盘分片数必须与下载数一致");
+}
+
+/// 下载失败的分片即使下一拍已滑出清单窗口（如 DASH 增量清单），也必须靠本地重试队列
+/// 重下成功，不能被 `retain_expected` 当成「不会再来的序号」顶掉。
+#[tokio::test]
+async fn failed_segment_retries_even_after_playlist_slide() {
+    struct SlideSource {
+        n: AtomicUsize,
+    }
+    #[async_trait]
+    impl PlaylistSource for SlideSource {
+        async fn fetch(&self) -> Result<FetchedPlaylist, IngestError> {
+            let n = self.n.fetch_add(1, Ordering::SeqCst);
+            if n >= 6 {
+                return Err(IngestError::Ended);
+            }
+            let text = if n == 0 {
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n"
+            } else {
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nseg_1.ts\n"
+            };
+            Ok(FetchedPlaylist::new(
+                "https://cdn.example.com/hls/index.m3u8",
+                playlist(text),
+            ))
+        }
+    }
+    struct FailOnceFetcher {
+        seg0_attempts: AtomicUsize,
+    }
+    #[async_trait]
+    impl SegmentFetcher for FailOnceFetcher {
+        async fn fetch(
+            &self,
+            job: &DownloadJob,
+            _limiter: &DownloadRateLimiter,
+            _cancel: &CancelFlag,
+        ) -> SegmentOutcome {
+            if job.url.ends_with("seg_0.ts")
+                && self.seg0_attempts.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                return SegmentOutcome::Skipped {
+                    reason: "simulated 500".into(),
+                    attempts: 1,
+                    evicted: false,
+                };
+            }
+            SegmentOutcome::Downloaded {
+                bytes: 400,
+                attempts: 1,
+                data: ts_payload(400),
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let writer =
+        SessionWriter::spawn(WriterConfig::new(dir.path().join("out.mp4")).without_tfdt_patch())
+            .unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fetcher = Arc::new(FailOnceFetcher {
+        seg0_attempts: AtomicUsize::new(0),
+    });
+    let mut r = SessionRunner::new(
+        SessionConfig {
+            poll_interval_ms: 10,
+            stall_timeout_ms: 5_000,
+            ..SessionConfig::default()
+        }
+        .with_permits(2),
+        Arc::new(SlideSource {
+            n: AtomicUsize::new(0),
+        }),
+        fetcher.clone(),
+        writer,
+        work,
+        0,
+    );
+    let outcome = r.run(0).await;
+    assert_eq!(
+        outcome.fragments(),
+        2,
+        "seg_0 首次失败但滑出后续清单后仍应重试写出，两片齐：{outcome:?} seg0_attempts={}",
+        fetcher.seg0_attempts.load(Ordering::SeqCst)
+    );
+    assert!(
+        fetcher.seg0_attempts.load(Ordering::SeqCst) >= 2,
+        "seg_0 必须被真实重试过"
+    );
+}
+
+/// 静态 VOD（playlist_type=VOD，如静态 DASH）首份清单必须完整下载，不能只留末片。
+#[tokio::test]
+async fn vod_playlist_downloads_full_window_on_first_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let text =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n\
+#EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n#EXTINF:2.0,\nseg_2.ts\n#EXT-X-ENDLIST\n";
+    let mut r = runner(
+        dir.path(),
+        vec![Ok(FetchedPlaylist::new(
+            "https://cdn.example.com/hls/index.m3u8",
+            playlist(text),
+        ))],
+        &ts_payload(400),
+    );
+    let outcome = r.run(0).await;
+    assert_eq!(
+        outcome.fragments(),
+        3,
+        "VOD 首份清单应下载全部 3 片：{outcome:?}"
+    );
 }
 
 /// 续录不能套用「跳边缘」：那是同一场里接着 `last_seq` 往后写，
@@ -1402,8 +1516,57 @@ async fn slow_download_sliding_out_of_window_still_writes() {
         r.written,
         r.reorder.waiting()
     );
-    assert_eq!(r.reorder.waiting(), 0, "不应有已下载分片滞留在重排缓冲");
+    // timeout 是硬截断 future：若恰好截在「已收割进重排、未到本轮 flush」的
+    // await 点会留 1 片在缓冲里，这里先冲刷再断言，消除截断相位带来的偶发。
+    let _ = r.flush_ready(&[]);
+    assert_eq!(
+        r.reorder.waiting(),
+        0,
+        "冲刷后不应有已下载分片滞留在重排缓冲"
+    );
     let summary = r.finish().unwrap();
     assert!(summary.fragments >= 2, "写线程应收到分片: {summary:?}");
     assert!(summary.bytes >= 800);
+}
+
+#[tokio::test]
+async fn discontinuity_continues_same_part_without_split() {
+    let dir = tempfile::tempdir().unwrap();
+    let text =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n\
+#EXT-X-DISCONTINUITY\n#EXTINF:2.0,\nseg_2.ts\n#EXTINF:2.0,\nseg_3.ts\n#EXT-X-ENDLIST\n";
+    let pl = playlist(text);
+    let url = "https://cdn.example.com/hls/index.m3u8";
+    let mut r = runner(
+        dir.path(),
+        vec![Ok(FetchedPlaylist::new(url, pl))],
+        &ts_payload(400),
+    );
+    let o = r.run(0).await;
+    assert!(
+        o.is_ended(),
+        "EXT-X-DISCONTINUITY 不再切 part，应连断点前后录完整场：{o:?}"
+    );
+    assert_eq!(o.fragments(), 4, "断点前后 4 片都在同一个 part 内");
+    r.finish().unwrap();
+}
+
+#[tokio::test]
+async fn discontinuity_on_part_first_segment_does_not_self_split() {
+    let dir = tempfile::tempdir().unwrap();
+    let text =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXT-X-DISCONTINUITY\n#EXTINF:2.0,\nseg_0.ts\n#EXTINF:2.0,\nseg_1.ts\n#EXT-X-ENDLIST\n";
+    let pl = playlist(text);
+    let url = "https://cdn.example.com/hls/index.m3u8";
+    let mut r = runner(
+        dir.path(),
+        vec![Ok(FetchedPlaylist::new(url, pl))],
+        &ts_payload(400),
+    );
+    let o = r.run(0).await;
+    assert!(o.is_ended(), "首片即带 discontinuity 不应空切：{o:?}");
+    assert_eq!(o.fragments(), 2);
+    r.finish().unwrap();
 }

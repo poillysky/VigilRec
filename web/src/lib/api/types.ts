@@ -186,6 +186,14 @@ export interface PlatformAccountSnapshot {
   label: string
   detail: string
   net_fail: boolean
+  /** 会员到期时间原文（仅会员态且平台提供时非空）。 */
+  member_expire_at?: string
+  /** 会员剩余天数（0 = 非会员/未知）。 */
+  member_days?: number
+  /** 是否 VIP（会员免次）。 */
+  is_vip?: boolean
+  /** 剩余观影次数（服务端 view_times）。 */
+  view_times?: number
 }
 
 /** 登录 / 游客操作结果。 */

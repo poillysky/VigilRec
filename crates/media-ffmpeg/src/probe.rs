@@ -33,6 +33,13 @@ pub const MAX_REASONABLE_SECS: f64 = 86_400.0;
 /// 帧率偏差告警阈值（相对误差）。
 pub const FRAME_RATE_TOLERANCE: f64 = 0.15;
 
+/// 合理帧率上限；超过它说明 ffprobe 把 TS 时基（如 90000）当成了帧率。
+pub const MAX_PLAUSIBLE_FRAME_RATE: f64 = 240.0;
+
+fn plausible_frame_rate(v: f64) -> bool {
+    v.is_finite() && (0.1..=MAX_PLAUSIBLE_FRAME_RATE).contains(&v)
+}
+
 /// 一条流的探测结果。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamInfo {
@@ -79,9 +86,11 @@ impl StreamInfo {
         self.resolution().map(|(w, h)| format!("{w}x{h}"))
     }
 
-    /// 有效帧率（优先 `avg_frame_rate`，回退 `r_frame_rate`）。
+    /// 有效帧率（优先 `avg_frame_rate`，回退 `r_frame_rate`；拒绝 TS 时基伪值）。
     pub fn frame_rate(&self) -> Option<f64> {
-        self.avg_frame_rate.or(self.r_frame_rate)
+        self.avg_frame_rate
+            .filter(|v| plausible_frame_rate(*v))
+            .or_else(|| self.r_frame_rate.filter(|v| plausible_frame_rate(*v)))
     }
 }
 
@@ -482,6 +491,60 @@ pub fn probe_with_timeout(
     parse_probe_json(&out.stdout)
 }
 
+/// 展示用探测：TS 直播文件没有索引，`avg_frame_rate` 常为 `0/0`、
+/// `r_frame_rate` 会退化成时基 `90000/1`；此时用 `-count_packets` 按
+/// 「视频包数 / 视频流时长」估算真实帧率（仅 UI 探测调用，内部校验不走这里）。
+pub fn probe_display_with_timeout(
+    ffprobe: &str,
+    path: &Path,
+    timeout: Duration,
+) -> Result<MediaProbe, ProbeError> {
+    let mut probe = probe_with_timeout(ffprobe, path, timeout)?;
+    let needs_fps = probe.video().is_some_and(|v| v.frame_rate().is_none());
+    if needs_fps {
+        if let Some(fps) = frame_rate_by_packets(ffprobe, path, timeout) {
+            if let Some(video) = probe.streams.iter_mut().find(|s| s.is_video()) {
+                video.avg_frame_rate = Some(fps);
+            }
+        }
+    }
+    Ok(probe)
+}
+
+/// 通过视频包数 / 时长估算帧率（流式 TS 无帧率头，只能这样算）。
+pub fn frame_rate_by_packets(ffprobe: &str, path: &Path, timeout: Duration) -> Option<f64> {
+    let _guard = in_use();
+    let mut cmd = Command::new(ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-count_packets",
+        "-show_entries",
+        "stream=duration,nb_read_packets",
+        "-of",
+        "json",
+    ])
+    .arg(path);
+    let out = run_with_timeout(cmd, timeout).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
+    let stream = value.get("streams")?.as_array()?.first()?;
+    let duration = stream.get("duration").and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+    })?;
+    let packets = stream.get("nb_read_packets").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+    })?;
+    if duration <= 0.0 || packets == 0 {
+        return None;
+    }
+    let fps = packets as f64 / duration;
+    plausible_frame_rate(fps).then_some(fps)
+}
+
 /// 只取时长（秒，已减 `start_time`）。
 ///
 /// 比 [`probe`] 少解析流信息，用于合并分组的批量探测。
@@ -739,6 +802,24 @@ mod tests {
         assert_eq!(parse_rational("30/0"), None);
         assert_eq!(parse_rational(""), None);
         assert_eq!(parse_rational("-25/1"), None);
+    }
+
+    #[test]
+    fn frame_rate_rejects_ts_timebase_value() {
+        let v = StreamInfo {
+            codec_type: "video".into(),
+            avg_frame_rate: None,
+            r_frame_rate: Some(90_000.0),
+            ..Default::default()
+        };
+        assert_eq!(v.frame_rate(), None);
+        let ok = StreamInfo {
+            codec_type: "video".into(),
+            avg_frame_rate: Some(14.8),
+            r_frame_rate: Some(90_000.0),
+            ..Default::default()
+        };
+        assert_eq!(ok.frame_rate(), Some(14.8));
     }
 
     #[test]

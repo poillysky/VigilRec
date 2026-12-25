@@ -24,6 +24,36 @@ impl ValidateError {
     }
 }
 
+/// 词法归一后是否就是文件系统根目录：`/`、`/tmp/..`、`/..` 等写法都要拦住
+/// （只看 `Path::parent().is_none()` 会被 `..` 绕过）。
+fn is_filesystem_root(raw: &str) -> bool {
+    use std::path::{Component, Path, PathBuf};
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut norm = PathBuf::new();
+    for c in Path::new(trimmed).components() {
+        match c {
+            Component::Prefix(p) => norm.push(Component::Prefix(p)),
+            Component::RootDir => norm.push(Component::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::Normal(s) => norm.push(s),
+        }
+    }
+    let mut has_root = false;
+    for c in norm.components() {
+        match c {
+            Component::RootDir | Component::Prefix(_) => has_root = true,
+            _ => return false,
+        }
+    }
+    has_root
+}
+
 /// 代理 URL 校验（对齐 `refs/screc/crates/screc-core/src/utils.rs`
 /// `validate_proxy_url`）：scheme 只允许 `http` / `https` / `socks5`。
 ///
@@ -172,7 +202,7 @@ impl Config {
             return Ok(());
         }
         let cold = t.cold_root();
-        if std::path::Path::new(cold).parent().is_none() {
+        if is_filesystem_root(cold) {
             return Err(ValidateError::new(
                 "tiering.cold_root",
                 "不能指向文件系统根目录（迁移会把成品直接铺在根下）",
@@ -203,8 +233,19 @@ impl Config {
                 "staging / archive 目录不得为空",
             ));
         }
+        for (label, dir) in [
+            ("output.staging", self.output.staging.as_str()),
+            ("output.archive", self.output.archive.as_str()),
+        ] {
+            if is_filesystem_root(dir) {
+                return Err(ValidateError::new(
+                    label,
+                    "不能指向文件系统根目录（会直接把文件铺在根下）",
+                ));
+            }
+        }
         for (i, root) in self.output.staging_roots.iter().enumerate() {
-            if std::path::Path::new(root).parent().is_none() {
+            if is_filesystem_root(root) {
                 return Err(ValidateError::new(
                     format!("output.staging_roots[{i}]"),
                     "不能指向文件系统根目录",
@@ -692,6 +733,28 @@ mod tests {
         c.normalize();
         let e = c.validate().unwrap_err();
         assert!(format!("{e}").contains("staging_roots"), "{e}");
+    }
+
+    #[test]
+    fn rejects_staging_and_archive_at_filesystem_root() {
+        for key in ["staging", "archive"] {
+            let mut c = from_str(&format!("output:\n  {key}: \"/\"\n")).unwrap();
+            c.normalize();
+            let e = c.validate().unwrap_err();
+            assert!(format!("{e}").contains(key), "{e}");
+        }
+    }
+
+    #[test]
+    fn rejects_root_disguised_with_parent_segments() {
+        for key in ["staging", "archive"] {
+            let mut c = from_str(&format!("output:\n  {key}: \"/tmp/..\"\n")).unwrap();
+            c.normalize();
+            assert!(c.validate().is_err(), "{key} = /tmp/.. 应被拒");
+        }
+        let mut c = from_str("output:\n  staging_roots:\n    - \"/tmp/..\"\n").unwrap();
+        c.normalize();
+        assert!(c.validate().is_err(), "staging_roots 的 /tmp/.. 应被拒");
     }
 
     #[test]

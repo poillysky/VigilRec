@@ -54,12 +54,14 @@ pub enum StreamType {
     Aac,
     /// MP3（`0x03`/`0x04`）。
     Mp3,
+    /// Opus（`0x06` + registration descriptor `"Opus"`，如 BIGO 原生分轨）。
+    Opus,
     /// 其它（保留原值）。
     Other(u8),
 }
 
 impl StreamType {
-    /// 从 PMT 字节解析。
+    /// 从 PMT 字节解析（不含 ES 描述符上下文；`0x06` 是否 Opus 由 `parse_pmt` 判定）。
     pub fn from_u8(v: u8) -> Self {
         match v {
             0x1B => Self::H264,
@@ -77,6 +79,7 @@ impl StreamType {
             Self::H265 => 0x24,
             Self::Aac => 0x0F,
             Self::Mp3 => 0x03,
+            Self::Opus => 0x06,
             Self::Other(v) => v,
         }
     }
@@ -88,7 +91,7 @@ impl StreamType {
 
     /// 是否音频。
     pub fn is_audio(self) -> bool {
-        matches!(self, Self::Aac | Self::Mp3)
+        matches!(self, Self::Aac | Self::Mp3 | Self::Opus)
     }
 
     /// 字符串形式。
@@ -98,6 +101,7 @@ impl StreamType {
             Self::H265 => "h265",
             Self::Aac => "aac",
             Self::Mp3 => "mp3",
+            Self::Opus => "opus",
             Self::Other(_) => "other",
         }
     }
@@ -352,9 +356,15 @@ pub fn parse_pmt(payload: &[u8], pmt_pid: u16) -> Result<TsProgram, TsError> {
     let mut i = 12 + program_info_len;
     let mut streams = Vec::new();
     while i + 5 <= end {
-        let stream_type = StreamType::from_u8(body[i]);
+        let mut stream_type = StreamType::from_u8(body[i]);
         let pid = ((u16::from(body[i + 1]) & 0x1F) << 8) | u16::from(body[i + 2]);
         let es_info_len = ((usize::from(body[i + 3]) & 0x0F) << 8) | usize::from(body[i + 4]);
+        if stream_type == StreamType::Other(0x06) {
+            let desc_end = (i + 5 + es_info_len).min(body.len());
+            if es_info_has_opus_registration(&body[i + 5..desc_end]) {
+                stream_type = StreamType::Opus;
+            }
+        }
         streams.push(ElementaryStream { stream_type, pid });
         i += 5 + es_info_len;
     }
@@ -363,6 +373,22 @@ pub fn parse_pmt(payload: &[u8], pmt_pid: u16) -> Result<TsProgram, TsError> {
         program_number,
         streams,
     })
+}
+
+/// ES 描述符循环里是否有标准 registration descriptor（tag 0x05、4 字节 `"Opus"`）。
+fn es_info_has_opus_registration(mut info: &[u8]) -> bool {
+    while info.len() >= 2 {
+        let tag = info[0];
+        let len = usize::from(info[1]);
+        if info.len() < 2 + len {
+            return false;
+        }
+        if tag == 0x05 && len >= 4 && &info[2..6] == b"Opus" {
+            return true;
+        }
+        info = &info[2 + len..];
+    }
+    false
 }
 
 /// 解析 PES 头，返回 `(pts_ms, dts_ms, payload)`。
@@ -928,6 +954,39 @@ mod tests {
         assert!(StreamType::Aac.is_audio());
         assert!(!StreamType::Mp3.is_video());
         assert_eq!(StreamType::Other(0x99).as_str(), "other");
+    }
+
+    #[test]
+    fn opus_pmt_recognized_as_audio_only_with_registration_descriptor() {
+        let es_opus = [
+            0x06, 0xe1, 0x01, 0xf0, 10, 0x05, 4, b'O', b'p', b'u', b's', 0x7f, 2, 0x80, 2,
+        ];
+        let mut sec = vec![0x02, 0, 0, 0x01, 0, 0xc1, 0, 0, 0xe1, 0x01, 0xf0, 0];
+        sec.extend_from_slice(&es_opus);
+        let sec_len = (sec.len() + 1 - 3) as u16; // section_len 含 CRC 4B
+        sec[1] = 0xB0 | ((sec_len >> 8) as u8 & 0x0F);
+        sec[2] = sec_len as u8;
+        sec.extend_from_slice(&[0, 0, 0, 0]); // CRC 由封装层填，parse_pmt 不验
+        let mut body = vec![0u8]; // pointer_field = 0
+        body.extend_from_slice(&sec);
+        let prog = parse_pmt(&body, 0x1000).expect("parse opus pmt");
+        assert_eq!(
+            prog.audio_pid(),
+            Some(0x101),
+            "带 Opus 描述符的 0x06 必须是音轨"
+        );
+        assert_eq!(prog.stream_of(0x101), Some(StreamType::Opus));
+
+        let mut sec2 = vec![0x02, 0, 0, 0x01, 0, 0xc1, 0, 0, 0xe1, 0x01, 0xf0, 0];
+        sec2.extend_from_slice(&[0x06, 0xe1, 0x01, 0xf0, 0]);
+        let sec_len2 = (sec2.len() + 1 - 3) as u16;
+        sec2[1] = 0xB0 | ((sec_len2 >> 8) as u8 & 0x0F);
+        sec2[2] = sec_len2 as u8;
+        sec2.extend_from_slice(&[0, 0, 0, 0]);
+        let mut plain6 = vec![0u8];
+        plain6.extend_from_slice(&sec2);
+        let p2 = parse_pmt(&plain6, 0x1000).expect("parse plain 0x06 pmt");
+        assert_eq!(p2.audio_pid(), None, "无 Opus 描述符的纯 0x06 不能当音频");
     }
 
     #[test]

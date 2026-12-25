@@ -17,8 +17,9 @@ pub use vigilrec_media::cancel::CancelFlag;
 
 /// 取元数据（清单 / 探测）的默认超时（秒）。
 pub const DEFAULT_METADATA_TIMEOUT_SECS: u64 = 5;
-/// 单个媒体分片的默认超时（秒）。5 分钟足够慢链路传完一片，又能兜住卡死。
-pub const DEFAULT_SEGMENT_TIMEOUT_SECS: u64 = 5 * 60;
+/// 单个媒体分片的默认超时（秒）。60 秒足够慢链路传完一片，又能在连接挂起时
+/// 及时超时重试，避免长时间占用并发许可。
+pub const DEFAULT_SEGMENT_TIMEOUT_SECS: u64 = 60;
 /// 整文件（MP4 直链）的默认超时（秒）。
 pub const DEFAULT_MP4_TIMEOUT_SECS: u64 = 60 * 60;
 
@@ -199,7 +200,7 @@ mod tests {
     fn timeouts_are_independent_and_hot_swappable() {
         let t = DownloadTimeouts::default();
         assert_eq!(t.metadata(), Duration::from_secs(5));
-        assert_eq!(t.segment(), Duration::from_secs(300));
+        assert_eq!(t.segment(), Duration::from_secs(60));
         assert_eq!(t.mp4(), Duration::from_secs(3600));
         t.set(9, 90, 900);
         assert_eq!(t.snapshot(), (9, 90, 900));

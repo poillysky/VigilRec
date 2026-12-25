@@ -790,6 +790,11 @@ fn parse_live_list(j: &serde_json::Value, base: &str) -> (Vec<RoomSummary>, u64)
         if item.get("isLive").and_then(|v| v.as_bool()) == Some(false) {
             continue;
         }
+        // 平台广告/推广流（`category="adt"`，实测 `isAdult=false`、`isLive=true`、
+        // `title` 带 `[홍보]`）不是主播真实直播，不进房间列表。
+        if item.get("category").and_then(|v| v.as_str()) == Some("adt") {
+            continue;
+        }
         let name = item
             .get("userNick")
             .and_then(|v| v.as_str())
@@ -803,10 +808,9 @@ fn parse_live_list(j: &serde_json::Value, base: &str) -> (Vec<RoomSummary>, u64)
             .find(|s| !s.is_empty())
             .map(ToString::to_string);
         let private = item.get("isPw").and_then(|v| v.as_bool()) == Some(true);
-        // 19+ 角标判据对齐 APK：`isAdult` 徽标或 `category="adt"`（成人认证
-        // 账号下这类房间才会进榜，实测 adt 仅 3 条）。
-        let adult = item.get("isAdult").and_then(|v| v.as_bool()) == Some(true)
-            || item.get("category").and_then(|v| v.as_str()) == Some("adt");
+        // 19+ 角标只认上游明确的 `isAdult` 字段；`category="adt"` 是平台广告流
+        // （实测 `isAdult=false`），不是分级，不能当成人判据。
+        let adult = item.get("isAdult").and_then(|v| v.as_bool()) == Some(true);
         // 服务端置顶推广位：会被强制排在头部，人数可能低于后面的房间。
         let promoted = item.get("promotionYN").and_then(|v| v.as_str()) == Some("Y");
         out.push(RoomSummary {
@@ -1081,9 +1085,17 @@ impl SourceAdapter for PandaTv {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let live = info_json.get("media").is_some();
-        if !live {
+        let Some(bj_media) = info_json.get("media") else {
             return Ok(Probe::offline(id, LiveStatus::Offline));
+        };
+        // `category="adt"` 是平台在主播下播后挂的广告/推广流（实测 `isLive=true`、
+        // `title` 带 `[홍보]`、`promotionYN="Y"`，画面是广告轮播）：不能当在播录，
+        // 判 Offline；主播重开播后 category 变回 `ind` 等正常分类会自动恢复。
+        if bj_media.get("category").and_then(|v| v.as_str()) == Some("adt") {
+            return Ok(Probe::offline(
+                if nick.is_empty() { id } else { nick },
+                LiveStatus::Offline,
+            ));
         }
 
         let play = post_form_app(
@@ -1128,7 +1140,9 @@ impl SourceAdapter for PandaTv {
                 return Ok(Probe::offline(id, LiveStatus::Unknown));
             }
         };
-        if let Some(err) = play_json.get("errorData") {
+        // `errorData: null` 是「没有错误」的常见写法：不能当出错处理（会误判 Unknown，
+        // 把在线房间标成未知），要落空对象以外才进入错误分支。
+        if let Some(err) = play_json.get("errorData").filter(|v| !v.is_null()) {
             let code = err.get("code").and_then(|v| v.as_str()).unwrap_or("");
             // `needLogin` 说明会话过期：清掉缓存，下一轮用 username/password 重登。
             // `needAdult` 是账号未成人认证，重登也没用，不能清（否则每轮都打登录）。
@@ -1152,6 +1166,15 @@ impl SourceAdapter for PandaTv {
                 opaque: None,
             });
         }
+        // `result:false` 且没有 errorData：streamlink 直接当失败（log.error(message)），
+        // 不是「下播」。判 Offline 会把接口偶发失败(限流等)的在线房误标下播。
+        if play_json.get("result").and_then(|v| v.as_bool()) == Some(false) {
+            tracing::debug!(
+                message = %play_json.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+                "pandatv live/play result=false，判 unknown 不判下播"
+            );
+            return Ok(Probe::offline(id, LiveStatus::Unknown));
+        }
         // 没有 `media` 就是没流：streamlink 只认 `media`（`result`/`media` 缺失即放弃），
         // streamget 也只用 `member/bj` 的 `media` 键。多半是两次请求间隙刚下播。
         let Some(media) = play_json.get("media") else {
@@ -1162,6 +1185,13 @@ impl SourceAdapter for PandaTv {
         }
         if media.get("isPw").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(Probe::offline(id, LiveStatus::Private));
+        }
+        // 下播后平台挂广告流（`category="adt"`）时 `live/play` 仍可能 `isLive=true`。
+        if media.get("category").and_then(|v| v.as_str()) == Some("adt") {
+            return Ok(Probe::offline(
+                if nick.is_empty() { id } else { nick },
+                LiveStatus::Offline,
+            ));
         }
         // `media` 在但三级清单全空 = 平台报在播却给不出地址（在线·停流）。
         let url = pick_hls(&play_json).unwrap_or_default().to_string();
@@ -1432,6 +1462,16 @@ mod tests {
                     "user": 3,
                     "isLive": true,
                     "type": "fan"
+                },
+                {
+                    "userId": "adroom",
+                    "userNick": "광고",
+                    "title": "[홍보] ad",
+                    "user": 9,
+                    "isLive": true,
+                    "isAdult": false,
+                    "category": "adt",
+                    "promotionYN": "Y"
                 }
             ],
             "page": { "total": 319 }
@@ -1439,6 +1479,8 @@ mod tests {
         let (rooms, total) = parse_live_list(&j, "https://www.pandalive.co.kr");
         assert_eq!(total, 319);
         assert_eq!(rooms.len(), 2);
+        // 广告/推广流（category="adt"）不进列表。
+        assert!(rooms.iter().all(|r| r.id != "adroom"));
         assert_eq!(rooms[0].url, "https://www.pandalive.co.kr/play/bebenim");
         assert_eq!(rooms[0].status, "private");
         assert_eq!(rooms[0].viewers, 12);

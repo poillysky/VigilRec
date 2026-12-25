@@ -585,7 +585,13 @@ impl SourceAdapter for DuoCai {
                 menu_id,
                 room_id,
             )),
-            None => Ok(offline_probe(room.name, 0, menu_id, room_id)),
+            None => {
+                // 两路都失败（多彩房信息拿不到 + 半糖列表不可用）是不可判定，
+                // 不能硬判 Offline（会把在线房间误删）。落 Unknown，下一轮自然重试。
+                let mut p = offline_probe(room.name, 0, menu_id, room_id);
+                p.status = LiveStatus::Unknown;
+                Ok(p)
+            }
         }
     }
 

@@ -225,6 +225,12 @@ pub struct VideoMeta {
     /// NSFW 域标记：仅 NSFW 域写 `Some(true)`，FSW / 未判定为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nsfw: Option<bool>,
+    /// 这份 meta 归属的载体路径（`write_meta` 写入时的 `video` 参数）。
+    ///
+    /// 历史 meta 没有该字段。用于同名 stem 跨目录撞车时判定旧的扁平
+    /// `{root}/{stem}.json` 或其他分流路径属于谁；无该字段时退回看 `video_path`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
 }
 
 impl VideoMeta {
@@ -249,6 +255,7 @@ impl VideoMeta {
             video_path,
             pp_progress: None,
             nsfw: None,
+            holder: None,
         }
     }
 
@@ -350,14 +357,88 @@ pub fn username_from_stem(stem: &str) -> Option<String> {
     }
 }
 
-/// 由视频路径派生 meta 路径（`{root}/{stem}.json`），不做任何 IO。
-pub fn meta_path_for(root: &Path, video: &Path) -> PathBuf {
+/// 旧扁平布局的 meta 路径（`{root}/{stem}.json`），不做任何 IO。
+fn flat_meta_path(root: &Path, video: &Path) -> PathBuf {
     let name = video
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let stem = recording_stem(&name);
     root.join(format!("{stem}.json"))
+}
+
+/// 同名 stem 撞车时的分流路径：`{root}/{stem}__{parent_hash8}.json`。
+///
+/// 散列用父目录（而非完整文件名）：同目录下 session_dir `x_20240101_120000`
+/// 与同名视频 `x_20240101_120000.mp4` 仍共用一个 meta；只有不同目录的同名
+/// 主播/同秒文件才分开。
+fn alt_meta_path(root: &Path, video: &Path) -> PathBuf {
+    let name = video
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let stem = recording_stem(&name);
+    let parent = video
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let hash = blake3::hash(parent.as_bytes()).to_hex();
+    root.join(format!("{stem}__{}.json", &hash.as_str()[..8]))
+}
+
+/// 两个载体路径是否算同一个 meta 持有者（同一路径、或同目录同 stem 的
+/// session_dir / 视频文件）。
+fn same_meta_holder(owner: &str, video: &Path) -> bool {
+    let owner_path = Path::new(owner);
+    if owner_path == video {
+        return true;
+    }
+    let same_parent = match (owner_path.parent(), video.parent()) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_parent {
+        return false;
+    }
+    let owner_name = owner_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let video_name = video
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    recording_stem(&owner_name) == recording_stem(&video_name)
+}
+
+/// 读已有扁平 meta 的归属载体：`holder` 优先，历史 meta 退回 `video_path`。
+/// 文件不存在/损坏/无归属信息时返回 `None`。
+fn existing_meta_holder(flat: &Path) -> Option<String> {
+    let text = fs::read_to_string(flat).ok()?;
+    let meta: VideoMeta = serde_json::from_str(&text).ok()?;
+    meta.holder.or(meta.video_path)
+}
+
+/// 由视频路径派生 meta 路径，默认 `{root}/{stem}.json`。
+///
+/// 仅当旧扁平文件已存在且归属另一个载体（同名 stem 跨目录撞车）时，分流到
+/// [`alt_meta_path`]；扁平 meta 不存在时仍返回扁平路径（兼容历史数据）。
+pub fn meta_path_for(root: &Path, video: &Path) -> PathBuf {
+    let flat = flat_meta_path(root, video);
+    let alt = alt_meta_path(root, video);
+    match existing_meta_holder(&flat) {
+        Some(owner) if same_meta_holder(&owner, video) => flat,
+        Some(_) => alt,
+        None => {
+            // 扁平 meta 缺失/损坏：若该载体已有分流 meta 就继续用它，否则用扁平。
+            if alt.exists() {
+                alt
+            } else {
+                flat
+            }
+        }
+    }
 }
 
 /// 是否是 `write_meta` 的临时文件名（`{stem}.json.{pid}.{seq}.tmp`）。
@@ -413,6 +494,7 @@ pub fn write_meta(root: &Path, meta: &mut VideoMeta, video: &Path) -> io::Result
     if meta.video_path.is_none() {
         meta.video_path = Some(video.to_string_lossy().to_string());
     }
+    meta.holder = Some(video.to_string_lossy().to_string());
     let body = serde_json::to_string_pretty(meta)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -926,6 +1008,50 @@ mod tests {
             Some("/merged/out.mp4"),
             "已设的 video_path 不能被覆盖"
         );
+    }
+
+    #[test]
+    fn same_stem_in_different_dirs_gets_distinct_meta() {
+        let dir = tmp_root();
+        let root = dir.path().join("meta");
+        fs::create_dir_all(&root).unwrap();
+        let a = dir.path().join("site_a").join("alice_20240101_120000.mp4");
+        let b = dir.path().join("site_b").join("alice_20240101_120000.mp4");
+
+        let mut ma = VideoMeta::new(1, "");
+        ma.status = MetaStatus::Recording;
+        let pa = write_meta(&root, &mut ma, &a).unwrap();
+        let mut mb = VideoMeta::new(2, "");
+        mb.status = MetaStatus::Finish;
+        let pb = write_meta(&root, &mut mb, &b).unwrap();
+        assert_ne!(pa, pb, "同名 stem 跨目录必须分流到不同 meta");
+        assert_eq!(read_meta(&root, &a).unwrap().status, MetaStatus::Recording);
+        assert_eq!(read_meta(&root, &b).unwrap().status, MetaStatus::Finish);
+
+        // 后续更新各自仍落在原文件，不互相覆盖
+        ma.status = MetaStatus::PpWaiting;
+        let pa2 = write_meta(&root, &mut ma, &a).unwrap();
+        assert_eq!(pa2, pa);
+        assert_eq!(read_meta(&root, &a).unwrap().status, MetaStatus::PpWaiting);
+        assert_eq!(read_meta(&root, &b).unwrap().status, MetaStatus::Finish);
+        assert!(delete_meta(&root, &b));
+        assert!(read_meta(&root, &a).is_some(), "删 b 不能删掉 a 的 meta");
+    }
+
+    #[test]
+    fn session_dir_and_same_stem_video_share_meta() {
+        let dir = tmp_root();
+        let root = dir.path().join("meta");
+        fs::create_dir_all(&root).unwrap();
+        let archive = dir.path().join("archive");
+        let session_dir = archive.join("alice_20240101_120000");
+        let video = archive.join("alice_20240101_120000.mp4");
+
+        let mut meta = VideoMeta::new(1, "");
+        let from_dir = write_meta(&root, &mut meta, &session_dir).unwrap();
+        assert_eq!(meta_path_for(&root, &video), from_dir);
+        let got = read_meta(&root, &video).unwrap();
+        assert_eq!(got.started_at, 1);
     }
 
     #[test]

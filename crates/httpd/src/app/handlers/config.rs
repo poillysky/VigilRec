@@ -57,6 +57,18 @@ pub(crate) async fn put_config(
     if let Some(update) = parse_field_update(&body)? {
         return put_field_update(&st, update);
     }
+    // 空对象整份替换会把 config.yml 覆成一套全默认值（房间/凭据/代理全没）——
+    // 明确 400 拒绝，别把一次误发的空请求当成「恢复默认值」。
+    let empty = match body.get("config") {
+        Some(v) => v.as_object().is_some_and(|o| o.is_empty()),
+        None => body.as_object().is_some_and(|o| o.is_empty()),
+    };
+    if empty {
+        return Err(ApiError::bad_request(
+            codes::CONFIG_BAD_VALUE,
+            "配置请求体为空（{}）：拒绝整份替换；如需恢复默认值请显式提交完整配置",
+        ));
+    }
     if contains_mask(&body) {
         return Err(ApiError::bad_request(
             codes::CONFIG_MASKED_PAYLOAD,

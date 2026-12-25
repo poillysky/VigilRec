@@ -194,15 +194,7 @@ impl AppState {
         );
         let config = Arc::new(ConfigEditor::new(store));
         let alert = config.store().load_full().alert.clone();
-        let notify = vigilrec_notify::NotifyHub::from_config(
-            &alert,
-            vigilrec_notify::Client::new(
-                vigilrec_net::PlainClient::new() as Arc<dyn vigilrec_net::HttpClient>
-            ),
-        );
         let bus = Arc::new(Mutex::new(bus));
-        // 通知中枢的应用内接收端：告警既发外部渠道，也进通知中心（18§7）。
-        notify.attach_sink(crate::notify_bridge::NotifyBridge::new(bus.clone()).shared());
         let full = config.store().load_full();
         let profile = vigilrec_net::ClientProfile::browser(&full.net.browser_profile);
         // ECH 客户端池按腿各一份（base 带该腿代理）：Api 腿常态 ECH，CDN 腿只作
@@ -232,6 +224,15 @@ impl AppState {
                 )
             }),
         );
+        // 通知客户端走 Api 腿（原 PlainClient 永远直连，绕开了代理配置）。
+        let notify = vigilrec_notify::NotifyHub::from_config(
+            &alert,
+            vigilrec_notify::Client::new(
+                legs.client(vigilrec_net::ProxyLeg::Api) as Arc<dyn vigilrec_net::HttpClient>
+            ),
+        );
+        // 通知中枢的应用内接收端：告警既发外部渠道，也进通知中心（18§7）。
+        notify.attach_sink(crate::notify_bridge::NotifyBridge::new(bus.clone()).shared());
         let profile_name = full.net.browser_profile.clone();
         let lifecycle = Arc::new(Mutex::new(vigilrec_capture::LifecycleSet::from_config(
             &full,

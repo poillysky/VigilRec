@@ -18,6 +18,9 @@ use vigilrec_media::ogg::OggOpusWriter;
 use vigilrec_media::stability::{ParamChange, ParamWatcher};
 use vigilrec_media::CancelFlag;
 
+use super::split::part_dest_from;
+use super::ts::TsHub;
+
 use super::*;
 
 use super::signal::NextText;
@@ -211,6 +214,24 @@ pub(super) struct VideoSink {
     pub(super) fps_hint: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// 直播旁路：帧率测速锚点 `(首次落盘时刻, 当时帧数)`。
     pub(super) fps_anchor: Option<(std::time::Instant, u64)>,
+    /// 实时 TS 共享 hub（Some = 引擎流式录制直写单文件 `.ts`，None = 旧裸流模式）。
+    pub(super) ts_hub: Option<Arc<TsHub>>,
+    /// TS 模式 part0 目标路径（staging 可见分片）。
+    pub(super) ts_part0: Option<PathBuf>,
+    /// TS 模式当前分片开始墙钟毫秒（分片命名与 opened 边界用）。
+    pub(super) cur_part_started_ms: i64,
+    /// TS 模式当前帧 Annex-B 缓冲（凑齐一个 access unit 后写入 TS）。
+    pub(super) cur_frame: Vec<u8>,
+    /// 当前帧是否含关键帧。
+    pub(super) cur_frame_key: bool,
+    /// 新分片首帧是否需要补写 AUD+SPS+PPS 头。
+    pub(super) cur_need_header: bool,
+}
+
+/// 引擎流式录制 TS 目标（共享 hub + part0 可见路径）。
+pub(super) struct TsTarget {
+    pub(super) hub: Arc<TsHub>,
+    pub(super) part0: PathBuf,
 }
 
 impl VideoSink {
@@ -222,6 +243,43 @@ impl VideoSink {
         live_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
         fps_hint: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> Self {
+        Self::build(dir, host, start_secs, limits, live_tx, fps_hint, None)
+    }
+
+    /// 引擎流式录制专用：视频/音频直写同一条可见 `.ts` 分片。
+    pub(super) fn new_ts(
+        dir: PathBuf,
+        host: String,
+        start_secs: i64,
+        limits: SegmentLimits,
+        live_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        fps_hint: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        target: TsTarget,
+    ) -> Self {
+        Self::build(
+            dir,
+            host,
+            start_secs,
+            limits,
+            live_tx,
+            fps_hint,
+            Some(target),
+        )
+    }
+
+    fn build(
+        dir: PathBuf,
+        host: String,
+        start_secs: i64,
+        limits: SegmentLimits,
+        live_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        fps_hint: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        ts: Option<TsTarget>,
+    ) -> Self {
+        let (ts_hub, ts_part0) = match ts {
+            Some(t) => (Some(t.hub), Some(t.part0)),
+            None => (None, None),
+        };
         let mut sink = Self {
             dir,
             host,
@@ -260,6 +318,12 @@ impl VideoSink {
             live_tx,
             fps_hint,
             fps_anchor: None,
+            ts_hub,
+            ts_part0,
+            cur_part_started_ms: start_secs.saturating_mul(1000),
+            cur_frame: Vec::new(),
+            cur_frame_key: false,
+            cur_need_header: true,
         };
         sink.open_current();
         sink
@@ -300,10 +364,34 @@ impl VideoSink {
         self.cur_part = self.planner.index();
         self.cur_has_vcl = false;
         self.cur_name_secs = self.segment_secs();
+        self.cur_frame.clear();
+        self.cur_frame_key = false;
+        self.cur_need_header = true;
         // 直播旁路：不建文件，字节走 write_unit 的 channel。
         if self.live_tx.is_some() {
             self.out = None;
             self.cur = None;
+            return;
+        }
+        // 实时 TS 模式：分片直接落在可见 staging 路径，首帧才创建文件。
+        if let (Some(hub), Some(part0)) = (&self.ts_hub, &self.ts_part0) {
+            let now = vigilrec_config::clock::mono();
+            let base = self.start_secs.saturating_mul(1000);
+            let elapsed = self
+                .wall_first
+                .map(|first| {
+                    i64::try_from(now.saturating_duration_since(first).as_millis())
+                        .unwrap_or(i64::MAX)
+                })
+                .unwrap_or(0);
+            self.cur_part_started_ms = base.saturating_add(elapsed);
+            let part_no = self.cur_part.saturating_sub(1);
+            let path = part_dest_from(part0, part_no, self.cur_part_started_ms);
+            hub.begin_part(path.clone());
+            self.out = None;
+            self.last_flush = Some(now);
+            self.publish_progress(&path);
+            self.cur = Some(path);
             return;
         }
         let path = self.path_for(self.cur_part, self.cur_name_secs);
@@ -338,6 +426,35 @@ impl VideoSink {
             self.out = None;
             self.cur = None;
             self.reset_part_stat();
+            return;
+        }
+        if let Some(hub) = self.ts_hub.clone() {
+            self.cur_frame.clear();
+            self.cur_frame_key = false;
+            let closed = hub.end_part();
+            if let Some(p) = self.cur.take() {
+                let bytes = closed.as_ref().map(|(_, b)| *b).unwrap_or(0);
+                if self.cur_has_vcl && bytes > 0 {
+                    if let Some(stat) = self.take_part_stat() {
+                        self.part_stats.push(stat);
+                        let (started_ms, ended_ms) = self.wall_ms(&stat);
+                        self.sealed.push(ReadyPart {
+                            part_no: self.cur_part.saturating_sub(1),
+                            path: p.clone(),
+                            started_ms,
+                            ended_ms,
+                            bytes,
+                            stat,
+                            split_reason: reason,
+                        });
+                    }
+                    self.parts.push(p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                    self.reset_part_stat();
+                }
+            }
+            self.cur_has_vcl = false;
             return;
         }
         if let Some(mut w) = self.out.take() {
@@ -427,6 +544,10 @@ impl VideoSink {
             let _ = tx.send(unit.to_vec());
             return;
         }
+        if self.ts_hub.is_some() {
+            self.cur_frame.extend_from_slice(unit);
+            return;
+        }
         let Some(w) = self.out.as_mut() else {
             return;
         };
@@ -434,6 +555,44 @@ impl VideoSink {
             tracing::warn!(error = %e, "写视频分片失败");
             self.out = None;
         }
+    }
+
+    /// TS 模式下把当前缓冲的一整帧 H.264 access unit 写入同片 TS。
+    fn flush_ts_frame(&mut self, now: std::time::Instant) {
+        let Some(hub) = self.ts_hub.clone() else {
+            return;
+        };
+        if self.cur_frame.is_empty() {
+            return;
+        }
+        let mut frame = std::mem::take(&mut self.cur_frame);
+        let key = self.cur_frame_key;
+        self.cur_frame_key = false;
+        if self.cur_need_header && key {
+            let header = self.depack.segment_header();
+            if !header.is_empty() {
+                let mut with_header = Vec::with_capacity(header.len() + frame.len());
+                with_header.extend_from_slice(&header);
+                with_header.extend_from_slice(&frame);
+                frame = with_header;
+            }
+            self.cur_need_header = false;
+        }
+        if let Err(e) = hub.write_video(&frame, key, now) {
+            tracing::warn!(error = %e, "写入 Agora TS 视频帧失败");
+        } else {
+            hub.flush();
+        }
+    }
+
+    /// TS 模式当前分片路径（给 opened 边界用）。
+    pub(super) fn current_ts_path(&self) -> Option<PathBuf> {
+        self.ts_hub.as_ref().and_then(|h| h.current_path())
+    }
+
+    /// TS 模式当前分片开始墙钟毫秒。
+    pub(super) fn current_part_started_ms(&self) -> i64 {
+        self.cur_part_started_ms
     }
 
     /// 喂一个视频 RTP 包。返回 `Some` 表示刚刚发生了切分。
@@ -498,14 +657,21 @@ impl VideoSink {
                 self.close_current(trigger.split_reason());
                 self.open_current();
                 // 新片头必须是「AUD+SPS+PPS」，否则后续合片/独立播放缺参数集。
-                let header = self.depack.segment_header();
-                self.write_unit(&header);
+                // TS 模式在首帧写入时由 `cur_need_header` 统一前置，不能裸写进 TS。
+                if self.ts_hub.is_none() {
+                    let header = self.depack.segment_header();
+                    self.write_unit(&header);
+                }
                 sealed = Some(trigger);
             }
             let mut wrote_vcl = false;
+            let mut unit_idr = false;
             for unit in dep.units {
                 let nt = unit.get(START_CODE.len()).copied().unwrap_or(0) & 0x1f;
                 if (1..=5).contains(&nt) {
+                    if nt == 5 {
+                        unit_idr = true;
+                    }
                     // 先把挂起的非 VCL 补写出去，让参数集/SEI 与本帧同属一个 AU。
                     if !self.pending.is_empty() {
                         let prefix = std::mem::take(&mut self.pending);
@@ -522,6 +688,14 @@ impl VideoSink {
                 }
             }
             if wrote_vcl {
+                // FU-A 分片 IDR 只在最后一个 RTP 包由 depack 拼出完整 NAL，此时
+                // 当前包 payload 已不是 IDR 起始，必须用拼出的 NAL 类型判关键帧。
+                self.cur_frame_key |= is_idr || unit_idr;
+                if let Some(hub) = &self.ts_hub {
+                    if let Err(e) = hub.ensure_started(now) {
+                        tracing::warn!(error = %e, "创建 Agora TS 分片失败");
+                    }
+                }
                 // 换轨/重连暂停结束：第一帧恢复时把空档从本片有效跨度里扣掉，
                 // 音轨在缺口期间也没写样本，两边保持同一有效时间轴。
                 self.settle_pause(now);
@@ -564,6 +738,9 @@ impl VideoSink {
                     }
                 }
             }
+            if p.marker && self.ts_hub.is_some() {
+                self.flush_ts_frame(now);
+            }
         }
         // 面板的「正在录制」字节数按**当前片文件大小**每秒采样一次
         // （`engine/run.rs` 的 `ProgressMedia::Current`）。256KB 的 BufWriter
@@ -579,6 +756,9 @@ impl VideoSink {
                     tracing::debug!(error = %e, "刷新视频分片失败（面板进度）");
                 }
             }
+            if let Some(hub) = &self.ts_hub {
+                hub.flush();
+            }
             self.last_flush = Some(now);
         }
         sealed
@@ -587,9 +767,13 @@ impl VideoSink {
     /// 结算一段换轨/重连暂停：把空档累计到当前片与整场统计。
     fn settle_pause(&mut self, now: std::time::Instant) {
         if let Some(t) = self.paused_since.take() {
-            let gap = now.duration_since(t).as_secs_f64();
+            let dur = now.saturating_duration_since(t);
+            let gap = dur.as_secs_f64();
             self.cur_paused_secs += gap;
             self.session_paused_secs += gap;
+            if let Some(hub) = &self.ts_hub {
+                hub.add_paused(dur);
+            }
         }
     }
 
@@ -605,6 +789,11 @@ impl VideoSink {
         self.depack.is_started()
     }
 
+    /// 是否处于换轨/重连暂停期（等下一个 IDR 恢复首帧）。
+    pub(super) fn is_paused(&self) -> bool {
+        self.paused_since.is_some()
+    }
+
     /// 换轨 / 重进房但**不换分片**（热备切换、同连接换 ssrc、短时静默重连共用）。
     ///
     /// 保持同一个裸流文件，只把解包器复位到「等待新连接的 IDR」，并保留已缓存
@@ -618,6 +807,9 @@ impl VideoSink {
         self.depack.reset_for_new_stream();
         self.reorder = RtpReorder::new(DEFAULT_REORDER_WINDOW);
         self.pending.clear();
+        self.cur_frame.clear();
+        self.cur_frame_key = false;
+        self.cur_need_header = true;
         self.last_packet_at = Some(vigilrec_config::clock::mono());
     }
 
@@ -682,8 +874,13 @@ pub(super) struct AudioSink {
     pub(super) cur: Option<PathBuf>,
     /// `(片序号, 路径)`：序号必须保留，收尾要按序号和视频片一一配对，
     /// 中途某个空片被删掉后列表下标就对不上了。
-    pub(super) parts: Vec<(u32, PathBuf)>,
+    /// `(片序号, 路径, 已写采样数)`：只按真实写入样本判断分片是否有效，不看文件字节数。
+    pub(super) parts: Vec<(u32, PathBuf, u64)>,
     pub(super) bytes: u64,
+    /// 下一条音频 RTP 的预期时间戳（48kHz）；跨连接/换 ssrc 时重置，避免基准跳变误补洞。
+    pub(super) next_rtp_ts: Option<u32>,
+    /// 写盘/建文件失败后的重试节流时刻，避免 ENOSPC 时每个 20ms 包都刷错误。
+    pub(super) retry_after: Option<std::time::Instant>,
     /// 最后一个音频包到达时刻（换轨判定「旧音频轨已停」用，`pionrec.go:729-735`）。
     pub(super) last_packet_at: Option<std::time::Instant>,
     /// 当前分片已写入的采样数（48kHz），用于热备切换时对齐音画时间轴。
@@ -700,6 +897,8 @@ pub(super) struct AudioSink {
     pub(super) opened: bool,
     /// 直播旁路：Ogg 字节直发（Some 时跳过文件落盘）。
     pub(super) live_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// 实时 TS 共享 hub（Some = 音频写入视频同一 `.ts` 文件，不再落 `.ogg`）。
+    pub(super) ts_hub: Option<Arc<TsHub>>,
 }
 
 /// 把 `std::io::Write` 接到 tokio 无界 channel（直播旁路用）。
@@ -738,6 +937,8 @@ impl AudioSink {
             cur: None,
             parts: Vec::new(),
             bytes: 0,
+            next_rtp_ts: None,
+            retry_after: None,
             last_packet_at: None,
             written_samples: 0,
             anchor: None,
@@ -746,10 +947,24 @@ impl AudioSink {
             cur_name_secs: start_secs,
             opened: false,
             live_tx,
+            ts_hub: None,
         };
         // 不在 new 里立刻 open：会话开始时视频首帧 IDR 还没到、音频一帧不能写，
         // 此时建文件必产一只只有 Ogg 头的空壳（rejoin 频繁时越堆越多）。
         // 改懒开：第一个音频包真正要写时才 open（见 push）。
+        sink
+    }
+
+    /// 引擎流式录制专用：音频写入共享 TS hub 的当前分片。
+    pub(super) fn new_ts(
+        dir: PathBuf,
+        host: String,
+        start_secs: i64,
+        live_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        hub: Arc<TsHub>,
+    ) -> Self {
+        let mut sink = Self::new(dir, host, start_secs, live_tx);
+        sink.ts_hub = Some(hub);
         sink
     }
 
@@ -770,8 +985,23 @@ impl AudioSink {
         self.anchor = None;
         self.last_payload = None;
         self.last_samples = 0;
+        self.next_rtp_ts = None;
+        self.retry_after = None;
         self.writer = None;
         self.cur = None;
+    }
+
+    /// 换轨/重进房/暂停恢复时重定 RTP 时间戳基线（RTP 基准随机时不能跨段相减）。
+    ///
+    /// 只清 RTP 时间戳基线，不能把漂移锚点清成 `None`：`written_samples` 不跨段清零
+    /// （同片累计时长与「有无音轨」判定要用），锚点必须同步重定到「当前墙钟 - 已写
+    /// 音频时长」，否则漂移校正要么恒 0 失效、要么下次 push 把锚点设成 now 造成
+    /// 巨大正漂移而误丢包。
+    pub(super) fn reset_rtp_clock(&mut self) {
+        self.next_rtp_ts = None;
+        let now = vigilrec_config::clock::mono();
+        let written = Duration::from_micros(self.written_samples.saturating_mul(1_000_000) / 48);
+        self.anchor = now.checked_sub(written);
     }
 
     /// 真正落盘建文件（首个音频包到达时调用）。
@@ -780,6 +1010,12 @@ impl AudioSink {
             return;
         }
         self.opened = true;
+        if self.ts_hub.is_some() {
+            // TS 模式：音频直接写入视频同片 TS，不需要独立文件/Ogg 头。
+            self.writer = None;
+            self.cur = None;
+            return;
+        }
         let path = self.path_for(self.index, self.cur_name_secs);
         // serial 每个分片不同：Ogg 解复用器靠 serial 区分逻辑流，复用同一个值
         // 会让「切分后拼起来」被当成同一条流的重叠页。
@@ -819,6 +1055,13 @@ impl AudioSink {
     // current 片若懒开但未 materialize，则 writer=None；close() 里 take writer 为空什么也不做，
     // 无需处理。这里把 opened 复位，保证下一次 materialize 正常。
     pub(super) fn close(&mut self) {
+        if self.ts_hub.is_some() {
+            // TS 模式没有独立音频文件；分片文件由视频侧统一收尾。
+            self.opened = false;
+            self.writer = None;
+            self.cur = None;
+            return;
+        }
         if let Some(mut w) = self.writer.take() {
             // 判据用「本片是否真写过音频样本」，而不是文件字节数：
             // OggOpusWriter::new() 一建就会写 OpusHead/OpusTags/空页（~126B），
@@ -833,7 +1076,7 @@ impl AudioSink {
                     } else if let Some(p) = self.cur.take() {
                         if had_audio && std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false)
                         {
-                            self.parts.push((self.index, p));
+                            self.parts.push((self.index, p, self.written_samples));
                         } else {
                             let _ = std::fs::remove_file(&p);
                         }
@@ -841,9 +1084,16 @@ impl AudioSink {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "关闭音频分片失败");
+                    if let Some(p) = self.cur.take() {
+                        let _ = std::fs::remove_file(&p);
+                    }
                 }
             }
+        } else if let Some(p) = self.cur.take() {
+            // writer 因写错误被置空：半残未收尾 Ogg 不能留下或误进 parts。
+            let _ = std::fs::remove_file(&p);
         }
+        self.cur = None;
         self.opened = false;
     }
 
@@ -860,33 +1110,115 @@ impl AudioSink {
     }
 
     pub(super) fn push(&mut self, pkt: &RtpPacket) {
+        const SILENCE_20MS: &[u8] = &[0xfc, 0xff, 0xfe];
+        const SILENCE_SAMPLES: u64 = 960;
+        const MAX_FILL_SAMPLES: i64 = 480_000; // 单次最多补 10s，基准跳变不补假静音
+
         let now = vigilrec_config::clock::mono();
-        self.last_packet_at = Some(now);
+        if self.retry_after.is_some_and(|t| now < t) {
+            return;
+        }
         // 懒开：第一个真正要写的音频包到达时才建文件，避免"开了文件却一帧没写"的空壳。
         if !self.opened {
             self.materialize();
         }
-        let Some(w) = self.writer.as_mut() else {
-            return;
-        };
-        let samples = OpusPacket::parse(&pkt.payload).samples_48k();
-        if let Err(e) = w.write_packet(&pkt.payload, samples) {
-            tracing::warn!(error = %e, "写音频分片失败");
-            self.writer = None;
+        if self.ts_hub.is_none() && self.writer.is_none() {
+            // 建文件失败：不更新 last_packet_at（让看门狗看到真无声），节流重试。
+            self.opened = false;
+            self.retry_after = Some(now + Duration::from_secs(5));
             return;
         }
-        self.written_samples = self.written_samples.saturating_add(samples);
+        let samples = OpusPacket::parse(&pkt.payload).samples_48k();
+        let mut pad_frames = 0u32;
+        if let Some(exp) = self.next_rtp_ts {
+            let diff = pkt.timestamp.wrapping_sub(exp) as i32;
+            // 同一音频轨内 RTP 时钟随真实采集时间前进：丢包或主播静音都会留下 ts 洞，
+            // 这里补 Opus 静音把洞写实，避免后续声音整体提前造成永久音画错位。
+            // diff 是「下一包应有起点」到「本包起点」之间的空档本身（不含本包采样）。
+            if diff > 0 && i64::from(diff) <= MAX_FILL_SAMPLES {
+                let gap_samples = u64::try_from(diff).unwrap_or(0);
+                pad_frames = u32::try_from((gap_samples / SILENCE_SAMPLES).min(500)).unwrap_or(0);
+            }
+        }
+        let mut ok = true;
+        if let Some(hub) = self.ts_hub.clone() {
+            for _ in 0..pad_frames {
+                if let Err(e) = hub.write_audio(SILENCE_20MS, SILENCE_SAMPLES, now) {
+                    tracing::warn!(error = %e, "写音频静音补洞失败（TS）");
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if let Err(e) = hub.write_audio(&pkt.payload, samples, now) {
+                    tracing::warn!(error = %e, "写音频分片失败（TS）");
+                    ok = false;
+                }
+            }
+        } else {
+            if pad_frames > 0 {
+                if let Some(w) = self.writer.as_mut() {
+                    for _ in 0..pad_frames {
+                        if let Err(e) = w.write_packet(SILENCE_20MS, SILENCE_SAMPLES) {
+                            tracing::warn!(error = %e, "写音频静音补洞失败");
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            if ok {
+                if let Some(w) = self.writer.as_mut() {
+                    if let Err(e) = w.write_packet(&pkt.payload, samples) {
+                        tracing::warn!(error = %e, "写音频分片失败");
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        if !ok {
+            self.writer = None;
+            if let Some(p) = self.cur.take() {
+                let _ = std::fs::remove_file(&p);
+            }
+            self.opened = false;
+            if self.ts_hub.is_none() {
+                // Ogg 独立文件已删重建，累计归零。
+                self.written_samples = 0;
+                self.anchor = None;
+                self.last_payload = None;
+            }
+            // TS 模式：已写入共享 TS 片的音频仍在，不能清零 written_samples，
+            // 否则 5s 重试窗口内恰好封片会被判「无音频」而把整片（含视频）删掉。
+            self.next_rtp_ts = None;
+            self.retry_after = Some(now + Duration::from_secs(5));
+            return;
+        }
+        self.retry_after = None;
+        // 只有真写成功才刷新「有音频」时刻，写失败不会伪造 last_seen。
+        self.last_packet_at = Some(now);
+        self.written_samples = self
+            .written_samples
+            .saturating_add(u64::from(pad_frames) * SILENCE_SAMPLES + samples);
+        self.bytes = self
+            .bytes
+            .saturating_add(pkt.payload.len() as u64 + u64::from(pad_frames) * 3);
         self.anchor.get_or_insert(now);
         self.last_payload = Some(pkt.payload.clone());
         self.last_samples = samples;
-        self.bytes = self.bytes.saturating_add(pkt.payload.len() as u64);
-    }
-
-    /// 同 part 跨重连续写时重设漂移基线：把重连空档从墙钟基准里扣掉，
-    /// 后续热备切换继续按 ±30ms 夹逼，不把整段空档算成音频落后。
-    pub(super) fn rebase_drift_anchor(&mut self, now: std::time::Instant) {
-        let written = Duration::from_secs_f64(self.written_samples as f64 / 48_000.0);
-        self.anchor = Some(now.checked_sub(written).unwrap_or(now));
+        // 小幅迟到/重复包不倒退预期时钟；大跨度跳变（重推流）直接换基线。
+        if let Some(exp) = self.next_rtp_ts {
+            let diff = pkt.timestamp.wrapping_sub(exp) as i32;
+            if diff >= 0 || diff.abs() > 96_000 {
+                self.next_rtp_ts = Some(pkt.timestamp.wrapping_add(samples as u32));
+            }
+        } else {
+            self.next_rtp_ts = Some(pkt.timestamp.wrapping_add(samples as u32));
+        }
     }
 
     /// 当前分片音轨相对墙钟的偏差（毫秒，正=音频超前，负=落后）。
@@ -910,6 +1242,14 @@ impl AudioSink {
             return;
         };
         let samples = self.last_samples;
+        if let Some(hub) = self.ts_hub.clone() {
+            let now = vigilrec_config::clock::mono();
+            if hub.write_audio(&payload, samples, now).is_ok() {
+                self.written_samples = self.written_samples.saturating_add(samples);
+                self.bytes = self.bytes.saturating_add(payload.len() as u64);
+            }
+            return;
+        }
         let Some(w) = self.writer.as_mut() else {
             return;
         };
@@ -921,21 +1261,41 @@ impl AudioSink {
         }
     }
 
+    /// 当前分片是否已经真正写入过音频样本（流式 TS 音轨闸门用）。
+    pub(super) fn current_has_audio(&self) -> bool {
+        self.written_samples > 0
+    }
+
     /// 最后一个音频包到达时刻。
     pub(super) fn last_seen(&self) -> Option<std::time::Instant> {
         self.last_packet_at
     }
 
+    /// 是否已有某片的有效音频 Ogg（采样数 > 0），只读检查供整批预检用。
+    pub(super) fn has_audio_part(&self, part_no: u32) -> bool {
+        self.parts
+            .iter()
+            .any(|(n, p, samples)| *n == part_no && *samples > 0 && p.is_file())
+    }
+
     /// 取走某片的 Ogg 路径（边封边 mux 模式用）。
     pub(super) fn take_path_for(&mut self, part_no: u32) -> Option<PathBuf> {
-        let idx = self.parts.iter().position(|(n, _)| *n == part_no)?;
+        let idx = self
+            .parts
+            .iter()
+            .position(|(n, _, samples)| *n == part_no && *samples > 0)?;
         Some(self.parts.remove(idx).1)
     }
 
     /// 收尾：返回全部 Ogg 分片（换轨/rejoin 会产生多片，必须按序全部进封装）。
     pub(super) fn finish(mut self) -> (Vec<(u32, PathBuf)>, u64) {
         self.close();
-        (std::mem::take(&mut self.parts), self.bytes)
+        let parts = std::mem::take(&mut self.parts)
+            .into_iter()
+            .filter(|(_, _, samples)| *samples > 0)
+            .map(|(n, p, _)| (n, p))
+            .collect();
+        (parts, self.bytes)
     }
 }
 

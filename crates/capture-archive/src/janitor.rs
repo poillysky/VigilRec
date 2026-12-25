@@ -109,6 +109,8 @@ pub struct JanitorReport {
     pub work_dirs: usize,
     /// staging 删掉的残留临时工作目录字节数。
     pub work_bytes: u64,
+    /// staging 文件级清扫删掉的死文件/临时残骸数。
+    pub staging_files: usize,
     /// 出错记录（不中断清扫）。
     pub errors: Vec<String>,
 }
@@ -121,6 +123,7 @@ impl JanitorReport {
             || self.retained_out > 0
             || self.empty_dirs > 0
             || self.work_dirs > 0
+            || self.staging_files > 0
     }
 
     /// 是否出现需要人看的问题。
@@ -138,6 +141,7 @@ impl JanitorReport {
         self.empty_dirs += other.empty_dirs;
         self.work_dirs += other.work_dirs;
         self.work_bytes += other.work_bytes;
+        self.staging_files += other.staging_files;
         self.errors.extend(other.errors);
     }
 }
@@ -336,7 +340,17 @@ const JUNK_NAMES: &[&str] = &[".ds_store", "thumbs.db", "desktop.ini"];
 /// 文件名是否像临时/垃圾文件。
 fn is_junk_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    JUNK_NAMES.contains(&low.as_str()) || JUNK_SUFFIXES.iter().any(|s| low.ends_with(s))
+    JUNK_NAMES.contains(&low.as_str())
+        || JUNK_SUFFIXES.iter().any(|s| low.ends_with(s))
+        || low.contains(".muxtmp-")
+        || low.starts_with(".agora-part-")
+        || low == ".agora-concat.txt"
+}
+
+/// 周期清扫认作死残骸的 Agora 裸流/封装中间文件（音频 `.ogg` 不可能是最终归档片）。
+fn is_agora_raw_residue(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.ends_with(".h264") || low.ends_with(".ogg")
 }
 
 /// `.idx` 是否存在同名媒体兄弟（`X.idx` ←→ `X.<任意媒体扩展>`）。
@@ -414,6 +428,52 @@ fn collect_dirs_skip_damaged(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Re
 /// 删，这里逐**文件**判定——同一目录里有效的分片会留下、旁边的残骸会清掉。
 /// 判据见 [`is_junk_name`] / 0 字节 / 孤儿 `.idx` / 小于 `min_archive_bytes`
 /// 的媒体，并沿用两条安全线：`referenced` 引用的文件不动、宽限期内不动。
+/// 周期 janitor 文件级死文件清扫（`docs/03` §5.1）：只清不在 `referenced` 且已过
+/// 宽限期的无争议残骸（垃圾/临时名、0 字节、无媒体兄弟的孤儿 `.idx`、Agora 裸流残骸），
+/// 保留正常未引用的 `.mp4/.ts/.flv` 及有效 `.idx`（供合并目录兜底或人工找回）。
+pub fn sweep_staging_dead_files(
+    staging: &Path,
+    referenced: &HashSet<PathBuf>,
+    cfg: &JanitorConfig,
+    now: i64,
+) -> JanitorReport {
+    let mut report = JanitorReport::default();
+    let mut files = Vec::new();
+    if let Err(e) = walk_files_skip_damaged(staging, &mut files) {
+        report.errors.push(format!("扫描 staging 死文件失败：{e}"));
+        return report;
+    }
+    for f in files {
+        if referenced.contains(&normalize(&f)) || within_grace(&f, now, cfg.grace_sec) {
+            continue;
+        }
+        let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let low = name.to_ascii_lowercase();
+        let len = match std::fs::metadata(&f) {
+            Ok(m) if m.is_file() => m.len(),
+            _ => continue,
+        };
+        let dead = is_junk_name(name)
+            || is_agora_raw_residue(name)
+            || len == 0
+            || (low.ends_with(".idx") && !index_has_media(&f));
+        if !dead {
+            continue;
+        }
+        match std::fs::remove_file(&f) {
+            Ok(()) => {
+                report.staging_files += 1;
+                report.staging_bytes += len;
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                report.errors.push(format!("{}: {e}", f.display()));
+            }
+            Err(_) => {}
+        }
+    }
+    report
+}
+
 pub fn sweep_staging_junk(
     staging: &Path,
     referenced: &HashSet<PathBuf>,
@@ -977,6 +1037,7 @@ pub fn sweep(
     available_bytes: Option<u64>,
 ) -> JanitorReport {
     let mut report = sweep_staging(staging, referenced, cfg, now);
+    report.merge(sweep_staging_dead_files(staging, referenced, cfg, now));
     report.merge(sweep_stale_work_dirs(staging, now));
     report.merge(sweep_archive_fragments(archive, cfg, now));
     report.merge(sweep_retention_with_space(
@@ -1704,6 +1765,58 @@ mod tests {
         );
         assert!(!second.touched_anything(), "第二轮必须幂等：{second:?}");
         assert!(live.exists());
+    }
+
+    #[test]
+    fn periodic_sweep_removes_dead_files_and_keeps_normal_unmerged() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let archive = dir.path().join("archive");
+        let date = staging.join("p/h/20261204");
+        let raw = date.join("host_1.h264");
+        let ogg = date.join("host_1.ogg");
+        let muxtmp = date.join(".host_1.muxtmp-2.mp4");
+        let inter = date.join(".agora-part-2.mp4");
+        let orphan_idx = date.join("gone.idx");
+        let zero = date.join("empty.mp4");
+        for p in [&raw, &ogg, &muxtmp, &inter, &orphan_idx] {
+            write(p, 64);
+        }
+        write(&zero, 0);
+
+        let pending = date.join("keep.mp4");
+        let pending_idx = date.join("keep.idx");
+        let unref_mp4 = date.join("unref.mp4");
+        for p in [&pending, &pending_idx, &unref_mp4] {
+            write(p, 128);
+        }
+        let mut referenced = HashSet::new();
+        referenced.insert(normalize(&pending));
+
+        let mut cfg = JanitorConfig {
+            grace_sec: 600,
+            min_archive_bytes: 0,
+            ..Default::default()
+        };
+        let now = now_ms();
+        // 1. 宽限期内：所有新写的死文件都不能动。
+        let r1 = sweep(&staging, &archive, &referenced, &cfg, now, Some(1 << 40));
+        assert_eq!(r1.staging_files, 0, "宽限期内不清文件：{r1:?}");
+        assert!(raw.exists());
+
+        // 2. 过宽限期：无引用的 .h264/.ogg/muxtmp/.agora-part-/孤儿.idx/0字节 全清。
+        cfg.grace_sec = 0;
+        let r2 = sweep(&staging, &archive, &referenced, &cfg, now, Some(1 << 40));
+        assert_eq!(r2.staging_files, 6, "{r2:?}");
+        for p in [&raw, &ogg, &muxtmp, &inter, &orphan_idx, &zero] {
+            assert!(!p.exists(), "死文件应被删：{}", p.display());
+        }
+        // 3. 正常未合并分片（含未引用但有有效媒体的 .idx 兄弟与普通未引用 mp4）保留。
+        assert!(pending.exists() && pending_idx.exists());
+        assert!(unref_mp4.exists(), "正常未引用 mp4 留给合并目录兜底");
+        // 空目录链（只剩死文件的目录）若仅留正常 mp4 则保留，幂等第二轮不动。
+        let r3 = sweep(&staging, &archive, &referenced, &cfg, now, Some(1 << 40));
+        assert!(!r3.touched_anything(), "第二轮必须幂等：{r3:?}");
     }
 
     /// 「删除文件夹」：`.DS_Store` 不算内容，删完垃圾后空目录（含目标目录）都要消失。

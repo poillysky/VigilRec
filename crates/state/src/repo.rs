@@ -842,10 +842,9 @@ impl Repo {
                 if let Some(raw) = cur {
                     let mut s: SessionRecord = from_json(&raw, "会话记录")?;
                     s.merged_into = Some(artifact.id.clone());
-                    // 单片直归档时它自己就是成品
-                    if s.artifact_id.is_none() {
-                        s.artifact_id = Some(artifact.id.clone());
-                    }
+                    // 一律指到这次提交的成品：中途重试换过 artifact id 时，旧
+                    // artifact_id 与 merged_into 会指向两个不同成品（自相矛盾）。
+                    s.artifact_id = Some(artifact.id.clone());
                     let json = to_json(&s)?;
                     sess.insert(*sid, json.as_str())?;
                 }

@@ -130,7 +130,7 @@ export function FilesScreen() {
         if (out.archive_root) setArchiveRoot(out.archive_root)
         if (out.staging_roots?.length) setStagingRoots(out.staging_roots)
         const nextEntries = out.entries
-          .filter((e) => !e.name.startsWith('.'))
+          .filter((e) => !e.name.startsWith('.') && !e.name.endsWith('.idx'))
           .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
         const changed = !sameEntries(entriesRef.current, nextEntries)
         if (changed) {
@@ -185,7 +185,7 @@ export function FilesScreen() {
         if (!ar && sr.length === 0) {
           setCurrentPath(out.path)
           const nextEntries = out.entries
-            .filter((e) => !e.name.startsWith('.'))
+            .filter((e) => !e.name.startsWith('.') && !e.name.endsWith('.idx'))
             .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
           entriesRef.current = nextEntries
           setEntries(nextEntries)
@@ -329,7 +329,7 @@ export function FilesScreen() {
       return out
     }
     for (const e of listing.entries) {
-      if (e.name.startsWith('.')) continue
+      if (e.name.startsWith('.') || e.name.endsWith('.idx')) continue
       out.push(e)
       if (e.is_dir && depth < 3) out.push(...(await walk(e.path, depth + 1)))
     }

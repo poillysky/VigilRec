@@ -173,12 +173,8 @@ impl Engine {
                 };
                 let settled = match &result {
                     Ok(r) => {
-                        // 裸流与 Ogg 只是中间产物，成功后一律清掉；留在
-                        // 会话目录里会让归档后的目录多出一堆垃圾。
-                        for p in &r.parts {
-                            let _ = std::fs::remove_file(p);
-                        }
-                        let _ = std::fs::remove_file(c.paths.media.with_extension("ogg"));
+                        // 裸流/Ogg 与隐藏工作目录由 `agora::session::record` 在后台 mux
+                        // 排空后统一清理（超时未归零时保留，避免边删边读）。
                         if r.streamed {
                             // 每片已在封口时由 `record_part_boundary` 登记并
                             // 触发滚动合并；这里只上报本次 run 的结果，
@@ -186,22 +182,30 @@ impl Engine {
                             // 收尾兜底：末片为空或回调没来得及封口时，
                             // 把本 run 仍处于 Recording 的行一并收口，
                             // 否则合并扫描会一直看到“未封口片”。
+                            let mut part0_real: Option<std::path::PathBuf> = None;
                             if let Ok(rows) = self.repo.sessions_of_run(session.id) {
-                                for rec in rows.into_iter().filter(|r| r.ended_at.is_none()) {
-                                    let _ = self.repo.finish_session(
-                                        rec.id,
-                                        Self::ts_ms(),
-                                        0,
-                                        0,
-                                        SessionStatus::Completed,
-                                    );
+                                for rec in rows {
+                                    if rec.part_no == 0 {
+                                        part0_real =
+                                            Some(std::path::PathBuf::from(&rec.media_path));
+                                    }
+                                    if rec.ended_at.is_none() {
+                                        let _ = self.repo.finish_session(
+                                            rec.id,
+                                            Self::ts_ms(),
+                                            0,
+                                            0,
+                                            SessionStatus::Completed,
+                                        );
+                                    }
                                 }
                             }
                             Ok(Recorded {
                                 session_id: session.id,
                                 bytes: r.video_bytes + r.audio_bytes,
                                 fragments: u64::from(r.part_count),
-                                final_media: c.paths.media.clone(),
+                                // part0 改名 `-P01` 后用台账真实路径，避免收尾拿旧名误报文件不存在。
+                                final_media: part0_real.unwrap_or_else(|| c.paths.media.clone()),
                                 guest_files: Vec::new(),
                             })
                         } else if !r.segments.is_empty() {
@@ -254,6 +258,9 @@ impl Engine {
                                 guest_files: Vec::new(),
                             })
                         } else if let Some(out) = &r.output {
+                            if let Some(parent) = c.paths.media.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
                             if let Err(e) = std::fs::rename(out, &c.paths.media) {
                                 Err(StreamEnd::storage(
                                     MediaEnd::Fatal,

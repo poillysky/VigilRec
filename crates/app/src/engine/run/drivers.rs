@@ -182,6 +182,8 @@ impl Engine {
                     client: c.client.clone(),
                     url: flv.url.clone(),
                     headers: flv.headers.clone(),
+                    ffmpeg_path: c.cfg.recorder.ffmpeg_path.clone(),
+                    ts_output: true,
                     resolver,
                     media: c.paths.media.clone(),
                     max_duration_sec: c.cfg.recorder.max_duration,

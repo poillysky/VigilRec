@@ -181,9 +181,16 @@ impl WsClient {
     ) -> Result<Self, KiwiError> {
         let mut last: Option<KiwiError> = None;
         let mut tried: Vec<(String, u16)> = Vec::new();
+        // 总预算：候选可能很多（每轮 10 个），逐个 try_timeout 等下去会被串行放大，
+        // 所以给两轮定一个总上限（2× try_timeout，至少 2s）。
+        let overall =
+            vigilrec_config::clock::mono() + (try_timeout * 2).max(Duration::from_secs(2));
         // 两轮：先用手上（可能是 10 分钟缓存/旧快照）的候选；全部连不上/零候选时
         // 强制刷新一次节点池再试。节点池每轮都会轮换，缓存的旧节点很可能已下线。
         for round in 0..2 {
+            if vigilrec_config::clock::mono() >= overall {
+                break;
+            }
             let candidates = if round == 0 {
                 resolve_candidates(&endpoint, try_timeout)
             } else {
@@ -202,6 +209,9 @@ impl WsClient {
                 if tried.contains(&(host.clone(), port)) {
                     continue;
                 }
+                if vigilrec_config::clock::mono() >= overall {
+                    break;
+                }
                 tried.push((host.clone(), port));
                 let mut c = match Self::new_at(jwt, session, endpoint.clone(), host.clone(), port) {
                     Ok(c) => c,
@@ -210,7 +220,8 @@ impl WsClient {
                         continue;
                     }
                 };
-                match c.connect(try_timeout) {
+                let remaining = overall.saturating_duration_since(vigilrec_config::clock::mono());
+                match c.connect(try_timeout.min(remaining)) {
                     Ok(()) => return Ok(c),
                     Err(e) => last = Some(e),
                 }
@@ -402,7 +413,18 @@ impl WsClient {
             let _ = sock.set_read_timeout(Some(remaining));
             let n = match sock.recv(&mut buf) {
                 Ok(n) => n,
-                Err(_) => return,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return;
+                }
+                Err(_) => {
+                    // UDP 已 connect 后收到 ICMP port unreachable 会让 recv 立刻连续
+                    // 返回错误（`ConnectionRefused` 等）：小睡一下避免空转烧 CPU。
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
             };
             if n < 16 {
                 continue;

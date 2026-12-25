@@ -42,6 +42,14 @@ pub struct AccountSnapshot {
     pub detail: String,
     /// 请求本身失败（检查失败，不等于未登录）。
     pub net_fail: bool,
+    /// 会员到期时间原文（仅会员态且平台提供时非空）。
+    pub member_expire_at: String,
+    /// 会员剩余天数（0 = 非会员/未知）。
+    pub member_days: i64,
+    /// 是否 VIP（会员免次）。
+    pub is_vip: bool,
+    /// 剩余观影次数（服务端 `view_times`，非 VIP 时 = day_views - used_views）。
+    pub view_times: i64,
 }
 
 /// 登录/游客操作结果。

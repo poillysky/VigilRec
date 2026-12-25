@@ -51,7 +51,6 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use vigilrec_net::HttpClient;
 use vigilrec_sources::adapters::baoyu::BaoyuRoom;
 
 use crate::app::AppState;
@@ -69,6 +68,9 @@ const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// 绕行时 4s 经常不够（实测大量 4s 超时 → 整屏 1x1 占位），放宽到 8s。
 /// 封面是异步 `img`，慢一点不影响页面渲染，取不到才影响观感。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 封面重定向最大跳数（手动逐跳校验 SSRF，不交给客户端自动跟随）。
+const MAX_COVER_REDIRECTS: usize = 5;
 
 /// 静态封面/头像的正缓存有效期（30 天）。
 ///
@@ -1078,18 +1080,67 @@ pub(crate) async fn obtain_cover(st: &AppState, url: &str) -> CoverOutcome {
 }
 
 /// 单次取图（8s 预算），供代理链与直连两条路径共用。
+///
+/// 不跟随底层客户端自动重定向，而是手动逐跳校验：公网 URL 302 到
+/// `127.0.0.1` / 内网会绕过入口的字面 host 检查（SSRF）。
 async fn fetch_image(
     client: &vigilrec_net::NetClient,
     url: &str,
     headers: &vigilrec_net::Headers,
 ) -> Result<vigilrec_net::HttpResponse, vigilrec_net::AttemptError> {
-    match tokio::time::timeout(FETCH_TIMEOUT, client.get(url, headers)).await {
-        Ok(Ok(r)) => Ok(r),
-        Ok(Err(e)) => Err(vigilrec_net::AttemptError::from_net(&e)),
-        Err(_) => Err(vigilrec_net::AttemptError::new(
-            vigilrec_net::AttemptFailure::Timeout,
-            format!("取图超时（{}s）", FETCH_TIMEOUT.as_secs()),
-        )),
+    let mut current = url.to_string();
+    for hop in 0..=MAX_COVER_REDIRECTS {
+        let resp = match tokio::time::timeout(
+            FETCH_TIMEOUT,
+            client.get_limited_no_redirect(&current, headers, MAX_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(vigilrec_net::AttemptError::from_net(&e)),
+            Err(_) => {
+                return Err(vigilrec_net::AttemptError::new(
+                    vigilrec_net::AttemptFailure::Timeout,
+                    format!("取图超时（{}s）", FETCH_TIMEOUT.as_secs()),
+                ))
+            }
+        };
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp
+                .header("location")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(resp);
+            };
+            if hop >= MAX_COVER_REDIRECTS {
+                return Err(vigilrec_net::AttemptError::new(
+                    vigilrec_net::AttemptFailure::Config,
+                    format!("封面重定向超过 {MAX_COVER_REDIRECTS} 次"),
+                ));
+            }
+            let next = resolve_redirect(&current, loc);
+            if vigilrec_config::security::validate_outbound_url(&next).is_err()
+                || cover_host_is_private(&next)
+            {
+                return Err(vigilrec_net::AttemptError::new(
+                    vigilrec_net::AttemptFailure::Config,
+                    "封面重定向指向内网或非法地址".to_string(),
+                ));
+            }
+            current = next;
+            continue;
+        }
+        return Ok(resp);
+    }
+    unreachable!("循环最多 MAX_COVER_REDIRECTS + 1 次必然返回")
+}
+
+/// 相对 Location 按当前 URL 解析成绝对地址。
+fn resolve_redirect(base: &str, loc: &str) -> String {
+    match url::Url::parse(base).and_then(|b| b.join(loc)) {
+        Ok(u) => u.to_string(),
+        Err(_) => loc.to_string(),
     }
 }
 
@@ -1139,13 +1190,130 @@ async fn fetch_cover(State(st): State<Arc<AppState>>, Query(q): Query<CoverQuery
 /// 按 URL 取图（本地缓存优先，未命中回源一次）。
 async fn cover_by_url(st: &AppState, raw_url: &str) -> Response {
     // 多彩私有封面是内部伪 URL，不走外站合法性校验（取图由 kiwi::cover 直连）。
-    if parse_duocai_img(raw_url).is_none()
-        && vigilrec_config::security::validate_outbound_url(raw_url).is_err()
-    {
-        return ApiError::bad_request(codes::COVER_BAD_URL, "封面地址不是合法的 http/https URL")
+    if parse_duocai_img(raw_url).is_none() {
+        if vigilrec_config::security::validate_outbound_url(raw_url).is_err() {
+            return ApiError::bad_request(
+                codes::COVER_BAD_URL,
+                "封面地址不是合法的 http/https URL",
+            )
             .into_response();
+        }
+        // validate_outbound_url 允许 localhost/内网（代理地址要用），但这里 u 是
+        // 用户输入的任意 URL —— 不拦就是 SSRF（打本机 8080 / 云元数据）。
+        if cover_host_is_private(raw_url) {
+            return ApiError::bad_request(codes::COVER_BAD_URL, "封面地址不能指向内网或本机")
+                .into_response();
+        }
     }
     outcome_response(obtain_cover(st, raw_url).await)
+}
+
+/// 封面 URL 的 host 是否内网/本机地址（SSRF 防护，仅用于用户传入的封面地址）。
+fn cover_host_is_private(raw: &str) -> bool {
+    use std::net::IpAddr;
+    let after = raw.split_once("://").map_or(raw, |(_, r)| r);
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => ipv4_is_private(v4),
+        Ok(IpAddr::V6(v6)) => ipv6_is_private(v6),
+        Err(_) => {
+            // 纯数字/十六进制/点分数字写法（`2130706433`、`0x7f000001`、`127.1`）
+            // 会被系统解析器当 IPv4，必须按同样规则判私网；解析不出直接拦。
+            let numeric =
+                host.chars().all(|c| c.is_ascii_digit() || c == '.') || host.starts_with("0x");
+            if numeric {
+                parse_legacy_ipv4(&host).is_none_or(ipv4_is_private)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// IPv4 私网/保留地址判定（含 CGNAT 100.64/10、0/8、保留段）。
+fn ipv4_is_private(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || o[0] == 0
+        || (o[0] == 100 && (64..128).contains(&o[1]))
+        || o[0] >= 240
+}
+
+/// IPv6 私网/保留地址判定（回环、未指定、ULA fc00::/7、链路本地 fe80::/10、
+/// 站点本地 fec0::/10、IPv4 映射 `::ffff:a.b.c.d` 等）。
+fn ipv6_is_private(v6: std::net::Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    let ula = (seg[0] & 0xfe00) == 0xfc00;
+    let link_local = (seg[0] & 0xffc0) == 0xfe80;
+    let site_local = (seg[0] & 0xffc0) == 0xfec0;
+    let v4_mapped = v6.to_ipv4_mapped().is_some_and(ipv4_is_private);
+    let v4_compat = {
+        // `::a.b.c.d`（已废弃的 IPv4-compatible）也按内嵌 IPv4 判。
+        seg[0..6] == [0, 0, 0, 0, 0, 0] && v6 != std::net::Ipv6Addr::LOCALHOST
+    };
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || ula
+        || link_local
+        || site_local
+        || v4_mapped
+        || v4_compat
+}
+
+/// 解析遗留 IPv4 写法（单整数 / 两段 / 三段 / 点分四段 / 0x 十六进制）。
+fn parse_legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for p in &parts {
+        let n = if let Some(hex) = p.strip_prefix("0x") {
+            u64::from_str_radix(hex, 16).ok()?
+        } else if p.len() > 1 && p.starts_with('0') {
+            u64::from_str_radix(p, 8).ok()?
+        } else {
+            p.parse::<u64>().ok()?
+        };
+        nums.push(n);
+    }
+    let v = match nums.len() {
+        1 => u32::try_from(nums[0]).ok()?,
+        2 => {
+            let a = u8::try_from(nums[0]).ok()?;
+            let b = u32::try_from(nums[1]).ok().filter(|v| *v <= 0xff_ffff)?;
+            (u32::from(a) << 24) | b
+        }
+        3 => {
+            let a = u8::try_from(nums[0]).ok()?;
+            let b = u8::try_from(nums[1]).ok()?;
+            let c = u32::try_from(nums[2]).ok().filter(|v| *v <= 0xffff)?;
+            (u32::from(a) << 24) | (u32::from(b) << 16) | c
+        }
+        _ => {
+            let a = u8::try_from(nums[0]).ok()?;
+            let b = u8::try_from(nums[1]).ok()?;
+            let c = u8::try_from(nums[2]).ok()?;
+            let d = u8::try_from(nums[3]).ok()?;
+            u32::from_be_bytes([a, b, c, d])
+        }
+    };
+    Some(std::net::Ipv4Addr::from(v))
 }
 
 /// 按同名主播取图：两个平台的封面池互相补充，**本地有就直接返回**。
@@ -1672,6 +1840,28 @@ mod tests {
     #[test]
     fn cache_key_differs_per_url() {
         assert_ne!(cache_key("https://x/a.png"), cache_key("https://x/b.png"));
+    }
+
+    #[test]
+    fn cover_host_is_private_blocks_loopback_and_lan() {
+        for u in [
+            "http://127.0.0.1:8080/x",
+            "http://localhost/x",
+            "http://192.168.1.5/a.jpg",
+            "http://[::1]/x",
+            "http://169.254.169.254/latest",
+            "http://[fc00::1]/x",
+            "http://[fe80::1]/x",
+            "http://[::ffff:127.0.0.1]/x",
+            "http://2130706433/x",
+            "http://0x7f000001/x",
+            "http://127.1/x",
+        ] {
+            assert!(cover_host_is_private(u), "{u}");
+        }
+        for u in ["https://img.doppiocdn.net/a.jpg", "https://example.com/x"] {
+            assert!(!cover_host_is_private(u), "{u}");
+        }
     }
 
     #[test]

@@ -357,6 +357,11 @@ fn resolve_placeholder(
             let width = digits
                 .parse::<usize>()
                 .map_err(|_| DashError::BadTemplate(format!("$%{name}$")))?;
+            // 补零宽度来自清单（用户可控）：`%099999999$` 会让 format! 的填充量
+            // 撑到上亿直接 OOM。真实模板最多 10 位，20 已足够宽。
+            if width > 20 {
+                return Err(DashError::BadTemplate(format!("$%{name}$")));
+            }
             (k, Some(width))
         }
         None => (name, None),
@@ -386,30 +391,75 @@ struct TimelineEntry {
 
 /// 展开 `SegmentTimeline` 成 `(起始时间, 时长)` 列表。
 ///
-/// `@r="-1"` 是「重复到 period 结束」的写法，本函数没有 period 时长信息，
-/// 按 [`MAX_FRAGMENTS`] 兜底——真实直播里 `r="-1"` 几乎不出现（它要求
-/// 客户端知道 period 结束时间），而一旦出现且不设上限就是死循环。
+/// `@r="-1"` 是「重复到 period 结束」的写法：静态清单靠 `period_ms` 收敛，
+/// 动态清单（`Period@duration` 通常为 0）靠直播可用窗口 `live_window` 收敛；
+/// 两者都没有时由 [`MAX_FRAGMENTS`] 兜底——一旦出现且不设上限就是死循环。
+/// 返回 `(起始时间, 时长ms, 序号)`：序号从 0 起按全部段累计（窗口裁掉的前缀也计入），
+/// 供 `$Number$` 模板在动态窗口裁剪后仍能算出真实片号。
 fn expand_timeline(
     entries: &[TimelineEntry],
     timescale: u64,
     period_ms: u64,
-) -> Result<Vec<(u64, u64)>, DashError> {
+    live_window: Option<LiveWindow>,
+    trim_window: bool,
+) -> Result<Vec<(u64, u64, u64)>, DashError> {
     let scale = timescale.max(1);
-    let mut out: Vec<(u64, u64)> = Vec::new();
+    // 动态清单没有 Period@duration：用「当前发布点 - 可用窗口」推出只保留窗口内的分片，
+    // 否则 r="-1" 从 0 展开会造出整段历史（上万片）并撞 MAX_FRAGMENTS 整份解析失败。
+    let (window_end_units, window_depth_units) = match live_window.filter(|_| period_ms == 0) {
+        Some(w) if trim_window => (
+            Some((w.end_ms.saturating_mul(scale) / 1000).max(1)),
+            w.depth_ms.saturating_mul(scale) / 1000,
+        ),
+        _ => (None, 0),
+    };
+    let mut out: Vec<(u64, u64, u64)> = Vec::new();
     let mut cursor = 0u64;
+    let mut ordinal = 0u64;
     for e in entries {
         let start = e.start.unwrap_or(cursor);
-        let repeat = if e.repeat == u64::MAX { 0 } else { e.repeat };
+        let unbounded = e.repeat == u64::MAX;
+        // `@r="-1"`（解析成 u64::MAX）是「重复到 period 结束」：交给 period_ms /
+        // 直播窗口的收敛条件停。不能当成 0——那样只展 1 段、后面的分片全丢。
+        let repeat = if unbounded {
+            MAX_FRAGMENTS as u64
+        } else {
+            e.repeat
+        };
+        let effective_depth = if window_depth_units > 0 {
+            window_depth_units
+        } else {
+            e.duration.saturating_mul(3)
+        };
+        // 只裁无界重复（r="-1"）的历史前缀：显式条目的段数与顺序必须原样保留。
+        let window_start = window_end_units
+            .filter(|_| unbounded)
+            .map(|end| end.saturating_sub(effective_depth));
         let mut t = start;
-        for _ in 0..=repeat {
+        // 单条最多试 MAX_FRAGMENTS 次，防 @d=0 时窗口跳过分支死循环。
+        for tried in 0..=repeat {
+            if tried >= MAX_FRAGMENTS as u64 {
+                break;
+            }
+            let cur_ordinal = ordinal;
+            ordinal = ordinal.saturating_add(1);
+            if let Some(ws) = window_start {
+                if ws > 0 && t.saturating_add(e.duration) <= ws {
+                    t = t.saturating_add(e.duration);
+                    continue;
+                }
+            }
             if out.len() >= MAX_FRAGMENTS {
                 return Err(DashError::TooManyFragments(out.len()));
             }
             let dur_ms = e.duration.saturating_mul(1000) / scale;
-            out.push((t, dur_ms));
+            out.push((t, dur_ms, cur_ordinal));
             t = t.saturating_add(e.duration);
             // period 有明确时长时，越过末尾就停：`r="-1"` 靠这条收敛。
             if period_ms > 0 && t.saturating_mul(1000) / scale >= period_ms {
+                break;
+            }
+            if unbounded && window_end_units.is_some_and(|we| t >= we) {
                 break;
             }
         }
@@ -710,7 +760,7 @@ fn build_segments(
         let scale = l.timescale.max(1);
         let mut segments = Vec::with_capacity(l.urls.len());
         let durations = match &timeline {
-            Some(t) => expand_timeline(t, scale, clock.period_ms)?,
+            Some(t) => expand_timeline(t, scale, clock.period_ms, clock.live_window, false)?,
             None => Vec::new(),
         };
         // 没有时间轴时用 `@duration` 均分；连 `@duration` 都没有就是未知时长。
@@ -718,7 +768,7 @@ fn build_segments(
         for (i, (media, range)) in l.urls.iter().enumerate() {
             let duration_ms = durations
                 .get(i)
-                .map(|(_, d)| *d)
+                .map(|(_, d, _)| *d)
                 .or(fallback_ms)
                 .unwrap_or(0);
             segments.push(DashSegment {
@@ -753,9 +803,9 @@ fn build_segments(
     let mut segments = Vec::new();
     match &timeline {
         Some(tl) if !tl.is_empty() => {
-            let expanded = expand_timeline(tl, scale, clock.period_ms)?;
-            for (i, (time, duration_ms)) in expanded.iter().enumerate() {
-                let number = t.start_number.saturating_add(i as u64);
+            let expanded = expand_timeline(tl, scale, clock.period_ms, clock.live_window, true)?;
+            for (time, duration_ms, ordinal) in &expanded {
+                let number = t.start_number.saturating_add(*ordinal);
                 segments.push(DashSegment {
                     url: join_url(
                         base,
@@ -1080,6 +1130,57 @@ mod tests {
         assert_eq!(s.segments[1].url, "https://cdn.example.com/t-2000.m4s");
         assert_eq!(s.segments[2].url, "https://cdn.example.com/t-4000.m4s");
         assert!(s.segments.iter().all(|x| x.duration_ms == 2000));
+    }
+
+    #[test]
+    fn timeline_r_minus_one_expands_until_period_end() {
+        let mpd = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT6S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate media="t-$Time$.m4s" timescale="1000">
+        <SegmentTimeline>
+          <S t="0" d="2000" r="-1"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v" bandwidth="1"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let streams = parse_mpd(mpd, "https://cdn.example.com/m.mpd").unwrap();
+        assert_eq!(streams[0].segments.len(), 3, "r=-1 要展开到 period 末尾");
+    }
+
+    #[test]
+    fn dynamic_timeline_r_minus_one_uses_live_window() {
+        let mpd = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic"
+    availabilityStartTime="2024-01-01T00:00:00Z" publishTime="2024-01-01T00:01:00Z"
+    timeShiftBufferDepth="PT10S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate media="seg-$Number%05d$.m4s" timescale="1000" startNumber="1">
+        <SegmentTimeline>
+          <S t="0" d="2000" r="-1"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v" bandwidth="1"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let streams = parse_mpd(mpd, "https://cdn.example.com/m.mpd").unwrap();
+        let s = &streams[0];
+        assert_eq!(
+            s.segments.len(),
+            5,
+            "动态 r=-1 只保留直播窗口内分片（60000ms 末端 - 10s 回看）"
+        );
+        assert_eq!(
+            s.segments[0].url, "https://cdn.example.com/seg-00026.m4s",
+            "窗口裁剪后 $Number$ 仍须是真实片号（不能从 1 重数）"
+        );
+        assert_eq!(
+            s.segments.last().unwrap().url,
+            "https://cdn.example.com/seg-00030.m4s"
+        );
     }
 
     #[test]

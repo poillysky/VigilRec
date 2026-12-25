@@ -15,7 +15,7 @@ export const ERR_LABELS: Record<string, string> = {
   upstream: '平台接口异常',
   session_failed: '收流失败',
   rate_limited: '被平台限流',
-  permission_denied: '权限错误',
+  permission_denied: '无权录制',
   auth_expired: '登录已失效',
   unsupported: '不支持的流格式',
   decrypt_failed: '解密失败',

@@ -31,14 +31,27 @@ pub fn reload_proxy(st: &AppState) -> Result<vigilrec_net::ReloadReport, String>
     st.legs
         .limiter()
         .reload(vigilrec_net::LimitConfig::from_net(&cfg.net.limits));
-    st.legs
+    let report = st
+        .legs
         .apply(
             &legs,
             &auth,
             vigilrec_net::ProxyFallback::parse(&cfg.net.proxy_fallback),
             &cfg.net.proxy_backups,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    sync_notify_client(st);
+    Ok(report)
+}
+
+/// 腿部客户端被重建后，同步通知中枢用的客户端（否则通知永远走旧连接/旧代理）。
+fn sync_notify_client(st: &AppState) {
+    let client =
+        vigilrec_notify::Client::new(st.legs.client(vigilrec_net::ProxyLeg::Api)
+            as std::sync::Arc<dyn vigilrec_net::HttpClient>);
+    st.notify.set_client(client);
+    let cfg = st.config.store().load_full();
+    st.notify.reload(&cfg.alert);
 }
 
 /// `net.ech_hosts` / `net.browser_profile` 热重载（语义见 docs/02 §1.2.1）。
@@ -60,6 +73,7 @@ pub fn reload_ech(st: &AppState) -> bool {
     };
     let api_rebuilt = st.legs.replace_ech_pool(pool);
     tracing::info!(api_rebuilt, "ECH 池已按新配置重建");
+    sync_notify_client(st);
     true
 }
 

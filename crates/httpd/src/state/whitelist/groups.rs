@@ -101,12 +101,37 @@ pub(super) fn apply_special_fields(
     // 前端「加一行」按钮留的空行不该占一个备份位，否则 `proxy/status` 的
     // `backups` 计数会骗人（显示 2 条实际只有 1 条可用）。
     if path.matches(&[("net", false), ("proxy_backups", false)]) {
-        let want: Vec<String> = as_str_vec(field, value)?
+        let mut want: Vec<String> = as_str_vec(field, value)?
             .into_iter()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
         let old = cfg.net.proxy_backups.clone();
+        // 掩码回写还原：GET 已把备份代理的 userinfo 掩成 `***@`，用户增删/保存时
+        // 若不还原就会把真实 `user:pass` 覆写成三个星号（与 `net.proxies.*` 同口径）。
+        // 优先按「去掉 userinfo 后的 URL」匹配旧项（用户可能删行/重排），
+        // 匹配不到再按同下标兜底；仍无法还原时拒绝写入，绝不落字面 `***`。
+        for (idx, item) in want.iter_mut().enumerate() {
+            if !vigilrec_config::mask::has_masked_userinfo(item) {
+                continue;
+            }
+            let stripped = vigilrec_config::security::strip_userinfo(item);
+            let matched = old
+                .iter()
+                .find(|o| vigilrec_config::security::strip_userinfo(o) == stripped)
+                .or_else(|| old.get(idx));
+            let restored =
+                matched.and_then(|o| vigilrec_config::mask::restore_masked_proxy_userinfo(item, o));
+            match restored {
+                Some(v) => *item = v,
+                None => {
+                    return Err(UpdateError::BadValue {
+                        field: field.to_string(),
+                        msg: "备份代理含掩码凭据但找不到原配置，请重新填写完整代理 URL".into(),
+                    });
+                }
+            }
+        }
         cfg.net.proxy_backups = want;
         return Ok(Some(old != cfg.net.proxy_backups));
     }

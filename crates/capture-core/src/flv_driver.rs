@@ -31,8 +31,10 @@ use std::time::Duration;
 use crate::flv_session::{
     split_tags_any_header, FlvBoundaryDedupe, FlvPreambleCache, FlvRotate, FlvSplitRuntime,
 };
+use crate::ts_writer::{TsInputKind, TsWriter};
 use crate::{
-    next_part_media_path, CancelFlag, Fragment, SessionWriter, WriterConfig, WRITE_QUEUE_CAP,
+    next_part_media_path, CancelFlag, Fragment, ProgressCounters, SessionWriter, WriteSummary,
+    WriterConfig, WRITE_QUEUE_CAP,
 };
 use vigilrec_contract::{
     MediaEnd, PartBoundary, PartRef, PartSealed, Recovery, SplitReason, StreamEnd,
@@ -57,6 +59,8 @@ pub const DEFAULT_BUF_SIZE_KB: u64 = 64;
 const BUF_SIZE_RANGE: (u64, u64) = (32, 256);
 /// 首个媒体 tag 之前缓存的前导 tag 上限（script + 音视频 sequence header）。
 const MAX_PENDING_HEAD_TAGS: usize = 8;
+/// 首音频 tag 到达前最多缓存的纯视频媒体字节；超过视为无音频源，拒绝建文件。
+const MAX_PENDING_MEDIA_BYTES: usize = 16 << 20;
 
 /// 配置值 → 读超时基线（秒）。`0`/负数取内置 15s。
 pub fn effective_rw_timeout_sec(cfg: i64) -> u64 {
@@ -102,6 +106,10 @@ pub struct FlvJob {
     pub client: Arc<dyn HttpClient>,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// ffmpeg 可执行路径（FLV → TS 实时转封）。
+    pub ffmpeg_path: String,
+    /// 录制 staging 是否统一输出 TS（转推旁路为 false，保持原 FLV 流）。
+    pub ts_output: bool,
     /// 重连前重新解析取流地址的刷新器（HLS `PlaylistResolver` 的 FLV 对等物）。
     ///
     /// 抖音等平台 FLV 直链带时效、会随 CDN 轮换；没有它时长录断线后只能拿
@@ -246,6 +254,8 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
 
     let mut sink = FlvSink {
         media: job.media.clone(),
+        ffmpeg: job.ffmpeg_path.clone(),
+        ts_output: job.ts_output,
         splicer: FlvSplicer::new(),
         preamble: FlvPreambleCache::new(),
         dedupe: FlvBoundaryDedupe::new(),
@@ -253,7 +263,11 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
         writer: None,
         seq: 0,
         head_written: false,
+        part_ts_base: None,
         pending_head: Vec::new(),
+        audio_media_seen: false,
+        pending_media: Vec::new(),
+        pending_media_bytes: 0,
         written_this_connection: 0,
         last_write_wall_ms: now_ms(),
         part_list: vec![PartRef {
@@ -262,7 +276,7 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
             media_path: job.media.clone(),
             index_path: vigilrec_state::layout::index_path(&job.media),
             started_ms: job.started_ms,
-            container: "flv".to_string(),
+            container: if job.ts_output { "ts" } else { "flv" }.to_string(),
         }],
         part_started_ms: job.started_ms,
         split_initialized: false,
@@ -590,13 +604,51 @@ async fn wait_for_idle(activity: Arc<AtomicI64>, stall_ms: u64, give_up_ms: u64,
 }
 
 /// 把 FLV 字节流写成分片文件。
+/// FLV 分片写入端：录制 staging 走 TsWriter 实时转 TS；转推 FIFO 保持原 FLV。
+enum FlvPartWriter {
+    Raw(SessionWriter),
+    Ts(Box<TsWriter>),
+}
+
+impl FlvPartWriter {
+    fn send_wait(&self, frag: Fragment, wait_ms: u64) -> bool {
+        match self {
+            Self::Raw(w) => w.send_wait(frag, wait_ms),
+            Self::Ts(w) => w.send_wait(frag, wait_ms),
+        }
+    }
+
+    fn take_error(&self) -> Option<String> {
+        match self {
+            Self::Raw(w) => w.take_error(),
+            Self::Ts(w) => w.take_error(),
+        }
+    }
+
+    fn progress_handle(&self) -> Arc<ProgressCounters> {
+        match self {
+            Self::Raw(w) => w.progress_handle(),
+            Self::Ts(w) => w.progress_handle(),
+        }
+    }
+
+    fn finish(self) -> Option<WriteSummary> {
+        match self {
+            Self::Raw(w) => w.finish(),
+            Self::Ts(w) => w.finish(),
+        }
+    }
+}
+
 struct FlvSink {
     media: PathBuf,
+    ffmpeg: String,
+    ts_output: bool,
     splicer: FlvSplicer,
     preamble: FlvPreambleCache,
     dedupe: FlvBoundaryDedupe,
     rotate: FlvSplitRuntime,
-    writer: Option<SessionWriter>,
+    writer: Option<FlvPartWriter>,
     seq: u64,
     written_this_connection: u64,
     last_write_wall_ms: i64,
@@ -617,11 +669,19 @@ struct FlvSink {
     /// 保持 0 字节，由合并侧清理并判 Failed，绝不产出「FLV 头 + onMetaData」
     /// 的坏开头（ffprobe 判 invalid，整组 concat 会卡死）。
     head_written: bool,
+    /// 本片媒体时间戳基准：前导 sequence header 归零，媒体 tag 以本片首媒体 ts 为 0 平移，
+    /// 避免「序列头在 0、首帧在几小时绝对 ts」导致转 MP4/合并出现巨型空洞。
+    part_ts_base: Option<u32>,
     /// 首个媒体 tag 之前收到的 script/sequence header 原始字节。
     ///
     /// 前导缓存通常已包含它们（`FlvPreambleCache::render`）；缓存没拿到文件头
     /// （续接块从 tag 中间开始）时用这份兜底，保证 part 仍可独立解码。
     pending_head: Vec<Vec<u8>>,
+    /// 当前片是否已见到真实音频媒体 tag（非 sequence header）；未见到前不建文件。
+    audio_media_seen: bool,
+    /// 首音频 tag 到达前缓存的视频媒体 tag（保证文件出现即带音轨且画面不丢）。
+    pending_media: Vec<Vec<u8>>,
+    pending_media_bytes: usize,
     /// 当前分片写线程的进度账本槽。
     progress: Option<ProgressSlot>,
     total_bytes: u64,
@@ -682,6 +742,20 @@ fn compose_head(preamble: &FlvPreambleCache, pending: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// 把流内绝对时间戳换算成本片内相对时间戳（纯函数，便于单测）。
+fn part_relative_ts(base: &mut Option<u32>, tag: &FlvTag<'_>) -> u32 {
+    if is_seq_header(tag) {
+        // 首媒体前的前导缓存头写 0；已开始写媒体的片内重发 sequence header
+        // 必须按同一基准平移，不能在 65000ms 片中间插入 ts=0 造成 DTS 回跳。
+        base.map_or(0, |b| tag.timestamp.saturating_sub(b))
+    } else if matches!(tag.tag_type, TagType::Audio | TagType::Video) {
+        let b = *base.get_or_insert(tag.timestamp);
+        tag.timestamp.saturating_sub(b)
+    } else {
+        base.map_or(0, |b| tag.timestamp.saturating_sub(b))
+    }
+}
+
 impl FlvSink {
     /// 一次连接结束：记墙钟、标记续接。
     fn end_connection(&mut self) {
@@ -693,13 +767,39 @@ impl FlvSink {
     /// 把一个 tag 写进当前分片。
     fn push_tag(&mut self, tag: &FlvTag<'_>) {
         let mut buf = Vec::with_capacity(tag.total_len);
-        write_tag(&mut buf, tag, tag.timestamp);
-        if !self.head_written {
-            if matches!(tag.tag_type, TagType::Script) || is_seq_header(tag) {
+        let ts = part_relative_ts(&mut self.part_ts_base, tag);
+        write_tag(&mut buf, tag, ts);
+        if matches!(tag.tag_type, TagType::Script) || is_seq_header(tag) {
+            if !self.head_written {
                 // 首个媒体 tag 之前的前导只缓存：连接只给元数据就断时，
                 // part 必须保持 0 字节，绝不能产出「FLV 头 + onMetaData」。
                 if self.pending_head.len() < MAX_PENDING_HEAD_TAGS {
                     self.pending_head.push(buf);
+                }
+            } else {
+                self.send_media(buf);
+            }
+            return;
+        }
+        if !self.head_written {
+            let is_audio = tag.tag_type == TagType::Audio;
+            if is_audio {
+                self.audio_media_seen = true;
+            }
+            if !self.audio_media_seen {
+                // 首个真实音频 tag 到达前不创建可见 FLV：先缓存视频 tag。
+                self.pending_media_bytes = self.pending_media_bytes.saturating_add(buf.len());
+                self.pending_media.push(buf);
+                if self.pending_media_bytes > MAX_PENDING_MEDIA_BYTES {
+                    tracing::error!("FLV 流首段长时间没有音频 tag，拒绝录制无音轨文件");
+                    self.fatal = Some(StreamEnd::infra(
+                        MediaEnd::Fatal,
+                        "flv.missing_audio",
+                        "FLV 流首段未出现音频 tag，拒绝录制无音轨文件".to_string(),
+                    ));
+                    self.cancel.cancel();
+                    self.pending_media.clear();
+                    self.pending_media_bytes = 0;
                 }
                 return;
             }
@@ -708,7 +808,17 @@ impl FlvSink {
                 // 前导没写成功，媒体 tag 也不能先落盘（否则文件头不在最前）。
                 return;
             }
+            for pending in std::mem::take(&mut self.pending_media) {
+                self.send_media(pending);
+            }
+            self.pending_media_bytes = 0;
         }
+        self.send_media(buf);
+    }
+
+    /// 写一个已编码好的 FLV 媒体 tag 字节块。
+    fn send_media(&mut self, buf: Vec<u8>) {
+        let len = buf.len() as u64;
         let Some(w) = self.writer.as_ref() else {
             return;
         };
@@ -716,13 +826,26 @@ impl FlvSink {
         // 被当 duration 累加（UI 曾因此显示 1113 小时）。FLV 不做 tfdt patch，
         // 进度时长统一由 engine 按 run 墙钟算，这里传 0。
         if !w.send_wait(Fragment::media(self.seq, 0, buf), 500) {
+            // 写线程（或 TS 转封进程）已报错时不能当「队列满载」静默丢 tag：
+            // 否则文件冻结、读流仍在刷新 activity，永远判不到停。
+            if let Some(err) = w.take_error() {
+                tracing::error!(error = %err, "FLV 写线程失败，终止录制");
+                self.finished = true;
+                self.fatal = Some(StreamEnd::storage(
+                    MediaEnd::Fatal,
+                    "flv_io_failed",
+                    format!("FLV 写入失败：{err}"),
+                ));
+                self.cancel.cancel();
+                return;
+            }
             tracing::warn!("FLV 写队列持续满载 500ms，丢一个 tag");
             return;
         }
         self.seq += 1;
-        self.rotate.add_bytes(tag.total_len as u64);
-        self.written_this_connection += tag.total_len as u64;
-        self.total_bytes += tag.total_len as u64;
+        self.rotate.add_bytes(len);
+        self.written_this_connection += len;
+        self.total_bytes += len;
         self.total_fragments += 1;
         self.last_write_wall_ms = now_ms();
     }
@@ -741,7 +864,13 @@ impl FlvSink {
             .first()
             .map(|p| p.media_path.clone())
             .unwrap_or_else(|| self.media.clone());
-        match SessionWriter::spawn(writer_cfg(&path)) {
+        let spawned = if self.ts_output {
+            TsWriter::spawn(writer_cfg(&path), &self.ffmpeg, TsInputKind::Flv)
+                .map(|w| FlvPartWriter::Ts(Box::new(w)))
+        } else {
+            SessionWriter::spawn(writer_cfg(&path)).map(FlvPartWriter::Raw)
+        };
+        match spawned {
             Ok(w) => {
                 if let Some(slot) = &self.progress {
                     if let Ok(mut guard) = slot.lock() {
@@ -798,6 +927,17 @@ impl FlvSink {
             return;
         };
         if !w.send_wait(Fragment::init(0, head), 500) {
+            if let Some(err) = w.take_error() {
+                tracing::error!(error = %err, "FLV 写线程失败，终止录制");
+                self.finished = true;
+                self.fatal = Some(StreamEnd::storage(
+                    MediaEnd::Fatal,
+                    "flv_io_failed",
+                    format!("FLV 写入失败：{err}"),
+                ));
+                self.cancel.cancel();
+                return;
+            }
             tracing::warn!("FLV 前导写队列持续满载 500ms，等待下一个 tag 重试");
             return;
         }
@@ -849,7 +989,13 @@ impl FlvSink {
         } else {
             next
         };
-        match SessionWriter::spawn(writer_cfg(&next)) {
+        let spawned = if self.ts_output {
+            TsWriter::spawn(writer_cfg(&next), &self.ffmpeg, TsInputKind::Flv)
+                .map(|w| FlvPartWriter::Ts(Box::new(w)))
+        } else {
+            SessionWriter::spawn(writer_cfg(&next)).map(FlvPartWriter::Raw)
+        };
+        match spawned {
             Ok(w) => {
                 if let Some(slot) = &self.progress {
                     if let Ok(mut guard) = slot.lock() {
@@ -863,7 +1009,7 @@ impl FlvSink {
                     media_path: next.clone(),
                     index_path: vigilrec_state::layout::index_path(&next),
                     started_ms: started,
-                    container: "flv".to_string(),
+                    container: if self.ts_output { "ts" } else { "flv" }.to_string(),
                 };
                 // 先登记再开写：写线程可能几千毫秒就把阈值打满，台账必须早于
                 // 第一字节存在，否则滚动合并/清理都会漏掉这一片。
@@ -887,11 +1033,15 @@ impl FlvSink {
                 }
                 self.part_list.push(info);
                 self.writer = Some(w);
-                // 新分片必须重发前导：没有文件头与 sequence header，
-                // 这一段单独播放是黑屏。轮转由媒体关键帧触发，必有媒体。
+                // 新分片同样等第一个真实音频 tag 到达后再落头写盘：
+                // 文件出现时已带音轨。轮转由媒体关键帧触发，当前 tag 随后的
+                // `push_tag` 会在音频到达时补写前导与缓存的视频 tag。
                 self.head_written = false;
+                self.part_ts_base = None;
                 self.pending_head.clear();
-                self.write_head();
+                self.audio_media_seen = false;
+                self.pending_media.clear();
+                self.pending_media_bytes = 0;
                 self.rotate.restart(u64::from(base_ts));
                 self.seq = 0;
             }
@@ -1110,6 +1260,35 @@ mod tests {
     }
 
     #[test]
+    fn new_part_media_timestamps_are_relative_to_first_media_tag() {
+        let tag = |t: TagType, data: &'static [u8], ts: u32| FlvTag {
+            tag_type: t,
+            timestamp: ts,
+            data,
+            offset: 0,
+            total_len: 11 + data.len() + 4,
+        };
+        let mut base = None;
+        // 新 part 前导配置头为 0；源绝对流时间已 4 小时（14_400_000ms）。
+        assert_eq!(
+            part_relative_ts(&mut base, &tag(TagType::Video, &[0x17, 0x00], 14_400_000)),
+            0
+        );
+        assert_eq!(
+            part_relative_ts(&mut base, &tag(TagType::Audio, &[0xaf, 0x00], 14_400_000)),
+            0
+        );
+        assert_eq!(
+            part_relative_ts(&mut base, &tag(TagType::Video, &[0x17, 0x01], 14_400_000)),
+            0
+        );
+        assert_eq!(
+            part_relative_ts(&mut base, &tag(TagType::Audio, &[0xaf, 0x01], 14_400_020)),
+            20
+        );
+    }
+
+    #[test]
     fn seq_header_tags_are_recognized_but_media_are_not() {
         let tag = |t: TagType, data: &'static [u8]| FlvTag {
             tag_type: t,
@@ -1226,6 +1405,8 @@ mod tests {
             client: Arc::new(HangingClient),
             url: "http://127.0.0.1/stream.flv".into(),
             headers: Vec::new(),
+            ffmpeg_path: "ffmpeg".into(),
+            ts_output: false,
             resolver: None,
             media: dir.path().join("idle.flv"),
             max_duration_sec: 0,
@@ -1295,6 +1476,8 @@ mod tests {
             client: Arc::new(GoneClient),
             url: "http://127.0.0.1/stream.flv".into(),
             headers: Vec::new(),
+            ffmpeg_path: "ffmpeg".into(),
+            ts_output: false,
             resolver: None,
             media: dir.path().join("gone.flv"),
             max_duration_sec: 0,
@@ -1406,6 +1589,8 @@ mod tests {
             client: Arc::new(client),
             url: "http://127.0.0.1/old.flv".into(),
             headers: Vec::new(),
+            ffmpeg_path: "ffmpeg".into(),
+            ts_output: false,
             resolver: None,
             media: dir.path().join("mixed.flv"),
             max_duration_sec: 0,
@@ -1438,6 +1623,8 @@ mod tests {
             client: Arc::new(client),
             url: "http://127.0.0.1/old.flv".into(),
             headers: Vec::new(),
+            ffmpeg_path: "ffmpeg".into(),
+            ts_output: false,
             resolver: Some(Arc::new(FixedResolver {
                 reply: FlvRefresh::Swapped {
                     url: "http://127.0.0.1/new.flv".into(),
@@ -1484,6 +1671,8 @@ mod tests {
             client: Arc::new(client),
             url: "http://127.0.0.1/old.flv".into(),
             headers: Vec::new(),
+            ffmpeg_path: "ffmpeg".into(),
+            ts_output: false,
             resolver: Some(Arc::new(FixedResolver {
                 reply: FlvRefresh::NotRecordable("offline".into()),
                 calls: resolver_calls.clone(),
@@ -1505,5 +1694,43 @@ mod tests {
         assert!(end.message.contains("不可播"), "{}", end.message);
         assert_eq!(calls.lock().unwrap().len(), 1, "平台确认不可播后应立刻收尾");
         assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod part_ts_tests {
+    use super::part_relative_ts;
+    use vigilrec_media::flv::{FlvTag, TagType};
+
+    #[test]
+    fn mid_part_seq_header_keeps_relative_ts() {
+        let mut base = None;
+        let media0 = FlvTag {
+            tag_type: TagType::Video,
+            timestamp: 100_000,
+            data: &[0x17, 0x01],
+            offset: 0,
+            total_len: 17,
+        };
+        assert_eq!(part_relative_ts(&mut base, &media0), 0);
+        // 首媒体前的前导 seq header（另一片 base=None）写 0。
+        let mut lead_base = None;
+        let lead_sh = FlvTag {
+            tag_type: TagType::Video,
+            timestamp: 99_900,
+            data: &[0x17, 0x00],
+            offset: 0,
+            total_len: 17,
+        };
+        assert_eq!(part_relative_ts(&mut lead_base, &lead_sh), 0);
+        // 片内 165s 处重连/重发 sequence header：必须平移到 65s 而非 0，避免 DTS 回跳。
+        let mid_sh = FlvTag {
+            tag_type: TagType::Video,
+            timestamp: 165_000,
+            data: &[0x17, 0x00],
+            offset: 0,
+            total_len: 17,
+        };
+        assert_eq!(part_relative_ts(&mut base, &mid_sh), 65_000);
     }
 }

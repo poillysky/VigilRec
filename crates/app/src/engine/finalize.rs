@@ -461,9 +461,9 @@ impl Engine {
             // part0 可能已被滚动合并消费（`archive_merge_delete_parts=true` 时源片
             // 已删）：此时不能按「媒体不存在」失败，要继续合掉本 run 仍在 staging
             // 的尾巴分片（台账里记着每个 part 的路径，不依赖 part0 反推目录）。
+            let remaining_parts = self.run_total_part_count(room_id, paths);
             if finalize_merge_enabled(protocol)
-                && (cfg.output.archive_merge_enabled
-                    || self.run_total_part_count(room_id, paths) > 1)
+                && (cfg.output.archive_merge_enabled || remaining_parts > 0)
             {
                 let (produced, had_parts) = self
                     .merge_run_tail_with_retry(cfg, room, host, room_id, layout, paths)
@@ -483,13 +483,18 @@ impl Engine {
                 }
                 return Ok(());
             }
+            // part0 已被改名 `-P01` 或被作为缺音轨隔离片删除：若本 run 没有剩余正常待归档片，
+            // 属正常收工（或全是已判废片），收空目录后返回 Ok，绝不永久暂停房间。
+            if remaining_parts == 0 {
+                let _ = prune_empty_dirs(&paths.dir, layout.staging_root_of(&paths.dir));
+                return Ok(());
+            }
             return Err(StreamEnd::archive(
                 MediaEnd::Fatal,
                 "artifact_missing",
                 format!("媒体文件不存在：{}", paths.media.display()),
             )
-            .with_retryable(false)
-            .with_recovery(Recovery::PausePermanent));
+            .with_retryable(false));
         }
         // 仅录音频（`recorder.audio_only`）：归档前把音轨抽出来替换 staging。
         // 抽失败就保留原文件——用户宁可拿到一份带画面的录像，也不该因为
@@ -565,16 +570,44 @@ impl Engine {
             )
             .with_retryable(false));
         }
-        // 缺音轨降级：不再删文件拒绝归档，改为保留成品、标可疑 + WARN，继续归档。
-        let missing_audio_reason = missing_audio(&cfg.recorder.ffprobe_path, &paths.media);
-        if let Some(reason) = &missing_audio_reason {
-            tracing::warn!(room = %room_id, path = %paths.media.display(), "{reason}");
+        // 全平台缺音轨拒绝产出：归档最后兜底。确认无音轨时不写 archive、不建产物、
+        // 不打 .suspect，直接删 staging 废片与 .idx、台账判 Failed 并收空目录；
+        // 返回非暂停错误（不带 PausePermanent），交外层调度继续后续录制。
+        if let Some(reason) = missing_audio(&cfg.recorder.ffprobe_path, &paths.media) {
+            tracing::warn!(room = %room_id, path = %paths.media.display(), "{reason}：拒绝产出无音轨成品，已删除废片");
             self.push_event_detail(
                 EventLevel::Warn,
-                NotifyCategory::Storage,
+                NotifyCategory::Recording,
                 "artifact.missing_audio",
                 room_id,
                 &[("reason", reason.as_str())],
+            );
+            for s in self
+                .repo
+                .sessions_of_room(room_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| {
+                    s.media_path == paths.media.to_string_lossy()
+                        && s.status != vigilrec_state::models::SessionStatus::Failed
+                })
+            {
+                if let Err(e) = self.repo.finish_session(
+                    s.id,
+                    s.ended_at.unwrap_or_else(Self::ts_ms),
+                    s.total_bytes,
+                    s.segment_count,
+                    vigilrec_state::models::SessionStatus::Failed,
+                ) {
+                    tracing::error!(session_id = s.id, error = %e, "缺音轨文件标记 Failed 失败");
+                }
+            }
+            let _ = std::fs::remove_file(&paths.media);
+            let _ = std::fs::remove_file(&paths.index);
+            let _ = prune_empty_dirs(&paths.dir, layout.staging_root_of(&paths.dir));
+            return Err(
+                StreamEnd::archive(MediaEnd::Transient, "missing_audio", reason)
+                    .with_retryable(false),
             );
         }
         let verdict = judge_keep(true, bytes, duration, rule);
@@ -674,6 +707,15 @@ impl Engine {
             return Ok(());
         }
 
+        // 单文件归档必须与滚动转移/滚动合并共用同一把房间 merge_gate：拿到锁后复查
+        // 文件仍存在，防止并发 worker 已把 part0 转移导致二次 place 失败或重复归档。
+        let single_gate = self.rooms.merge_gate(room_id);
+        let _single_guard = single_gate.lock().await;
+        if !paths.media.exists() {
+            let _ = prune_empty_dirs(&paths.dir, layout.staging_root_of(&paths.dir));
+            return Ok(());
+        }
+
         let (placed_dest, placed_bytes, archive_container, keep_staging_source) = {
             // 归档前的容器对齐。录制按协议原样追加字节（红线 P8 零转码零 remux），
             // 所以 staging 里的真实容器由上游决定：HLS 可能是经典 TS 分片，
@@ -769,18 +811,6 @@ impl Engine {
             let idx_dest = placed_dest.with_extension("idx");
             let _ = std::fs::rename(&paths.index, &idx_dest);
         }
-        let suspect = missing_audio_reason.is_some();
-        if let Some(reason) = &missing_audio_reason {
-            if let Err(e) =
-                vigilrec_state::suspect::mark(&placed_dest, std::slice::from_ref(reason))
-            {
-                tracing::warn!(
-                    artifact = %placed_dest.display(),
-                    error = %e,
-                    "写可疑标记失败（成品已归档）"
-                );
-            }
-        }
 
         // ★ 生产调用点（C-17 / §4.4）：归档已落盘，按开关清源 + 收空目录。
         //    非合并路径（direct/flv/webrtc 或未开启合并的单文件）用 `keep_source`；
@@ -827,7 +857,7 @@ impl Engine {
                 .collect(),
             meta: std::collections::BTreeMap::from([("host".to_string(), host.to_string())]),
         };
-        let artifact = artifact_record_from_ready(&ready, session_id, vec![session_id], suspect);
+        let artifact = artifact_record_from_ready(&ready, session_id, vec![session_id], false);
         self.repo
             .commit_artifact(&artifact, &[session_id])
             .map_err(|e| {
@@ -923,17 +953,27 @@ impl Engine {
                 );
                 continue;
             }
-            // 缺音轨降级：分轨文件保留、标可疑 + WARN，继续归档。
-            let missing_audio_reason = missing_audio(&cfg.recorder.ffprobe_path, file);
-            if let Some(reason) = &missing_audio_reason {
-                tracing::warn!(room = %room_id, path = %file.display(), "{reason}");
+            // 分轨缺音轨同样拒绝产出：删除废片与 .idx、台账判 Failed，跳过归档。
+            if let Some(reason) = missing_audio(&cfg.recorder.ffprobe_path, file) {
+                tracing::warn!(room = %room_id, path = %file.display(), "{reason}：拒绝产出无音轨分轨成品，已删除废片");
                 self.push_event_detail(
                     EventLevel::Warn,
-                    NotifyCategory::Storage,
+                    NotifyCategory::Recording,
                     "artifact.missing_audio",
                     room_id,
                     &[("reason", reason.as_str())],
                 );
+                if let Some(row) = sessions
+                    .iter()
+                    .find(|s| s.media_path.as_str() == file.to_string_lossy())
+                {
+                    let _ = self
+                        .repo
+                        .set_session_status(row.id, vigilrec_state::models::SessionStatus::Failed);
+                }
+                let _ = std::fs::remove_file(file);
+                let _ = std::fs::remove_file(file.with_extension("idx"));
+                continue;
             }
             let Some(name) = file.file_name() else {
                 continue;
@@ -952,18 +992,6 @@ impl Engine {
                     file.with_extension("idx"),
                     placed.dest.with_extension("idx"),
                 );
-            }
-            let suspect = missing_audio_reason.is_some();
-            if let Some(reason) = &missing_audio_reason {
-                if let Err(e) =
-                    vigilrec_state::suspect::mark(&placed.dest, std::slice::from_ref(reason))
-                {
-                    tracing::warn!(
-                        artifact = %placed.dest.display(),
-                        error = %e,
-                        "写分轨可疑标记失败（成品已归档）"
-                    );
-                }
             }
             let staging = file.to_string_lossy().to_string();
             let row = sessions.iter().find(|s| s.media_path == staging);
@@ -998,8 +1026,7 @@ impl Engine {
                 meta: std::collections::BTreeMap::from([("host".to_string(), host.to_string())]),
             };
             let session_id = row.map_or(0, |s| s.id);
-            let artifact =
-                artifact_record_from_ready(&ready, session_id, vec![session_id], suspect);
+            let artifact = artifact_record_from_ready(&ready, session_id, vec![session_id], false);
             self.repo
                 .commit_artifact(&artifact, &[session_id])
                 .map_err(|e| {
@@ -1025,11 +1052,9 @@ impl Engine {
             }
             archived = archived.saturating_add(1);
         }
-        if archived > 0 {
-            // staging 里可能还有未归位的空目录；非空目录不会被删。
-            if let Err(e) = prune_empty_dirs(dir, layout.staging_root_of(dir)) {
-                tracing::warn!(error = %e, "收分轨 staging 空目录失败（产物已落盘）");
-            }
+        // 无论是否产出过正常分轨，只要删了废片都要把空壳目录收掉（非空目录不会被删）。
+        if let Err(e) = prune_empty_dirs(dir, layout.staging_root_of(dir)) {
+            tracing::warn!(error = %e, "收分轨 staging 空目录失败");
         }
         Ok(())
     }
@@ -1223,6 +1248,33 @@ impl Engine {
                     // 组内编码/分辨率不一致（h264 ↔ hevc、不同分辨率）无法直拼：
                     // 把这一组在失配处二分后回填队列，各自单独合并，避免整组
                     // 永久卡在 staging（同 run 多次重连会混进不同编码）。
+                    if matches!(e, vigilrec_capture::merge::MergeError::MissingAudio) {
+                        // 缺音轨组不可通过重试自愈：把对应会话判 Failed 并删废片与 .idx，
+                        // 不报 PermanentError、不喂 Fatal 层失败，防止成为反复重试的毒丸。
+                        for part in &slice {
+                            let media = part.media.clone();
+                            let index = part.index.clone();
+                            if let Ok(recs) = self.repo.sessions_of_room(room_id) {
+                                for r in recs.into_iter().filter(|r| {
+                                    r.media_path == media.to_string_lossy()
+                                        && r.status != SessionStatus::Failed
+                                }) {
+                                    let _ = self.repo.finish_session(
+                                        r.id,
+                                        r.ended_at.unwrap_or_else(Self::ts_ms),
+                                        r.total_bytes,
+                                        r.segment_count,
+                                        SessionStatus::Failed,
+                                    );
+                                }
+                            }
+                            let _ = std::fs::remove_file(&media);
+                            let _ = std::fs::remove_file(&index);
+                        }
+                        let _ = prune_empty_dirs(&paths.dir, layout.staging_root_of(&paths.dir));
+                        tracing::warn!(group = i, "{e}：已隔离删除缺音轨分片");
+                        continue;
+                    }
                     if let vigilrec_capture::merge::MergeError::FormatMismatch { index } = &e {
                         let at = *index;
                         if at > 0 && at < slice.len() {
@@ -1286,22 +1338,28 @@ impl Engine {
                     continue;
                 }
             };
-            let (path, bytes, duration_sec, mut suspect) = match outcome {
+            let (path, bytes, duration_sec, mut suspect, kept_media) = match outcome {
                 vigilrec_capture::MergeOutcome::Merged {
                     artifact,
                     bytes,
                     duration_sec,
                     suspect,
+                    kept_media,
                     ..
-                } => (artifact, bytes, duration_sec, suspect),
+                } => (artifact, bytes, duration_sec, suspect, kept_media),
                 vigilrec_capture::MergeOutcome::Single {
                     artifact,
                     bytes,
                     suspect,
+                    kept_media,
                     ..
                 } => {
-                    let secs = slice.iter().map(|p| p.duration_sec.max(0.0)).sum();
-                    (artifact, bytes, secs, suspect)
+                    let secs = slice
+                        .iter()
+                        .filter(|p| kept_media.contains(&p.media))
+                        .map(|p| p.duration_sec.max(0.0))
+                        .sum();
+                    (artifact, bytes, secs, suspect, kept_media)
                 }
                 vigilrec_capture::MergeOutcome::Nothing => {
                     // 全是空片/仅容器头的组没有成品可入库，直接按配置清掉源片。
@@ -1312,6 +1370,24 @@ impl Engine {
                     }
                     continue;
                 }
+            };
+            // 合并层剔除的分片（空片 / 缺音轨 / 仅容器头）不进 sources、不进
+            // artifact.parts、也不删源——台账里仍须与真实成品一致：这里把它们
+            // 从本组切片中剔除，入库后按 Failed 隔离删除（缺音轨口径）。
+            let dropped: Vec<vigilrec_capture::PartFile> = slice
+                .iter()
+                .filter(|p| !kept_media.contains(&p.media))
+                .cloned()
+                .collect();
+            let kept_slice: Vec<vigilrec_capture::PartFile> = slice
+                .iter()
+                .filter(|p| kept_media.contains(&p.media))
+                .cloned()
+                .collect();
+            let slice = if kept_slice.is_empty() {
+                slice
+            } else {
+                kept_slice
             };
             // 最小归档体积门槛（`output.min_archive_mb` 与全局 `recorder.min_file_size_mb`
             // 取更严者）：合并后的成品太小则标记可疑并记事件，保留数据不删源。
@@ -1420,6 +1496,26 @@ impl Engine {
                     }
                 }
             }
+            // 合并层剔除的废片（缺音轨 / 空片 / 仅容器头）：台账判 Failed 并删除
+            // 媒体与 .idx，避免留在 staging 反复参与后续合并或被误标 merged。
+            for p in &dropped {
+                if let Ok(recs) = self.repo.sessions_of_room(room_id) {
+                    for r in recs.into_iter().filter(|r| {
+                        r.media_path == p.media.to_string_lossy()
+                            && r.status != SessionStatus::Failed
+                    }) {
+                        let _ = self.repo.finish_session(
+                            r.id,
+                            r.ended_at.unwrap_or_else(Self::ts_ms),
+                            r.total_bytes,
+                            r.segment_count,
+                            SessionStatus::Failed,
+                        );
+                    }
+                }
+                let _ = std::fs::remove_file(&p.media);
+                let _ = std::fs::remove_file(&p.index);
+            }
             produced += 1;
             // 缺片守卫放行了这一组（warn）：成品照常入库，但缺片必须作为独立事件
             // 可见——否则用户只会看到「一集时长偏短」，无法区分断流丢片。
@@ -1455,6 +1551,10 @@ impl Engine {
             }
         }
 
+        // 合并工作根目录（`.tmp-<pid>-merge-<stem>-work`）本身必须删：合并层只删
+        // 内部 `group_xxx` 子目录，根目录留着就会在 staging 里变成清不掉的空壳
+        // （实测 duocai 收尾合并后残留 `.tmp-<pid>-merge-...-P01-work`）。
+        let _ = std::fs::remove_dir_all(&work_root);
         // 本 run 全部分组都已消费才允许收空目录；录制中的滚动合并（sealed_only）
         // 一律不删目录（老大要求：录制中不删文件夹），失败组也保留 staging。
         if failed == 0 && !sealed_only && delete_parts {

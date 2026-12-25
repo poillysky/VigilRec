@@ -33,7 +33,7 @@ fn hls() -> StreamPlan {
 #[test]
 fn staging_container_covers_every_plan_variant() {
     let cases: Vec<(StreamPlan, &str)> = vec![
-        (hls(), "mp4"),
+        (hls(), "ts"),
         (
             StreamPlan::Dash(DashPlan {
                 url: "http://x/a.mpd".into(),
@@ -41,7 +41,7 @@ fn staging_container_covers_every_plan_variant() {
                 proxy: ProxyLeg::Api,
                 variant: VariantPolicy::First,
             }),
-            "mp4",
+            "ts",
         ),
         (
             StreamPlan::Direct(DirectPlan {
@@ -50,7 +50,7 @@ fn staging_container_covers_every_plan_variant() {
                 proxy: ProxyLeg::Direct,
                 container: Container::Mp4,
             }),
-            "mp4",
+            "ts",
         ),
         (
             StreamPlan::Direct(DirectPlan {
@@ -67,7 +67,7 @@ fn staging_container_covers_every_plan_variant() {
                 headers: vec![],
                 proxy: ProxyLeg::Browse,
             }),
-            "flv",
+            "ts",
         ),
         (
             StreamPlan::Rtmp(RtmpPlan {
@@ -104,7 +104,7 @@ fn staging_container_covers_every_plan_variant() {
                 string_uid: false,
                 proxy: ProxyLeg::Api,
             }),
-            "mp4",
+            "ts",
         ),
     ];
     for (plan, want) in cases {

@@ -26,7 +26,7 @@ use crate::event::Event;
 /// 通知中枢。
 pub struct NotifyHub {
     inner: RwLock<Arc<Dispatcher>>,
-    client: Client,
+    client: RwLock<Client>,
     /// 应用内通知接收端（重载时自动重挂）。
     sink: RwLock<Option<Arc<dyn EventSink>>>,
     /// 重载次数（诊断用）。
@@ -48,7 +48,7 @@ impl NotifyHub {
         let d = Dispatcher::from_config(alert, &client);
         Arc::new(Self {
             inner: RwLock::new(Arc::new(d)),
-            client,
+            client: RwLock::new(client),
             sink: RwLock::new(None),
             reloads: RwLock::new(0),
         })
@@ -93,7 +93,8 @@ impl NotifyHub {
     /// 返回 `(旧渠道数, 新渠道数)`，便于调用方在日志里说明「配置生效了」。
     pub fn reload(&self, alert: &vigilrec_config::AlertConfig) -> (usize, usize) {
         let old = self.current();
-        let mut fresh = Dispatcher::from_config(alert, &self.client);
+        let client = self.client.read().clone();
+        let mut fresh = Dispatcher::from_config(alert, &client);
         // 搬去重表（只搬仍在窗口内的，超窗的记录留着也没用）。
         let carry: Vec<(String, i64)> = old.dedupe_snapshot();
         fresh.adopt_dedupe(carry);
@@ -106,6 +107,13 @@ impl NotifyHub {
         *self.reloads.write() += 1;
         info!(before, after, "通知渠道配置已热重载");
         (before, after)
+    }
+
+    /// 换掉底层 HTTP 客户端（代理腿 / ECH 热重载后 `LegRegistry` 会重建
+    /// Api 腿客户端）。调用方随后应再 [`Self::reload`] 一次，用新客户端重建
+    /// 各渠道（老渠道仍握着旧客户端副本）。
+    pub fn set_client(&self, client: Client) {
+        *self.client.write() = client;
     }
 
     /// 诊断快照。

@@ -315,6 +315,8 @@ pub enum SessionOutcome {
         bytes: u64,
         /// 本 part 最后写出的分片序号（续录用）。
         last_seq: u64,
+        /// 封口动因字符串（`threshold` 或 `discontinuity`，与 `SplitReason::as_str` 一致）。
+        reason: &'static str,
     },
 }
 

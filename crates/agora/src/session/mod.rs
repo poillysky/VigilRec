@@ -24,9 +24,10 @@
 //!
 //! 1. **没有分片清单**。RTP 是连续流，切分点由我们自己按「时长/体积」决定，
 //!    而且必须落在 IDR 上（`crates/agora/src/segment.rs` 的 `SegmentPlanner`）。
-//! 2. **产物不是成品**。视频是 Annex-B 裸流（`.h264`）、音频是 Ogg（`.ogg`），
-//!    收尾要用 ffmpeg `-c:v copy` 封成 mp4。这是红线 ③ 允许的唯一 ffmpeg
-//!    调用点（`FfmpegPurpose::RemuxCopy`），不做任何重编码。
+//! 2. **实时单一可见文件**。引擎流式录制（`on_part`）把 H.264 Annex-B 与 Opus
+//!    直接同片封成 MPEG-TS（`.ts`），从首个关键帧起文件同时含音视频；归档时按
+//!    `output.container` 走既有 ffmpeg `-c copy` 换封装，不做任何重编码。
+//!    非流式旧路径仍保留裸流 + Ogg 再 mux 的形态。
 //! 3. **首帧才算开录**。PC 建好只代表 DTLS 握手完成，主播可能还没推流；
 //!    把「握手成功」当开录会在面板上看到「录制中」而文件一直是 0 字节。
 //!
@@ -60,6 +61,7 @@ mod recv;
 mod run;
 mod signal;
 mod split;
+mod ts;
 
 #[cfg(test)]
 mod tests;
@@ -207,7 +209,8 @@ impl AgoraResult {
 pub struct AgoraJob {
     /// 取流凭据与出口腿。
     pub plan: SessionPlan,
-    /// 会话工作目录（裸流与 Ogg 落这里，收尾后由调用方搬走）。
+    /// 会话工作目录（非流式旧路径的裸流/Ogg 与封装临时文件；流式实时 TS
+    /// 直接按 `part0` 落在用户可见 staging 日期目录）。
     pub work_dir: PathBuf,
     /// 主机名（用于分片文件名）。
     pub host: String,

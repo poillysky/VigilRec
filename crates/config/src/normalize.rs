@@ -394,7 +394,7 @@ impl Config {
             r.segment_fail_limit = 5;
         }
         if r.segment_timeout_sec <= 0 {
-            r.segment_timeout_sec = 300;
+            r.segment_timeout_sec = 60;
         }
         if r.write_queue <= 0 {
             r.write_queue = 256;

@@ -54,10 +54,10 @@ fn part_ref_from(part0: &Path, part_no: u32, started_ms: i64) -> PartRef {
 
 /// 后台顺序 mux 队列的一项任务。
 pub(super) struct MuxRequest {
-    raw: ReadyPart,
-    audio_path: PathBuf,
-    final_seal: bool,
-    last_in_batch: bool,
+    pub(super) raw: ReadyPart,
+    pub(super) audio_path: PathBuf,
+    pub(super) final_seal: bool,
+    pub(super) last_in_batch: bool,
 }
 
 pub(super) type MuxTx = tokio::sync::mpsc::UnboundedSender<MuxRequest>;
@@ -89,8 +89,9 @@ pub(super) fn spawn_mux_worker(
                     format!("分片封装后台任务异常：{e}"),
                 )),
             };
-            let failed = out.is_err();
-            if done_tx.send(out).is_err() || failed {
+            // 单片失败也把后续已投递分片继续封装完，避免队列里裸流/Ogg 被遗弃；
+            // 主循环收到错误后自行决定终止录制，收尾仍会 drain 在途任务。
+            if done_tx.send(out).is_err() {
                 break;
             }
         }
@@ -98,7 +99,7 @@ pub(super) fn spawn_mux_worker(
     (req_tx, done_rx)
 }
 
-fn run_mux_request(
+pub(super) fn run_mux_request(
     ffmpeg: &str,
     audio_mode: AudioMode,
     part0: &Path,
@@ -110,13 +111,31 @@ fn run_mux_request(
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    // 先封装到同目录隐藏临时文件，成功后再原子 rename 到正式 part 路径：
+    // 滚动合并不会读到半成品；失败只删临时文件，源 .h264/.ogg 完整保留可重建。
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "part".to_string());
+    let tmp = dest.with_file_name(format!(".{stem}.muxtmp-{}.mp4", raw.part_no));
     let fps = segment_fps(
         raw.stat.frames,
         raw.stat.wall_span_secs(),
         raw.stat.rtp_first,
         raw.stat.rtp_last,
     );
-    mux_part(ffmpeg, audio_mode, &raw.path, Some(&audio_path), &dest, fps)?;
+    if let Err(e) = mux_part(ffmpeg, audio_mode, &raw.path, Some(&audio_path), &tmp, fps) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if std::fs::rename(&tmp, &dest).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(StreamEnd::infra(
+            MediaEnd::Transient,
+            "agora.mux",
+            format!("封装成品落位失败：{} -> {}", tmp.display(), dest.display()),
+        ));
+    }
     // 关闭合并时 part0 走单片模板（无 `-P` 后缀）：一旦还要继续出下一片，
     // 先把 part0 改名 `-P01`，否则续片会出现 `-P02` 空档。
     if raw.part_no == 0 && !req.final_seal {
@@ -164,22 +183,32 @@ pub(super) fn enqueue_ready_parts(
     if job.on_part.is_none() || raws.is_empty() {
         return Ok(());
     }
+    // 整批预检：任一片缺有效音频 Ogg 时整批都不投递、不删任何源文件，避免投一半
+    // 失败一半、或已 take 出的 Ogg 留在局部 Vec 里失去归属。
+    if let Some(missing) = raws
+        .iter()
+        .find(|raw| !audio.has_audio_part(raw.part_no.saturating_add(1)))
+    {
+        return Err(StreamEnd::infra(
+            MediaEnd::Transient,
+            "agora.missing_audio",
+            format!(
+                "Agora 分片 {} 缺少音频轨，拒绝产出无音频文件（源文件已保留）",
+                missing.part_no
+            ),
+        ));
+    }
     let total = raws.len();
     for (i, raw) in raws.into_iter().enumerate() {
-        // 音频分片按 1 起的视频片号命名，台账 part_no 从 0 起，这里必须 +1。
-        let audio_path = audio.take_path_for(raw.part_no.saturating_add(1));
-        let Some(audio_path) = audio_path.filter(|p| {
-            let usable = std::fs::metadata(p).is_ok_and(|m| m.len() > 1024);
-            if !usable {
-                let _ = std::fs::remove_file(p);
-            }
-            usable
-        }) else {
-            let _ = std::fs::remove_file(&raw.path);
+        // 上面整批预检已过，这里必然 Some；兜底仍走不删源错误。
+        let Some(audio_path) = audio.take_path_for(raw.part_no.saturating_add(1)) else {
             return Err(StreamEnd::infra(
-                MediaEnd::Fatal,
+                MediaEnd::Transient,
                 "agora.missing_audio",
-                format!("Agora 分片 {} 缺少音频轨，拒绝产出无音频文件", raw.part_no),
+                format!(
+                    "Agora 分片 {} 音频分片取回失败（源文件已保留）",
+                    raw.part_no
+                ),
             ));
         };
         let request = MuxRequest {
@@ -225,15 +254,34 @@ pub(super) fn handle_mux_done(
 }
 
 /// 收尾时等在途 mux 全部完成并上报 hook，避免 `record()` 返回后还有迟到回调。
+/// 单片失败记录首错后继续排空队列，绝不提前返回让后台还在读输入时被删源文件。
 pub(super) async fn drain_mux(
     pending: &mut usize,
     done_rx: &mut MuxDoneRx,
     on_part: Option<&PartHook>,
 ) -> Result<(), DriveError> {
     let timeout = Duration::from_secs(MUX_TIMEOUT_SECS.saturating_add(60));
+    let mut first_err: Option<DriveError> = None;
     while *pending > 0 {
         match tokio::time::timeout(timeout, done_rx.recv()).await {
-            Ok(msg) => handle_mux_done(msg, pending, on_part)?,
+            Ok(msg) => {
+                if msg.is_none() {
+                    *pending = 0;
+                    if first_err.is_none() {
+                        first_err = Some(StreamEnd::infra(
+                            MediaEnd::Fatal,
+                            "agora.mux",
+                            "分片封装后台队列意外断开".to_string(),
+                        ));
+                    }
+                    break;
+                }
+                if let Err(e) = handle_mux_done(msg, pending, on_part) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
             Err(_) => {
                 return Err(StreamEnd::infra(
                     MediaEnd::Fatal,
@@ -242,6 +290,9 @@ pub(super) async fn drain_mux(
                 ));
             }
         }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
     }
     Ok(())
 }
@@ -275,7 +326,7 @@ pub(super) fn mux_all_parts(
             .find(|(idx, _)| *idx == no)
             .map(|(_, p)| p)
             .filter(|p| {
-                let usable = std::fs::metadata(p).is_ok_and(|m| m.len() > 1024);
+                let usable = std::fs::metadata(p).is_ok_and(|m| m.len() > 0);
                 if !usable {
                     tracing::warn!(path = %p.display(), "音频分片无有效数据");
                     let _ = std::fs::remove_file(p);
@@ -508,4 +559,53 @@ pub(super) fn run_ffmpeg(ffmpeg: &str, args: &[String]) -> Result<(), DriveError
         tracing::debug!(stderr = %out.stderr_tail, "ffmpeg 收尾 stderr");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::{drain_mux, PartHook};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use vigilrec_contract::{MediaEnd, PartBoundary, PartSealed, SplitReason, StreamEnd};
+
+    #[tokio::test]
+    async fn drain_mux_waits_all_even_after_failure() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Err(StreamEnd::infra(
+            MediaEnd::Transient,
+            "agora.mux",
+            "bad part".to_string(),
+        )))
+        .expect("send err");
+        let sealed = PartSealed {
+            run_id: 0,
+            part_no: 1,
+            media_path: "/tmp/unused.mp4".into(),
+            index_path: "/tmp/unused.idx".into(),
+            started_ms: 0,
+            ended_ms: 1000,
+            bytes: 100,
+            duration_ms: 1000,
+            container: "mp4".to_string(),
+            split_reason: SplitReason::Threshold,
+        };
+        tx.send(Ok(PartBoundary::final_seal(sealed)))
+            .expect("send ok");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::clone(&calls);
+        let hook: PartHook = Box::new(move |_| {
+            c2.fetch_add(1, Ordering::Relaxed);
+        });
+        let hook_opt = Some(hook);
+        let mut pending = 2usize;
+        let res = drain_mux(&mut pending, &mut rx, hook_opt.as_ref()).await;
+        assert!(res.is_err(), "返回首个错误");
+        assert_eq!(pending, 0, "必须排空所有在途任务后才返回");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "后续成功分片照常上报 hook"
+        );
+    }
 }

@@ -186,6 +186,37 @@ fn proxy_backups_drops_blank_entries() {
     );
 }
 
+/// 备份代理的掩码 userinfo 必须按旧值还原，不能把真实凭据覆写成 `***`。
+#[test]
+fn proxy_backups_restores_masked_userinfo() {
+    let mut cfg = cfg_with_rooms();
+    cfg.net.proxy_backups = vec![
+        "socks5://alice:s3cret@127.0.0.1:1081".to_string(),
+        "http://bob:pw@10.0.0.2:8080".to_string(),
+    ];
+    let p = FieldPath::parse("net.proxy_backups").unwrap();
+    // 重排顺序后仍按 host 匹配还原正确凭据。
+    apply_update(
+        &mut cfg,
+        &p,
+        &json!(["http://***@10.0.0.2:8080", "socks5://***@127.0.0.1:1081"]),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.net.proxy_backups,
+        vec![
+            "http://bob:pw@10.0.0.2:8080",
+            "socks5://alice:s3cret@127.0.0.1:1081"
+        ]
+    );
+    // 模拟 GET 后的掩码回写 + 删掉第二行（只剩第一行，且主机没改）。
+    apply_update(&mut cfg, &p, &json!(["socks5://***@127.0.0.1:1081"])).unwrap();
+    assert_eq!(
+        cfg.net.proxy_backups,
+        vec!["socks5://alice:s3cret@127.0.0.1:1081"]
+    );
+}
+
 #[test]
 fn path_parsing_rejects_garbage() {
     for bad in ["", "a..b", "rooms[", "rooms[x]", "a.b.", "[0]", "a.b*"] {

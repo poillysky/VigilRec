@@ -175,11 +175,11 @@ pub(crate) fn map_net_error(kind: ChannelKind, err: vigilrec_net::NetError) -> C
         },
         NetError::RateLimited(detail) => ChannelError::Network {
             kind: kind.as_str(),
-            detail,
+            detail: vigilrec_config::security::redact_text(&detail),
         },
         other => ChannelError::Network {
             kind: kind.as_str(),
-            detail: other.to_string(),
+            detail: vigilrec_config::security::redact_text(&other.to_string()),
         },
     }
 }

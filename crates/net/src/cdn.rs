@@ -526,7 +526,7 @@ impl CdnRacer {
             return Err(CdnError::NotFound(fallback_url.to_string()));
         }
         for (tld, err) in &verdict.errors {
-            tracing::error!(tld = %tld, error = %err, "cdn.tldFailed");
+            tracing::debug!(tld = %tld, error = %err, "cdn.tldFailed");
         }
         Err(CdnError::AllFailed {
             url: fallback_url.to_string(),
@@ -600,11 +600,11 @@ impl CdnRacer {
                 Ok(got) => {
                     let desc = got.describe();
                     judge(&label, Err(&desc), elapsed);
-                    tracing::warn!(tld = %label, error = %desc, "cdn.echLegFailed");
+                    tracing::debug!(tld = %label, error = %desc, "cdn.echLegFailed");
                 }
                 Err(e) => {
                     judge(&label, Err(&e), elapsed);
-                    tracing::warn!(tld = %label, error = %e, "cdn.echLegFailed");
+                    tracing::debug!(tld = %label, error = %e, "cdn.echLegFailed");
                 }
             }
         }

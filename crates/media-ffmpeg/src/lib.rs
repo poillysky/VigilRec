@@ -34,9 +34,10 @@ pub use concat::{
     FALLBACK_GOP, FRAG_MOVFLAGS, VIDEO_TIMESCALE,
 };
 pub use probe::{
-    duration_secs, expected_window, frame_rate_degraded, judge_probe, parse_probe_json,
-    parse_rational, probe, probe_with_timeout, resolution, verify_output, MediaProbe, ProbeError,
-    StreamInfo, VerifyOutcome, FRAME_RATE_TOLERANCE, MAX_REASONABLE_SECS, MIN_PLAYABLE_SECS,
+    duration_secs, expected_window, frame_rate_by_packets, frame_rate_degraded, judge_probe,
+    parse_probe_json, parse_rational, probe, probe_display_with_timeout, probe_with_timeout,
+    resolution, verify_output, MediaProbe, ProbeError, StreamInfo, VerifyOutcome,
+    FRAME_RATE_TOLERANCE, MAX_PLAUSIBLE_FRAME_RATE, MAX_REASONABLE_SECS, MIN_PLAYABLE_SECS,
     VERIFY_LOWER_RATIO, VERIFY_MARGIN_SECS, VERIFY_UPPER_RATIO,
 };
 pub use proc::{

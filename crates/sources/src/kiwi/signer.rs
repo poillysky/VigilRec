@@ -291,6 +291,26 @@ pub fn sign_cached(
     Ok(cred)
 }
 
+/// 删除某 channel 的缓存（身份被拒重登后调用）。
+///
+/// 没有它的话 `sign_cached` 会一直返回那张已失效的 token 直到 24h TTL 到期，
+/// 「重登后再签」等于白做。
+pub fn invalidate_cached(identity_file: &str, channel: &str, uid: &str) {
+    let Ok(identity_path) = identity_path(identity_file) else {
+        return;
+    };
+    let cache_path = identity_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("agora_token.json");
+    let key = format!("{channel}|{uid}");
+    let mut state = lock_cache();
+    load_disk(&cache_path, &mut state);
+    if state.entries.remove(&(cache_path.clone(), key)).is_some() {
+        save_disk(&cache_path, &state);
+    }
+}
+
 fn load_disk(path: &Path, state: &mut CacheState) {
     if !state.loaded.insert(path.to_path_buf()) {
         return;

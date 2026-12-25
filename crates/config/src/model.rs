@@ -145,8 +145,8 @@ pub struct OutputConfig {
     ///   保留源片，**不再降级重编码**；
     /// - `false`（重编）：用户显式选择 concat filter 全量重编码。
     ///
-    /// 分片缺音轨不再补静音：合并侧降级为纯视频直拼（`-c copy`）并标 suspect，
-    /// 录制侧仍前置拦截（见 `docs/03` §3.6）。
+    /// 分片缺音轨不补静音、不纯视频直拼：预检隔离删除废片（判 `Failed`），
+    /// 录制侧前置拦截（见 `docs/03` §3.6）。
     pub archive_merge_copy: bool,
     /// 合并前缺片守卫（`docs/03` §4.3）：
     /// - `"off"`：不检查；
@@ -518,7 +518,7 @@ pub struct RecordConfig {
     pub pending_limit: i64,
     /// 单分片永久跳过阈值。
     pub segment_fail_limit: i64,
-    /// 单分片下载超时（秒）；防止某分片卡死拖住整轮 HLS 拉取。<=0 归一为 30。
+    /// 单分片下载超时（秒）；防止某分片卡死拖住整轮 HLS 拉取。<=0 归一为 60。
     pub segment_timeout_sec: i64,
     /// 源→写线程有界通道容量。
     pub write_queue: i64,
@@ -531,7 +531,7 @@ impl Default for RecordConfig {
             empty_round_limit: 10,
             pending_limit: 20,
             segment_fail_limit: 5,
-            segment_timeout_sec: 300,
+            segment_timeout_sec: 60,
             write_queue: 256,
         }
     }

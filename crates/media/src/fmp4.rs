@@ -26,6 +26,9 @@ pub enum Fmp4Error {
     /// box 结构非法（越界）。
     #[error("box 结构非法：{0}")]
     BadBox(String),
+    /// `tfdt` v0 的 `baseMediaDecodeTime` 只有 32 位，累计偏移超出它（不能截断）。
+    #[error("tfdt v0 溢出：轨道 {track}")]
+    TfdtOverflow { track: u32 },
 }
 
 /// 一条轨道的 timescale 与 track_id。
@@ -225,6 +228,10 @@ pub fn patch_tfdt_with_scales(
                 .entry(id)
                 .or_insert_with(|| (offset_secs.max(0.0) * scale as f64).round() as u64);
             if let Some((pos, wide)) = tfdt {
+                // v0 只有 32 位：超了必须报错，不能 `as u32` 截断（时间轴会倒退）。
+                if !wide && base > u64::from(u32::MAX) {
+                    return Err(Fmp4Error::TfdtOverflow { track: id });
+                }
                 writes.push((pos, wide, base));
                 stats.patched += 1;
             }

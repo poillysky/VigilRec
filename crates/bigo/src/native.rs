@@ -686,6 +686,70 @@ pub fn decode_native_audio(data: &[u8]) -> Result<NativeAudioDecode, BigoError> 
     })
 }
 
+/// 读取 Opus 包在 48kHz 时钟下的采样数（逐行对齐参考 `opus.go:7-35`）。
+fn opus_samples(data: &[u8]) -> Result<u64, BigoError> {
+    let Some(&toc) = data.first() else {
+        return Err(BigoError::MediaSession("空 Opus 包".to_string()));
+    };
+    let config = toc >> 3;
+    let samples: u64 = if config >= 16 {
+        120u64 << (config & 3)
+    } else if config >= 12 {
+        480u64 << (config & 1)
+    } else {
+        [480, 960, 1920, 2880][usize::from(config & 3)]
+    };
+    let count: u64 = match toc & 3 {
+        1 | 2 => 2,
+        3 => {
+            if data.len() < 2 {
+                return Err(BigoError::MediaSession("Opus 帧数头截断".to_string()));
+            }
+            u64::from(data[1] & 63)
+        }
+        _ => 1,
+    };
+    if count == 0 || count * samples > 5760 {
+        return Err(BigoError::MediaSession("非法 Opus 包时长".to_string()));
+    }
+    Ok(count * samples)
+}
+
+/// 嘉宾分轨音频解码（对齐参考 `decodeGuestAudio`，`opus.go:37-59`）：
+/// `codec == 6` 走 AAC ADTS，`codec == 7` 保留压缩 Opus 原包并按 48kHz 采样数推 PTS（毫秒）。
+pub fn decode_guest_audio(data: &[u8]) -> Result<NativeAudioDecode, BigoError> {
+    let packet = parse_native_audio(data)?;
+    if packet.codec == 6 {
+        return decode_native_audio(data);
+    }
+    if packet.codec != 7 {
+        return Err(BigoError::UnsupportedAudioCodec(packet.codec));
+    }
+    let mut frames = Vec::new();
+    let mut elapsed_48k: u64 = 0;
+    for sample in &packet.samples[..packet.count] {
+        if sample.data.is_empty() {
+            continue;
+        }
+        let samples = opus_samples(&sample.data)?;
+        let timestamp = packet.pts.wrapping_add((elapsed_48k / 48) as u32);
+        frames.push(NativeMediaFrame {
+            data: sample.data.clone(),
+            pts: timestamp,
+            dts: timestamp,
+            video: false,
+            key: false,
+            codec: 7,
+            reset: false,
+        });
+        elapsed_48k += samples;
+    }
+    Ok(NativeAudioDecode {
+        frames,
+        invalid_samples: 0,
+    })
+}
+
 /// 校验 ADTS 头并返回采样率。
 pub fn native_aac_rate(data: &[u8]) -> Result<u32, BigoError> {
     if data.len() < 7 || data[0] != 255 || data[1] & 0xf6 != 0xf0 {
@@ -2035,6 +2099,33 @@ mod tests {
         assert_eq!(decoded.frames.len(), 2);
         assert_eq!(decoded.frames[0].pts, 1200);
         assert_eq!(decoded.frames[1].pts, 1246);
+    }
+
+    #[test]
+    fn guest_opus_keeps_source_payload_and_millisecond_pts() {
+        // 参考 opus_test.go 的向量 + 标准构造辅助函数。
+        for (data, want) in [
+            (vec![0x80], 120u64),
+            (vec![0x98], 960),
+            (vec![0x18], 2880),
+            (vec![0xfd, 0, 0], 1920),
+            (vec![0xff, 3], 2880),
+        ] {
+            assert_eq!(opus_samples(&data).unwrap(), want);
+        }
+        assert!(opus_samples(&[]).is_err());
+        assert!(opus_samples(&[0xff]).is_err());
+        assert!(opus_samples(&[0xff, 0]).is_err());
+
+        let dtx = vec![0xfc, 0xff, 0xfe];
+        let packet = audio_packet(&[dtx.clone(), dtx.clone()], 7, 9000);
+        let decoded = decode_guest_audio(&packet).unwrap();
+        assert_eq!(decoded.frames.len(), 2);
+        for (i, f) in decoded.frames.iter().enumerate() {
+            assert_eq!(f.codec, 7);
+            assert_eq!(f.pts, 9000 + 20 * i as u32);
+            assert_eq!(f.data, dtx);
+        }
     }
 
     #[test]

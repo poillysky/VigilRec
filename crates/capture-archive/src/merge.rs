@@ -19,19 +19,17 @@
 //! 都直接返回错误、保留源片（不再降级重编码保底）。`archive_merge_copy=false`
 //! 是用户显式选择的重编路径，会跳过直拼走 concat filter。
 //!
-//! # 缺音轨降级纯视频直拼
+//! # 缺音轨隔离（不产无音轨成品、不剥好片音轨）
 //!
-//! 组内任一分片缺音轨时不再整组报错卡在 staging：改为只映射视频轨的 `-c copy`
-//! 直拼（不补静音、不重编码），成品照常归档并标 `.suspect` + WARN（见 `docs/03`
-//! §3.6）。只有纯视频直拼本身失败才保留源片。
+//! 组内明确缺音轨的分片直接剔除出合并与清源列表（源文件保留），只对剩余有音轨
+//! 分片正常直拼；整组全缺音轨返回 `MergeError::MissingAudio` 并全留源片（`docs/03` §3.6）。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use vigilrec_media_ffmpeg::concat::{
     concat_copy_with_durations, concat_reencode_with_audio, normalize_all, normalize_all_frag,
-    normalize_all_frag_video_only, normalize_all_ts, normalize_all_video_only, remux,
-    trim_to_duration, ConcatError, CONCAT_TIMEOUT_SECS,
+    normalize_all_ts, remux, trim_to_duration, ConcatError, CONCAT_TIMEOUT_SECS,
 };
 use vigilrec_media_ffmpeg::probe::{self, VerifyOutcome};
 use vigilrec_media_ffmpeg::quality::{self, CheckVerdict, QualityConfig};
@@ -152,6 +150,8 @@ pub enum MergeOutcome {
         suspect: bool,
         /// 质量检查的失败/告警原因（空表示全通过）。
         quality_reasons: Vec<String>,
+        /// 实际参与合并的分片媒体路径（空片/缺音轨片已在合并层剔除，不在其中）。
+        kept_media: Vec<PathBuf>,
     },
     /// 单片组：直接搬运，没拼。
     Single {
@@ -163,6 +163,8 @@ pub enum MergeOutcome {
         suspect: bool,
         /// 可疑原因（空表示无）。
         quality_reasons: Vec<String>,
+        /// 实际参与归档的分片媒体路径（单片组即该片自身）。
+        kept_media: Vec<PathBuf>,
     },
     /// 没有可合并的片。
     Nothing,
@@ -205,6 +207,8 @@ pub enum MergeError {
         /// 触发阈值（缺口占比上限）。
         max_ratio: f64,
     },
+    /// 组内全部分片均缺少音轨（或单片缺音轨）：拒绝产出无音轨合并成品，源片全部保留。
+    MissingAudio,
     /// `preserved` 口径的时间轴处理失败（分片里没有 `tfdt` / 平移溢出），
     /// 由调用方把**整组**降级到 `compressed` 口径，绝不产出坏文件。
     TimelineShift {
@@ -242,6 +246,9 @@ impl std::fmt::Display for MergeError {
                 "清单缺片 {missing}/{declared}（实到 {arrived}）超过阈值 {}%，按缺片守卫 block 阻断合并，源片已保留",
                 max_ratio * 100.0
             ),
+            Self::MissingAudio => {
+                write!(f, "分片缺少音轨，拒绝产出无音轨合并成品（源片已保留）")
+            }
             Self::TimelineShift { index, detail } => write!(
                 f,
                 "preserved 时间轴处理失败（第 {} 片：{detail}），整组降级到 compressed 合并",
@@ -715,13 +722,13 @@ pub fn merge_group(
             }
             return Ok(MergeOutcome::Nothing);
         }
-        // 单片缺音轨：不再整组卡死，照常搬运/换封装归档并标可疑 + WARN。
-        let single_no_audio = matches!(&probed_single, Ok(pb) if !pb.has_audio());
-        if single_no_audio {
+        // 单片缺音轨：不产无音轨合并成品、不删源片，交由上层判隔离/保留。
+        if matches!(&probed_single, Ok(pb) if !pb.has_audio()) {
             tracing::warn!(
                 media = %p.media.display(),
-                "单片缺少音轨，降级归档并标记可疑"
+                "单片缺少音轨：拒绝产出无音轨成品，源片保留"
             );
+            return Err(MergeError::MissingAudio);
         }
         // **不能只看扩展名**：HLS 的 staging 一律叫 `.mp4`，真实字节可能是 TS
         // （经典 TS 分片 / 平台线路不同）。只看扩展名会把 TS 原样搬成 `.mp4`，
@@ -802,27 +809,15 @@ pub fn merge_group(
                 }
             }
         };
-        let quality_reasons = if single_no_audio {
-            let reasons = vec!["单片缺少音轨（降级归档）".to_string()];
-            if let Err(e) = vigilrec_state::suspect::mark(&placed.dest, &reasons) {
-                tracing::warn!(
-                    artifact = %placed.dest.display(),
-                    error = %e,
-                    "写可疑标记失败（成品已归档）"
-                );
-            }
-            reasons
-        } else {
-            Vec::new()
-        };
         if cfg.delete_parts {
             let _ = remove_session(&p.media, &p.index);
         }
         return Ok(MergeOutcome::Single {
             artifact: placed.dest,
             bytes: placed.bytes,
-            suspect: single_no_audio,
-            quality_reasons,
+            suspect: false,
+            quality_reasons: Vec::new(),
+            kept_media: vec![p.media.clone()],
         });
     }
 
@@ -869,8 +864,9 @@ pub fn merge_group(
     // 单片分支早就做了这件事，多片分支此前只比签名——半截片照样被塞进 concat。
     let mut signatures: Vec<Option<FormatSignature>> = Vec::with_capacity(group.len());
     // 每片是否有音轨：Agora 音视频分轨，个别分片可能没有音频流（音频订阅晚到）。
-    let mut has_audio: Vec<bool> = Vec::with_capacity(group.len());
-    // 过滤掉「只有容器头、没有任何流」的空片：断流瞬间会切出几百字节的残片，
+    // 过滤掉「只有容器头、没有任何流」的空片与明确缺音轨的分片：明确缺音轨的片
+    // 源文件保留（不进 kept → 不进 sources → 绝不删除），不参与合并、不剥好片音轨。
+    let mut skipped_no_audio = 0usize;
     // 它自身不可播，但组内其它片是好的。以前这种片会让整组永久卡在 staging，
     // 现在跳过它继续合并（`delete_parts` 时顺手清掉）。
     let mut kept: Vec<PartFile> = Vec::with_capacity(group.len());
@@ -922,7 +918,15 @@ pub fn merge_group(
             }
             return Err(MergeError::UnplayablePart { index: i });
         }
-        has_audio.push(probed.as_ref().is_ok_and(|pb| pb.audio().is_some()));
+        if !probed.as_ref().is_ok_and(|pb| pb.audio().is_some()) {
+            skipped_no_audio += 1;
+            tracing::warn!(
+                media = %p.media.display(),
+                session_id = p.session_id,
+                "分片缺少音轨：剔除出合并并保留源文件，不影响同组其余有音轨分片"
+            );
+            continue;
+        }
         probed_secs.push(
             probed
                 .as_ref()
@@ -934,6 +938,9 @@ pub fn merge_group(
         kept.push(p.clone());
     }
     if kept.is_empty() {
+        if skipped_no_audio > 0 {
+            return Err(MergeError::MissingAudio);
+        }
         return Ok(MergeOutcome::Nothing);
     }
     if kept.len() == 1 {
@@ -976,17 +983,7 @@ pub fn merge_group(
         .map(|secs| secs.iter().sum::<f64>())
         .filter(|secs| *secs > 0.0);
     let expected = media_expected.unwrap_or(wall_expected);
-    // 缺音轨降级：组内任一片缺音轨时不再整组报错卡 staging，改为纯视频直拼
-    // （只映射视频轨，`-c copy` 零转码），成品归档并标 suspect + WARN。
-    let missing_audio_idx = has_audio.iter().position(|ok| !*ok);
-    let video_only = missing_audio_idx.is_some();
-    let mut extra_reasons: Vec<String> = Vec::new();
-    if let Some(idx) = missing_audio_idx {
-        let orig = kept_orig.get(idx).copied().unwrap_or(idx);
-        let reason = format!("第 {} 片缺少音轨，已降级为纯视频直拼归档", orig + 1);
-        tracing::warn!(parts = kept.len(), index = orig, "{reason}");
-        extra_reasons.push(reason);
-    }
+    let extra_reasons: Vec<String> = Vec::new();
     std::fs::create_dir_all(work_dir).map_err(|e| MergeError::Concat(ConcatError::List(e)))?;
     let inputs: Vec<PathBuf> = kept.iter().map(|p| p.media.clone()).collect();
 
@@ -1014,7 +1011,6 @@ pub fn merge_group(
             need_reencode,
             same_resolution,
             plan: plan.as_ref(),
-            video_only,
         },
     );
     let (produced, reencoded, expected) = match attempt {
@@ -1040,7 +1036,6 @@ pub fn merge_group(
                     need_reencode,
                     same_resolution,
                     plan: None,
-                    video_only,
                 },
             )?
         }
@@ -1072,7 +1067,6 @@ pub fn merge_group(
                 need_reencode,
                 same_resolution,
                 plan: None,
-                video_only,
             },
         )?
     } else {
@@ -1248,8 +1242,6 @@ struct ConcatPolicy<'a> {
     same_resolution: bool,
     /// `preserved` 口径的时间轴计划；`None` = `compressed`。
     plan: Option<&'a PreservedPlan>,
-    /// 缺音轨降级：只映射视频轨直拼（不补静音、不重编码）。
-    video_only: bool,
 }
 
 /// concat 执行器：按 `need_reencode` 选择零转码直拼或用户显式重编。
@@ -1267,16 +1259,13 @@ fn run_concat(
         need_reencode,
         same_resolution,
         plan,
-        video_only,
     } = *policy;
     if need_reencode {
         let out = work_dir.join(format!("reencoded.{}", cfg.archive_container.as_str()));
-        // 缺音轨降级时显式重编路径也只做纯视频 concat filter，避免 [i:a:0] 报错。
-        concat_reencode_with_audio(&cfg.ffmpeg, inputs, &out, !video_only, cfg.timeout)?;
+        concat_reencode_with_audio(&cfg.ffmpeg, inputs, &out, true, cfg.timeout)?;
         return Ok((out, true, expected));
     }
-    let (p, normalized_secs) =
-        try_copy_path(cfg, inputs, work_dir, same_resolution, plan, video_only)?;
+    let (p, normalized_secs) = try_copy_path(cfg, inputs, work_dir, same_resolution, plan)?;
     // 直拼成品的真实长度：`compressed` = 归零后可播时长之和（断流空洞已被压掉）；
     // `preserved` = 累计跨度（空洞保留，见 [`plan_preserved`]）。
     let expected = normalized_secs
@@ -1423,6 +1412,7 @@ fn finish_merged(cfg: &MergeConfig, req: MergeFinish<'_>) -> Result<MergeOutcome
         reencoded,
         suspect,
         quality_reasons,
+        kept_media: sources.iter().map(|s| s.media.clone()).collect(),
     })
 }
 
@@ -1438,7 +1428,6 @@ fn try_copy_path(
     work_dir: &Path,
     same_resolution: bool,
     plan: Option<&PreservedPlan>,
-    video_only: bool,
 ) -> Result<(PathBuf, Option<f64>), MergeError> {
     // HEVC 的 sample entry 必须落 `hvc1`：ffmpeg 的 mp4 muxer 对 HEVC 默认写
     // `hev1`，Apple 生态（QuickTime / Finder / Safari）只认 `hvc1`，产物双击
@@ -1451,21 +1440,7 @@ fn try_copy_path(
     // 同编码但分辨率不同：MP4 只能锁一套 sample entry，直接拼会让音视频时长
     // 错乱（实测视频 623s / 音频 516s）。先各片转 TS（允许流内 SPS 变化）再拼，
     // 实测时长一致、接缝处画面正常切换，仍是 `-c copy` 零转码。
-    let normalized = if video_only {
-        // 缺音轨降级：只映射视频轨，保持与正常路径相同的封装口径（fMP4 / mp4）。
-        match plan {
-            Some(_) => normalize_all_frag_video_only(
-                &cfg.ffmpeg,
-                inputs,
-                work_dir,
-                cfg.timeout,
-                video_tag,
-            )?,
-            None => {
-                normalize_all_video_only(&cfg.ffmpeg, inputs, work_dir, cfg.timeout, video_tag)?
-            }
-        }
-    } else if same_resolution {
+    let normalized = if same_resolution {
         match plan {
             // `preserved`：归一化成自初始化 fMP4（保留 moof/tfdt），供下一步平移时间轴。
             Some(_) => normalize_all_frag(&cfg.ffmpeg, inputs, work_dir, cfg.timeout, video_tag)?,
@@ -1585,23 +1560,28 @@ fn finalize_concat_copy_inner(
     dest: &Path,
     work_dir: &Path,
 ) -> Result<MergeOutcome, MergeError> {
-    let present: Vec<PathBuf> = inputs.iter().filter(|p| p.is_file()).cloned().collect();
+    let mut present: Vec<PathBuf> = inputs.iter().filter(|p| p.is_file()).cloned().collect();
     if present.is_empty() {
         return Ok(MergeOutcome::Nothing);
     }
-    // 缺音轨降级：任一片缺音轨时改走纯视频直拼，成品归档并标 suspect + WARN。
-    let mut video_only = false;
-    let mut extra_reasons: Vec<String> = Vec::new();
-    for (i, p) in present.iter().enumerate() {
+    // 缺音轨输入一律剔除出合并与清源列表（源文件保留），绝不剥掉同组好片音轨；
+    // 全部被剔除则不产出无音轨成品、返回 MissingAudio。
+    let had_present = !present.is_empty();
+    present.retain(|p| {
         if let Ok(pb) = probe::probe(&cfg.ffprobe, p) {
             if !pb.has_audio() {
-                video_only = true;
-                let reason = format!("第 {} 片缺少音轨，已降级为纯视频直拼归档", i + 1);
-                tracing::warn!(parts = present.len(), index = i, "{reason}");
-                extra_reasons.push(reason);
-                break;
+                tracing::warn!(media = %p.display(), "输入缺少音轨：跳过合并并保留源文件");
+                return false;
             }
         }
+        true
+    });
+    if present.is_empty() {
+        return if had_present {
+            Err(MergeError::MissingAudio)
+        } else {
+            Ok(MergeOutcome::Nothing)
+        };
     }
 
     std::fs::create_dir_all(work_dir).map_err(|e| MergeError::Concat(ConcatError::List(e)))?;
@@ -1633,7 +1613,6 @@ fn finalize_concat_copy_inner(
             need_reencode: !cfg.copy,
             same_resolution: true,
             plan: plan.as_ref(),
-            video_only,
         },
     );
     let (produced, reencoded, expected) = match attempt {
@@ -1657,7 +1636,6 @@ fn finalize_concat_copy_inner(
                     need_reencode: false,
                     same_resolution: true,
                     plan: None,
-                    video_only,
                 },
             )?
         }
@@ -1682,7 +1660,7 @@ fn finalize_concat_copy_inner(
             parts: present.len(),
             sources: &sources,
             allow_empty_expected: true,
-            extra_reasons,
+            extra_reasons: Vec::new(),
         },
     )
 }
@@ -1980,67 +1958,65 @@ mod tests {
     }
 
     #[test]
-    fn missing_audio_single_part_degrades_and_marks_suspect() {
+    fn missing_audio_single_part_keeps_source_and_rejects_artifact() {
         let dir = tempfile::tempdir().unwrap();
         let media = dir.path().join("noaudio.mp4");
         write_video_only_mp4(&media);
         let parts = vec![part(0, 0, 0.5, &media)];
-        let out = merge_group(
-            &cfg(dir.path()),
-            &parts,
-            &dir.path().join("out.mp4"),
-            &dir.path().join("work"),
-        )
-        .expect("单片缺音轨应降级归档而非报错");
-        match out {
-            MergeOutcome::Single {
-                artifact,
-                bytes,
-                suspect,
-                quality_reasons,
-            } => {
-                assert!(bytes > 0);
-                assert!(suspect, "缺音轨降级必须标可疑");
-                assert!(!quality_reasons.is_empty());
-                assert!(
-                    vigilrec_state::suspect::marker_path(&artifact).exists(),
-                    "可疑标记应写到成品旁"
-                );
-            }
-            other => panic!("期望 Single，得到 {other:?}"),
-        }
-        assert!(!media.exists(), "降级归档后源片应清理");
+        let dest = dir.path().join("out.mp4");
+        let err = merge_group(&cfg(dir.path()), &parts, &dest, &dir.path().join("work"))
+            .expect_err("缺音轨单片必须拒绝产出无音轨成品");
+        assert!(matches!(err, MergeError::MissingAudio));
+        assert!(media.exists(), "源片必须保留，不能删除");
+        assert!(!dest.exists(), "不得落下无音轨归档成品");
     }
 
     #[test]
-    fn missing_audio_multi_part_degrades_to_video_only_and_marks_suspect() {
+    fn missing_audio_multi_part_excludes_bad_part_keeps_good_audio() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.mp4");
         let b = dir.path().join("b.mp4");
+        let c = dir.path().join("c.mp4");
         write_playable_mp4(&a);
         write_video_only_mp4(&b);
-        let parts = vec![part(0, 0, 0.5, &a), part(1, 500, 0.5, &b)];
+        write_playable_mp4(&c);
+        let parts = vec![
+            part(0, 0, 0.5, &a),
+            part(1, 500, 0.5, &b),
+            part(2, 1000, 0.5, &c),
+        ];
         let dest = dir.path().join("out.mp4");
-        let out = merge_group(&cfg(dir.path()), &parts, &dest, &dir.path().join("work"))
-            .expect("多片缺音轨应降级纯视频直拼归档而非报错");
+        let c_cfg = cfg(dir.path());
+        let out = merge_group(&c_cfg, &parts, &dest, &dir.path().join("work"))
+            .expect("其余有音轨分片应正常合并，不受缺音片拖累");
         match out {
             MergeOutcome::Merged {
-                artifact,
-                suspect,
-                quality_reasons,
-                ..
+                artifact, suspect, ..
             } => {
                 assert_eq!(artifact, dest);
-                assert!(suspect, "缺音轨降级必须标可疑");
-                assert!(quality_reasons.iter().any(|r| r.contains("缺少音轨")));
-                assert!(
-                    vigilrec_state::suspect::marker_path(&artifact).exists(),
-                    "可疑标记应写到成品旁"
-                );
+                assert!(!suspect, "正常有音轨合并成品不应标可疑");
+                let pb = probe::probe(&c_cfg.ffprobe, &artifact).unwrap();
+                assert!(pb.has_audio(), "合并成品必须保留正常片的音轨");
             }
             other => panic!("期望 Merged，得到 {other:?}"),
         }
-        assert!(!a.exists() && !b.exists(), "降级归档后源片应清理");
+        assert!(b.exists(), "被剔除的缺音轨源片必须留在原地，绝不能删除");
+    }
+
+    #[test]
+    fn all_parts_missing_audio_keep_all_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("na1.mp4");
+        let b = dir.path().join("na2.mp4");
+        write_video_only_mp4(&a);
+        write_video_only_mp4(&b);
+        let parts = vec![part(0, 0, 0.5, &a), part(1, 500, 0.5, &b)];
+        let dest = dir.path().join("out.mp4");
+        let err = merge_group(&cfg(dir.path()), &parts, &dest, &dir.path().join("work"))
+            .expect_err("整组全缺音轨必须返回 MissingAudio");
+        assert!(matches!(err, MergeError::MissingAudio));
+        assert!(a.exists() && b.exists(), "整组源片必须全部保留");
+        assert!(!dest.exists());
     }
 
     #[cfg(unix)]

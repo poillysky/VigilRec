@@ -39,7 +39,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::chunk::{Chunk, MediaSink};
+use crate::chunk::{Artifact, Chunk, MediaSink, SinkError};
 use crate::fmp4::{patch_tfdt_with_scales, track_scales, TrackScale};
 use crate::sink::FileSink;
 
@@ -271,16 +271,42 @@ pub struct WriteSummary {
     pub truncated: bool,
 }
 
+/// 短暂阻塞等待：multi-thread tokio runtime 下用 `block_in_place`（调度器会把
+/// 当前 worker 转成阻塞线程并补一个 worker，别的任务照跑）；同步调用（测试、
+/// 无 runtime）或 current-thread runtime 退回普通 sleep。
+fn blocking_sleep(d: std::time::Duration) {
+    let multi = tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if multi {
+        tokio::task::block_in_place(|| std::thread::sleep(d));
+        return;
+    }
+    std::thread::sleep(d);
+}
+
+/// `join.join()` 的 async 友好版：等写线程 flush + sync_all 的期间同
+/// [`blocking_sleep`]，不占死 tokio worker。
+fn blocking_join(join: std::thread::JoinHandle<WriteSummary>) -> Option<WriteSummary> {
+    let multi = tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if multi {
+        return tokio::task::block_in_place(|| join.join().ok());
+    }
+    join.join().ok()
+}
+
 impl SessionWriter {
     /// 启动写线程。
+    ///
+    /// 媒体与 `.idx` 文件都延迟到首个分片真正写出时才创建：录制开始前或
+    /// 首片被闸门拦下时不会在 staging 留下 0 字节空壳（文件出现即已有内容）。
     pub fn spawn(cfg: WriterConfig) -> std::io::Result<Self> {
         if let Some(parent) = cfg.media_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // 媒体侧走 MediaSink trait：FileSink 持有 BufWriter<File>，保留顺序写 +
-        // 大块的零拷贝写优势；索引是文本行，仍由写线程直接写。
-        let media = FileSink::new(&cfg.media_path)?;
-        let index = File::create(&cfg.index_path)?;
+        let media = LazyFileSink::new(cfg.media_path.clone());
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Fragment>(cfg.queue_cap);
         let progress = Arc::new(ProgressCounters::default());
@@ -294,7 +320,7 @@ impl SessionWriter {
         let m = meta.clone();
         let join = std::thread::Builder::new()
             .name(format!("vigilrec-writer-{}", cfg.media_path.display()))
-            .spawn(move || run_writer(cfg, media, index, &mut rx, p, e, f, m))?;
+            .spawn(move || run_writer(cfg, media, &mut rx, p, e, f, m))?;
 
         Ok(Self {
             tx: Some(tx),
@@ -341,7 +367,7 @@ impl SessionWriter {
                         return false;
                     }
                     frag = f;
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    blocking_sleep(std::time::Duration::from_millis(1));
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
             }
@@ -388,7 +414,7 @@ impl SessionWriter {
         // 先关发送端：线程的 `blocking_recv` 返回 None 才会走到收尾
         self.tx = None;
         let join = self.join.take()?;
-        join.join().ok()
+        blocking_join(join)
     }
 
     /// 放弃收尾：丢弃队列里未写的分片，线程照常收尾（文件仍是合法前缀）。
@@ -397,7 +423,7 @@ impl SessionWriter {
     pub fn abandon(mut self) -> Option<WriteSummary> {
         self.tx = None;
         let join = self.join.take()?;
-        join.join().ok()
+        blocking_join(join)
     }
 }
 
@@ -406,11 +432,70 @@ impl SessionWriter {
 /// 参数多是有意的：这里刻意不把 `progress` / `error` / `finished` / `meta` 收进
 /// 结构体——它们各自的 `Arc` 与 `SessionWriter` 里那几份是**同一个**，收进结构体
 /// 后读者会以为线程持有一份独立状态。
+/// 延迟创建媒体文件：直到第一个分片写入时才 `File::create`。
+///
+/// 这样 SessionWriter::spawn 本身不会在 staging 留 0 字节空壳；首片被音轨/
+/// 容器闸门拦截时直接没有文件，文件一旦出现必然已有真实媒体字节。
+struct LazyFileSink {
+    path: PathBuf,
+    inner: Option<FileSink>,
+}
+
+impl LazyFileSink {
+    fn new(path: PathBuf) -> Self {
+        Self { path, inner: None }
+    }
+
+    fn ensure(&mut self) -> std::io::Result<&mut FileSink> {
+        if self.inner.is_none() {
+            if let Some(parent) = self.path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            self.inner = Some(FileSink::new(&self.path)?);
+        }
+        Ok(self.inner.as_mut().expect("inner just created"))
+    }
+}
+
+impl MediaSink for LazyFileSink {
+    fn init(&mut self, init: &[u8]) -> Result<(), SinkError> {
+        self.ensure()
+            .map_err(|e| SinkError::Io(e.to_string()))?
+            .init(init)
+    }
+
+    fn write(&mut self, chunk: Chunk) -> Result<(), SinkError> {
+        self.ensure()
+            .map_err(|e| SinkError::Io(e.to_string()))?
+            .write(chunk)
+    }
+
+    fn finalize(self: Box<Self>) -> Result<Artifact, SinkError> {
+        match self.inner {
+            Some(inner) => Box::new(inner).finalize(),
+            None => Ok(Artifact {
+                path: self.path.to_string_lossy().into_owned(),
+                bytes: 0,
+                chunks: 0,
+                truncated: false,
+            }),
+        }
+    }
+}
+
+impl WriterSink for LazyFileSink {
+    fn flush_buf(&mut self) -> std::io::Result<()> {
+        match self.inner.as_mut() {
+            Some(inner) => inner.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_writer<S: WriterSink>(
     cfg: WriterConfig,
     sink: S,
-    index: File,
     rx: &mut tokio::sync::mpsc::Receiver<Fragment>,
     progress: Arc<ProgressCounters>,
     error: Arc<Mutex<Option<String>>>,
@@ -418,7 +503,7 @@ fn run_writer<S: WriterSink>(
     meta_out: Arc<Mutex<Vec<FragmentMeta>>>,
 ) -> WriteSummary {
     let mut sink = sink;
-    let mut idx = BufWriter::with_capacity(64 * 1024, index);
+    let mut idx: Option<BufWriter<File>> = None;
     let mut summary = WriteSummary::default();
     let mut offset = 0u64;
     let mut since_flush = 0u32;
@@ -467,13 +552,24 @@ fn run_writer<S: WriterSink>(
             tfdt_patched: patched,
             timeline_start_ms: frag.timeline_start_ms,
         };
-        // `.idx` 三种 writer 统一写真索引，每片一行 JSON，不允许 0 字节占位
-        if let Err(e) = serde_json::to_writer(&mut idx, &record) {
+        // `.idx` 延迟到首个分片写入时创建：每片一行 JSON，不允许 0 字节占位。
+        if idx.is_none() {
+            match File::create(&cfg.index_path) {
+                Ok(file) => idx = Some(BufWriter::with_capacity(64 * 1024, file)),
+                Err(e) => {
+                    *error.lock() = Some(format!("创建索引失败: {e}"));
+                    summary.truncated = true;
+                    break;
+                }
+            }
+        }
+        let idx_writer = idx.as_mut().expect("index just created");
+        if let Err(e) = serde_json::to_writer(&mut *idx_writer, &record) {
             *error.lock() = Some(format!("写索引失败: {e}"));
             summary.truncated = true;
             break;
         }
-        if let Err(e) = idx.write_all(b"\n") {
+        if let Err(e) = idx_writer.write_all(b"\n") {
             *error.lock() = Some(format!("写索引失败: {e}"));
             summary.truncated = true;
             break;
@@ -506,10 +602,12 @@ fn run_writer<S: WriterSink>(
                 summary.truncated = true;
                 break;
             }
-            if let Err(e) = idx.flush() {
-                *error.lock() = Some(format!("flush 索引失败: {e}"));
-                summary.truncated = true;
-                break;
+            if let Some(idx) = idx.as_mut() {
+                if let Err(e) = idx.flush() {
+                    *error.lock() = Some(format!("flush 索引失败: {e}"));
+                    summary.truncated = true;
+                    break;
+                }
             }
             since_flush = 0;
             last_flush_bytes = offset;
@@ -529,9 +627,11 @@ fn run_writer<S: WriterSink>(
             summary.truncated = true;
         }
     }
-    if let Err(e) = idx.flush() {
-        *error.lock() = Some(format!("收尾 flush 索引失败: {e}"));
-        summary.truncated = true;
+    if let Some(idx) = idx.as_mut() {
+        if let Err(e) = idx.flush() {
+            *error.lock() = Some(format!("收尾 flush 索引失败: {e}"));
+            summary.truncated = true;
+        }
     }
     finished.store(true, Ordering::Release);
     summary
@@ -642,6 +742,26 @@ mod tests {
         );
         assert_eq!(s.duration_ms, 2000, "init 不占时长");
         assert_eq!(s.fragments, 2);
+    }
+
+    #[test]
+    fn spawn_defers_media_and_index_until_first_fragment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().join("a.mp4");
+        let index = media.with_extension("idx");
+        let w = SessionWriter::spawn(WriterConfig::new(&media).without_tfdt_patch()).unwrap();
+        assert!(!media.exists(), "spawn 不应创建 0 字节媒体空壳");
+        assert!(!index.exists(), "spawn 不应创建 0 字节索引空壳");
+        w.finish().unwrap();
+        assert!(!media.exists() && !index.exists(), "零分片不得留下任何文件");
+
+        let w = SessionWriter::spawn(WriterConfig::new(&media).without_tfdt_patch()).unwrap();
+        assert!(w.try_send(Fragment::media(0, 1000, vec![1u8; 4])));
+        w.finish().unwrap();
+        assert!(
+            media.exists() && index.exists(),
+            "首片写出时两个文件一起创建"
+        );
     }
 
     #[test]
@@ -859,7 +979,6 @@ mod tests {
     #[test]
     fn real_write_path_uses_media_sink_trait() {
         let tmp = tempfile::tempdir().unwrap();
-        let index = File::create(tmp.path().join("spy.idx")).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let finalized = Arc::new(AtomicBool::new(false));
         let sink = RecordingSink {
@@ -875,7 +994,7 @@ mod tests {
         let cfg = WriterConfig::new(tmp.path().join("spy.mp4")).without_tfdt_patch();
 
         let handle = std::thread::spawn(move || {
-            run_writer(cfg, sink, index, &mut rx, progress, error, finished, meta)
+            run_writer(cfg, sink, &mut rx, progress, error, finished, meta)
         });
 
         tx.try_send(Fragment::init(0, vec![0xAA; 4])).unwrap();

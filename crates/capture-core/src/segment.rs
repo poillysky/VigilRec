@@ -689,7 +689,7 @@ impl SegmentDownloader {
         progress: Option<Arc<AtomicU64>>,
     ) -> SegmentOutcome {
         // 多 TLD CDN 平台（stripchat）：竞速优先。单腿黑洞最多耗两阶段窗口
-        // （4s + 12s），不再把 `segment_timeout_sec`（默认 300s）整段耗满。
+        // （4s + 12s），不再把 `segment_timeout_sec`（默认 60s）整段耗满。
         if self.racer.is_some() {
             if let Some(cands) = self.candidates.as_ref().map(|f| f(&req.url)) {
                 if !cands.is_empty() {

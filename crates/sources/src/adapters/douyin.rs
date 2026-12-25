@@ -1142,7 +1142,7 @@ fn make_plan(cand: &DyCandidate, headers: &[(String, String)]) -> Option<StreamP
         return Some(StreamPlan::Flv(FlvPlan {
             url: cand.flv.clone(),
             headers: headers.to_vec(),
-            proxy: ProxyLeg::Direct,
+            proxy: ProxyLeg::Cdn,
         }));
     }
     if !cand.hls.is_empty() {
@@ -1151,7 +1151,7 @@ fn make_plan(cand: &DyCandidate, headers: &[(String, String)]) -> Option<StreamP
             url: cand.hls.clone(),
             alternates: Vec::new(),
             headers: headers.to_vec(),
-            proxy: ProxyLeg::Direct,
+            proxy: ProxyLeg::Cdn,
             keys: HlsKeys::PLAIN,
             variant: VariantPolicy::HighestBitrate,
         }));

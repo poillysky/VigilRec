@@ -34,8 +34,8 @@ pub fn router() -> Router<Arc<AppState>> {
 /// 公开路由：Rex 直接按链接导入的模块源码与 `.rex` 合集清单。
 ///
 /// 对应 MorePlay 的 `/bridge/widget.js` 与 `/bridge/widgets.rex`：Rex 导入时
-/// 不带登录态，必须放在鉴权层外。模块源码里内嵌当前 `relay.token`（只用于
-/// 转发只读接口与流地址），因此不需要把令牌暴露在导入链接里。
+/// 不带登录态，必须放在鉴权层外。**源码里不内嵌 `relay.token`**（公开路由，
+/// 内嵌等于把令牌发给所有人），由 Rex 模块的「访问令牌」全局参数手填。
 pub fn public_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/relay/rex.js", get(rex_module))
@@ -123,8 +123,8 @@ async fn rex_module(State(st): State<Arc<AppState>>, headers: HeaderMap) -> ApiR
     }
     let base = base_url_from_headers(&cfg.relay.public_url, &headers);
     let catalog = catalog_cached(&st).await;
-    let meta = build_metadata(&catalog, &base, cfg.relay.token.trim());
-    let js = render_rex_module(&meta, &catalog, &base, cfg.relay.token.trim());
+    let meta = build_metadata(&catalog, &base);
+    let js = render_rex_module(&meta, &catalog, &base);
     Ok((
         [
             (
@@ -301,7 +301,7 @@ async fn build_catalog(st: &AppState) -> Vec<Value> {
 }
 
 /// 生成 `WidgetMetadata`：每个平台一个列表入口，每个 selector 一个枚举参数。
-fn build_metadata(catalog: &[Value], base: &str, token: &str) -> Value {
+fn build_metadata(catalog: &[Value], base: &str) -> Value {
     let mut modules = Vec::new();
     for platform in catalog {
         let pid = platform["id"].as_str().unwrap_or("");
@@ -363,7 +363,7 @@ fn build_metadata(catalog: &[Value], base: &str, token: &str) -> Value {
                 "name": "token",
                 "title": "访问令牌",
                 "type": "input",
-                "placeholders": [{ "title": "访问令牌", "value": token }],
+                "placeholders": [{ "title": "填 config.yml 的 relay.token", "value": "" }],
             },
         ],
         "modules": modules,
@@ -523,23 +523,24 @@ fn origin_or_referer_base(headers: &HeaderMap) -> Option<(String, String)> {
     None
 }
 
-/// 把元数据、平台目录、服务地址与令牌嵌进 Rex 模块模板。
-fn render_rex_module(meta: &Value, catalog: &[Value], base: &str, token: &str) -> String {
+/// 把元数据、平台目录与服务地址嵌进 Rex 模块模板。
+///
+/// **不内嵌 `relay.token`**：`/api/relay/rex.js` 在鉴权层外（公开路由），内嵌
+/// 等于把只读令牌发给任何能访问到它的人。令牌改由 Rex 的「访问令牌」全局
+/// 参数手填（存 `Widget.storage`）。
+fn render_rex_module(meta: &Value, catalog: &[Value], base: &str) -> String {
     let meta_js = serde_json::to_string(meta).unwrap_or_else(|_| "{}".to_string());
     let catalog_js = serde_json::to_string(catalog).unwrap_or_else(|_| "[]".to_string());
     let base_js = serde_json::to_string(base).unwrap_or_else(|_| "\"\"".to_string());
-    let token_js = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
     REX_MODULE_TEMPLATE
         .replace("__VIGILREC_META__", &meta_js)
         .replace("__VIGILREC_CATALOG__", &catalog_js)
         .replace("__VIGILREC_BASE__", &base_js)
-        .replace("__VIGILREC_TOKEN__", &token_js)
 }
 
 const REX_MODULE_TEMPLATE: &str = r##"var WidgetMetadata = __VIGILREC_META__;
 var VIGILREC_CATALOG = __VIGILREC_CATALOG__;
 var VIGILREC_SERVER = __VIGILREC_BASE__;
-var VIGILREC_TOKEN = __VIGILREC_TOKEN__;
 
 function vrCleanBase(raw) {
   var s = String(raw == null ? "" : raw).trim();
@@ -555,7 +556,7 @@ function vrCfg(params) {
     : Widget.storage.get("vigilrec.token");
   return {
     server: vrCleanBase(server),
-    token: String(token == null ? "" : token).trim() || VIGILREC_TOKEN
+    token: String(token == null ? "" : token).trim()
   };
 }
 
@@ -951,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn rex_module_embeds_metadata_catalog_base_and_token() {
+    fn rex_module_embeds_metadata_catalog_base_but_no_token() {
         let catalog = vec![json!({
             "id": "stripchat",
             "name": "Stripchat",
@@ -959,11 +960,11 @@ mod tests {
             "selectors": [{ "key": "tab", "label": "分类", "param": "s_tab", "default": "girls",
                 "options": [{ "value": "girls", "title": "女主播" }] }]
         })];
-        let meta = build_metadata(&catalog, "http://10.0.0.2:18080", "a\"b");
-        let js = render_rex_module(&meta, &catalog, "http://10.0.0.2:18080", "a\"b");
+        let meta = build_metadata(&catalog, "http://10.0.0.2:18080");
+        let js = render_rex_module(&meta, &catalog, "http://10.0.0.2:18080");
         assert!(js.starts_with("var WidgetMetadata = "));
         assert!(js.contains("var VIGILREC_SERVER = \"http://10.0.0.2:18080\";"));
-        assert!(js.contains("var VIGILREC_TOKEN = \"a\\\"b\";"));
+        assert!(!js.contains("VIGILREC_TOKEN"));
         assert!(js.contains("\"id\":\"platform_stripchat\""));
         assert!(js.contains("\"id\":\"loadResource\""));
         assert!(js.contains("function loadPlatformList"));

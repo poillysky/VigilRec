@@ -563,9 +563,9 @@ fn run_filter(
         .arg(drop_other)
         .args(["-f", "null", "-"]);
     let out = run_with_timeout(cmd, timeout)?;
-    // blackdetect/silencedetect 把结果写 stderr；但 run_with_timeout 只留末 12 行
-    // ——这里需要全部，所以改成直接读完整 stderr。
-    Ok(out.stderr_tail)
+    // blackdetect/silencedetect 把结果写 stderr；要解析全部检测行，不能用只留
+    // 末 12 行的 stderr_tail（长视频的检测行会被截掉）。
+    Ok(out.stderr_full)
 }
 
 /// 质量检查错误。

@@ -402,10 +402,32 @@ struct BlockSink<'a> {
     limit: u64,
     cancelled: bool,
     overflow: bool,
+    expected_start: u64,
+    expected_end: u64,
+    expected_total: u64,
+    invalid_head: bool,
+    head_ignored_range: bool,
 }
 
 #[async_trait::async_trait]
 impl ChunkSink for BlockSink<'_> {
+    async fn on_head(&mut self, head: &StreamHead) -> Result<(), NetError> {
+        // 必须在正文写入前验 Range：否则错误起点/200 全量的字节先 append 进块文件，
+        // 一旦随后超时/断流就走 Retry，下次按文件实际长度续传即拼出错位坏 MP4。
+        let range_ok = head.header("content-range").and_then(parse_content_range);
+        if head.status != 206
+            || !identity_encoded(&head.headers)
+            || !matches!(range_ok, Some((s, e, t)) if s == self.expected_start && e == self.expected_end && t == self.expected_total)
+        {
+            self.invalid_head = true;
+            self.head_ignored_range = head.status != 206 || !identity_encoded(&head.headers);
+            return Err(NetError::Request(
+                "分块响应非预期 206/Content-Range，已拒写".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn chunk(&mut self, data: &[u8]) -> Result<(), NetError> {
         if self.cancel.is_cancelled() {
             self.cancelled = true;
@@ -764,6 +786,11 @@ async fn download_block(
         limit: length,
         cancelled: false,
         overflow: false,
+        expected_start: start,
+        expected_end: end,
+        expected_total: m.total,
+        invalid_head: false,
+        head_ignored_range: false,
     };
 
     let head = tokio::select! {
@@ -777,12 +804,26 @@ async fn download_block(
             if sink.cancelled {
                 return Err(BlockError::Cancelled);
             }
+            if sink.invalid_head {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(if sink.head_ignored_range {
+                    // 200 忽略 Range / 非 identity 编码：交上层回退单连接完整下载。
+                    BlockError::RangeIgnored
+                } else {
+                    BlockError::ResourceChanged
+                });
+            }
+            // 中止/超时前可能已 append 半截正文：回滚到本次请求起点，下次重新拉这段。
+            let _ = sink.file.set_len(have).await;
+            let _ = sink.file.flush().await;
             return Err(BlockError::Retry(format!("请求失败: {e}")));
         }
         Err(_) => {
             if sink.cancelled {
                 return Err(BlockError::Cancelled);
             }
+            let _ = sink.file.set_len(have).await;
+            let _ = sink.file.flush().await;
             return Err(BlockError::Retry("分块请求超时".into()));
         }
     };
@@ -944,6 +985,110 @@ mod tests {
             Some("Mon, 01 Jan 2024 00:00:00 GMT".to_string())
         );
         assert_eq!(validator_of(&[]), None);
+    }
+
+    struct PartialDropClient;
+
+    #[async_trait::async_trait]
+    impl HttpClient for PartialDropClient {
+        async fn get(
+            &self,
+            _: &str,
+            _: &vigilrec_net::Headers,
+        ) -> Result<vigilrec_net::HttpResponse, NetError> {
+            Err(NetError::Request("unused".into()))
+        }
+        async fn post(
+            &self,
+            _: &str,
+            _: &vigilrec_net::Headers,
+            _: Vec<u8>,
+        ) -> Result<vigilrec_net::HttpResponse, NetError> {
+            Err(NetError::Request("unused".into()))
+        }
+        async fn head(&self, _: &str, _: &vigilrec_net::Headers) -> Result<u16, NetError> {
+            Ok(206)
+        }
+        async fn get_stream(
+            &self,
+            _: &str,
+            _: &vigilrec_net::Headers,
+            sink: &mut (dyn ChunkSink + Send),
+        ) -> Result<StreamHead, NetError> {
+            let head = StreamHead {
+                status: 206,
+                headers: vec![("Content-Range".into(), "bytes 2-3/8".into())],
+            };
+            sink.on_head(&head).await?;
+            sink.chunk(&[0x99, 0x99]).await?;
+            Err(NetError::Request("模拟正文途中断流".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn block_download_rolls_back_partial_bytes_on_drop_and_rejects_bad_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let m = Manifest {
+            version: MANIFEST_VERSION,
+            total: 8,
+            chunk_size: 4,
+            validator: None,
+            filename: "v.mp4".to_string(),
+        };
+        tokio::fs::write(block_path(dir, 0), vec![1u8, 2])
+            .await
+            .unwrap();
+        let limiter = DownloadRateLimiter::new(0);
+        let cancel = CancelFlag::new();
+        let done = AtomicU64::new(0);
+        let err = download_block(
+            &PartialDropClient,
+            "http://example.invalid/v.mp4",
+            &[],
+            dir,
+            &m,
+            0,
+            &limiter,
+            &cancel,
+            &done,
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, BlockError::Retry(_)), "got {err:?}");
+        assert_eq!(
+            tokio::fs::read(block_path(dir, 0)).await.unwrap(),
+            vec![1u8, 2],
+            "断流留下的脏尾必须回滚到请求前长度，不能留在块尾错位续传"
+        );
+
+        // 服务器忽略 Range 回 200：on_head 直接拒写正文。
+        let file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(block_path(dir, 0))
+            .await
+            .unwrap();
+        let mut sink = BlockSink {
+            file,
+            limiter: &limiter,
+            cancel: &cancel,
+            written: 2,
+            limit: 4,
+            cancelled: false,
+            overflow: false,
+            expected_start: 2,
+            expected_end: 7,
+            expected_total: 8,
+            head_ignored_range: false,
+            invalid_head: false,
+        };
+        let head200 = StreamHead {
+            status: 200,
+            headers: vec![],
+        };
+        assert!(sink.on_head(&head200).await.is_err());
+        assert!(sink.invalid_head);
     }
 
     #[test]

@@ -528,10 +528,13 @@ pub(super) fn source_error_end(
             message,
         )
         .with_retryable(false),
-        // 限流：调度侧按上游 `retry_after` 精确退避（旧行为就是 `RetryAfter(0)`），
-        // 会话层保持原有口径（面板留错误快照）。
-        E::RateLimited { .. } => StreamEnd::sources(MediaEnd::Fatal, "rate_limited", message)
-            .with_recovery(Recovery::RetryAfter(0)),
+        // 限流：调度侧按上游 `retry_after` 精确退避；上游没给（None）时传 0，
+        // 由编排层回退到指数退避。会话层保持原有口径（面板留错误快照）。
+        E::RateLimited { retry_after, .. } => {
+            StreamEnd::sources(MediaEnd::Fatal, "rate_limited", message).with_recovery(
+                Recovery::RetryAfter(retry_after.map(|d| d.as_secs()).unwrap_or(0)),
+            )
+        }
         E::Upstream(_) => StreamEnd::sources(MediaEnd::Transient, "upstream", message),
         E::Network(_) => StreamEnd::sources(MediaEnd::Transient, "network", message),
         // 未知/不支持/解密失败：确定性故障，退避无用。
@@ -542,8 +545,8 @@ pub(super) fn source_error_end(
         E::Decrypt(_) => StreamEnd::sources(MediaEnd::Fatal, "decrypt_failed", message)
             .with_retryable(false)
             .with_recovery(Recovery::Stop),
-        // 平台权限错误（鲍鱼游客 1003 换号后仍 1003）：该房间再试也没用，
-        // 走 Stop → 调度解除武装、移出待办（不再重试该房间）。
+        // 平台权限错误：该房间再试也没用，走 Stop → 调度解除武装、移出待办
+        // （不再重试该房间）。鲍鱼非会员非普通房已改为 `Offline` 等待，不走这里。
         E::Denied(_) => StreamEnd::sources(MediaEnd::Fatal, "permission_denied", message)
             .with_retryable(false)
             .with_recovery(Recovery::Stop),
@@ -570,7 +573,7 @@ pub(super) fn missing_audio(ffprobe: &str, path: &Path) -> Option<String> {
         None => vigilrec_media_ffmpeg::probe::probe_with_timeout(
             ffprobe,
             path,
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(30),
         )
         .ok()
         .map(|p| p.has_audio()),
@@ -587,4 +590,29 @@ pub fn is_media_file(p: &Path) -> bool {
         .is_some_and(|e| {
             vigilrec_config::media_ext::ext_in(vigilrec_config::media_ext::MEDIA_ARTIFACTS, &e)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limited_keeps_upstream_retry_after() {
+        let with = vigilrec_sources::SourceError::RateLimited {
+            message: "x".into(),
+            retry_after: Some(std::time::Duration::from_secs(60)),
+        };
+        assert_eq!(
+            source_error_end(&with, "x").recovery,
+            Recovery::RetryAfter(60)
+        );
+        let without = vigilrec_sources::SourceError::RateLimited {
+            message: "x".into(),
+            retry_after: None,
+        };
+        assert_eq!(
+            source_error_end(&without, "x").recovery,
+            Recovery::RetryAfter(0)
+        );
+    }
 }
