@@ -19,8 +19,21 @@ import folderIcon from '@/assets/folder.png'
 const FILES_TAB: TabRoute = '/files'
 const FILES_ROOT_HREF = makeHref(FILES_TAB)
 
-/** 当前目录静默刷新间隔：新录制生成的目录/文件要能自动出现，不必手动刷新页面。 */
+/**
+ * 当前目录静默轮询间隔（兜底）。
+ *
+ * 新成品归档 / 新录制开始有 SSE 事件会立即刷新，进页面与回前台也会立即刷新；
+ * 轮询只兜底那些没有事件通知的变化（例如手动往目录里放文件）。
+ */
 const DIR_AUTO_REFRESH_MS = 3000
+
+/** 会改变目录内容的事件：收到即刷新当前目录，不等轮询。 */
+const DIR_TOUCHING_EVENTS = new Set([
+  'artifact.created',
+  'artifact.merged',
+  'artifact.remuxed',
+  'room.recording.start',
+])
 
 /** 目录项是否完全一致：静默轮询结果不变时复用旧数组，避免无谓重渲染。 */
 function sameEntries(a: DirEntry[], b: DirEntry[]): boolean {
@@ -155,11 +168,21 @@ export function FilesScreen() {
         setStack(lastGoodStack.current)
         toast((e as Error).message, 'error')
       } finally {
-        if (seq === loadSeqRef.current && !silent) setLoading(false)
+        // 以最新一次请求为准收 loading：静默刷新若顶掉了在途的非静默请求，
+        // 也要在这里收掉 loading，否则轮询 effect 会因为 loading 恒真而永不启动。
+        if (seq === loadSeqRef.current) setLoading(false)
       }
     },
     [toast],
   )
+
+  /** 立即静默刷新当前目录：进页面 / 回前台 / 新成品归档时调用，不等 3s 轮询。 */
+  const refreshCurrent = useCallback(() => {
+    if (stack.kind !== 'dir' || !basePath || !currentPath) return
+    const path = [basePath.replace(/\/+$/, ''), ...stack.segments].filter(Boolean).join('/')
+    if (path !== currentPath) return
+    void loadDir(path, stack.root, stack.segments, { silent: true })
+  }, [basePath, currentPath, loadDir, stack])
 
   // 首次：先拿根配置（archive/staging 绝对路径与白名单），具体目录由下方 stack 同步 effect 加载。
   useEffect(() => {
@@ -212,6 +235,54 @@ export function FilesScreen() {
       .then((out) => setArtifacts(out.artifacts))
       .catch(() => undefined)
   }, [paneVisible])
+
+  // 切回本 Tab（含首次进入）立即重新列一次当前目录：之前只等 3s 轮询，
+  // 刚归档的文件夹要等下一拍才出现，看起来像「没刷新」。
+  const wasVisibleRef = useRef(false)
+  useEffect(() => {
+    if (paneVisible && !wasVisibleRef.current) refreshCurrent()
+    wasVisibleRef.current = paneVisible
+  }, [paneVisible, refreshCurrent])
+
+  // 后台/锁屏期间定时器会被系统节流，回到前台立即补一次刷新。
+  useEffect(() => {
+    const wake = (): void => {
+      if (document.visibilityState === 'hidden') return
+      refreshCurrent()
+    }
+    document.addEventListener('visibilitychange', wake)
+    window.addEventListener('focus', wake)
+    window.addEventListener('pageshow', wake)
+    window.addEventListener('online', wake)
+    return () => {
+      document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener('focus', wake)
+      window.removeEventListener('pageshow', wake)
+      window.removeEventListener('online', wake)
+    }
+  }, [refreshCurrent])
+
+  // 新成品归档 / 新录制开始的 SSE 事件到达时立即刷新当前目录（事件驱动优先于轮询）。
+  const seenEventSeqRef = useRef(0)
+  useEffect(() => {
+    const events = useAppStore.getState().events
+    seenEventSeqRef.current = events[events.length - 1]?.seq ?? 0
+    return useAppStore.subscribe((state) => {
+      const last = state.events[state.events.length - 1]
+      if (!last || last.seq <= seenEventSeqRef.current) return
+      let hit = false
+      for (let i = state.events.length - 1; i >= 0; i -= 1) {
+        const ev = state.events[i]
+        if (ev.seq <= seenEventSeqRef.current) break
+        if (DIR_TOUCHING_EVENTS.has(ev.message_key)) {
+          hit = true
+          break
+        }
+      }
+      seenEventSeqRef.current = last.seq
+      if (hit) refreshCurrent()
+    })
+  }, [refreshCurrent])
 
   // 地址栏变化（返回/前进/深链）→ 重新列目录。
   // setState 由「地址栏这个外部状态」驱动，是订阅外部系统的正当用法，
