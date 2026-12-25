@@ -176,6 +176,13 @@ pub fn sign_duocai_agora(channel: &str, uid: &str) -> Result<Cred, SourceError> 
     match crate::kiwi::sign_cached(&id_file, SIGN_TIMEOUT, channel, uid) {
         Ok(c) => Ok(c),
         Err(first) => {
+            // 只有服务端明确拒绝身份（401/403/Forbidden/LoginInit）才重登换身份；
+            // 网络/超时等瞬时失败直接返回，不把抖动放大成换新游客身份。
+            if !first.is_identity_rejected() {
+                return Err(SourceError::Upstream(format!(
+                    "多彩 Agora 签发失败: {first}"
+                )));
+            }
             // 持久身份被拒：重登一次（覆写磁盘）再签（sign_cached 内部 9648→9875）。
             let _fresh = relogin()?;
             // 先清掉已失效缓存：否则 sign_cached 命中 24h TTL 的旧 entry，重登白做。

@@ -233,12 +233,13 @@ async fn resolve_entry(ctx: &AdapterCtx, raw: &str) -> Result<Entry, SourceError
     )))
 }
 
-/// 进程内 ttwid 缓存（失效自动重取）。
+/// 进程内 ttwid 缓存（确认失效后才重取，不按时间自动换）。
 ///
 /// 用共享件 [`vigilrec_net::WarmupCredential`]：匿名 cookie 预热不是抖音独有
 /// （C4），判定/缓存/重取规则收敛到 net 层，这里只提供「怎么抓」。
-static TTWID: vigilrec_net::WarmupCredential =
-    vigilrec_net::WarmupCredential::new(std::time::Duration::from_secs(7200));
+/// 平台没给 ttwid 的 `expires_in`，旧实现写死 2h 到期重取属于「没确认失效就换
+/// cookie」；现在只在空体 / 解析失败时 invalidate（非零 `status_code` 不算 cookie 失效）。
+static TTWID: vigilrec_net::WarmupCredential = vigilrec_net::WarmupCredential::until_invalidated();
 
 fn web_rid(url: &str) -> Result<String, SourceError> {
     let s = url.trim();
@@ -569,6 +570,8 @@ impl Douyin {
                                 // 非零 status_code 是接口异常（风控/签名失效/参数错），
                                 // 不等于房间下播——判 Upstream 让它按错误退避重试，
                                 // 不要误报 Offline 把房间标成「未开播」。对齐 girlscam enter()。
+                                // 不作废 ttwid：非零码不一定是 cookie 失效（坏房间会一直回
+                                // 非零码，作废会让每次探测都去首页重取），只在空体/解析失败时换。
                                 return Err(SourceError::Upstream(format!(
                                     "抖音接口返回异常 status_code={}",
                                     r.status_code

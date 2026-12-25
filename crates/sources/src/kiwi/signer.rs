@@ -164,6 +164,14 @@ impl Signer {
         );
 
         let body = resp.get(&2).and_then(PbValue::as_bytes).unwrap_or_default();
+        // 网关拒绝（401/403 等）回的是 JSON 文本而不是 protobuf：直接带出原文，
+        // 让上层能识别「身份被拒」并触发重登（否则解析出 code=0 的假错误）。
+        if body.first() == Some(&b'{') {
+            return Err(KiwiError::msg(format!(
+                "generate 接口错误 {}",
+                String::from_utf8_lossy(&body[..body.len().min(200)])
+            )));
+        }
         let inner = super::pb::parse_proto(body);
         if let Some(token) = inner.get(&2).and_then(PbValue::as_bytes) {
             if !token.is_empty() {

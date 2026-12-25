@@ -209,6 +209,26 @@ fn norm_token(t: &str) -> String {
     }
 }
 
+/// 兜底寿命（服务端没给 `expires_in` 时用）：会员 6h、游客 30min。
+const MEMBER_TOKEN_FALLBACK_MS: i64 = 6 * 3600 * 1000;
+const GUEST_TOKEN_FALLBACK_MS: i64 = 30 * 60 * 1000;
+
+/// token 过期时刻：优先服务端 `data.expires_in`（秒；实测 51840000 = 600 天），
+/// 字段缺失/非法才回落兜底值。
+///
+/// 写死 30min 会让游客 token 每半小时在本地过期 → 下次请求静默重新
+/// `tourist_login` 并现造新 `device_id`（新游客号）：绕过 1003 换号计数、
+/// 让「换号 N 次 / 剩余 N 次」失真，还多打登录接口。服务端提前作废由 1035
+/// 分支 `invalidate` 后强制重登兜底。
+fn token_expires_at_ms(expires_in: Option<&serde_json::Value>, fallback_ms: i64) -> i64 {
+    let secs = int_of(expires_in).unwrap_or(0);
+    if secs > 0 {
+        now_ms().saturating_add(secs.saturating_mul(1000))
+    } else {
+        now_ms().saturating_add(fallback_ms)
+    }
+}
+
 /// 取可用业务 token（`TokenRecord.token` 已带 `bearer ` 前缀）。
 ///
 /// - `force=true` 且刚刷新过：`TokenManager` 直接返回上一份（防连点顶号）。
@@ -242,9 +262,9 @@ async fn baoyu_token(
                 match login(&http, &host, &user, &pass).await {
                     Ok(rec) => return Ok(rec),
                     // 会员登录失败仍走游客兜底：能看多少算多少，好过整条断。
-                    // 但游客 token 绝不能落进会员槽（寿命 30min vs 6h，会顶掉
-                    // 会员身份，且 token_state 的 member 判据失真）：落到
-                    // GUEST_SLOT 并把当前身份切到游客，会员 token 仍在原槽可切回。
+                    // 但游客 token 绝不能落进会员槽（会顶掉会员身份，且 token_state
+                    // 的 member 判据失真）：落到 GUEST_SLOT 并把当前身份切到游客，
+                    // 会员 token 仍在原槽可切回。
                     Err(e) => {
                         tracing::warn!(platform = "baoyu", error = %e, "会员登录失败，回退游客");
                         // 会员登录失败仍走游客兜底：能看多少算多少，好过整条断。
@@ -702,9 +722,14 @@ async fn login(
     if tok.trim().is_empty() {
         return Err(SourceError::Auth("baoyu 会员登录未返回 token".into()));
     }
-    // 会员 token 寿命 6h；服务端提前作废会报 1035，届时 invalidate 后重登
+    // 寿命以服务端 expires_in 为准（缺失回落 6h）；服务端提前作废会报 1035，
+    // 届时 invalidate 后重登。
+    let expires_at_ms = token_expires_at_ms(
+        data.and_then(|d| d.get("expires_in")),
+        MEMBER_TOKEN_FALLBACK_MS,
+    );
     Ok(
-        vigilrec_net::TokenRecord::new(norm_token(&tok), now_ms() + 6 * 3600 * 1000)
+        vigilrec_net::TokenRecord::new(norm_token(&tok), expires_at_ms)
             .with_extra(serde_json::json!({ "member": true })),
     )
 }
@@ -741,10 +766,15 @@ async fn guest_login(
     if tok.trim().is_empty() {
         return Err(SourceError::Auth("baoyu 游客登录未返回 token".into()));
     }
-    // 游客 token 寿命 30min（远短于会员 6h），到期靠 TokenManager 自动续。
-    // extra 记录本次使用的 device_id，便于排查/复现；member=false 标识游客身份。
+    // 寿命以服务端 expires_in 为准（实测 600 天；缺失回落 30min），到期靠
+    // TokenManager 自动续。extra 记录本次使用的 device_id，便于排查/复现；
+    // member=false 标识游客身份。
+    let expires_at_ms = token_expires_at_ms(
+        r.data.as_ref().and_then(|d| d.get("expires_in")),
+        GUEST_TOKEN_FALLBACK_MS,
+    );
     Ok(
-        vigilrec_net::TokenRecord::new(norm_token(&tok), now_ms() + 30 * 60 * 1000)
+        vigilrec_net::TokenRecord::new(norm_token(&tok), expires_at_ms)
             .with_extra(serde_json::json!({ "member": false, "device_id": dev_id })),
     )
 }
@@ -1399,8 +1429,8 @@ impl Baoyu {
         let guest = tokens().peek(GUEST_SLOT).await;
         let now = now_ms();
         // member 判据 = 未过期 **且** extra.member==true。只查过期的话，
-        // 会员登录失败回退游客时误入会员槽的 30min 游客 token（若历史版本
-        // 写入过）会被误显示为「账号已登录」。防御性校验，与注释口径一致。
+        // 会员登录失败回退游客时误入会员槽的游客 token（若历史版本写入过）
+        // 会被误显示为「账号已登录」。防御性校验，与注释口径一致。
         let member_ok = member.as_ref().is_some_and(|r| {
             r.is_usable(now)
                 && r.extra
@@ -2115,8 +2145,8 @@ mod tests {
         assert_eq!(guest.view_times, 3);
     }
 
-    /// 会员与游客必须落**不同槽位**：游客 token 寿命 30min、会员 6h，
-    /// 混用一个槽位会让游客 token 把会员 token 顶掉（反过来则白白浪费会员权益）。
+    /// 会员与游客必须落**不同槽位**：两者是不同身份（`member` 标志 / 额度 /
+    /// 可切回），混用一个槽位会让游客 token 把会员 token 顶掉。
     #[test]
     fn account_slot_separates_member_and_guest() {
         let mut cfg = vigilrec_config::Config::default();
@@ -2143,6 +2173,37 @@ mod tests {
         // 显式选择游客后，即便配了账号也走游客槽（身份与界面一起切换）。
         assert_eq!(account_key_with(&member, true), "baoyu-guest");
         assert_eq!(account_key_with(&guest, false), "baoyu-guest");
+    }
+
+    /// 寿命优先服务端 `expires_in`（秒，实测 51840000 = 600 天），
+    /// 字段缺失/非法才回落兜底值。
+    #[test]
+    fn token_expiry_uses_server_expires_in_then_falls_back() {
+        let now = now_ms();
+        let server = serde_json::json!(51_840_000);
+        let exp = token_expires_at_ms(Some(&server), GUEST_TOKEN_FALLBACK_MS);
+        assert!(exp >= now + 51_840_000_000 - 1_000);
+        assert!(exp <= now + 51_840_000_000 + 1_000);
+        // 字符串形态同样认（jsonx 兼容数字/字符串）。
+        let server_str = serde_json::json!("51840000");
+        assert!(
+            token_expires_at_ms(Some(&server_str), GUEST_TOKEN_FALLBACK_MS)
+                >= now + 51_840_000_000 - 1_000
+        );
+        // 缺失 / 0 / 负数 / 非数字 → 兜底。
+        for bad in [
+            None,
+            Some(serde_json::json!(0)),
+            Some(serde_json::json!(-5)),
+            Some(serde_json::json!("x")),
+        ] {
+            let exp = token_expires_at_ms(bad.as_ref(), GUEST_TOKEN_FALLBACK_MS);
+            assert!(exp >= now + GUEST_TOKEN_FALLBACK_MS - 1_000);
+            assert!(exp <= now + GUEST_TOKEN_FALLBACK_MS + 1_000);
+        }
+        // 会员兜底 6h 同理。
+        let exp = token_expires_at_ms(None, MEMBER_TOKEN_FALLBACK_MS);
+        assert!(exp >= now + MEMBER_TOKEN_FALLBACK_MS - 1_000);
     }
 
     #[test]

@@ -53,4 +53,56 @@ impl KiwiError {
     pub(crate) fn msg(s: impl Into<String>) -> Self {
         Self::Msg(s.into())
     }
+
+    /// 是否为「服务端明确拒绝当前身份」的错误（401/403 / LoginInit required /
+    /// 未授权 / 身份失效）。
+    ///
+    /// 只有这类错误才允许触发重登换身份；超时、断连、业务码等瞬时失败一律不换
+    /// （旧实现「任意失败就 relogin」会把一次网络抖动放大成换新游客身份）。
+    pub(crate) fn is_identity_rejected(&self) -> bool {
+        let msg = self.to_string().to_ascii_lowercase();
+        const KEYS: [&str; 12] = [
+            "code = 403",
+            "code=403",
+            "code = 401",
+            "code=401",
+            "forbidden",
+            "unauthorized",
+            "logininit",
+            "未授权",
+            "登录失效",
+            "身份失效",
+            "jwt",
+            "token invalid",
+        ];
+        KEYS.iter().any(|k| msg.contains(k))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KiwiError;
+
+    #[test]
+    fn identity_rejected_only_matches_explicit_server_denial() {
+        // 服务端明确拒绝：403/401、Forbidden、Unauthorized、LoginInit required。
+        assert!(
+            KiwiError::msg(r#"多彩接口错误 {"error":"error: code = 403 reason = Forbidden"}"#)
+                .is_identity_rejected()
+        );
+        assert!(KiwiError::msg("多彩接口错误 code=403 msg=Forbidden").is_identity_rejected());
+        assert!(KiwiError::msg("LoginInit required").is_identity_rejected());
+        assert!(KiwiError::msg("generate 返回 code=401 msg=Unauthorized").is_identity_rejected());
+        // 瞬时失败（超时/断连/业务码）：不得触发重登换身份。
+        assert!(!KiwiError::msg(
+            "多彩 /room/get_info_by_ids 失败: kiwi: 未收到 /room/get_info_by_ids 的 WebSocket 响应"
+        )
+        .is_identity_rejected());
+        assert!(
+            !KiwiError::msg("多彩接口错误 code=323016 msg=获取房间列表失败 raw=0a20")
+                .is_identity_rejected()
+        );
+        assert!(!KiwiError::msg("未收到 /login/init 的 WebSocket 响应").is_identity_rejected());
+        assert!(!KiwiError::msg("WebSocket 握手超时").is_identity_rejected());
+    }
 }

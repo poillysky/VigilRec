@@ -26,7 +26,8 @@ use tokio::sync::Mutex;
 /// static TTWID: WarmupCredential = WarmupCredential::new(Duration::from_secs(7200));
 /// ```
 pub struct WarmupCredential {
-    ttl: Duration,
+    /// `None` = 不按时间过期，只在 `invalidate()` 后重取（确认失效才换）。
+    ttl: Option<Duration>,
     state: Mutex<State>,
 }
 
@@ -40,7 +41,21 @@ impl WarmupCredential {
     /// `ttl` 是取到之后的有效期。
     pub const fn new(ttl: Duration) -> Self {
         Self {
-            ttl,
+            ttl: Some(ttl),
+            state: Mutex::const_new(State {
+                value: String::new(),
+                expires_at: None,
+            }),
+        }
+    }
+
+    /// 不按时间过期：缓存到 `invalidate()`（请求失败确认凭据不可用）才重取。
+    ///
+    /// 平台没给匿名凭据的 `expires_in` 时用这个——本地写死 TTL 会定期
+    /// 「没确认失效就换 cookie」，反而多打预热请求、抬高风控。
+    pub const fn until_invalidated() -> Self {
+        Self {
+            ttl: None,
             state: Mutex::const_new(State {
                 value: String::new(),
                 expires_at: None,
@@ -51,7 +66,7 @@ impl WarmupCredential {
     /// 只看缓存，不触发抓取；已过期或未取到返回 `None`。
     pub async fn peek(&self) -> Option<String> {
         let st = self.state.lock().await;
-        usable(&st).map(str::to_string)
+        usable(&st, self.ttl).map(str::to_string)
     }
 
     /// 取可用值；缺失/过期则调用 `fetch` 抓一次并写入缓存。
@@ -66,7 +81,7 @@ impl WarmupCredential {
     {
         let mut st = self.state.lock().await;
         // 单飞：拿锁后再查一次，等锁期间别人可能已经抓好了。
-        if let Some(v) = usable(&st) {
+        if let Some(v) = usable(&st, self.ttl) {
             return Some(v.to_string());
         }
         let fetched = fetch().await?;
@@ -75,7 +90,7 @@ impl WarmupCredential {
             return None;
         }
         st.value = fetched.to_string();
-        st.expires_at = Some(vigilrec_config::clock::mono() + self.ttl);
+        st.expires_at = Some(vigilrec_config::clock::mono() + self.ttl.unwrap_or_default());
         Some(st.value.clone())
     }
 
@@ -87,13 +102,16 @@ impl WarmupCredential {
     }
 }
 
-fn usable(st: &State) -> Option<&str> {
+fn usable(st: &State, ttl: Option<Duration>) -> Option<&str> {
     if st.value.is_empty() {
         return None;
     }
-    match st.expires_at {
-        Some(exp) if vigilrec_config::clock::mono() < exp => Some(&st.value),
-        _ => None,
+    match ttl {
+        None => Some(&st.value),
+        Some(_) => match st.expires_at {
+            Some(exp) if vigilrec_config::clock::mono() < exp => Some(&st.value),
+            _ => None,
+        },
     }
 }
 
@@ -168,5 +186,47 @@ mod tests {
             .get_or_refresh(|| async { Some("new".to_string()) })
             .await;
         assert_eq!(v.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn until_invalidated_stays_cached_without_ttl_rotation() {
+        let cred = WarmupCredential::until_invalidated();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let v = cred
+            .get_or_refresh(|| {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Some("ttwid=first".to_string())
+                }
+            })
+            .await;
+        assert_eq!(v.as_deref(), Some("ttwid=first"));
+        // 再次取用命中缓存，不重抓（不按时间自动换）。
+        let v2 = cred
+            .get_or_refresh(|| {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Some("ttwid=second".to_string())
+                }
+            })
+            .await;
+        assert_eq!(v2.as_deref(), Some("ttwid=first"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // 只有明确失效（invalidate）后才重取。
+        cred.invalidate().await;
+        let v3 = cred
+            .get_or_refresh(|| {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Some("ttwid=second".to_string())
+                }
+            })
+            .await;
+        assert_eq!(v3.as_deref(), Some("ttwid=second"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

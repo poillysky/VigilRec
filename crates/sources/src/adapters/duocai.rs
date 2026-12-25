@@ -157,8 +157,9 @@ async fn current_identity() -> Result<DuocaiIdentity, SourceError> {
         .map_err(|e| SourceError::Upstream(format!("多彩身份任务失败: {e}")))?
 }
 
-/// 持久身份可能过期：列表/详情失败时重登一次再试，避免旧 JWT 一直卡到
-/// token 签发阶段才被动重登（参考项目每次运行都会重新登录）。
+/// 持久身份可能被服务端拒绝（401/403/Forbidden/LoginInit）：列表/详情明确被拒时
+/// 重登一次再试。**超时、断连、业务码等瞬时失败不重登**——旧实现「任意失败就
+/// relogin」会把一次网络抖动放大成换新游客身份并覆写磁盘。
 async fn with_identity_retry<T, F>(f: F) -> Result<T, SourceError>
 where
     T: Send + 'static,
@@ -173,6 +174,9 @@ where
     match first {
         Ok(v) => Ok(v),
         Err(first_err) => {
+            if !first_err.is_identity_rejected() {
+                return Err(SourceError::Upstream(format!("多彩请求失败: {first_err}")));
+            }
             let fresh = tokio::task::spawn_blocking(duocai_agora::relogin)
                 .await
                 .map_err(|e| SourceError::Upstream(format!("多彩重登任务失败: {e}")))??;
@@ -253,7 +257,8 @@ fn merge_channels(per_menu: Vec<(i64, Vec<RoomInfo>)>) -> Vec<(RoomInfo, Vec<Str
     merged
 }
 
-/// 现场拉多个频道（共用一条 kiwi 连接、房号去重统一拉详情）；全部失败时重登一次再试（与单频道自救策略一致）。
+/// 现场拉多个频道（共用一条 kiwi 连接、房号去重统一拉详情）；全部失败且**确认身份被拒**
+/// （401/403/Forbidden/LoginInit）时重登一次再试；超时/断连等瞬时失败不换身份。
 async fn fetch_menus(menus: &[i64]) -> Result<Vec<(i64, Vec<RoomInfo>)>, SourceError> {
     let identity = current_identity().await?;
     let menus_owned = menus.to_vec();
@@ -265,7 +270,10 @@ async fn fetch_menus(menus: &[i64]) -> Result<Vec<(i64, Vec<RoomInfo>)>, SourceE
     let first = tokio::task::spawn_blocking(run)
         .await
         .map_err(|e| SourceError::Upstream(format!("多彩频道任务失败: {e}")))?;
-    if first.iter().all(|(_, r)| r.is_err()) {
+    let rejected = first
+        .iter()
+        .any(|(_, r)| r.as_ref().err().is_some_and(|e| e.is_identity_rejected()));
+    if first.iter().all(|(_, r)| r.is_err()) && rejected {
         let fresh = tokio::task::spawn_blocking(duocai_agora::relogin)
             .await
             .map_err(|e| SourceError::Upstream(format!("多彩重登任务失败: {e}")))??;
