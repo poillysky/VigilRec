@@ -382,6 +382,9 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
             let mut last_video_stream: Option<StreamId> = sess.last_video_stream.clone();
             let mut last_audio_stream: Option<StreamId> = sess.last_audio_stream.clone();
             let mut audio_preset = sess.audio_preset;
+            // 主播是否明确处于视频静音态（`mute_video`）。静音期间无帧落盘是预期行为，
+            // 静默重订阅/重进房的日志据此降级，不刷 WARN；解除静音后恢复原判断。
+            let mut host_video_muted = sess.host_video_muted;
             let mut last_signal_at = tokio::time::Instant::now();
             let mut read_deadline_at = signal_read_deadline(last_signal_at);
 
@@ -728,11 +731,13 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                             SignalEvent::MuteVideo { uid }
                                 if sess.host_uid.is_none_or(|want| uid == want) =>
                             {
+                                host_video_muted = true;
                                 tracing::info!(uid, "主播视频静音");
                             }
                             SignalEvent::UnmuteVideo { uid }
                                 if sess.host_uid.is_none_or(|want| uid == want) =>
                             {
+                                host_video_muted = false;
                                 tracing::info!(uid, "主播视频解除静音");
                             }
                             SignalEvent::TokenWillExpire => {
@@ -990,6 +995,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                 last_video_stream = sess.last_video_stream.clone();
                                 last_audio_stream = sess.last_audio_stream.clone();
                                 audio_preset = sess.audio_preset;
+                                host_video_muted = sess.host_video_muted;
 
                                 let mut emit_err: Option<DriveError> = None;
                                 let mut split_seen = false;
@@ -1548,6 +1554,15 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                                     ssrc = ?current_video_ssrc,
                                                     "视频静默（无新帧落盘），重新请求关键帧并重订阅"
                                                 );
+                                            } else if host_video_muted {
+                                                tracing::debug!(
+                                                    idle,
+                                                    resub_count,
+                                                    frames = video.frames,
+                                                    pkt_idle,
+                                                    resub = true,
+                                                    "主播视频静音中，重订阅等待解除静音"
+                                                );
                                             } else {
                                                 tracing::debug!(
                                                     idle,
@@ -1559,7 +1574,7 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                                                 );
                                             }
                                         };
-                                        log(resub_count <= 2);
+                                        log(resub_count <= 2 && !host_video_muted);
                                         // 只置订阅标志不重发报文没用：网关不会因为我们「忘了」
                                         // 就重发 `on_add_video_stream`。必须显式再要一次。
                                         if let Some(stream_id) = &last_video_stream {
@@ -1700,11 +1715,19 @@ pub async fn record(job: AgoraJob) -> Result<AgoraResult, DriveError> {
                     post_start_base.depack = None;
                     post_start_base.reorder_rtx = None;
                     audio.reset_rtp_clock();
-                    tracing::warn!(
-                        rejoin_count,
-                        part = video.planner.index(),
-                        "Agora 换轨/静默，重新进房，同 part 续录"
-                    );
+                    if host_video_muted {
+                        tracing::info!(
+                            rejoin_count,
+                            part = video.planner.index(),
+                            "主播视频静音中，重新进房等待解除静音（同 part 续录）"
+                        );
+                    } else {
+                        tracing::warn!(
+                            rejoin_count,
+                            part = video.planner.index(),
+                            "Agora 换轨/静默，重新进房，同 part 续录"
+                        );
+                    }
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     continue 'rejoin;
                 }

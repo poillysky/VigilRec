@@ -139,20 +139,43 @@ fn store_pool(pool: &Arc<NodePool>) {
 pub(crate) fn bootstrap_session(timeout: Duration) -> Result<Vec<u8>, KiwiError> {
     Ok(fetch_pool(timeout)?.session)
 }
+/// 业务必需的节点池 dns 名：缺了它 `kiwi_go` 对应的 WebSocket 链路没有候选地址。
+///
+/// 8003 引导偶发只下发部分 dns 名（2026-12-28 19:51 实测两次响应都缺 `kiwi_go`，
+/// 只返回 `kiwi_selly`/`kiwi_sinstallplus` 等条目，10 分钟后刷新才恢复）。
+const REQUIRED_DNS_NAMES: &[&str] = &["kiwi_go"];
+
+fn pool_is_complete(pool: &NodePool) -> bool {
+    REQUIRED_DNS_NAMES
+        .iter()
+        .all(|name| pool.dns_pair(name).is_some())
+}
+
 /// 走一次 8003 引导并解析出完整节点池（含 session）。
+///
+/// 响应缺必需 dns 名时视作不完整：先留作兜底继续重试本轮的其余次数，尽量拿到
+/// 完整快照；全部尝试都缺时才退回不完整池（不丢已有数据，由调用方记告警）。
 fn fetch_pool(timeout: Duration) -> Result<NodePool, KiwiError> {
     let attempt = timeout.min(ATTEMPT_TIMEOUT);
     let mut last: Option<KiwiError> = None;
+    let mut incomplete: Option<NodePool> = None;
     for _ in 0..3 {
         match bootstrap_once(attempt) {
-            Ok(pool) => return Ok(pool),
+            Ok(pool) => {
+                if pool_is_complete(&pool) {
+                    return Ok(pool);
+                }
+                incomplete.get_or_insert(pool);
+            }
             Err(e) => last = Some(e),
         }
     }
-    Err(KiwiError::msg(format!(
-        "bootstrap 失败: {}",
-        last.map(|e| e.to_string()).unwrap_or_default()
-    )))
+    incomplete.ok_or_else(|| {
+        KiwiError::msg(format!(
+            "bootstrap 失败: {}",
+            last.map(|e| e.to_string()).unwrap_or_default()
+        ))
+    })
 }
 
 /// 按 App 的方式解析引导 IP：UDP 53 直问 223.6.6.6，A 查询登记子域
@@ -466,6 +489,15 @@ mod tests {
         assert!(!s.contains("\": "));
         assert!(!s.contains(", \""));
         assert!(s.contains("\"umid\":\"701#123#7#deadbeef\""));
+    }
+
+    #[test]
+    fn pool_completeness_requires_kiwi_go() {
+        let mut pool = NodePool::default();
+        pool.dns.insert("kiwi_selly".into(), (1, 2));
+        assert!(!pool_is_complete(&pool), "缺 kiwi_go 判不完整");
+        pool.dns.insert("kiwi_go".into(), (67, 3));
+        assert!(pool_is_complete(&pool), "含 kiwi_go 判完整");
     }
 
     #[test]

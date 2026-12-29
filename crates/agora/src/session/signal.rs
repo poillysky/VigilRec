@@ -454,10 +454,11 @@ pub(super) async fn wait_join(
                 }
                 match parse_signal(&text) {
                     SignalEvent::Joined { ortc } => {
-                        // 临时诊断：join 响应里的 peers 携带发布者真实的 uid/uint_id
-                        // 与 video_ssrc/audio_ssrc，是判断「订阅哪个身份/哪个 ssrc」的依据。
-                        tracing::info!(
-                            raw = %text.chars().take(20000).collect::<String>(),
+                        // join 响应里的 ortc 有完整 SDP/session 凭据，整段 raw 动辄 7KB，
+                        // 只在 debug 下留截断预览；常规日志不输出大段原文。
+                        tracing::debug!(
+                            bytes = text.len(),
+                            preview = %text.chars().take(240).collect::<String>(),
                             "join 响应（诊断）"
                         );
                         return Ok(ortc);
@@ -1010,6 +1011,8 @@ pub(super) struct LiveSession {
     pub(super) last_audio_stream: Option<StreamId>,
     /// 音频 ssrc 是否为预置兜底（首轮缺 `on_add_audio_stream` 时填的默认值）。
     pub(super) audio_preset: bool,
+    /// 建连首轮是否观测到主播视频处于静音态（`mute_video`）。
+    pub(super) host_video_muted: bool,
     /// 频道名推出的主播 uid（on_add 过滤用）。
     pub(super) host_uid: Option<u64>,
 }
@@ -1212,6 +1215,8 @@ pub(super) async fn establish_session(
     // 此时不能放弃音频：用最近观测到的音频 ssrc（默认 20000）预置 answer 的
     // `a=ssrc` 并照常订阅，否则 rtc 0.21 多 m= 段下音频 RTP 全部被丢、整场无音轨。
     let audio_preset = adds.audio.as_ref().is_none_or(|(_, ssrc)| *ssrc == 0);
+    let host_audio_muted = adds.audio_muted;
+    let host_video_muted = adds.video_muted;
     let audio_ssrc = if audio_preset {
         // 新连接每次 join 网关都会重发基础 SSRC（实测音频恒为 20000、视频 40000）；
         // 进程内记录的上一次音频 SSRC 可能是同连接换轨后的 20002，直接拿来预置
@@ -1221,11 +1226,21 @@ pub(super) async fn establish_session(
             || host_uid.map_or(StreamId::Num(0), StreamId::Num),
             |(stream_id, _)| stream_id.clone(),
         );
-        tracing::warn!(
-            ssrc,
-            ?stream_id,
-            "首轮缺有效音频 on_add（主播音频 muted），预置音频 ssrc 与订阅"
-        );
+        // 主播音频静音态进房时缺 on_add 是预期行为，降为 INFO；未观测到 mute_audio
+        // 却缺音频流才是网关异常，保留 WARN。
+        if host_audio_muted {
+            tracing::info!(
+                ssrc,
+                ?stream_id,
+                "首轮缺有效音频 on_add（主播音频 muted），预置音频 ssrc 与订阅"
+            );
+        } else {
+            tracing::warn!(
+                ssrc,
+                ?stream_id,
+                "首轮缺有效音频 on_add，预置音频 ssrc 与订阅"
+            );
+        }
         adds.audio = Some((stream_id, ssrc));
         ssrc
     } else {
@@ -1362,6 +1377,7 @@ pub(super) async fn establish_session(
         last_video_stream,
         last_audio_stream,
         audio_preset,
+        host_video_muted,
         host_uid,
     })
 }

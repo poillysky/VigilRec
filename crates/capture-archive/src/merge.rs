@@ -360,6 +360,14 @@ impl TimelineMode {
     }
 }
 
+/// 墙钟跨度与容器探测时长之间允许的常规偏差（秒）。
+///
+/// TS/FLV 的容器时长包含起始 PTS 偏移与关键帧切点对齐，与「下一片开写时刻 -
+/// 本片开写时刻」常有 1~3 秒的正常差；旧实现这里按 0.5s 判定直接把正常多片 FLV
+/// 判成「时间轴退化」并 WARN。5s 内视为同一片的基准差：取本片时长、不计退化；
+/// 超过 5s 的倒挂（时钟回拨/乱序）才计退化并告警。
+const WALL_MEDIA_TOLERANCE_SECS: f64 = 5.0;
+
 /// `preserved` 口径的时间轴计划（纯计算，不碰文件、不启 ffmpeg）。
 ///
 /// 组内第 i 片的时间轴位置 = 前 i 片占用跨度的累计和；跨度按
@@ -375,7 +383,7 @@ struct PreservedPlan {
     total_secs: f64,
     /// 带空洞（跨度 > 本片时长）的片数。
     gaps: usize,
-    /// 拿不到墙钟跨度、退化成本片时长累加的片数。
+    /// 拿不到墙钟跨度/明显倒挂（偏差超过 `WALL_MEDIA_TOLERANCE_SECS`）、退化成本片时长累加的片数。
     degraded: usize,
 }
 
@@ -419,9 +427,12 @@ fn plan_preserved(starts_ms: &[Option<i64>], media_secs: &[Option<f64>]) -> Pres
                 (Some(a), Some(b)) if b > a => {
                     let wall = (b - a) as f64 / 1000.0;
                     if wall + 0.5 < media {
-                        // 墙钟跨度比容器时长还短：时钟回拨或 part 乱序。夹回本片时长，
-                        // 时间轴宁可「紧一点」也不能倒退。
-                        degraded += 1;
+                        // 墙钟跨度比容器时长还短：夹回本片时长，时间轴宁可「紧一点」
+                        // 也不能倒退。偏差在容忍带内（TS 起始偏移/关键帧切点）属正常，
+                        // 只有明显倒挂才计入退化并让调用方 WARN。
+                        if wall + WALL_MEDIA_TOLERANCE_SECS < media {
+                            degraded += 1;
+                        }
                         media
                     } else {
                         if wall > media + 0.5 {
@@ -2632,6 +2643,25 @@ mod tests {
         assert_eq!(plan.total_secs, 40.0);
         assert_eq!(plan.degraded, 1, "退化要记账，调用方据此 WARN");
         assert_eq!(plan.gaps, 0);
+    }
+
+    #[test]
+    fn plan_preserved_tolerates_small_wall_media_drift() {
+        // FLV 多片实录：P01 探测 3599.957s、墙钟跨度 3597s（TS 起始偏移/关键帧切点差 2.5s）。
+        // 属正常基准差：取本片时长、不算空洞、不记退化（不能刷 WARN）。
+        let starts = [Some(1_000i64), Some(1_000 + 3_597_000)];
+        let media = [Some(3_599.957f64), Some(88.638)];
+        let plan = plan_preserved(&starts, &media);
+        assert_eq!(plan.degraded, 0, "≤5s 基准差不该记退化");
+        assert_eq!(plan.gaps, 0, "不该误判成空洞");
+        assert_eq!(plan.offsets_ms, vec![0, 3_599_957]);
+        assert_eq!(plan.durations[0], Some(3_599.957));
+        // 超出 5s 的明显倒挂仍要记退化（时钟回拨）。
+        let bad = plan_preserved(
+            &[Some(1_000i64), Some(1_001_000)],
+            &[Some(3_599.957f64), Some(1.0)],
+        );
+        assert_eq!(bad.degraded, 1);
     }
 
     #[test]

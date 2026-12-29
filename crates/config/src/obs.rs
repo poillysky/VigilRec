@@ -167,6 +167,12 @@ fn short_source(file: &str, line: Option<u32>) -> String {
     out
 }
 
+/// 控制台单条日志的字段区最大展示长度（字符，含消息）。
+///
+/// 原始报文/长错误串由 [`crate::security::compact_log_text`] 压平换行并截断，
+/// 保证 `docker logs` 里一条日志只占一行、不成大段文章。
+const CONSOLE_FIELDS_MAX_CHARS: usize = 360;
+
 impl<S, N> tracing_subscriber::fmt::format::FormatEvent<S, N> for ConsoleFormat
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
@@ -197,7 +203,17 @@ where
         )?;
         write!(writer, "{} │ {}", paint(ANSI_DIM), paint(ANSI_RESET))?;
 
-        ctx.format_fields(writer.by_ref(), event)?;
+        // 先渲染到临时字符串再压平换行/截断：字段里带 `\n`（ffmpeg stderr、原始 JSON）
+        // 时不能直接写进 writer，否则一条日志会被拆成多行/长段落。
+        let mut fields = String::new();
+        ctx.format_fields(
+            tracing_subscriber::fmt::format::Writer::new(&mut fields),
+            event,
+        )?;
+        writer.write_str(&crate::security::compact_log_text(
+            &fields,
+            CONSOLE_FIELDS_MAX_CHARS,
+        ))?;
 
         if let Some(file) = meta.file() {
             write!(
@@ -248,7 +264,12 @@ impl<W: std::io::Write> RedactingWriter<W> {
 
     fn emit_line(&mut self, raw: &[u8]) -> std::io::Result<()> {
         let text = String::from_utf8_lossy(raw);
-        let redacted = crate::security::redact_userinfo(&crate::security::redact_line(&text));
+        // JSON 落盘层先按结构脱敏（保证行仍是合法 JSON）；控制台纯文本行再退回
+        // key=value 文本脱敏。
+        let redacted = match crate::security::redact_json_line(&text) {
+            Some(json) => json,
+            None => crate::security::redact_userinfo(&crate::security::redact_line(&text)),
+        };
         self.inner.write_all(redacted.as_bytes())
     }
 }
@@ -602,6 +623,21 @@ mod tests {
         assert!(out.contains("测试消息"), "应保留中文消息：{out}");
         assert!(out.contains("room"), "应保留普通字段：{out}");
         assert!(!out.contains("PLAINTEXTPASSWORD123"), "凭据必须脱敏：{out}");
+
+        // 长字段/带换行的原始报文选一条日志只占一行，不输出大段原文。
+        sink.0.lock().unwrap().clear();
+        let subscriber2 = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .event_format(ConsoleFormat::with_color(true))
+                .with_ansi(false)
+                .with_writer(RedactingMakeWriter(sink.clone())),
+        );
+        tracing::subscriber::with_default(subscriber2, || {
+            tracing::info!(raw = %format!("{}\n第二段", "x".repeat(800)), "原始报文");
+        });
+        let long_out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(long_out.lines().count(), 1, "应压成单行：{long_out}");
+        assert!(long_out.contains("…(+"), "超长字段应截断：{long_out}");
     }
 
     #[test]

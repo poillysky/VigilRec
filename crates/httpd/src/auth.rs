@@ -7,16 +7,16 @@
 //!
 //! # 但一旦开了，四个数字都要认真
 //!
-//! - `TOKEN_TTL=8h` / `TOKEN_RENEW=1h`：滑动续期。**续期阈值必须远小于 TTL**
-//!   （8h 对 1h），否则一个每分钟都在用的会话会每秒都续期，每次续期都要写一次
-//!   会话表——把「读多写少」变成「读写一样多」。
+//! - `TOKEN_TTL=30d` / `TOKEN_RENEW=7d`：滑动续期。**续期阈值必须远小于 TTL**
+//!   （30d 对 7d），否则一次使用就会续期写盘；30 天 + 7 天窗口保证
+//!   手机 PWA/浏览器隔几天打开一次不会莫名其妙掉登录。
 //! - `MAX_FAIL=5` / `LOCKOUT=15min`：按 **IP** 计数而不是按用户名。按用户名计数时
 //!   攻击者换用户名就能重置计数，而对真实用户来说「别人在爆破我的账号」反而把
 //!   自己锁在外面。
-//! - `MAX_SESSIONS=5`：多端上限，**挤掉最旧**。不挤掉的话一个泄漏的 token 永久有效，
+//! - `MAX_SESSIONS=16`：多端上限，**挤掉最旧**。不挤掉的话一个泄漏的 token 永久有效，
 //!   用户改了密码也不知道该踢谁。
-//! - **IP 绑定**：token 与首次使用它的 IP 绑定。手机切换 Wi-Fi 会误伤，所以只对
-//!   非回环地址启用（`127.0.0.1` 上不存在「同一个 token 被两台机器用」的场景）。
+//! - **不再按来源 IP 踢登录**：NAS 常经多级路由/反代/手机 Wi-Fi 与蜂窝切换，
+//!   来源 IP 变化是常态而非攻击；携带有效 bearer token 即可，IP 只作诊断留存。
 //!
 //! # 首次 setup 免登录
 //!
@@ -146,6 +146,50 @@ fn write_secret_file(path: &std::path::Path, content: &str) -> std::io::Result<(
     }
 }
 
+/// 原子写密钥文件：同目录临时文件（0600）写完 `sync_all` 再 `rename` 覆盖。
+///
+/// 直接 `truncate` 原地写会在断电/容器被 kill 的瞬间留下半截 JSON，重启后
+/// 只能当损坏丢弃、全部会话失效；rename 是目录项原子替换，旧文件要么完整保留
+/// 要么被完整替换。非 Unix 平台退回 [`write_secret_file`]。
+fn write_secret_file_atomic(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        return write_secret_file(path, &String::from_utf8_lossy(content));
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("auth_sessions");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        let result = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(content)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, ()> {
     if !hex.len().is_multiple_of(2) {
         return Err(());
@@ -162,13 +206,13 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
-/// 会话有效期（秒，8 小时）。
-pub const TOKEN_TTL_SECS: i64 = 8 * 3600;
+/// 会话有效期（秒，30 天）。
+pub const TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
 
-/// 滑动续期阈值（秒，1 小时）。
+/// 滑动续期阈值（秒，7 天）。
 ///
 /// 剩余寿命低于它才续期；**必须远小于 `TOKEN_TTL_SECS`**，否则每次请求都续期。
-pub const TOKEN_RENEW_SECS: i64 = 3600;
+pub const TOKEN_RENEW_SECS: i64 = 7 * 24 * 3600;
 
 /// 连续失败上限。
 pub const MAX_FAIL: u32 = 5;
@@ -177,7 +221,7 @@ pub const MAX_FAIL: u32 = 5;
 pub const LOCKOUT_SECS: i64 = 15 * 60;
 
 /// 多端会话上限。
-pub const MAX_SESSIONS: usize = 5;
+pub const MAX_SESSIONS: usize = 16;
 
 /// 密码最短长度。
 pub const MIN_PASSWORD_LEN: usize = 6;
@@ -545,21 +589,7 @@ impl Authenticator {
                 }
             }
         }
-        #[cfg(unix)]
-        let written = {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)
-                .and_then(|mut f| f.write_all(&raw))
-        };
-        #[cfg(not(unix))]
-        let written = std::fs::write(path, &raw);
-        if let Err(e) = written {
+        if let Err(e) = write_secret_file_atomic(path, &raw) {
             tracing::warn!(error = %e, path = %path.display(), "会话落盘失败");
         }
     }
@@ -662,12 +692,9 @@ impl Authenticator {
             self.total_rejections = self.total_rejections.saturating_add(1);
             return Err(AuthError::BadToken);
         }
-        if let Some(bound) = session.ip.as_deref() {
-            if bound != ip {
-                self.total_rejections = self.total_rejections.saturating_add(1);
-                return Err(AuthError::IpMismatch);
-            }
-        }
+        // 来源 IP 仅作诊断（登录时记录的 `session.ip`），不因 Wi-Fi/蜂窝/多级路由
+        // 切换而判失效——否则手机会频繁被踢回登录页。`ip` 参数保留用于调用方接口稳定。
+        let _ = ip;
         session.last_used_ms = now_ms;
         // 只在剩余寿命低于阈值时续期
         let renewed = session.remaining_secs(now_ms) < TOKEN_RENEW_SECS;
@@ -947,19 +974,17 @@ mod tests {
     }
 
     #[test]
-    fn ip_is_bound_only_for_non_loopback() {
+    fn source_ip_change_does_not_invalidate_session() {
         let mut a = auth();
         let loop_sess = a.login("abc123", "127.0.0.1", "t1", 0).unwrap();
-        assert!(loop_sess.ip.is_none(), "回环不绑定");
-        // 回环 token 换 IP 也能用（开发场景）
+        assert!(loop_sess.ip.is_none(), "回环不记诊断 IP");
         assert!(a.verify("t1", "10.0.0.5", 1_000).is_ok());
 
         let remote = a.login("abc123", "1.2.3.4", "t2", 0).unwrap();
         assert_eq!(remote.ip.as_deref(), Some("1.2.3.4"));
-        assert_eq!(
-            a.verify("t2", "1.2.3.5", 1_000).unwrap_err().code(),
-            "auth.ip_mismatch"
-        );
+        // 手机切 Wi-Fi / 蜂窝、多级路由出口变化：来源 IP 变了也不踢登录。
+        assert!(a.verify("t2", "1.2.3.5", 1_000).is_ok());
+        assert!(a.verify("t2", "192.168.32.1", 2_000).is_ok());
     }
 
     #[test]
@@ -1185,11 +1210,11 @@ mod tests {
     #[test]
     fn constants_match_doc() {
         const {
-            assert!(TOKEN_TTL_SECS == 28_800);
-            assert!(TOKEN_RENEW_SECS == 3_600);
+            assert!(TOKEN_TTL_SECS == 30 * 24 * 3600);
+            assert!(TOKEN_RENEW_SECS == 7 * 24 * 3600);
             assert!(MAX_FAIL == 5);
             assert!(LOCKOUT_SECS == 900);
-            assert!(MAX_SESSIONS == 5);
+            assert!(MAX_SESSIONS == 16);
             assert!(MIN_PASSWORD_LEN == 6);
             // 续期阈值必须远小于 TTL，否则每次请求都续期
             assert!(TOKEN_RENEW_SECS * 4 <= TOKEN_TTL_SECS);

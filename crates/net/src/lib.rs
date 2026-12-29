@@ -603,6 +603,10 @@ impl NetClient {
     /// 并对**响应状态码**（408/425/429/5xx）也做重试——因为 `execute_once` 只在
     /// 传输层失败时返回 Err，429/5xx 会作为正常 Response 返回。退避为
     /// `BASE_BACKOFF * 2^(n-1)` 加 full-jitter。
+    ///
+    /// 中间重试只记 DEBUG：CDN/API 偶发超时重试成功属于常态，逐次 WARN 会把日志
+    /// 刷成告警风暴（实测一次 TCP 抖动 3 次尝试刷 2 条 WARN）。最终失败仍以 `Err`
+    /// 返回，由调用方按业务严重级别记录/上报，告警不丢失。
     async fn execute(
         &self,
         mut req: wreq::RequestBuilder,
@@ -621,7 +625,7 @@ impl NetClient {
                     let retryable_status = matches!(status, 408 | 425 | 429 | 500..=599);
                     if retryable_status && idempotent && attempt < max_attempts {
                         let backoff = jitter_backoff(attempt);
-                        tracing::warn!(
+                        tracing::debug!(
                             url = %vigilrec_config::security::redact_url(url),
                             status,
                             attempt,
@@ -643,7 +647,7 @@ impl NetClient {
                 Err(e) => {
                     if e.is_retryable() && idempotent && attempt < max_attempts {
                         let backoff = jitter_backoff(attempt);
-                        tracing::warn!(
+                        tracing::debug!(
                             url = %vigilrec_config::security::redact_url(url),
                             error = %e,
                             attempt,

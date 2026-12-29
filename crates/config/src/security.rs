@@ -246,6 +246,108 @@ pub fn redact_text(text: &str) -> String {
     redact_userinfo(&redact_line(text))
 }
 
+/// JSON 日志行的固定结构字段：不是凭据，保留原值避免破坏语义/格式。
+const JSON_SAFE_KEYS: &[&str] = &["timestamp", "level", "target", "filename", "line_number"];
+
+/// 单条日志里字符串值的最大展示长度（字符）。
+///
+/// 原始报文（`join 响应` / `raw`）、ffmpeg stderr、长 URL 错误串动辄几 KB，
+/// 一行日志变成大段文章既难读又挤爆采集器；日志层统一把值压平换行并截断，
+/// 超过部分用 `…(+N字)` 标明，完整原文仍需排查时从源码/上游复现。
+pub const MAX_LOG_FIELD_CHARS: usize = 240;
+
+/// 把日志值里的换行/制表符压成空格并合并连续空白，保证单条日志不分段。
+fn flatten_log_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 按字符数截断日志值，保留开头并标注省略字数。
+fn truncate_log_value(input: &str, max_chars: usize) -> String {
+    let total = input.chars().count();
+    if total <= max_chars {
+        return input.to_string();
+    }
+    let mut out: String = input.chars().take(max_chars).collect();
+    out.push_str(&format!("…(+{}字)", total - max_chars));
+    out
+}
+
+/// 日志字符串值的统一压缩：脱敏后的值先压平换行与连续空白，再按 [`MAX_LOG_FIELD_CHARS`] 截断。
+pub fn compact_log_value(input: &str) -> String {
+    truncate_log_value(&flatten_log_whitespace(input), MAX_LOG_FIELD_CHARS)
+}
+
+/// 控制台日志整段字段文本压缩：压平换行/连续空白并按 `max_chars` 截断，避免一条日志变成长段落。
+pub fn compact_log_text(input: &str, max_chars: usize) -> String {
+    truncate_log_value(&flatten_log_whitespace(input), max_chars)
+}
+
+/// 按 JSON 结构递归脱敏：敏感键整项替换为字符串 `"***"`，字符串值过文本脱敏并压缩长度。
+///
+/// 为什么不能直接用 [`redact_line`] 处理整行 JSON：它按文本把敏感键后面的
+/// token 替换为裸 `***`，遇到数字（如 `set_cookie_headers: 3`）或数组会产出
+/// `"key":***` 这种非法 JSON，整行日志无法解析。结构化替换保证输出仍是合法 JSON。
+fn redact_json_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if is_sensitive_key(key) {
+                    if matches!(val, serde_json::Value::String(s) if s.is_empty()) {
+                        continue;
+                    }
+                    *val = serde_json::Value::String(REDACTED.to_string());
+                } else if !JSON_SAFE_KEYS.contains(&key.as_str()) {
+                    redact_json_value(val);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_value(item);
+            }
+        }
+        serde_json::Value::String(s) => {
+            let clean = compact_log_value(&redact_text(s));
+            if clean != *s {
+                *s = clean;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 尝试把一行 JSON 日志结构化脱敏；非 JSON 行返回 `None` 交调用方走文本脱敏。
+///
+/// 保留行尾换行符；解析失败（非 JSON/被截断）也返回 `None`，不会丢日志。
+pub fn redact_json_line(line: &str) -> Option<String> {
+    let has_newline = line.ends_with('\n');
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let trimmed = body.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return None;
+    }
+    let mut v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    redact_json_value(&mut v);
+    let mut out = serde_json::to_string(&v).ok()?;
+    if has_newline {
+        out.push('\n');
+    }
+    Some(out)
+}
+
 /// 把文本里所有 URL 的 userinfo 段替换成 `***`，保留 scheme 与主机。
 ///
 /// 与 [`redact_line`] 的分工：`redact_line` 只认 `key=value` 形态，认不出
@@ -784,6 +886,48 @@ mod tests {
         assert_eq!(redact_line("interval=20"), "interval=20");
         // 中文与非键值自由文本不受影响
         assert_eq!(redact_line("开始录制 房间 r1"), "开始录制 房间 r1");
+    }
+
+    #[test]
+    fn json_log_line_redaction_keeps_valid_json() {
+        // 数字/字符串/数组混合字段：原文本脱敏会把数字/数组换成裸 `***` 变成非法 JSON。
+        let line = r#"{"timestamp":"2026-12-29T05:23:44.126+08:00","level":"INFO","fields":{"message":"pandatv 登录响应","set_cookie_headers":3,"set_cookie_lens":"48, 54","token":"abc123","url":"https://a.com/x?token=JWT&x=1"},"target":"vigilrec_sources::adapters::pandatv","filename":"crates/sources/src/adapters/pandatv.rs","line_number":329}"#;
+        let out = redact_json_line(line).expect("JSON 行应走结构化脱敏");
+        let v: serde_json::Value =
+            serde_json::from_str(out.trim_end()).expect("脱敏后必须仍是合法 JSON");
+        assert_eq!(v["timestamp"], "2026-12-29T05:23:44.126+08:00");
+        assert_eq!(v["level"], "INFO");
+        assert_eq!(v["fields"]["token"], REDACTED);
+        // cookie* 键名敏感：数字也替换成字符串 `***`，不破坏 JSON 结构。
+        assert_eq!(v["fields"]["set_cookie_headers"], REDACTED);
+        assert_eq!(v["fields"]["set_cookie_lens"], REDACTED);
+        // 非敏感字段值里的 URL token 仍要脱敏。
+        let url = v["fields"]["url"].as_str().unwrap_or_default();
+        assert!(url.contains("token=***"), "URL token 未脱敏: {url}");
+        assert!(!url.contains("JWT"));
+        // 非 JSON 文本行返回 None 由调用方走文本脱敏。
+        assert!(redact_json_line("token=abc123").is_none());
+        assert!(redact_json_line("{broken json").is_none());
+        // 保留行尾换行
+        let with_nl = redact_json_line("{\"fields\":{\"message\":\"ok\"}}\n").unwrap();
+        assert!(with_nl.ends_with('\n'));
+        // 长值/多行值压平并截断，不再输出大段原文
+        let long = format!("{}\n\n第二段", "字".repeat(300));
+        let line = serde_json::json!({"fields":{"message":"x","context":long}}).to_string();
+        let out = redact_json_line(&line).unwrap();
+        let v: serde_json::Value = serde_json::from_str(out.trim_end()).unwrap();
+        let ctx = v["fields"]["context"].as_str().unwrap();
+        assert!(!ctx.contains('\n'), "换行应被压平");
+        assert!(ctx.contains("…(+"), "超长值应标注截断");
+    }
+
+    #[test]
+    fn compact_log_value_flattens_and_caps() {
+        assert_eq!(compact_log_value(" a \n\n b\t c "), "a b c");
+        let out = compact_log_value(&"字".repeat(300));
+        assert!(out.starts_with('字'));
+        assert!(out.contains("…(+60字)"), "{out}");
+        assert!(out.chars().count() <= MAX_LOG_FIELD_CHARS + 12);
     }
 
     #[test]

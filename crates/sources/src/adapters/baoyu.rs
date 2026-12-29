@@ -1052,6 +1052,16 @@ async fn private_limit_flv(ctx: &AdapterCtx, req_url: &str, token: &str) -> Stri
             .to_string(),
     };
     if flv.is_empty() {
+        // 主播下播/流已撤下的常态响应：接口仍回 code=0，但 data.stream 为空/无流信息。
+        // 这不是解密/签名坏了（真故障的指标口径必须保持干净），只记 debug 后返回空串，
+        // 由调用方回退通用 play_url / 按 Offline 收尾，不刷 WARN 也不涨 fallback 指标。
+        let stream_empty = stream
+            .as_object()
+            .is_none_or(|m| m.is_empty() || m.values().all(serde_json::Value::is_null));
+        if stream_empty {
+            tracing::debug!("383 getPrivateLimit 未返回流信息（主播可能已下播）");
+            return String::new();
+        }
         fallback!("383 getPrivateLimit 未返回 flv_pull_url");
     }
     flv

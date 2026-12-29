@@ -61,7 +61,9 @@ pub(super) fn spawn_poller(
             if seq_trace.len() < 32 {
                 seq_trace.push((packet.header.sequence_number, packet.header.ssrc));
                 if seq_trace.len() == 32 {
-                    tracing::info!(is_video, sample = ?seq_trace, "RTP 序号样本");
+                    // 只保留 8 组摘要、降为 debug：完整 32 组会拼成长数组刷屏。
+                    let sample: Vec<(u16, u32)> = seq_trace.iter().take(8).copied().collect();
+                    tracing::debug!(is_video, total = seq_trace.len(), sample = ?sample, "RTP 序号样本");
                 }
             }
             // 只把「主媒体」PT 喂给 H264/Opus 管线：
@@ -729,7 +731,9 @@ impl VideoSink {
                 if !sps.is_empty() {
                     let owned = sps.to_vec();
                     if let ParamChange::Resolution { from, to } = self.watcher.observe_sps(&owned) {
-                        tracing::warn!(
+                        // 源已锁高流，分辨率变化只是观测事实（不切片、不重进房），
+                        // 记 INFO 不做告警噪声。
+                        tracing::info!(
                             old = ?from,
                             new = ?to,
                             changes = self.watcher.changes(),
@@ -1334,6 +1338,10 @@ pub(super) struct InitialAdds {
     pub(super) audio: Option<(StreamId, u32)>,
     pub(super) video: Option<(StreamId, u32)>,
     pub(super) cname: Option<String>,
+    /// 首轮窗口内收到过主播 `mute_video`（尚未 unmute）：缺视频 on_add 属正常。
+    pub(super) video_muted: bool,
+    /// 首轮窗口内收到过主播 `mute_audio`（尚未 unmute）：缺音频 on_add 属正常。
+    pub(super) audio_muted: bool,
 }
 
 /// join 成功后、应用 answer 前，先等网关下发 `on_add_*` 拿到真实 SSRC。
@@ -1401,16 +1409,15 @@ where
             }
             Ok(Ok(Some(text))) => text,
         };
-        tracing::debug!(msg = %&text[..text.len().min(200)], "首轮 on_add 入站报文");
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
-        tracing::info!(
+        // 逐条入站报文只在 debug 留类型摘要（每次 join 会收 5~10 条，INFO 刷屏）。
+        tracing::debug!(
             ty = %v.get("_type").and_then(|t| t.as_str()).unwrap_or("?"),
             uid = ?v.get("_message").and_then(|m| m.get("uid")),
-            uint_id = ?v.get("_message").and_then(|m| m.get("uint_id")),
             ssrc = ?v.get("_message").and_then(|m| m.get("ssrcId")),
-            "首轮入站报文（诊断）"
+            "首轮入站报文"
         );
         if adds.cname.is_none() {
             adds.cname = v
@@ -1455,6 +1462,17 @@ where
             .or_else(|| num(v.get("_message").and_then(|m| m.get("uid"))).map(StreamId::Num))
             .unwrap_or(StreamId::Num(0));
         let ty = v.get("_type").and_then(|t| t.as_str());
+        // 首轮就可能收到主播静音态（网关只发 mute_*，不发该路 on_add）；记住它，
+        // 让「缺 on_add」的收尾日志区分「正常静音态」与「网关异常」。
+        if is_host {
+            match ty {
+                Some("mute_video") => adds.video_muted = true,
+                Some("unmute_video") => adds.video_muted = false,
+                Some("mute_audio") => adds.audio_muted = true,
+                Some("unmute_audio") => adds.audio_muted = false,
+                _ => {}
+            }
+        }
         if ty == Some("on_rtp_capability_change") {
             tracing::info!(
                 raw = %text.chars().take(800).collect::<String>(),
@@ -1513,6 +1531,8 @@ pub(super) fn finish_initial_adds(
                 "首轮未匹配主播 uid，回落第一路视频"
             );
             adds.video = Some((stream_id, ssrc));
+        } else if adds.video_muted {
+            tracing::info!(host_uid = ?host_uid, "首轮没有收到视频 on_add（主播视频静音中）");
         } else {
             tracing::warn!(host_uid = ?host_uid, "首轮没有收到任何视频 on_add");
         }
