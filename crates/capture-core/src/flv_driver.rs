@@ -839,7 +839,10 @@ impl FlvSink {
                 self.cancel.cancel();
                 return;
             }
-            tracing::warn!("FLV 写队列持续满载 500ms，丢一个 tag");
+            tracing::warn!(
+                media = %self.media.display(),
+                "FLV 写队列持续满载 500ms，丢一个 tag"
+            );
             return;
         }
         self.seq += 1;

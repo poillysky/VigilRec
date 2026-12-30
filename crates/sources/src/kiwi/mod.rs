@@ -18,8 +18,13 @@ mod ws;
 
 pub use biz::{raw_biz_call, DEFAULT_TIMEOUT as BIZ_DEFAULT_TIMEOUT};
 pub use duocai_login::{
-    guest_login as duocai_guest_login, identity_from_jwt, login_body, login_mobile, login_probe,
-    sms_vcode_send, DuocaiIdentity, APNS_CONST, DEVICE_UUID, DUOCAI_DEFAULT_UID,
+    account_login as duocai_account_login, apns_for as duocai_apns_for, device_at, device_by_apns,
+    device_by_uuid, device_with_uuid as duocai_device_with_uuid, env_device_uuid,
+    guest_login as duocai_guest_login, guest_login_for as duocai_guest_login_for,
+    guest_login_with_uuid as duocai_guest_login_with_uuid, identity_from_jwt, identity_from_reply,
+    login_body, login_mobile, login_probe, normalize_mobile, parse_login_reply, preferred_uuid,
+    selected_device, sms_vcode_send, DuocaiDevice, DuocaiIdentity, DuocaiLoginReply, APNS_CONST,
+    DEVICE_POOL, DEVICE_UUID, DUOCAI_DEFAULT_UID,
 };
 pub use route::{ROUTE_ID_KIWI_CDN, ROUTE_ID_KIWI_GO};
 pub use signer::{

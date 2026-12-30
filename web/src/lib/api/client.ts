@@ -218,8 +218,22 @@ export const api = {
     request<PlatformAccountSnapshot>('GET', `/api/platforms/${encodeURIComponent(id)}/account`),
   platformLogin: (id: string) =>
     request<PlatformLoginOutcome>('POST', `/api/platforms/${encodeURIComponent(id)}/login`),
+  /** 手机号+验证码账号登录（多彩）：`{mobile, code}`。 */
+  platformLoginCode: (id: string, mobile: string, code: string) =>
+    request<PlatformLoginOutcome>('POST', `/api/platforms/${encodeURIComponent(id)}/login`, {
+      mobile,
+      code,
+    }),
+  /** 发登录短信验证码：`{mobile}`（目前仅多彩支持）。 */
+  platformSms: (id: string, mobile: string) =>
+    request<PlatformLoginOutcome>('POST', `/api/platforms/${encodeURIComponent(id)}/sms`, {
+      mobile,
+    }),
   platformGuest: (id: string) =>
     request<PlatformLoginOutcome>('POST', `/api/platforms/${encodeURIComponent(id)}/guest`),
+  /** 手动换新机：生成随机新设备号并切换游客身份（目前仅多彩支持）。 */
+  platformNewDevice: (id: string) =>
+    request<PlatformLoginOutcome>('POST', `/api/platforms/${encodeURIComponent(id)}/new-device`),
   mouflon: () => request<MouflonView>('GET', '/api/mouflon'),
   mouflonKeys: () => request<MouflonKey[]>('GET', '/api/mouflon/keys'),
   mouflonAddKey: (pkey: string, pdkey?: string, keystream?: string) =>

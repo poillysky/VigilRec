@@ -62,4 +62,37 @@ impl vigilrec_httpd::PlatformOps for Engine {
             .await
             .map_err(op_error)
     }
+
+    async fn platform_account_new_device(
+        &self,
+        platform: &str,
+    ) -> Result<vigilrec_sources::platform_ops::LoginOutcome, ApiError> {
+        let ctx = self.platform_ctx(platform)?;
+        vigilrec_sources::platform_ops::account_new_device(&ctx, platform)
+            .await
+            .map_err(op_error)
+    }
+
+    async fn platform_account_sms_code(
+        &self,
+        platform: &str,
+        mobile: &str,
+    ) -> Result<vigilrec_sources::platform_ops::LoginOutcome, ApiError> {
+        let ctx = self.platform_ctx(platform)?;
+        vigilrec_sources::platform_ops::account_sms_code(&ctx, platform, mobile)
+            .await
+            .map_err(op_error)
+    }
+
+    async fn platform_account_login_code(
+        &self,
+        platform: &str,
+        mobile: &str,
+        code: &str,
+    ) -> Result<vigilrec_sources::platform_ops::LoginOutcome, ApiError> {
+        let ctx = self.platform_ctx(platform)?;
+        vigilrec_sources::platform_ops::account_login_code(&ctx, platform, mobile, code)
+            .await
+            .map_err(op_error)
+    }
 }

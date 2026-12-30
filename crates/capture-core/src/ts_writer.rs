@@ -66,6 +66,15 @@ impl PartWriter for SessionWriter {
     }
 }
 
+/// 转封子进程 stdin 前的输入队列容量（按 FLV tag/分片条数计）。
+///
+/// 旧值 64 在冷启动时会顶满：FLV 读循环一次从网络缓冲（默认 256KB）解析出
+/// 几十~上百个 tag，而 ffmpeg 刚 spawn 尚未读 stdin（静态新版二进制冷启动可到
+/// 数百毫秒），64 槽 + 64KB 管道缓冲装不下一个 batch，FLV 写侧等 500ms 后就会
+/// 丢掉 tag 并在日志告警。512 槽可吸收多轮启动 burst（典型 2~5KB/tag，约
+/// 1~2.5MB 缓冲；高码率 30KB/tag 时约 15MB），启动期不丢数据。
+const REMUX_INPUT_QUEUE_CAP: usize = 512;
+
 enum Mode {
     Undecided,
     Passthrough,
@@ -328,7 +337,7 @@ impl TsWriter {
             .take()
             .ok_or_else(|| std::io::Error::other("ffmpeg 无 stderr"))?;
 
-        let (tx, rx) = sync_channel::<Vec<u8>>(64);
+        let (tx, rx) = sync_channel::<Vec<u8>>(REMUX_INPUT_QUEUE_CAP);
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let stderr_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let inner = Arc::clone(&self.inner);
@@ -551,4 +560,36 @@ fn blocking_sleep(d: Duration) {
         return;
     }
     std::thread::sleep(d);
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// 回归：ffmpeg 冷启动（进程尚未开始读 stdin）时，FLV 一轮 256KB 批量解析出的
+    /// 上百个 tag 不能把转封输入队列顶满导致 tag 被丢。旧容量 64 在 `sleep 1`
+    /// 的假 ffmpeg 下连发 200 个 fragment 会在 50ms 等待后开始失败；512 槽应全部接纳。
+    #[test]
+    fn remux_input_queue_absorbs_cold_start_burst() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow-ffmpeg.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 1\nexec cat\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let cfg = WriterConfig::new(dir.path().join("out.ts")).without_tfdt_patch();
+        let writer = TsWriter::spawn(cfg, script.to_string_lossy(), TsInputKind::Flv).unwrap();
+        // 模拟冷启动 burst：200 个 4KB tag 连续入队（远大于旧容量 64）。
+        for i in 0..200u64 {
+            let frag = Fragment::media(i, 0, vec![i as u8; 4096]);
+            assert!(
+                writer.send_wait(frag, 50),
+                "冷启动 burst 第 {i} 个 tag 被队列顶满（容量应足够吸收）"
+            );
+        }
+        let _ = writer.finish();
+    }
 }

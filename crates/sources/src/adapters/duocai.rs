@@ -503,26 +503,60 @@ impl DuoCai {
             .collect())
     }
 
-    /// 多彩自己的游客登录（9875），刷新并缓存多彩身份。返回成功与否。
-    pub async fn login_now(_ctx: &AdapterCtx) -> Result<bool, SourceError> {
+    /// 多彩游客登录（强制重登一次并覆写身份，设备取当前身份所在设备对或池内选定设备）。
+    pub async fn guest_login_now(_ctx: &AdapterCtx) -> Result<bool, SourceError> {
         tokio::task::spawn_blocking(move || duocai_agora::ensure_login(NET_TIMEOUT))
             .await
-            .map_err(|e| SourceError::Upstream(format!("多彩登录任务失败: {e}")))?
+            .map_err(|e| SourceError::Upstream(format!("多彩游客登录任务失败: {e}")))?
             .map(|_| true)
     }
 
-    /// 多彩游客登录（与 login_now 同义；多彩无会员概念，统一走游客自签身份）。
-    pub async fn guest_login_now(ctx: &AdapterCtx) -> Result<bool, SourceError> {
-        Self::login_now(ctx).await
+    /// 手动换新机：随机新 deviceUUID 游客登录并固化（成功后设备号与身份都切换）。
+    pub async fn rotate_device_now(_ctx: &AdapterCtx) -> Result<DuocaiIdentity, SourceError> {
+        tokio::task::spawn_blocking(duocai_agora::rotate_device)
+            .await
+            .map_err(|e| SourceError::Upstream(format!("多彩换新机任务失败: {e}")))?
     }
 
-    /// 多彩登录态快照：根据本地是否缓存了有效多彩身份。
+    /// 多彩账号短信验证码：用当前设备身份发码（`/login/sms_vcode_create`）。
+    pub async fn send_sms_code(_ctx: &AdapterCtx, mobile: String) -> Result<(), SourceError> {
+        tokio::task::spawn_blocking(move || duocai_agora::send_sms_code(&mobile))
+            .await
+            .map_err(|e| SourceError::Upstream(format!("多彩发码任务失败: {e}")))?
+    }
+
+    /// 多彩账号验证码登录（`/login/mobile`）：成功后持久化账号身份（kind=member）。
+    pub async fn login_account_now(
+        _ctx: &AdapterCtx,
+        mobile: String,
+        code: String,
+    ) -> Result<DuocaiIdentity, SourceError> {
+        tokio::task::spawn_blocking(move || duocai_agora::login_account(&mobile, &code))
+            .await
+            .map_err(|e| SourceError::Upstream(format!("多彩账号登录任务失败: {e}")))?
+    }
+
+    /// 已登录账号手机号（仅内存/磁盘身份读取，不发网络）。
+    pub fn account_mobile() -> String {
+        duocai_agora::identity_mobile().unwrap_or_default()
+    }
+
+    /// 多彩登录态快照：按持久身份的 kind 区分账号（member）/ 游客（guest）。
     pub async fn token_state(_ctx: &AdapterCtx) -> Result<TokenState, SourceError> {
         let (ok, exp) = duocai_agora::identity_state();
+        let kind = if ok {
+            duocai_agora::identity_kind().unwrap_or_else(|| "guest".to_string())
+        } else {
+            "none".to_string()
+        };
         Ok(TokenState {
-            member: false,
-            guest: ok,
-            active: if ok { "guest" } else { "none" },
+            member: ok && kind == "member",
+            guest: ok && kind == "guest",
+            active: match kind.as_str() {
+                "member" => "member",
+                "guest" => "guest",
+                _ => "none",
+            },
             expires_at_ms: exp,
         })
     }

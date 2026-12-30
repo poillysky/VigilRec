@@ -1077,10 +1077,10 @@ pub fn account_caps(platform: &str) -> AccountCaps {
             guest: true,
             credential: true,
         },
-        // 多彩只有游客身份（无账号密码表单）；login 操作按游客登录复用。
+        // 多彩：手机号+验证码账号登录（无用户名密码表单，credential=false）与游客登录。
         "duocai" => AccountCaps {
             state: true,
-            login: false,
+            login: true,
             guest: true,
             credential: false,
         },
@@ -1319,7 +1319,7 @@ mod tests {
         assert_eq!(find("stripchat").unwrap().auth().mode, "cookie");
         assert_eq!(find("fc2").unwrap().auth().mode, "cookie");
         assert_eq!(find("douyin").unwrap().auth().mode, "cookie");
-        assert_eq!(find("duocai").unwrap().auth().mode, "guest");
+        assert_eq!(find("duocai").unwrap().auth().mode, "account");
         assert_eq!(find("generic").unwrap().auth().mode, "none");
         assert_eq!(find("agora").unwrap().auth().mode, "none");
     }
@@ -1348,7 +1348,7 @@ mod tests {
             assert_eq!(c.guest, p == "baoyu", "{p}");
         }
         let d = account_caps("duocai");
-        assert!(d.state && d.guest && !d.login && !d.credential);
+        assert!(d.state && d.guest && d.login && !d.credential);
         for p in ["stripchat", "fc2", "bigo", "douyin", "generic", "agora"] {
             assert_eq!(account_caps(p), AccountCaps::default(), "{p}");
         }

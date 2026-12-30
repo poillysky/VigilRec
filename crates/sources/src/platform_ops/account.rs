@@ -30,6 +30,9 @@ pub async fn account_state(
                 duocai::DuoCai::token_state(ctx).await?
             };
             apply_token_state(&mut snap, &st);
+            if platform == "duocai" {
+                snap.mobile = duocai::DuoCai::account_mobile();
+            }
             if platform == "baoyu" {
                 if snap.kind == "member" || snap.kind == "guest" {
                     if let Some(p) = Baoyu::account_profile(ctx, st.active).await {
@@ -122,17 +125,9 @@ pub async fn account_login(ctx: &AdapterCtx, platform: &str) -> Result<LoginOutc
                 },
             })
         }
-        "duocai" => {
-            let ok = duocai::DuoCai::login_now(ctx).await?;
-            Ok(LoginOutcome {
-                ok,
-                message: if ok {
-                    "登录成功，token 已缓存复用".into()
-                } else {
-                    "登录未成功".into()
-                },
-            })
-        }
+        "duocai" => Err(SourceError::Unsupported(
+            "多彩账号登录需要手机号与验证码（POST /api/platforms/duocai/sms 发码，再 POST /api/platforms/duocai/login {mobile,code}）".into(),
+        )),
         "pandatv" => Ok(match crate::adapters::pandatv::force_login(ctx).await {
             Ok(_) => match crate::adapters::pandatv::login_state(ctx).await {
                 s if s.net_fail => LoginOutcome {
@@ -200,7 +195,7 @@ pub async fn account_guest(ctx: &AdapterCtx, platform: &str) -> Result<LoginOutc
             Ok(LoginOutcome {
                 ok,
                 message: if ok {
-                    "游客登录成功，token 已缓存（30 分钟）".into()
+                    "游客登录成功，身份已持久化".into()
                 } else {
                     "游客登录未成功".into()
                 },
@@ -208,6 +203,67 @@ pub async fn account_guest(ctx: &AdapterCtx, platform: &str) -> Result<LoginOutc
         }
         _ => Err(SourceError::Unsupported(format!(
             "平台 {platform} 不支持游客登录"
+        ))),
+    }
+}
+
+/// 手动换新机：生成全新随机设备号并切换游客身份（目前仅多彩支持）。
+pub async fn account_new_device(
+    ctx: &AdapterCtx,
+    platform: &str,
+) -> Result<LoginOutcome, SourceError> {
+    match platform {
+        "duocai" => {
+            let id = duocai::DuoCai::rotate_device_now(ctx).await?;
+            Ok(LoginOutcome {
+                ok: true,
+                message: format!("已切换新机（新设备 uid={}）", id.user_id),
+            })
+        }
+        _ => Err(SourceError::Unsupported(format!(
+            "平台 {platform} 不支持换新机"
+        ))),
+    }
+}
+
+/// 发登录短信验证码（目前仅多彩账号验证码登录使用）。
+pub async fn account_sms_code(
+    ctx: &AdapterCtx,
+    platform: &str,
+    mobile: &str,
+) -> Result<LoginOutcome, SourceError> {
+    match platform {
+        "duocai" => {
+            duocai::DuoCai::send_sms_code(ctx, mobile.to_string()).await?;
+            Ok(LoginOutcome {
+                ok: true,
+                message: format!("验证码已发送：{mobile}"),
+            })
+        }
+        _ => Err(SourceError::Unsupported(format!(
+            "平台 {platform} 不支持短信验证码登录"
+        ))),
+    }
+}
+
+/// 账号验证码登录（目前仅多彩）。
+pub async fn account_login_code(
+    ctx: &AdapterCtx,
+    platform: &str,
+    mobile: &str,
+    code: &str,
+) -> Result<LoginOutcome, SourceError> {
+    match platform {
+        "duocai" => {
+            let id = duocai::DuoCai::login_account_now(ctx, mobile.to_string(), code.to_string())
+                .await?;
+            Ok(LoginOutcome {
+                ok: true,
+                message: format!("账号登录成功：uid={}", id.user_id),
+            })
+        }
+        _ => Err(SourceError::Unsupported(format!(
+            "平台 {platform} 不支持短信验证码登录"
         ))),
     }
 }

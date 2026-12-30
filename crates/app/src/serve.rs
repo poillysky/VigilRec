@@ -210,6 +210,9 @@ pub async fn serve(wired: Arc<Wired>) -> Result<ShutdownReport, ServeError> {
         rooms = cfg.rooms.len(),
         "vigilrecd 已启动"
     );
+    // 性能/账号初始化：确保多彩本机设备号在启动时完成生成或旧身份迁移固化
+    // （写入 data/secrets/duocai_device_uuid.txt，之后永久复用；不打印值避免泄漏凭据）。
+    let _ = vigilrec_sources::adapters::duocai_agora::persisted_device_uuid();
 
     // 启动 staging 恢复：截断尾部半包、按索引修统计、把孤儿/空片搬 damaged、
     // 清空目录。必须在 finalize/录制之前跑完（docs/03 §5.1）。

@@ -17,7 +17,10 @@ mod candidates;
 mod options;
 mod precheck;
 
-pub use account::{account_guest, account_login, account_state};
+pub use account::{
+    account_guest, account_login, account_login_code, account_new_device, account_sms_code,
+    account_state,
+};
 pub use candidates::candidates;
 pub use options::options;
 pub use precheck::{precheck_room, PrecheckOutcome};
@@ -40,6 +43,8 @@ pub struct AccountSnapshot {
     pub label: String,
     /// 附加信息（昵称/账号等）。
     pub detail: String,
+    /// 已登录账号手机号（仅支持手机号登录的平台且持久身份记录了时非空）。
+    pub mobile: String,
     /// 请求本身失败（检查失败，不等于未登录）。
     pub net_fail: bool,
     /// 会员到期时间原文（仅会员态且平台提供时非空）。

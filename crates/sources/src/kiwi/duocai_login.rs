@@ -31,25 +31,157 @@ use super::KiwiError;
 
 /// 多彩包名。
 const PACKAGE: &str = "com.dwdedmq.glvcbdiwubby";
-/// 固定请求校验头。
-const CHECKSUM: &str = "618fb21db0b0956bd4335b80fc931cec";
-/// 本设备持久 deviceUUID（prefs dev_id / flutter.deviceUUID）。
-pub const DEVICE_UUID: &str = "dcd5e94b-6584-35b6-8eb9-8c1c31de1e77";
-/// 该 deviceUUID 对应的 apns 确定性密文（跨次抓包实测稳定）。
-pub const APNS_CONST: &str = "Xh1SHmBE8wbSwk+1VbDJk6upMv5C0W1CzL7+AsBYcQJ12/lrl72aEMPiT6R3ZL3/";
+/// 一组实测合法的设备指纹：`deviceUUID` 与 `apns` **必须成对使用**（`apns = f(uuid)`，
+/// 服务端按设备对绑定用户：同一对 → 固定 uid，修改 uuid 会得到由此对派生的新 uid）。
+#[derive(Debug, Clone, Copy)]
+pub struct DuocaiDevice {
+    pub uuid: &'static str,
+    pub apns: &'static str,
+}
+
+/// 设备池：3 组真机抓包实测的 `(deviceUUID, apns)` 对。
+///
+/// - 0 号：游客 uid 1309526769（旧常量 DEVICE_UUID/APNS_CONST）
+/// - 1 号：账号 uid 379656301 所用设备
+/// - 2 号：游客 uid 1797964100
+pub const DEVICE_POOL: [DuocaiDevice; 3] = [
+    DuocaiDevice {
+        uuid: "dcd5e94b-6584-35b6-8eb9-8c1c31de1e77",
+        apns: "Xh1SHmBE8wbSwk+1VbDJk6upMv5C0W1CzL7+AsBYcQJ12/lrl72aEMPiT6R3ZL3/",
+    },
+    DuocaiDevice {
+        uuid: "32a1ceca-a507-3b79-89d0-189efd0cc71d",
+        apns: "Uwm9/0Sr53LGVh8CG4QGW1jNm7m1yb9N8owwOzd8O3FDPrHa1h4BEKn0wK6+JVHn",
+    },
+    DuocaiDevice {
+        uuid: "eba6cb8a-03b3-4166-b7d4-0f7e13ad7b18",
+        apns: "eq8W2/oyqhpXeunRvDeAsbp+WKPGpYQTIzlGjyqmbfWGjTqN4pktMtF1cYK0tKpR",
+    },
+];
+
+/// 0 号设备 deviceUUID（兼容旧常量）。
+pub const DEVICE_UUID: &str = DEVICE_POOL[0].uuid;
+/// 0 号设备 apns（兼容旧常量）。
+pub const APNS_CONST: &str = DEVICE_POOL[0].apns;
+
+/// apns 算法固定密钥（32 字节 ASCII，对应 AES-256）。
+///
+/// 2026-12-30 动态逆出：`apns = base64(AES-256-CBC/PKCS7(key, iv, deviceUUID))`。
+const APNS_KEY_ASCII: &[u8; 32] = b"064392d90fde936b13a5a100c471bdf0";
+/// apns 算法固定 IV（16 字节原始二进制）。
+const APNS_IV: [u8; 16] = [
+    0x47, 0x5d, 0xd5, 0xa0, 0xdb, 0x3b, 0xf7, 0x82, 0x02, 0x1b, 0x12, 0xe5, 0xa2, 0xc6, 0x4a, 0xbf,
+];
+
+/// 由任意 deviceUUID 计算合法 apns（48B 原始字节的 base64，64 字符）。
+///
+/// 对齐 App（libapp.so：`0xc171f0` 外层 → `0xc1722c` 生成 → AES/CBC/PKCS7）：
+/// - key = ASCII 字节串 `064392d90fde936b13a5a100c471bdf0`（32B，AES-256）
+/// - iv  = `475dd5a0db3bf782021b12e5a2c64abf`（16B）
+/// - 明文 = 带横线的 deviceUUID 字符串（36B）
+/// - PKCS7 填充到 48B → base64 标准编码
+///
+/// 已用 3 组实测设备对逐字节验证一致；不再依赖硬编码设备对。
+pub fn apns_for(uuid: &str) -> Result<String, KiwiError> {
+    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
+    let id = uuid.trim();
+    if id.is_empty() {
+        return Err(KiwiError::msg("apns 生成：deviceUUID 为空"));
+    }
+    let mut buf = vec![0u8; id.len() + 16];
+    let enc = Aes256CbcEnc::new_from_slices(APNS_KEY_ASCII, &APNS_IV)
+        .map_err(|e| KiwiError::msg(format!("apns AES 初始化失败: {e}")))?;
+    let n = enc
+        .encrypt_padded_b2b_mut::<Pkcs7>(id.as_bytes(), &mut buf)
+        .map_err(|e| KiwiError::msg(format!("apns AES 加密失败: {e}")))?
+        .len();
+    Ok(base64_encode(&buf[..n]))
+}
+
+/// 由任意 deviceUUID 构造一对 `(deviceUUID, apns)` 设备对（动态生成，无需硬编码）。
+pub fn device_with_uuid(uuid: &str) -> Result<(String, String), KiwiError> {
+    let id = uuid.trim().to_string();
+    let apns = apns_for(&id)?;
+    Ok((id, apns))
+}
+
+/// 设备池中按序号取设备（越界返回 None）。
+pub fn device_at(index: usize) -> Option<DuocaiDevice> {
+    DEVICE_POOL.get(index).copied()
+}
+
+/// 按 apns 反查设备池中的设备对（用于重登时保持与原身份同一设备）。
+pub fn device_by_apns(apns: &str) -> Option<DuocaiDevice> {
+    DEVICE_POOL.iter().copied().find(|d| d.apns == apns)
+}
+
+/// 按 deviceUUID 反查设备池中的设备对。
+pub fn device_by_uuid(uuid: &str) -> Option<DuocaiDevice> {
+    DEVICE_POOL.iter().copied().find(|d| d.uuid == uuid)
+}
+
+/// 当前选中的设备：环境变量 `DUOCAI_DEVICE_INDEX`（0..3）优先，未设/非法回落 0 号。
+pub fn selected_device() -> DuocaiDevice {
+    std::env::var("DUOCAI_DEVICE_INDEX")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .and_then(device_at)
+        .unwrap_or(DEVICE_POOL[0])
+}
+
+/// `DUOCAI_DEVICE_UUID` 显式指定的设备 UUID（未设/空白返回 `None`）。
+pub fn env_device_uuid() -> Option<String> {
+    let v = std::env::var("DUOCAI_DEVICE_UUID").ok()?;
+    let t = v.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// 当前首选 deviceUUID：`DUOCAI_DEVICE_UUID` 环境变量优先（任意合法 UUID，apns 现算），
+/// 否则退回设备池当前选中设备（`DUOCAI_DEVICE_INDEX`，默认 0 号）。
+pub fn preferred_uuid() -> String {
+    if let Some(uuid) = env_device_uuid() {
+        return uuid;
+    }
+    selected_device().uuid.to_string()
+}
 
 // 多彩登录的 route 已改为 `route::build_route_now` 动态生成（§34.6），
 // 不再依赖抓包模板。
 
-/// 一次游客登录拿到的身份（可直接喂给 `Signer` 签 Agora token）。
+/// 一次登录拿到的身份（可直接喂给 `Signer` 签 Agora token）。
 #[derive(Debug, Clone)]
 pub struct DuocaiIdentity {
     /// 自签 JWT。
     pub jwt: String,
-    /// 设备 apns 指纹（= APNS_CONST）。
+    /// 设备 apns 指纹（由 `apns_for(device_uuid)` 计算）。
     pub apns: String,
-    /// 服务端分配的 user_id（从 JWT 里解出来；解不出可留空，签发时用 "161251314" 兜底）。
+    /// 服务端分配的 uid（优先从响应 data.f4.f2 解；解析不到才兜底常量）。
     pub user_id: String,
+    /// 上一轮登录响应 data.f2 的业务 token（账号登录 `/login/mobile` 的 f16 回传用）。
+    pub biz_token: String,
+    /// 身份类型：`guest`（游客） / `member`（账号验证码登录）。
+    pub kind: String,
+    /// 登录所用 deviceUUID（重登/账号登录保持同一设备；旧持久文件可能为空）。
+    pub device_uuid: String,
+    /// 账号手机号（11 位国内号码；游客身份为空，旧持久文件可能为空）。
+    pub mobile: String,
+}
+
+/// 规范化手机号：只留数字并去掉 `+86`/`86`/`0086` 国家码前缀。
+pub fn normalize_mobile(mobile: &str) -> String {
+    let d: String = mobile.chars().filter(|c| c.is_ascii_digit()).collect();
+    if d.len() == 13 && d.starts_with("86") {
+        d[2..].to_string()
+    } else if d.len() == 15 && d.starts_with("0086") {
+        d[4..].to_string()
+    } else {
+        d
+    }
 }
 
 fn generate_client_token(uuid: &str) -> String {
@@ -68,22 +200,30 @@ fn hex_encode(b: &[u8]) -> String {
 }
 
 /// 构造 280B 登录 protobuf body（字段与 `pure_guest_login.build_body` 逐字节一致）。
-fn build_body(uuid: &str) -> Vec<u8> {
-    build_body_with(uuid, "", "", "", "")
+#[cfg(test)]
+fn build_body(dev: DuocaiDevice) -> Vec<u8> {
+    build_body_with(dev.uuid, dev.apns, "", "", "", "")
 }
 
 /// 登录 body 的 protobuf 前三个字符串字段（f1/f2/f3）与 f11 可填。
 ///
-/// 游客登录三者全空（定长 280B）；App 的手机号+验证码登录就是同一份 body
-/// 填 f1/f2/f3 之后打 `/login/mobile`（f1/f2/f3 的语义待实测确认）。
-fn build_body_with(uuid: &str, f1: &str, f2: &str, f3: &str, f11: &str) -> Vec<u8> {
+/// 游客登录三者全空（定长 280B）；设备指纹 f4(apns)/f16(客户端 token) 必须取自
+/// 同一组 `(deviceUUID, apns)`，**不允许混搭**。
+fn build_body_with(
+    dev_uuid: &str,
+    dev_apns: &str,
+    f1: &str,
+    f2: &str,
+    f3: &str,
+    f11: &str,
+) -> Vec<u8> {
     use super::pb::{pb_bytes, pb_int, pb_string};
     let mut b = Vec::new();
     b.extend_from_slice(&pb_bytes(1, f1.as_bytes()));
     b.extend_from_slice(&pb_bytes(2, f2.as_bytes()));
     b.extend_from_slice(&pb_bytes(3, f3.as_bytes()));
-    b.extend_from_slice(&pb_string(4, &super::env_param("DUOCAI_APNS", APNS_CONST)));
-    b.extend_from_slice(&pb_string(5, PACKAGE));
+    b.extend_from_slice(&pb_string(4, dev_apns));
+    b.extend_from_slice(&pb_string(5, &super::env_param("DUOCAI_PACKAGE", PACKAGE)));
     // 版本/协议版本号是服务端门禁：环境变量优先，常量兜底（App 升级后免改代码）。
     b.extend_from_slice(&pb_string(
         6,
@@ -97,17 +237,11 @@ fn build_body_with(uuid: &str, f1: &str, f2: &str, f3: &str, f11: &str) -> Vec<u
     b.extend_from_slice(&pb_string(10, "tui1"));
     b.extend_from_slice(&pb_bytes(11, f11.as_bytes()));
     b.extend_from_slice(&pb_string(12, "google_sdk_gphone64_arm64"));
-    b.extend_from_slice(&pb_string(
-        13,
-        "sdk_gphone64_arm64-userdebug 14 UE1A.230829.050 12077443 dev-keys_14_34",
-    ));
+    // f13 必须与 App 当前系统版本一致（2026-12-30 真机抓包 Android 15 串）。
+    b.extend_from_slice(&pb_string(13, OS_VER));
     b.extend_from_slice(&pb_int(14, 0));
     b.extend_from_slice(&pb_string(15, "多彩"));
-    b.extend_from_slice(&pb_string(
-        16,
-        &generate_client_token(&super::env_param("DUOCAI_DEVICE_UUID", uuid)),
-    ));
-    // 游客默认常量下 body 定长 280B；换设备身份（DUOCAI_APNS）后长度会变，故不强制。
+    b.extend_from_slice(&pb_string(16, &generate_client_token(dev_uuid)));
     b
 }
 
@@ -136,6 +270,66 @@ fn uid_from_jwt(jwt: &str) -> String {
         }
     }
     String::new()
+}
+
+/// 登录类接口（`/login/quick`、`/login/mobile`）响应明文 Reply 的解析结果。
+///
+/// 结构（2026-12-30 实测）：`Reply{2: data}`，`data{f2: 32B 业务 token,
+/// f3: 330B JWT, f4: 用户资料}`；用户资料 `f1`=2×uid、`f2`=uid 十进制串、
+/// `f3`=手机号、`f5`=deviceUUID、`f7`=昵称。账号与游客同构。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DuocaiLoginReply {
+    /// `Reply.f1` 业务错误码（成功为空）。
+    pub error: Option<u64>,
+    /// `data.f2` 业务 token（下一次 `/login/mobile` 的 f16 回传）。
+    pub biz_token: String,
+    /// `data.f3` 登录态 JWT。
+    pub jwt: String,
+    /// `data.f4.f2` 用户 uid（十进制串）。
+    pub user_id: String,
+    /// `data.f4.f1` = 2×uid。
+    pub user_id_num: Option<u64>,
+    /// `data.f4.f3` 手机号（账号登录才有）。
+    pub mobile: String,
+    /// `data.f4.f5` deviceUUID。
+    pub device_uuid: String,
+    /// `data.f4.f7` 昵称。
+    pub nickname: String,
+}
+
+fn pb_str(map: &std::collections::HashMap<i32, super::pb::PbValue>, field: i32) -> String {
+    match map.get(&field) {
+        Some(super::pb::PbValue::Bytes(b)) => String::from_utf8_lossy(b).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 解析登录响应明文 Reply；非合法结构返回 None。
+pub fn parse_login_reply(raw: &[u8]) -> Option<DuocaiLoginReply> {
+    use super::pb::{parse_proto, PbValue};
+    let outer = parse_proto(raw);
+    let mut out = DuocaiLoginReply {
+        error: outer.get(&1).and_then(PbValue::as_u64),
+        ..Default::default()
+    };
+    if let Some(PbValue::Bytes(data)) = outer.get(&2) {
+        let d = parse_proto(data);
+        out.biz_token = pb_str(&d, 2);
+        out.jwt = pb_str(&d, 3);
+        if let Some(PbValue::Bytes(user)) = d.get(&4) {
+            let u = parse_proto(user);
+            out.user_id = pb_str(&u, 2);
+            out.user_id_num = u.get(&1).and_then(PbValue::as_u64);
+            out.mobile = pb_str(&u, 3);
+            out.device_uuid = pb_str(&u, 5);
+            out.nickname = pb_str(&u, 7);
+        }
+    }
+    // 既没有 error(1) 也没有 data(2)：不是 Reply。
+    if out.error.is_none() && !outer.contains_key(&2) {
+        return None;
+    }
+    Some(out)
 }
 
 /// 构造一个 KCP 段头（24B）。
@@ -174,20 +368,63 @@ fn parse_segs(pt: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
     out
 }
 
-/// 凭空游客登录，返回自签身份（jwt/apns/user_id）。
+/// 凭空游客登录，返回自签身份（jwt/apns/user_id/biz_token，kind=guest）。
 ///
 /// 打本次 8003 引导节点池里的 gid==67 节点（与 9648 WS 同节点），
-/// **不借鲍鱼会员任何环节**。
+/// **不借鲍鱼会员任何环节**。设备取 [`preferred_uuid`]：
+/// `DUOCAI_DEVICE_UUID` 有值则按该 UUID 现算 apns；否则取设备池（`DUOCAI_DEVICE_INDEX`，默认 0 号）。
 pub fn guest_login(timeout: Duration) -> Result<DuocaiIdentity, KiwiError> {
-    let body = build_body(DEVICE_UUID);
+    if let Some(uuid) = env_device_uuid() {
+        return guest_login_with_uuid(&uuid, timeout);
+    }
+    guest_login_for(selected_device(), timeout)
+}
+
+/// 用设备池中指定设备对做游客登录。
+pub fn guest_login_for(dev: DuocaiDevice, timeout: Duration) -> Result<DuocaiIdentity, KiwiError> {
+    guest_login_pair(dev.uuid, dev.apns, timeout)
+}
+
+/// 用任意 deviceUUID 做游客登录：本地按 `apns_for(uuid)` 现算合法 apns，无需硬编码设备对。
+///
+/// 同一 uuid 服务端绑定固定 uid；随机 uuid 会生成新设备对并得到新 uid（可用于多实例互不冲突）。
+pub fn guest_login_with_uuid(uuid: &str, timeout: Duration) -> Result<DuocaiIdentity, KiwiError> {
+    let id = uuid.trim();
+    let apns = apns_for(id)?;
+    guest_login_pair(id, &apns, timeout)
+}
+
+fn guest_login_pair(
+    uuid: &str,
+    apns: &str,
+    timeout: Duration,
+) -> Result<DuocaiIdentity, KiwiError> {
+    let body = build_body_with(uuid, apns, "", "", "", "");
     let raw = login_exchange("/login/quick", &body, timeout)?;
-    let jwt = scan_jwt(&raw).ok_or_else(|| {
-        KiwiError::msg(format!(
-            "多彩登录未拿到 JWT（响应头 {}）",
-            String::from_utf8_lossy(&raw[..raw.len().min(80)])
-        ))
-    })?;
-    Ok(finish_identity(jwt))
+    let reply = parse_login_reply(&raw);
+    let jwt = reply
+        .as_ref()
+        .map(|r| r.jwt.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| scan_jwt(&raw))
+        .ok_or_else(|| {
+            KiwiError::msg(format!(
+                "多彩登录未拿到 JWT（响应头 {}）",
+                String::from_utf8_lossy(&raw[..raw.len().min(80)])
+            ))
+        })?;
+    let uid_hint = reply
+        .as_ref()
+        .map(|r| r.user_id.clone())
+        .unwrap_or_default();
+    let mobile = reply
+        .as_ref()
+        .map(|r| normalize_mobile(&r.mobile))
+        .unwrap_or_default();
+    let biz_token = reply.map(|r| r.biz_token).unwrap_or_default();
+    Ok(finish_identity(
+        jwt, uid_hint, uuid, apns, biz_token, "guest", mobile,
+    ))
 }
 
 /// 通用登录类探针：任意 path + 任意 f1/f2/f3 文本字段。
@@ -200,7 +437,8 @@ pub fn login_probe(
     f3: &str,
     timeout: Duration,
 ) -> Result<(Vec<u8>, Option<String>), KiwiError> {
-    let body = build_body_with(DEVICE_UUID, f1, f2, f3, "");
+    let dev = selected_device();
+    let body = build_body_with(dev.uuid, dev.apns, f1, f2, f3, "");
     let plain = login_exchange(path, &body, timeout)?;
     let jwt = scan_jwt(&plain);
     Ok((plain, jwt))
@@ -210,10 +448,13 @@ pub fn login_probe(
 const BIZ_HOST: &str = "1.14.92.185";
 const BIZ_PORT: u16 = 9176;
 
+/// `/login/mobile` 的系统版本串（f17，实测 2026-12-30 抓包）。
+const OS_VER: &str = "sdk_gphone64_arm64-userdebug 15 AE3A.240806.043 12960925 dev-keys_15_35";
+
 /// 发短信验证码（App 同款：`POST /login/sms_vcode_create`，账号 JWT + Rabbit body）。
 ///
-/// 实测结构（2026-12-11 抓包解密）：f1 手机号带 `+86`、f2 dialCode `+86`、f3 channelId `tui1`、
-/// f4 appVersion `20261102001`、f5 apnsCode、f6 validate 空、f7 captchaId 空（无滑块）。
+/// 实测结构（2026-12-30 抓包解密）：f1 手机号带 `+86`、f2 dialCode `+86`、f3 channelId `tui1`、
+/// f4 loginVer `20261102001`、f5 apnsCode、f6 validate 空、f7 captchaId 空（无滑块）。
 pub fn sms_vcode_send(
     mobile: &str,
     jwt: &str,
@@ -230,7 +471,10 @@ pub fn sms_vcode_send(
     plain.extend_from_slice(&pb_bytes(1, m.as_bytes()));
     plain.extend_from_slice(&pb_bytes(2, b"+86"));
     plain.extend_from_slice(&pb_bytes(3, b"tui1"));
-    plain.extend_from_slice(&pb_bytes(4, b"20261102001"));
+    plain.extend_from_slice(&pb_bytes(
+        4,
+        super::env_param("DUOCAI_LOGIN_VER", "20261102001").as_bytes(),
+    ));
     plain.extend_from_slice(&pb_bytes(5, apns.as_bytes()));
     plain.extend_from_slice(&pb_bytes(6, b""));
     plain.extend_from_slice(&pb_bytes(7, b""));
@@ -238,19 +482,16 @@ pub fn sms_vcode_send(
     biz_post("/login/sms_vcode_create", &plain, jwt, timeout)
 }
 
-/// `/login/mobile` 的固定 f16（不是 clientToken，实测抓包常量）。
-pub const LOGIN_MOBILE_TOKEN: &str = "0a55d3307a76689def23d3e041da2eff";
-/// 当前马甲包名（实测 `dc3` 抓包 f5）。
-pub const CLIENT_PACKAGE: &str = "com.zpbyp.ndeeh";
-
-/// 手机验证码登录（字段布局见主文档 §43.11，`dc3_login_mobile_20261211.pcap` 实测）。
+/// 手机验证码登录（字段布局与 2026-12-30 `py_account_login.py login` 逐字段对齐）。
 ///
-/// 关键点：验证码在 **f14**（不是 f2），`f16` 是固定 32 位 token，`f5` 用当前马甲包名。
+/// 关键点：验证码在 **f14**（不是 f2），`f16` 是**上一轮登录响应的业务 token**
+/// （`DuocaiIdentity.biz_token`），`f5` 与游客同包名、`f17` 为系统版本串。
 pub fn login_mobile(
     mobile: &str,
     code: &str,
     jwt: &str,
     apns: &str,
+    biz_token: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>, KiwiError> {
     use super::pb::{pb_bytes, pb_int, pb_string};
@@ -264,13 +505,10 @@ pub fn login_mobile(
     plain.extend_from_slice(&pb_bytes(2, b""));
     plain.extend_from_slice(&pb_bytes(3, b""));
     plain.extend_from_slice(&pb_bytes(4, apns.as_bytes()));
-    plain.extend_from_slice(&pb_string(
-        5,
-        &super::env_param("DUOCAI_PACKAGE", CLIENT_PACKAGE),
-    ));
+    plain.extend_from_slice(&pb_string(5, &super::env_param("DUOCAI_PACKAGE", PACKAGE)));
     plain.extend_from_slice(&pb_string(
         6,
-        &super::env_param("DUOCAI_APP_VERSION_SHORT", "8.6.7"),
+        &super::env_param("DUOCAI_APP_VERSION", "8.6.7"),
     ));
     plain.extend_from_slice(&pb_string(
         7,
@@ -284,16 +522,54 @@ pub fn login_mobile(
     plain.extend_from_slice(&pb_int(13, 0));
     plain.extend_from_slice(&pb_string(14, code));
     plain.extend_from_slice(&pb_string(15, "多彩"));
-    plain.extend_from_slice(&pb_string(16, LOGIN_MOBILE_TOKEN));
-    plain.extend_from_slice(&pb_string(
-        17,
-        "sdk_gphone64_arm64-userdebug 14 UE1A.230829.050 12077443 dev-keys_14_34",
-    ));
+    plain.extend_from_slice(&pb_string(16, biz_token));
+    plain.extend_from_slice(&pb_string(17, OS_VER));
     biz_post("/login/mobile", &plain, jwt, timeout)
 }
 
+/// 账号验证码登录全链路：`/login/mobile` → 解析 `Reply.data` → 账号身份（kind=member）。
+///
+/// `jwt`/`apns`/`biz_token` 取同一设备对当前的游客或账号身份（设备对必须与发码时一致，
+/// 账号 JWT 与登录设备的 apns 绑定）。成功后返回的 `jwt` 为账号登录态（330B JWE）。
+pub fn account_login(
+    mobile: &str,
+    code: &str,
+    jwt: &str,
+    apns: &str,
+    biz_token: &str,
+    timeout: Duration,
+) -> Result<(DuocaiIdentity, DuocaiLoginReply), KiwiError> {
+    let raw = login_mobile(mobile, code, jwt, apns, biz_token, timeout)?;
+    let reply = parse_login_reply(&raw)
+        .ok_or_else(|| KiwiError::msg(format!("多彩账号登录响应无法解析（{}B）", raw.len())))?;
+    if reply.jwt.is_empty() {
+        return Err(KiwiError::msg(format!(
+            "多彩账号登录失败 error={:?} biz_token_len={}",
+            reply.error,
+            reply.biz_token.len()
+        )));
+    }
+    let device_uuid = device_by_apns(apns)
+        .map(|d| d.uuid.to_string())
+        .unwrap_or_default();
+    let id = DuocaiIdentity {
+        jwt: reply.jwt.clone(),
+        apns: apns.to_string(),
+        user_id: reply.user_id.clone(),
+        biz_token: reply.biz_token.clone(),
+        kind: "member".into(),
+        device_uuid,
+        mobile: normalize_mobile(&reply.mobile),
+    };
+    Ok((id, reply))
+}
+
 /// 9176 业务 POST：body 用 `Rabbit(md5(FIXED+hour+jwt), iv8)` 加密，头带 `authorization`
-/// + `cipher` + `checksum=md5(明文body)`，响应再用同一 key/iv 在 `len(body)+2` 偏移解。
+/// + `cipher` + `checksum=md5(明文body)`；响应再用同一 key/iv 解密。
+///
+/// 响应 Rabbit 消费偏移实测为 **`ceil(请求明文长度/16)×16`**（110→112、296→304、
+/// 305→320），不是固定 `len+2`；这里按该基准扫描（+64 兜底，再扫 0..64）并逐个校验
+/// Reply protobuf，命中即返回。
 pub fn biz_post(
     path: &str,
     plain: &[u8],
@@ -311,7 +587,7 @@ pub fn biz_post(
     let body_enc = xor_multi(plain, &rb.key_stream(plain.len()));
     let header = build_biz_header(path, jwt, body_enc.len(), &iv, &md5_hex(plain));
     let raw = wire_send(BIZ_HOST, BIZ_PORT, &route, key, &header, &body_enc, timeout)?;
-    Ok(decrypt_body_keyed(&raw, &rkey, &iv, body_enc.len() + 2))
+    Ok(decode_biz_reply(&raw, &rkey, &iv, plain.len()))
 }
 
 /// 拼 9176 的 HTTP 头（`checksum` = 明文 body 的 md5，服务端会校验）。
@@ -413,8 +689,9 @@ fn wire_send(
     Ok(concat_resp(&resp))
 }
 
-/// 用指定 Rabbit key/iv 解响应 body（`iv` 为空表示无 Rabbit，直接截 HTTP 头）。
-fn decrypt_body_keyed(raw: &[u8], key: &[u8; 16], iv: &[u8], skip: usize) -> Vec<u8> {
+/// 解密 9176 响应 body：按 `ceil(请求明文长度/16)×16` 起扫（+64 兜底，再扫 0..64），
+/// 逐个校验 Reply protobuf；命中即返回明文（gzip 自动解压）。全部不命中返回空。
+fn decode_biz_reply(raw: &[u8], key: &[u8; 16], iv: &[u8], plain_len: usize) -> Vec<u8> {
     let Some(h) = find_sub(raw, b"HTTP/1.1 ") else {
         return Vec::new();
     };
@@ -425,22 +702,102 @@ fn decrypt_body_keyed(raw: &[u8], key: &[u8; 16], iv: &[u8], skip: usize) -> Vec
     if body.is_empty() {
         return Vec::new();
     }
-    if iv.is_empty() {
-        return body.to_vec();
-    }
-    let mut rb = Rabbit::new(key, iv);
-    let ks = rb.key_stream(skip + body.len());
-    let mut plain: Vec<u8> = body
-        .iter()
-        .enumerate()
-        .map(|(i, b)| b ^ ks[skip + i])
-        .collect();
-    if plain.len() >= 2 && plain[0] == 0x1f && plain[1] == 0x8b {
-        if let Some(p) = gunzip(&plain) {
-            plain = p;
+    let base_skip = plain_len.div_ceil(16) * 16;
+    let candidates = (base_skip..base_skip + 64).chain(0..64);
+    for skip in candidates {
+        let mut rb = Rabbit::new(key, iv);
+        let ks = rb.key_stream(skip + body.len());
+        let mut plain: Vec<u8> = body
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ ks[skip + i])
+            .collect();
+        if plain.len() >= 2 && plain[0] == 0x1f && plain[1] == 0x8b {
+            match gunzip(&plain) {
+                Some(p) => plain = p,
+                None => continue,
+            }
+        }
+        if valid_reply(&plain) {
+            return plain;
         }
     }
-    plain
+    Vec::new()
+}
+
+/// 严格校验一段字节是否是合法 Reply protobuf（`f1` error 或 `f2` data 开头）。
+fn valid_reply(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut first_field = 0i32;
+    let mut count = 0usize;
+    while i < buf.len() {
+        let Some((key, n)) = read_varint(&buf[i..]) else {
+            return false;
+        };
+        i += n;
+        let field = (key >> 3) as i32;
+        let wire = key & 7;
+        if !(1..=64).contains(&field) {
+            return false;
+        }
+        match wire {
+            0 => {
+                let Some((_, n)) = read_varint(&buf[i..]) else {
+                    return false;
+                };
+                i += n;
+            }
+            2 => {
+                let Some((len, n)) = read_varint(&buf[i..]) else {
+                    return false;
+                };
+                i += n;
+                let len = len as usize;
+                if len > buf.len() - i {
+                    return false;
+                }
+                i += len;
+            }
+            5 => {
+                if i + 4 > buf.len() {
+                    return false;
+                }
+                i += 4;
+            }
+            1 => {
+                if i + 8 > buf.len() {
+                    return false;
+                }
+                i += 8;
+            }
+            _ => return false,
+        }
+        if count == 0 {
+            first_field = field;
+        }
+        count += 1;
+    }
+    count > 0 && (first_field == 1 || first_field == 2)
+}
+
+/// 读 varint；失败返回 None。
+fn read_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    for (i, &b) in buf.iter().enumerate() {
+        v |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some((v, i + 1));
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+    None
 }
 /// 2026-12-18 v38：旧网关 `162.14.199.148:9875` 已超时不可达（已删）。
 /// 新方案：登录网关 = 本次 8003 bootstrap 节点池里 **gid==67** 的节点（与 9648 WS 同节点）。
@@ -471,7 +828,9 @@ fn login_exchange(path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>,
     let ks = rb.key_stream(body.len());
     let body_enc = xor_multi(body, &ks);
 
-    // HTTP 头（PATH 用 encrypt_path("login/quick")）
+    // HTTP 头（PATH 用 encrypt_path("login/quick")）。
+    // 2026-12-30 实证：`checksum` = **明文 body 的 md5**（不是固定常量；旧常量
+    // 618fb… 只是旧设备请求 body 的 md5，换 uuid 后必须随 body 重新计算，否则 404）。
     let path = encrypt_path(path.trim_start_matches('/'));
     let header = format!(
         "POST /go/{path}?z=1&nobase64=1 HTTP/1.1\r\n\
@@ -480,10 +839,11 @@ fn login_exchange(path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>,
          accept-encoding: gzip\r\n\
          content-length: {}\r\n\
          host: 127.0.0.1:38347\r\n\
-         checksum: {CHECKSUM}\r\n\
+         checksum: {}\r\n\
          content-type: application/proto\r\n\
          cipher: {}\r\n\r\n",
         body.len(),
+        md5_hex(body),
         base64_encode(&iv)
     );
     let header_x = xor_byte(header.as_bytes(), key);
@@ -686,31 +1046,73 @@ fn is_jwt_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')
 }
 
-/// 多彩该设备/游客身份对应的固定 Agora uid（对齐 pure_agora_token.py 的 uid）。
-/// 多彩登录返回的是 JWE 密文 payload，无法直接解出 uid，故用实测固定值兜底。
+/// 多彩游客身份对应的 Agora uid 兜底值（固定游客设备 DEVICE_UUID/APNS_CONST 登录得到的账号 uid）。
+/// 正常路径已优先从 `/login/quick` 响应的 protobuf（data.field2=install_id）解析出真实 uid；
+/// 只有解析不到时才用此常量。9648 `/stream/generate_agora_token` 会校验 uid 与身份匹配，
+/// 随意写其他 uid 会返回 `code=305002 msg=非法操作`。
 pub const DUOCAI_DEFAULT_UID: &str = "161251314";
 
 /// 取登录类请求 body（供调试工具直接打 9648 WS 用）。
 pub fn login_body(f1: &str, f2: &str, f3: &str) -> Vec<u8> {
-    build_body_with(DEVICE_UUID, f1, f2, f3, "")
+    let dev = selected_device();
+    build_body_with(dev.uuid, dev.apns, f1, f2, f3, "")
 }
 
 /// 用一条已拿到的 JWT 构造身份（供命令行登录工具落盘）。
 pub fn identity_from_jwt(jwt: &str) -> DuocaiIdentity {
-    finish_identity(jwt.to_string())
+    finish_identity(
+        jwt.to_string(),
+        String::new(),
+        DEVICE_UUID,
+        APNS_CONST,
+        String::new(),
+        "guest",
+        String::new(),
+    )
 }
 
-fn finish_identity(jwt: String) -> DuocaiIdentity {
+/// 用登录响应解析结果构造身份（账号/游客通用）。
+pub fn identity_from_reply(reply: &DuocaiLoginReply, apns: &str, kind: &str) -> DuocaiIdentity {
+    let device_uuid = device_by_apns(apns)
+        .map(|d| d.uuid.to_string())
+        .unwrap_or_default();
+    finish_identity(
+        reply.jwt.clone(),
+        reply.user_id.clone(),
+        &device_uuid,
+        apns,
+        reply.biz_token.clone(),
+        kind,
+        normalize_mobile(&reply.mobile),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_identity(
+    jwt: String,
+    uid_hint: String,
+    device_uuid: &str,
+    apns: &str,
+    biz_token: String,
+    kind: &str,
+    mobile: String,
+) -> DuocaiIdentity {
     let parsed = uid_from_jwt(&jwt);
-    let user_id = if parsed.is_empty() {
-        DUOCAI_DEFAULT_UID.to_string()
-    } else {
+    let user_id = if !uid_hint.is_empty() {
+        uid_hint
+    } else if !parsed.is_empty() {
         parsed
+    } else {
+        DUOCAI_DEFAULT_UID.to_string()
     };
     DuocaiIdentity {
         jwt,
-        apns: super::env_param("DUOCAI_APNS", APNS_CONST),
+        apns: apns.to_string(),
         user_id,
+        biz_token,
+        kind: kind.to_string(),
+        device_uuid: device_uuid.to_string(),
+        mobile,
     }
 }
 
@@ -728,8 +1130,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn body_is_280_bytes() {
-        assert_eq!(build_body(DEVICE_UUID).len(), 280);
+    fn body_is_280_bytes_for_all_pool_devices() {
+        for dev in DEVICE_POOL {
+            assert_eq!(build_body(dev).len(), 280, "device {}", dev.uuid);
+        }
+    }
+
+    #[test]
+    fn device_pool_is_well_formed() {
+        assert_eq!(DEVICE_POOL.len(), 3);
+        for (i, dev) in DEVICE_POOL.iter().enumerate() {
+            assert_eq!(dev.uuid.len(), 36);
+            assert_eq!(dev.apns.len(), 64);
+            assert_eq!(device_by_apns(dev.apns).map(|d| d.uuid), Some(dev.uuid));
+            assert_eq!(device_by_uuid(dev.uuid).map(|d| d.apns), Some(dev.apns));
+            assert_eq!(device_at(i).map(|d| d.apns), Some(dev.apns));
+            // 动态算法必须逐字节复现实测设备对的 apns
+            assert_eq!(apns_for(dev.uuid).unwrap(), dev.apns, "uuid {}", dev.uuid);
+        }
+        assert!(device_at(3).is_none());
+        assert!(device_by_apns("nope").is_none());
+    }
+
+    #[test]
+    fn apns_for_random_uuid_is_64_chars() {
+        let uuid = "12345678-1234-1234-1234-1234567890ab";
+        let apns = apns_for(uuid).unwrap();
+        assert_eq!(apns.len(), 64);
+        assert_ne!(
+            apns,
+            apns_for("87654321-4321-4321-4321-ba0987654321").unwrap()
+        );
+        assert!(apns_for("   ").is_err());
+        let (u, a) = device_with_uuid(uuid).unwrap();
+        assert_eq!(u, uuid);
+        assert_eq!(a, apns);
     }
 
     #[test]
@@ -739,6 +1174,86 @@ mod tests {
             generate_client_token(DEVICE_UUID)
         );
         assert_eq!(generate_client_token(DEVICE_UUID).len(), 32);
+    }
+
+    #[test]
+    fn uid_from_login_response_extracts_install_id() {
+        use crate::kiwi::pb::{pb_bytes, pb_string};
+        let data = pb_string(2, "161251314");
+        let body = pb_bytes(4, &data);
+        let raw = pb_bytes(2, &body);
+        assert_eq!(
+            parse_login_reply(&raw)
+                .map(|r| r.user_id)
+                .unwrap_or_default(),
+            "161251314"
+        );
+    }
+
+    #[test]
+    fn parse_login_reply_extracts_account_fields() {
+        use crate::kiwi::pb::{pb_bytes, pb_int, pb_string};
+        let mut user = Vec::new();
+        user.extend_from_slice(&pb_int(1, 759_312_602));
+        user.extend_from_slice(&pb_string(2, "379656301"));
+        user.extend_from_slice(&pb_string(3, "8619205268671"));
+        user.extend_from_slice(&pb_string(5, DEVICE_POOL[1].uuid));
+        user.extend_from_slice(&pb_string(7, "爆炒果汁_nwseob"));
+        let mut data = Vec::new();
+        data.extend_from_slice(&pb_string(2, "d74964254e9bca3b6bd344709781d534"));
+        data.extend_from_slice(&pb_string(3, "eyJhbGciOiJkaXIi.abc.def.ghi.extra"));
+        data.extend_from_slice(&pb_bytes(4, &user));
+        let raw = pb_bytes(2, &data);
+        assert!(valid_reply(&raw));
+        let r = parse_login_reply(&raw).unwrap();
+        assert_eq!(r.error, None);
+        assert_eq!(r.biz_token, "d74964254e9bca3b6bd344709781d534");
+        assert_eq!(r.jwt, "eyJhbGciOiJkaXIi.abc.def.ghi.extra");
+        assert_eq!(r.user_id, "379656301");
+        assert_eq!(r.user_id_num, Some(759_312_602));
+        assert_eq!(r.mobile, "8619205268671");
+        assert_eq!(r.device_uuid, DEVICE_POOL[1].uuid);
+        assert_eq!(r.nickname, "爆炒果汁_nwseob");
+    }
+
+    #[test]
+    fn valid_reply_rejects_garbage() {
+        assert!(!valid_reply(b""));
+        assert!(!valid_reply(b"\xff\xff\xff"));
+        assert!(!valid_reply(b"\x08\x01garbage"));
+        // 合法但首字段不是 1/2（Reply 只认 error/data）
+        assert!(!valid_reply(b"\x18\x01"));
+    }
+
+    #[test]
+    fn finish_identity_prefers_hint_over_default() {
+        let id = finish_identity(
+            "eyJ.eyJ.sig".to_string(),
+            "161251314".to_string(),
+            DEVICE_UUID,
+            APNS_CONST,
+            "biz".to_string(),
+            "guest",
+            String::new(),
+        );
+        assert_eq!(id.user_id, "161251314");
+        assert_eq!(id.apns, APNS_CONST);
+        assert_eq!(id.device_uuid, DEVICE_UUID);
+        assert_eq!(id.biz_token, "biz");
+        assert_eq!(id.kind, "guest");
+        let id2 = finish_identity(
+            "eyJ.eyJ.sig".to_string(),
+            "987654".to_string(),
+            DEVICE_POOL[1].uuid,
+            DEVICE_POOL[1].apns,
+            String::new(),
+            "member",
+            "19205268671".to_string(),
+        );
+        assert_eq!(id2.user_id, "987654");
+        assert_eq!(id2.apns, DEVICE_POOL[1].apns);
+        assert_eq!(id2.device_uuid, DEVICE_POOL[1].uuid);
+        assert_eq!(id2.kind, "member");
     }
 
     #[test]

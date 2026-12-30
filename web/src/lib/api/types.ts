@@ -185,6 +185,8 @@ export interface PlatformAccountSnapshot {
   kind: string
   label: string
   detail: string
+  /** 已登录账号手机号（仅手机号登录平台且已持久化时非空）。 */
+  mobile?: string
   net_fail: boolean
   /** 会员到期时间原文（仅会员态且平台提供时非空）。 */
   member_expire_at?: string

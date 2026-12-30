@@ -267,7 +267,17 @@ pub fn sign_cached(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("agora_token.json");
-    let key = format!("{channel}|{uid}");
+    // uid 为空时用身份里的 user_id 参与 key：身份迁移/换 uid 后不能命中旧身份的同频道缓存。
+    let identity_for_key = if uid.is_empty() {
+        Some(load_identity(&identity_path)?)
+    } else {
+        None
+    };
+    let effective_uid = identity_for_key
+        .as_ref()
+        .map(|i| i.user_id.as_str())
+        .unwrap_or(uid);
+    let key = format!("{channel}|{effective_uid}");
     let now = unix_now();
 
     {
@@ -281,7 +291,10 @@ pub fn sign_cached(
         }
     }
 
-    let identity = load_identity(&identity_path)?;
+    let identity = match identity_for_key {
+        Some(i) => i,
+        None => load_identity(&identity_path)?,
+    };
     let cred = Signer::new(identity, timeout).sign(channel, uid)?;
     tracing::info!(channel, "agora token 已签发并落盘缓存");
 
@@ -311,7 +324,15 @@ pub fn invalidate_cached(identity_file: &str, channel: &str, uid: &str) {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("agora_token.json");
-    let key = format!("{channel}|{uid}");
+    // 与 `sign_cached` 一致：uid 为空时用身份里的 user_id 组 key。
+    let effective_uid = if uid.is_empty() {
+        load_identity(&identity_path)
+            .map(|i| i.user_id)
+            .unwrap_or_default()
+    } else {
+        uid.to_string()
+    };
+    let key = format!("{channel}|{effective_uid}");
     let mut state = lock_cache();
     load_disk(&cache_path, &mut state);
     if state.entries.remove(&(cache_path.clone(), key)).is_some() {

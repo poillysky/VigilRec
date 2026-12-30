@@ -155,6 +155,30 @@ pub trait PlatformOps: Send + Sync {
     ) -> Result<vigilrec_sources::platform_ops::LoginOutcome, ApiError> {
         Err(ApiError::unavailable("录制引擎"))
     }
+
+    async fn platform_account_new_device(
+        &self,
+        _platform: &str,
+    ) -> Result<vigilrec_sources::platform_ops::LoginOutcome, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    async fn platform_account_sms_code(
+        &self,
+        _platform: &str,
+        _mobile: &str,
+    ) -> Result<vigilrec_sources::platform_ops::LoginOutcome, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
+    async fn platform_account_login_code(
+        &self,
+        _platform: &str,
+        _mobile: &str,
+        _code: &str,
+    ) -> Result<vigilrec_sources::platform_ops::LoginOutcome, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
 }
 
 /// 后处理接缝。

@@ -251,6 +251,17 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
   const [panel, setPanel] = useState<PanelKey>('common')
   const [agora, setAgora] = useState<AgoraSignTestResult | null>(null)
   const [testingSign, setTestingSign] = useState(false)
+  // 手机验证码登录（无账号密码表单的平台，如多彩）
+  const [smsMobile, setSmsMobile] = useState('')
+  const [smsCode, setSmsCode] = useState('')
+  const [smsSending, setSmsSending] = useState(false)
+  const [smsCooldown, setSmsCooldown] = useState(0)
+
+  useEffect(() => {
+    if (smsCooldown <= 0) return
+    const t = setTimeout(() => setSmsCooldown((n) => n - 1), 1000)
+    return () => clearTimeout(t)
+  }, [smsCooldown])
 
   useEffect(() => {
     void refreshConfig().catch(() => undefined)
@@ -265,6 +276,9 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
         if (!cancelled) {
           setAccountState({ platform: platformId, snapshot: s })
           setAuthFailedState(null)
+          // 账号已登录时，把该平台账号手机号回填到短信登录输入框。
+          const mobile = s.mobile?.trim()
+          if (s.kind === 'member' && mobile) setSmsMobile(mobile)
         }
       })
       .catch(() => {
@@ -276,6 +290,7 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
   }, [platformId, authTick])
 
   const account = accountState?.platform === platformId ? accountState.snapshot : null
+  const credentialLogin = platform?.auth?.credential ?? account?.credential_login ?? false
   const authState =
     authFailedState === platformId
       ? '检查失败'
@@ -287,16 +302,17 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
   // 会员权益紧随「账号已登录」显示（未开通/到期/剩余天数都在同一个状态后缀里）。
   const memberDays = account?.member_days ?? 0
   const memberState =
-    account?.kind === 'member'
+    account?.kind === 'member' && credentialLogin
       ? memberDays > 0
         ? `会员剩余 ${memberDays} 天`
         : account.member_expire_at
           ? `会员到期 ${account.member_expire_at}`
           : '未开通会员'
       : ''
-  // 账号登录 / 游客登录都展示剩余观影次数（服务端 view_times，会员免次）。
+  // 仅账号密码登录平台（如鲍鱼）展示剩余观影次数（服务端 view_times，会员免次）；
+  // 多彩等手机验证码/游客平台无观影次数概念，不能显示「剩余 0 次」。
   const viewState =
-    account && (account.kind === 'member' || account.kind === 'guest')
+    account && credentialLogin && (account.kind === 'member' || account.kind === 'guest')
       ? account.is_vip
         ? '剩余不限'
         : `剩余 ${account.view_times ?? 0} 次`
@@ -418,6 +434,76 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
     }
   }
 
+  /** 手动换新机：随机新设备号游客登录并切换持久身份。 */
+  async function rotateDevice(): Promise<void> {
+    setBusy(true)
+    try {
+      const r = await api.platformNewDevice(platformId)
+      if (r.ok) {
+        toast(r.message || '已切换新机', 'success')
+        setSmsMobile('')
+        setSmsCode('')
+        setSmsCooldown(0)
+        await refreshPlatforms()
+        await refreshConfig().catch(() => undefined)
+      } else toast(r.message || '换新机失败', 'error')
+      setAuthTick((n) => n + 1)
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 发登录短信验证码（手机验证码登录平台）。 */
+  async function sendSms(): Promise<void> {
+    const mobile = smsMobile.trim()
+    if (!/^1\d{10}$/.test(mobile)) {
+      toast('请输入 11 位手机号', 'error')
+      return
+    }
+    setSmsSending(true)
+    try {
+      const r = await api.platformSms(platformId, mobile)
+      if (r.ok) {
+        toast(r.message || '验证码已发送', 'success')
+        setSmsCooldown(60)
+      } else toast(r.message || '发送失败', 'error')
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      setSmsSending(false)
+    }
+  }
+
+  /** 手机号+验证码账号登录。 */
+  async function loginBySms(): Promise<void> {
+    const mobile = smsMobile.trim()
+    const code = smsCode.trim()
+    if (!/^1\d{10}$/.test(mobile)) {
+      toast('请输入 11 位手机号', 'error')
+      return
+    }
+    if (!code) {
+      toast('请输入验证码', 'error')
+      return
+    }
+    setBusy(true)
+    try {
+      const r = await api.platformLoginCode(platformId, mobile, code)
+      if (r.ok) {
+        toast(r.message || '登录成功', 'success')
+        await refreshPlatforms()
+        await refreshConfig().catch(() => undefined)
+      } else toast(r.message || '登录失败', 'error')
+      setAuthTick((n) => n + 1)
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const rawFields = platform?.fields ?? []
   const fields = rawFields.filter((f: PlatformField) => f.key !== 'mouflon_keys')
   const hasMouflon = rawFields.some((f) => f.key === 'mouflon_keys')
@@ -465,6 +551,8 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
     guestSupported
   /** 仅游客平台（如多彩）：账号登录先按统一卡片占位，后续接入。 */
   const loginPlaceholder = guestSupported && !loginSupported && accountFields.length === 0
+  /** 无账号密码表单、走手机验证码登录的平台（如多彩）。 */
+  const codeLogin = loginSupported && !credentialLogin
 
   function renderField(f: PlatformField, i: number) {
     const secret = f.secret || f.key === 'password' || f.key === 'cookie'
@@ -687,9 +775,9 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
               </div>
             </div>
 
-            {/* 统一模板 · 用户名密码登录卡片 */}
+            {/* 统一模板 · 账号登录卡片（用户名密码 / 手机验证码） */}
             <div>
-              <div className="ios-group-title">用户名密码登录</div>
+              <div className="ios-group-title">{codeLogin ? '账号登录' : '用户名密码登录'}</div>
               <div className="ios-group">
                 {supportsPassword ? (
                   <>
@@ -732,6 +820,58 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
                     {accountFields.map((f, i) =>
                       renderField(f, i + (platform?.capabilities?.login ? 1 : 0)),
                     )}
+                    {codeLogin && (
+                      <>
+                        <div className="mx-4 h-px bg-[var(--hairline)]" />
+                        <div className="px-4 py-2.5">
+                          <div className="mb-1 text-[12px] text-[var(--mute)]">手机号</div>
+                          <input
+                            type="tel"
+                            inputMode="numeric"
+                            value={smsMobile}
+                            onChange={(e) =>
+                              setSmsMobile(e.target.value.replace(/\D/g, '').slice(0, 11))
+                            }
+                            placeholder="请输入 11 位手机号"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            className="w-full rounded-[10px] bg-[var(--ios-fill)] px-3 py-2 font-mono text-[13px] text-[var(--ink)] outline-none"
+                          />
+                        </div>
+                        <div className="mx-4 h-px bg-[var(--hairline)]" />
+                        <div className="px-4 py-2.5">
+                          <div className="mb-1 flex items-center justify-between">
+                            <span className="text-[12px] text-[var(--mute)]">验证码</span>
+                            <button
+                              type="button"
+                              disabled={smsSending || smsCooldown > 0}
+                              onClick={() => void sendSms()}
+                              className="text-[12px] font-medium text-[var(--brand)] disabled:opacity-50"
+                            >
+                              {smsSending
+                                ? '发送中…'
+                                : smsCooldown > 0
+                                  ? `${smsCooldown}s 后重发`
+                                  : '获取验证码'}
+                            </button>
+                          </div>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={smsCode}
+                            onChange={(e) =>
+                              setSmsCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                            }
+                            placeholder="请输入短信验证码"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            className="w-full rounded-[10px] bg-[var(--ios-fill)] px-3 py-2 font-mono text-[13px] text-[var(--ink)] outline-none"
+                          />
+                        </div>
+                      </>
+                    )}
                     {(loginSupported || guestSupported) && (
                       <>
                         <div className="mx-4 h-px bg-[var(--hairline)]" />
@@ -740,7 +880,7 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() => void login()}
+                              onClick={() => void (codeLogin ? loginBySms() : login())}
                               className="h-10 flex-1 rounded-[10px] bg-[var(--brand)] text-[15px] font-semibold text-white disabled:opacity-50"
                             >
                               {busy ? '登录中…' : '账号登录'}
@@ -764,6 +904,16 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
                               className="h-10 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[15px] font-medium text-[var(--ink)] disabled:opacity-50"
                             >
                               {busy ? '登录中…' : '游客登录'}
+                            </button>
+                          )}
+                          {codeLogin && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void rotateDevice()}
+                              className="h-10 flex-1 rounded-[10px] bg-[var(--ios-fill)] text-[15px] font-medium text-[var(--ink)] disabled:opacity-50"
+                            >
+                              {busy ? '切换中…' : '换新机'}
                             </button>
                           )}
                         </div>

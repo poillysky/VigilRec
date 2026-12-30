@@ -58,6 +58,10 @@ mod tests {
             jwt: "j".into(),
             apns: "a".into(),
             user_id: "1".into(),
+            biz_token: String::new(),
+            kind: "guest".into(),
+            device_uuid: String::new(),
+            mobile: String::new(),
         };
         assert!(raw_biz_call(&id, "  ", b"", None, None, 3, Duration::from_secs(1)).is_err());
     }
