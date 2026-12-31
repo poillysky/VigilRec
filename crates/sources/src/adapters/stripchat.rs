@@ -198,14 +198,101 @@ fn sc_base_headers(ctx: &AdapterCtx, referer: String) -> Vec<(String, String)> {
         ("accept".into(), "application/json, text/plain, */*".into()),
     ];
     if let Some(pc) = ctx.platform_cfg() {
-        if !pc.cookie.is_empty() {
-            h.push(("cookie".into(), pc.cookie.clone()));
+        // cookie 支持多行（每行一个账号，`#`/`;` 开头注释忽略）；单次请求只带首个账号，
+        // 避免把多行 cookie 原样拼进请求头导致非法头/校验失败。
+        if let Some(cookie) = parse_cookie_lines(&pc.cookie).into_iter().next() {
+            h.push(("cookie".into(), cookie));
         }
         if !pc.language.is_empty() {
             h.push(("accept-language".into(), pc.language.clone()));
         }
     }
     h
+}
+
+/// 解析配置里的多账号 Cookie：每行一条完整 Cookie 串，忽略空行与 `#`/`;` 注释行
+/// （对齐 `refs/XhRec` `users.txt` 加载口径）。
+pub fn parse_cookie_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'))
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// 单个 Cookie 账号校验结果（不含 Cookie 值，凭据不出后端）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StripchatCookieAccount {
+    pub index: usize,
+    pub user_id: String,
+    pub username: String,
+    pub coins: i64,
+    pub valid: bool,
+    pub error: String,
+}
+
+/// 逐条校验 Stripchat Cookie 并检测账号余额。
+///
+/// 对齐 `refs/XhRec` `ApiClient.getUserFromCookie`：用各自 Cookie 调
+/// `GET /api/front/v3/config/initial`，从 `initial.client.user` 取
+/// `id` / `username` / `tokens`（余额）。逐条隔离错误，不因一条坏 Cookie 中断。
+pub async fn check_cookies(ctx: &AdapterCtx) -> Result<Vec<StripchatCookieAccount>, SourceError> {
+    let cookies = ctx
+        .platform_cfg()
+        .map(|pc| parse_cookie_lines(&pc.cookie))
+        .unwrap_or_default();
+    let path = "api/front/v3/config/initial";
+    let url = format!("{}/{}", sc_host(ctx), path);
+    let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
+    let mut out = Vec::with_capacity(cookies.len());
+    for (index, cookie) in cookies.into_iter().enumerate() {
+        let mut headers = sc_api_headers(ctx, path);
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        headers.push(("cookie".into(), cookie));
+        let mut acc = StripchatCookieAccount {
+            index,
+            ..Default::default()
+        };
+        match api.get(&url, &headers).await {
+            Ok(resp) if resp.is_success() => match parse_initial_user(&resp.body) {
+                Ok((id, username, coins)) => {
+                    acc.user_id = id;
+                    acc.username = username;
+                    acc.coins = coins;
+                    acc.valid = true;
+                }
+                Err(e) => acc.error = e,
+            },
+            Ok(resp) => acc.error = format!("HTTP {}", resp.status),
+            Err(e) => acc.error = format!("网络失败: {e}"),
+        }
+        out.push(acc);
+    }
+    Ok(out)
+}
+
+fn json_id(v: &serde_json::Value) -> String {
+    v.as_i64()
+        .map(|n| n.to_string())
+        .or_else(|| v.as_str().map(ToString::to_string))
+        .unwrap_or_default()
+}
+
+/// 解析 `/api/front/v3/config/initial`：取 `initial.client.user.{id,username,tokens}`。
+fn parse_initial_user(body: &[u8]) -> Result<(String, String, i64), String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("响应解析失败: {e}"))?;
+    let user = &v["initial"]["client"]["user"];
+    let id = json_id(&user["id"]);
+    let username = user["username"].as_str().unwrap_or("").to_string();
+    let coins = user["tokens"]
+        .as_i64()
+        .or_else(|| user["tokens"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0);
+    if id.is_empty() || username.trim().is_empty() {
+        return Err("Cookie 未登录或已失效".into());
+    }
+    Ok((id, username, coins))
 }
 
 // ===== 接口结构 =====
@@ -2188,6 +2275,30 @@ mod tests {
         assert!(Stripchat::list_rooms(&ctx, "bogus", "", "", 0, 0)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn parse_cookie_lines_skips_blank_and_comments() {
+        let raw = "\n# comment\n; note\nsession=aaa; foo=1\n\n  session=bbb; bar=2  \n";
+        assert_eq!(
+            parse_cookie_lines(raw),
+            vec!["session=aaa; foo=1", "session=bbb; bar=2"]
+        );
+        assert!(parse_cookie_lines("  \n# only\n;c\n").is_empty());
+    }
+
+    #[test]
+    fn parse_initial_user_reads_profile_and_balance() {
+        let ok = br#"{"initial":{"client":{"user":{"id":12345,"username":"alice","tokens":321}}}}"#;
+        assert_eq!(
+            parse_initial_user(ok).unwrap(),
+            ("12345".to_string(), "alice".to_string(), 321)
+        );
+        let guest = br#"{"initial":{"client":{"user":{"id":0,"username":"","tokens":0}}}}"#;
+        assert!(parse_initial_user(guest).is_err());
+        let no_user = br#"{"initial":{"client":{"user":null}}}"#;
+        assert!(parse_initial_user(no_user).is_err());
+        assert!(parse_initial_user(b"not-json").is_err());
     }
 
     #[test]

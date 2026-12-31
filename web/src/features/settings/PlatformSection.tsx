@@ -7,6 +7,7 @@ import type {
   AgoraSignTestResult,
   Platform,
   PlatformAccountSnapshot,
+  PlatformCookieCheckOutcome,
   PlatformField,
 } from '@/lib/api/types'
 import { useAppStore } from '@/lib/stores/app'
@@ -256,6 +257,8 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
   const [smsCode, setSmsCode] = useState('')
   const [smsSending, setSmsSending] = useState(false)
   const [smsCooldown, setSmsCooldown] = useState(0)
+  const [cookieChecking, setCookieChecking] = useState(false)
+  const [cookieResult, setCookieResult] = useState<PlatformCookieCheckOutcome | null>(null)
 
   useEffect(() => {
     if (smsCooldown <= 0) return
@@ -455,6 +458,21 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
     }
   }
 
+  /** 多账号 Cookie 校验 + 余额检测。 */
+  async function checkCookies(): Promise<void> {
+    setCookieChecking(true)
+    try {
+      const r = await api.platformCookieCheck(platformId)
+      setCookieResult(r)
+      if (r.ok) toast(r.message || 'Cookie 校验完成', 'success')
+      else toast(r.message || 'Cookie 校验失败', 'error')
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      setCookieChecking(false)
+    }
+  }
+
   /** 发登录短信验证码（手机验证码登录平台）。 */
   async function sendSms(): Promise<void> {
     const mobile = smsMobile.trim()
@@ -509,6 +527,7 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
   const hasMouflon = rawFields.some((f) => f.key === 'mouflon_keys')
   const hasSubProxy = platform?.ui_features?.includes('sub_proxy') ?? false
   const hasKiwi = platform?.ui_features?.includes('kiwi_gateway') ?? false
+  const hasCookieCheck = platform?.ui_features?.includes('cookie_check') ?? false
   const sectionOf = (f: PlatformField): string => f.section || 'extension'
   const ORDER = [
     'username',
@@ -937,6 +956,59 @@ export function PlatformEditor({ platformId, onBack }: { platformId: string; onB
                       value={valueOf('cookie').trim() ? '已保存' : '未保存'}
                     />
                     {cookieFields.map((f, i) => renderField(f, i + 1))}
+                    {hasCookieCheck && (
+                      <>
+                        <div className="mx-4 h-px bg-[var(--hairline)]" />
+                        <div className="px-4 py-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-[12px] text-[var(--mute)]">
+                                多账号 Cookie（每行一个，可 # 注释）
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={cookieChecking}
+                              onClick={() => void checkCookies()}
+                              className="shrink-0 text-[12px] font-medium text-[var(--brand)] disabled:opacity-50"
+                            >
+                              {cookieChecking ? '检测中…' : '检测 Cookie / 余额'}
+                            </button>
+                          </div>
+                          {cookieResult && (
+                            <div className="mt-2 space-y-1.5">
+                              <div className="text-[12px] text-[var(--mute)]">
+                                {cookieResult.message}
+                              </div>
+                              {cookieResult.accounts.map((a) => (
+                                <div
+                                  key={a.index}
+                                  className="flex items-center justify-between gap-3 rounded-[8px] bg-[var(--ios-fill)] px-3 py-2 text-[12px]"
+                                >
+                                  {a.valid ? (
+                                    <>
+                                      <span className="min-w-0 truncate text-[var(--ink)]">
+                                        {a.username}
+                                        <span className="ml-1.5 font-mono text-[11px] text-[var(--mute)]">
+                                          ID {a.user_id}
+                                        </span>
+                                      </span>
+                                      <span className="shrink-0 font-mono text-emerald-600">
+                                        余额 {a.coins}
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <span className="min-w-0 truncate text-amber-600">
+                                      #{a.index + 1} {a.error || 'Cookie 无效'}
+                                    </span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </>
                 ) : (
                   <div className="px-4 py-4 text-[14px] text-[var(--mute)]">暂未支持</div>

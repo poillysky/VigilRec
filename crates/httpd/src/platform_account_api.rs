@@ -11,7 +11,7 @@ use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
-use vigilrec_sources::platform_ops::{AccountSnapshot, LoginOutcome};
+use vigilrec_sources::platform_ops::{AccountSnapshot, CookieCheckOutcome, LoginOutcome};
 
 use crate::app::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -23,6 +23,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/platforms/{id}/login", post(login))
         .route("/api/platforms/{id}/guest", post(guest))
         .route("/api/platforms/{id}/new-device", post(new_device))
+        .route("/api/platforms/{id}/cookie-check", post(cookie_check))
         .route("/api/platforms/{id}/sms", post(sms))
 }
 
@@ -132,6 +133,16 @@ async fn new_device(
     Ok(Json(out))
 }
 
+/// 逐条校验 Cookie 并检测多账号余额：`POST /api/platforms/{id}/cookie-check`。
+async fn cookie_check(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<CookieCheckOutcome>> {
+    let platform = normalize_platform(&id)?;
+    let out = st.platform.platform_cookie_check(&platform).await?;
+    Ok(Json(out))
+}
+
 async fn sms(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -174,6 +185,7 @@ mod tests {
         assert!(src.contains("/api/platforms/{id}/login"));
         assert!(src.contains("/api/platforms/{id}/guest"));
         assert!(src.contains("/api/platforms/{id}/new-device"));
+        assert!(src.contains("/api/platforms/{id}/cookie-check"));
         assert!(src.contains("/api/platforms/{id}/sms"));
     }
 }

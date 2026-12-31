@@ -143,7 +143,7 @@ export function FilesScreen() {
         if (out.archive_root) setArchiveRoot(out.archive_root)
         if (out.staging_roots?.length) setStagingRoots(out.staging_roots)
         const nextEntries = out.entries
-          .filter((e) => !e.name.startsWith('.') && !e.name.endsWith('.idx'))
+          .filter((e) => !e.name.startsWith('.'))
           .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
         const changed = !sameEntries(entriesRef.current, nextEntries)
         if (changed) {
@@ -208,7 +208,7 @@ export function FilesScreen() {
         if (!ar && sr.length === 0) {
           setCurrentPath(out.path)
           const nextEntries = out.entries
-            .filter((e) => !e.name.startsWith('.') && !e.name.endsWith('.idx'))
+            .filter((e) => !e.name.startsWith('.'))
             .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
           entriesRef.current = nextEntries
           setEntries(nextEntries)

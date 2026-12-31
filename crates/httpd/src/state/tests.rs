@@ -795,6 +795,23 @@ fn snapshot_masks_credentials_and_limits_events() {
 }
 
 #[test]
+fn platform_view_counts_active_identity_as_configured() {
+    let mut p = vigilrec_config::PlatformConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(!PlatformView::from_config("duocai", &p).has_credential);
+    p.extra.insert(
+        vigilrec_config::PlatformConfig::ACTIVE_IDENTITY_KEY.to_string(),
+        "member".to_string(),
+    );
+    assert!(
+        PlatformView::from_config("duocai", &p).has_credential,
+        "短信/游客登录写入 active_identity 后不能再显示未配置"
+    );
+}
+
+#[test]
 fn snapshot_without_bus_is_empty_events() {
     let cfg = cfg_with_rooms();
     let snap = build_snapshot(&cfg, None, 0);

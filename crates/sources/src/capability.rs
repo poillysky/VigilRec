@@ -712,6 +712,7 @@ pub fn builtin_matrix() -> Vec<PlatformCapability> {
             ("trans", "跨性别"),
             ("men", "男生"),
         ])
+        .with_ui_features(&["cookie_check"])
         .with_capabilities(PlatformCapabilities {
             room_list: true,
             candidate_search: true,

@@ -32,6 +32,7 @@ import type {
   LoadResponse,
   Notification,
   PlatformAccountSnapshot,
+  PlatformCookieCheckOutcome,
   PlatformLoginOutcome,
   PlatformList,
   PlatformPluginUpdateResponse,
@@ -234,6 +235,12 @@ export const api = {
   /** 手动换新机：生成随机新设备号并切换游客身份（目前仅多彩支持）。 */
   platformNewDevice: (id: string) =>
     request<PlatformLoginOutcome>('POST', `/api/platforms/${encodeURIComponent(id)}/new-device`),
+  /** 多账号 Cookie 校验与余额检测（目前 stripchat 支持）。 */
+  platformCookieCheck: (id: string) =>
+    request<PlatformCookieCheckOutcome>(
+      'POST',
+      `/api/platforms/${encodeURIComponent(id)}/cookie-check`,
+    ),
   mouflon: () => request<MouflonView>('GET', '/api/mouflon'),
   mouflonKeys: () => request<MouflonKey[]>('GET', '/api/mouflon/keys'),
   mouflonAddKey: (pkey: string, pdkey?: string, keystream?: string) =>

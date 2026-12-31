@@ -204,6 +204,23 @@ export interface PlatformLoginOutcome {
   message: string
 }
 
+/** 单个 Cookie 账号校验/余额结果（不含 Cookie 原值）。 */
+export interface PlatformCookieAccountInfo {
+  index: number
+  user_id: string
+  username: string
+  coins: number
+  valid: boolean
+  error: string
+}
+
+/** 多账号 Cookie 校验结果。 */
+export interface PlatformCookieCheckOutcome {
+  ok: boolean
+  message: string
+  accounts: PlatformCookieAccountInfo[]
+}
+
 export interface PlatformField {
   key: string
   type: string

@@ -171,6 +171,13 @@ pub trait PlatformOps: Send + Sync {
         Err(ApiError::unavailable("录制引擎"))
     }
 
+    async fn platform_cookie_check(
+        &self,
+        _platform: &str,
+    ) -> Result<vigilrec_sources::platform_ops::CookieCheckOutcome, ApiError> {
+        Err(ApiError::unavailable("录制引擎"))
+    }
+
     async fn platform_account_login_code(
         &self,
         _platform: &str,

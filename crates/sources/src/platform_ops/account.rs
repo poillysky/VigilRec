@@ -1,4 +1,4 @@
-use super::{AccountSnapshot, LoginOutcome};
+use super::{AccountSnapshot, CookieAccountInfo, CookieCheckOutcome, LoginOutcome};
 use crate::adapter::AdapterCtx;
 use crate::adapters::baoyu::{Baoyu, TokenState};
 use crate::adapters::duocai;
@@ -222,6 +222,43 @@ pub async fn account_new_device(
         }
         _ => Err(SourceError::Unsupported(format!(
             "平台 {platform} 不支持换新机"
+        ))),
+    }
+}
+
+/// 逐条校验多账号 Cookie 并检测余额（目前 stripchat 支持）。
+pub async fn account_cookie_check(
+    ctx: &AdapterCtx,
+    platform: &str,
+) -> Result<CookieCheckOutcome, SourceError> {
+    match platform {
+        "stripchat" => {
+            let accounts = crate::adapters::stripchat::check_cookies(ctx).await?;
+            let total = accounts.len();
+            let valid = accounts.iter().filter(|a| a.valid).count();
+            let message = if total == 0 {
+                "未配置 Cookie".to_string()
+            } else {
+                format!("校验完成：有效 {valid} / 共 {total}")
+            };
+            Ok(CookieCheckOutcome {
+                ok: valid > 0,
+                message,
+                accounts: accounts
+                    .into_iter()
+                    .map(|a| CookieAccountInfo {
+                        index: a.index,
+                        user_id: a.user_id,
+                        username: a.username,
+                        coins: a.coins,
+                        valid: a.valid,
+                        error: a.error,
+                    })
+                    .collect(),
+            })
+        }
+        _ => Err(SourceError::Unsupported(format!(
+            "平台 {platform} 不支持 Cookie 检测"
         ))),
     }
 }

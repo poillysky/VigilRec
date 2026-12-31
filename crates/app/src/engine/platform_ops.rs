@@ -84,6 +84,16 @@ impl vigilrec_httpd::PlatformOps for Engine {
             .map_err(op_error)
     }
 
+    async fn platform_cookie_check(
+        &self,
+        platform: &str,
+    ) -> Result<vigilrec_sources::platform_ops::CookieCheckOutcome, ApiError> {
+        let ctx = self.platform_ctx(platform)?;
+        vigilrec_sources::platform_ops::account_cookie_check(&ctx, platform)
+            .await
+            .map_err(op_error)
+    }
+
     async fn platform_account_login_code(
         &self,
         platform: &str,

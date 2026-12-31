@@ -18,8 +18,8 @@ mod options;
 mod precheck;
 
 pub use account::{
-    account_guest, account_login, account_login_code, account_new_device, account_sms_code,
-    account_state,
+    account_cookie_check, account_guest, account_login, account_login_code, account_new_device,
+    account_sms_code, account_state,
 };
 pub use candidates::candidates;
 pub use options::options;
@@ -62,4 +62,23 @@ pub struct AccountSnapshot {
 pub struct LoginOutcome {
     pub ok: bool,
     pub message: String,
+}
+
+/// 单个 Cookie 账号的校验/余额信息（不回传 Cookie 原值）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CookieAccountInfo {
+    pub index: usize,
+    pub user_id: String,
+    pub username: String,
+    pub coins: i64,
+    pub valid: bool,
+    pub error: String,
+}
+
+/// Cookie 多账号校验结果。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CookieCheckOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub accounts: Vec<CookieAccountInfo>,
 }

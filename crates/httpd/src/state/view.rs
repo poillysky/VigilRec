@@ -53,7 +53,8 @@ pub struct PlatformView {
 }
 
 impl PlatformView {
-    /// 从配置构造；`has_credential` 判据是「用户名/密码/cookie 任一非空」。
+    /// 从配置构造；`has_credential` 判据是「用户名/密码/cookie 任一非空」，
+    /// 或平台已通过协议登录写入身份选择（`extra.active_identity`，如多彩短信登录/游客登录）。
     pub fn from_config(id: &str, cfg: &vigilrec_config::PlatformConfig) -> Self {
         Self {
             id: id.to_string(),
@@ -61,7 +62,8 @@ impl PlatformView {
             use_proxy: cfg.use_proxy,
             has_credential: !cfg.username.trim().is_empty()
                 || !cfg.password.trim().is_empty()
-                || !cfg.cookie.trim().is_empty(),
+                || !cfg.cookie.trim().is_empty()
+                || cfg.active_identity().is_some(),
             preferred_codec: cfg.preferred_codec.clone(),
         }
     }
