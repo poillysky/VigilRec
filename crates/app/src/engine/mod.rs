@@ -591,6 +591,14 @@ impl Engine {
                 context = %err.context,
                 "平台报在播但暂未取到流，按可恢复状态冷却重试"
             );
+        } else if end.metric_code.as_str() == "merge_failed" {
+            tracing::warn!(
+                layer = err.layer.as_str(),
+                code = err.code,
+                retryable = err.retryable,
+                context = %err.context,
+                "分片合并失败，保留 staging 分片待重试"
+            );
         } else {
             tracing::error!(
                 layer = err.layer.as_str(),

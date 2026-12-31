@@ -1291,15 +1291,18 @@ impl Engine {
                     }
                     failed += 1;
                     self.record_layer_failure(&StreamEnd::archive(
-                        MediaEnd::Fatal,
+                        MediaEnd::Transient,
                         "merge_failed",
                         format!("第 {} 组：{e}", i + 1),
                     ));
                     if !sealed_only {
                         self.alert(
-                            AlertKind::PermanentError,
+                            AlertKind::RoomBackoff,
                             room_id,
-                            &format!("{host} 第 {} 组分片合并失败（分片已保留）：{e}", i + 1),
+                            &format!(
+                                "{host} 第 {} 组分片合并失败（分片已保留，稍后重试）：{e}",
+                                i + 1
+                            ),
                         )
                         .await;
                     }
@@ -1322,15 +1325,18 @@ impl Engine {
                     }
                     failed += 1;
                     self.record_layer_failure(&StreamEnd::archive(
-                        MediaEnd::Fatal,
+                        MediaEnd::Transient,
                         "merge_failed",
                         format!("第 {} 组合并任务异常：{e}", i + 1),
                     ));
                     if !sealed_only {
                         self.alert(
-                            AlertKind::PermanentError,
+                            AlertKind::RoomBackoff,
                             room_id,
-                            &format!("{host} 第 {} 组合并任务异常（分片已保留）：{e}", i + 1),
+                            &format!(
+                                "{host} 第 {} 组合并任务异常（分片已保留，稍后重试）：{e}",
+                                i + 1
+                            ),
                         )
                         .await;
                     }

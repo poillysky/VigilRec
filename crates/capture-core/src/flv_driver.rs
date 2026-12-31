@@ -59,8 +59,11 @@ pub const DEFAULT_BUF_SIZE_KB: u64 = 64;
 const BUF_SIZE_RANGE: (u64, u64) = (32, 256);
 /// 首个媒体 tag 之前缓存的前导 tag 上限（script + 音视频 sequence header）。
 const MAX_PENDING_HEAD_TAGS: usize = 8;
-/// 首音频 tag 到达前最多缓存的纯视频媒体字节；超过视为无音频源，拒绝建文件。
+/// 首轮音视频 tag 到齐前最多缓存的媒体字节；超过视为缺轨源，拒绝建文件。
 const MAX_PENDING_MEDIA_BYTES: usize = 16 << 20;
+/// 关键前导（script / sequence header）与首轮缓存媒体在写队列满载时的最长等待。
+/// 这些字节决定能否解析出音视频轨，宁可变慢/终止也绝不丢弃。
+const CRITICAL_TAG_WAIT_MS: u64 = 10_000;
 
 /// 配置值 → 读超时基线（秒）。`0`/负数取内置 15s。
 pub fn effective_rw_timeout_sec(cfg: i64) -> u64 {
@@ -266,6 +269,7 @@ pub async fn record_flv(mut job: FlvJob) -> Result<FlvResult, StreamEnd> {
         part_ts_base: None,
         pending_head: Vec::new(),
         audio_media_seen: false,
+        video_media_seen: false,
         pending_media: Vec::new(),
         pending_media_bytes: 0,
         written_this_connection: 0,
@@ -677,9 +681,12 @@ struct FlvSink {
     /// 前导缓存通常已包含它们（`FlvPreambleCache::render`）；缓存没拿到文件头
     /// （续接块从 tag 中间开始）时用这份兜底，保证 part 仍可独立解码。
     pending_head: Vec<Vec<u8>>,
-    /// 当前片是否已见到真实音频媒体 tag（非 sequence header）；未见到前不建文件。
+    /// 当前片是否已见到真实音频媒体 tag（非 sequence header）。
     audio_media_seen: bool,
-    /// 首音频 tag 到达前缓存的视频媒体 tag（保证文件出现即带音轨且画面不丢）。
+    /// 当前片是否已见到真实视频媒体 tag（非 sequence header）。
+    /// 与音频一起作为建文件闸门：文件出现时必须已经带音视频双轨，避免产出无视频轨 TS。
+    video_media_seen: bool,
+    /// 首轮音视频 tag 都到齐前缓存的媒体 tag（保证文件出现即带双轨且画面不丢）。
     pending_media: Vec<Vec<u8>>,
     pending_media_bytes: usize,
     /// 当前分片写线程的进度账本槽。
@@ -742,6 +749,24 @@ fn compose_head(preamble: &FlvPreambleCache, pending: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// 缺少音视频轨时的终局错误：首段必须有音频轨和视频轨才能创建可见分片。
+fn missing_track_end(audio_seen: bool, video_seen: bool) -> StreamEnd {
+    if !audio_seen {
+        StreamEnd::infra(
+            MediaEnd::Fatal,
+            "flv.missing_audio",
+            "FLV 流首段未出现音频 tag，拒绝录制无音轨文件".to_string(),
+        )
+    } else {
+        debug_assert!(!video_seen);
+        StreamEnd::infra(
+            MediaEnd::Fatal,
+            "flv.missing_video",
+            "FLV 流首段未出现视频 tag，拒绝录制无视频轨文件".to_string(),
+        )
+    }
+}
+
 /// 把流内绝对时间戳换算成本片内相对时间戳（纯函数，便于单测）。
 fn part_relative_ts(base: &mut Option<u32>, tag: &FlvTag<'_>) -> u32 {
     if is_seq_header(tag) {
@@ -777,26 +802,26 @@ impl FlvSink {
                     self.pending_head.push(buf);
                 }
             } else {
-                self.send_media(buf);
+                // 片内重发的 sequence header 决定后续能否解码出视频/音频轨，绝不丢弃。
+                self.send_media(buf, true);
             }
             return;
         }
         if !self.head_written {
-            let is_audio = tag.tag_type == TagType::Audio;
-            if is_audio {
-                self.audio_media_seen = true;
+            match tag.tag_type {
+                TagType::Audio => self.audio_media_seen = true,
+                TagType::Video => self.video_media_seen = true,
+                _ => {}
             }
-            if !self.audio_media_seen {
-                // 首个真实音频 tag 到达前不创建可见 FLV：先缓存视频 tag。
+            if !(self.audio_media_seen && self.video_media_seen) {
+                // 真实音视频 tag 都到齐前不创建可见文件/写头：先缓存已有媒体，
+                // 避免首段只有音频（或只有视频）时产出缺轨 TS。
                 self.pending_media_bytes = self.pending_media_bytes.saturating_add(buf.len());
                 self.pending_media.push(buf);
                 if self.pending_media_bytes > MAX_PENDING_MEDIA_BYTES {
-                    tracing::error!("FLV 流首段长时间没有音频 tag，拒绝录制无音轨文件");
-                    self.fatal = Some(StreamEnd::infra(
-                        MediaEnd::Fatal,
-                        "flv.missing_audio",
-                        "FLV 流首段未出现音频 tag，拒绝录制无音轨文件".to_string(),
-                    ));
+                    let end = missing_track_end(self.audio_media_seen, self.video_media_seen);
+                    tracing::error!(code = %end.code, "FLV 流首段长时间缺少音视频轨，拒绝创建分片");
+                    self.fatal = Some(end);
                     self.cancel.cancel();
                     self.pending_media.clear();
                     self.pending_media_bytes = 0;
@@ -809,15 +834,20 @@ impl FlvSink {
                 return;
             }
             for pending in std::mem::take(&mut self.pending_media) {
-                self.send_media(pending);
+                // 首轮媒体包含首个关键帧/音频帧，满载时等待而不是丢弃。
+                self.send_media(pending, true);
             }
             self.pending_media_bytes = 0;
         }
-        self.send_media(buf);
+        self.send_media(buf, false);
     }
 
     /// 写一个已编码好的 FLV 媒体 tag 字节块。
-    fn send_media(&mut self, buf: Vec<u8>) {
+    ///
+    /// `critical=true`（script/sequence header、首轮缓存媒体）时写队列满载
+    /// 绝不丢包：等待排空，超过 `CRITICAL_TAG_WAIT_MS` 或转封进程报错则终止本轮，
+    /// 避免丢掉视频参数/首帧后产出无视频轨或不可解码的 TS。
+    fn send_media(&mut self, buf: Vec<u8>, critical: bool) {
         let len = buf.len() as u64;
         let Some(w) = self.writer.as_ref() else {
             return;
@@ -825,7 +855,8 @@ impl FlvSink {
         // FLV tag 的 timestamp 是流内绝对时间，不是片内时长；传给写线程会
         // 被当 duration 累加（UI 曾因此显示 1113 小时）。FLV 不做 tfdt patch，
         // 进度时长统一由 engine 按 run 墙钟算，这里传 0。
-        if !w.send_wait(Fragment::media(self.seq, 0, buf), 500) {
+        let frag = Fragment::media(self.seq, 0, buf);
+        if !w.send_wait(frag.clone(), 500) {
             // 写线程（或 TS 转封进程）已报错时不能当「队列满载」静默丢 tag：
             // 否则文件冻结、读流仍在刷新 activity，永远判不到停。
             if let Some(err) = w.take_error() {
@@ -839,11 +870,50 @@ impl FlvSink {
                 self.cancel.cancel();
                 return;
             }
-            tracing::warn!(
-                media = %self.media.display(),
-                "FLV 写队列持续满载 500ms，丢一个 tag"
-            );
-            return;
+            if critical {
+                let deadline =
+                    vigilrec_config::clock::mono() + Duration::from_millis(CRITICAL_TAG_WAIT_MS);
+                loop {
+                    if self.cancel.is_cancelled() {
+                        return;
+                    }
+                    if w.send_wait(frag.clone(), 500) {
+                        break;
+                    }
+                    if let Some(err) = w.take_error() {
+                        tracing::error!(error = %err, "FLV 关键 tag 写入失败，终止录制");
+                        self.finished = true;
+                        self.fatal = Some(StreamEnd::storage(
+                            MediaEnd::Fatal,
+                            "flv_io_failed",
+                            format!("FLV 写入失败：{err}"),
+                        ));
+                        self.cancel.cancel();
+                        return;
+                    }
+                    if vigilrec_config::clock::mono() >= deadline {
+                        tracing::error!(
+                            media = %self.media.display(),
+                            wait_ms = CRITICAL_TAG_WAIT_MS,
+                            "FLV 关键 tag 写队列长时间满载，终止录制避免产出缺轨文件"
+                        );
+                        self.finished = true;
+                        self.fatal = Some(StreamEnd::storage(
+                            MediaEnd::Fatal,
+                            "flv_io_failed",
+                            "FLV 关键前导/首轮媒体写入超时，终止录制避免缺轨".to_string(),
+                        ));
+                        self.cancel.cancel();
+                        return;
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    media = %self.media.display(),
+                    "FLV 写队列持续满载 500ms，丢一个 tag"
+                );
+                return;
+            }
         }
         self.seq += 1;
         self.rotate.add_bytes(len);
@@ -909,8 +979,8 @@ impl FlvSink {
             return;
         }
         let head = compose_head(&self.preamble, &self.pending_head);
-        // 全平台音轨闸门（提前拦截）：FLV 文件头声明无音频轨时直接报错收工，
-        // 不创建 P01、不写任何媒体字节，绝不产出无音频文件。
+        // 全平台音视频轨闸门（提前拦截）：FLV 文件头声明缺音频/视频轨时直接报错收工，
+        // 不创建 P01、不写任何媒体字节，绝不产出无音轨或无视频轨文件。
         if let Ok(header) = FlvHeader::parse(&head) {
             if !header.has_audio() {
                 tracing::error!("FLV 流文件头声明无音频轨，拒绝录制无音频文件");
@@ -918,6 +988,16 @@ impl FlvSink {
                     MediaEnd::Fatal,
                     "flv.missing_audio",
                     "FLV 流文件头声明无音频轨，拒绝录制无音频文件".to_string(),
+                ));
+                self.cancel.cancel();
+                return;
+            }
+            if !header.has_video() {
+                tracing::error!("FLV 流文件头声明无视频轨，拒绝录制无视频轨文件");
+                self.fatal = Some(StreamEnd::infra(
+                    MediaEnd::Fatal,
+                    "flv.missing_video",
+                    "FLV 流文件头声明无视频轨，拒绝录制无视频轨文件".to_string(),
                 ));
                 self.cancel.cancel();
                 return;
@@ -1043,6 +1123,7 @@ impl FlvSink {
                 self.part_ts_base = None;
                 self.pending_head.clear();
                 self.audio_media_seen = false;
+                self.video_media_seen = false;
                 self.pending_media.clear();
                 self.pending_media_bytes = 0;
                 self.rotate.restart(u64::from(base_ts));
@@ -1289,6 +1370,16 @@ mod tests {
             part_relative_ts(&mut base, &tag(TagType::Audio, &[0xaf, 0x01], 14_400_020)),
             20
         );
+    }
+
+    #[test]
+    fn missing_track_gate_rejects_audio_only_and_video_only() {
+        let no_video = missing_track_end(true, false);
+        assert_eq!(no_video.code, "flv.missing_video");
+        assert_eq!(no_video.kind, MediaEnd::Fatal);
+        let no_audio = missing_track_end(false, true);
+        assert_eq!(no_audio.code, "flv.missing_audio");
+        assert_eq!(no_audio.kind, MediaEnd::Fatal);
     }
 
     #[test]
