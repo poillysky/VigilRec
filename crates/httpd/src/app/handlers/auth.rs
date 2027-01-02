@@ -1,6 +1,5 @@
 //! 鉴权处理器（状态 / 首次设密 / 登录 / 登出）。
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -122,7 +121,7 @@ pub(crate) async fn auth_login(
 ) -> ApiResult<Json<Value>> {
     let now = i64::try_from(now_wall_ms()).unwrap_or(0);
     let ip = ci.map(|c| c.0 .0.ip().to_string());
-    let token = generate_token();
+    let token = generate_token()?;
     let mut a = st.auth.lock();
     // 用户名不符按「密码错误」处理，不区分具体是哪一项错，避免用户名枚举。
     if a.is_enabled() && !a.username_matches(&body.username) {
@@ -149,25 +148,19 @@ pub(crate) async fn auth_logout(State(st): State<Arc<AppState>>, req: Request) -
 /// 用操作系统 CSPRNG（`getrandom`）取 24 字节（192 位熵）再转 48 hex，与会话
 /// 8h 有效期匹配且长度对齐日志。早期版本用「系统时间 + 进程号 + 单调计数器」
 /// 做 blake3 摘要——那些输入对攻击者部分可预测（进程号可从 `/proc` 读），
-/// 熵不足。CSPRNG 失败时退回「时间+计数器」兜底（不 panic，token 只是暂时性
-/// 弱化，绝不让登录直接崩）。
-pub(crate) fn generate_token() -> String {
+/// 熵不足。
+///
+/// **CSPRNG 失败必须 fail-closed**：以前退回「时间+计数器」拼 token，属于用
+/// 可预测会话凭证换取「登录不崩」的治标补丁；随机源不可用是系统级故障，
+/// 正确做法是拒绝签发会话并返回 500，让运维看到根因，而不是发弱 token。
+pub(crate) fn generate_token() -> Result<String, ApiError> {
     let mut buf = [0u8; 24];
-    if getrandom::getrandom(&mut buf).is_ok() {
-        let mut s = String::with_capacity(48);
-        for b in buf {
-            use std::fmt::Write;
-            let _ = write!(s, "{b:02x}");
-        }
-        return s;
+    getrandom::getrandom(&mut buf)
+        .map_err(|e| ApiError::internal(format!("系统随机源不可用，无法创建登录会话: {e}")))?;
+    let mut s = String::with_capacity(48);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
     }
-    // 兜底：CSPRNG 不可用的极端情况下，仍拼出唯一 token。
-    use std::sync::atomic::AtomicU64;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::SeqCst);
-    let nanos = vigilrec_config::clock::wall_nanos();
-    let seed = format!("{}:{}:{}:{}", std::process::id(), nanos, seq, now_wall_ms());
-    let a = vigilrec_state::models::room_id_for(&seed);
-    let b = vigilrec_state::models::room_id_for(&format!("{seed}:salt"));
-    format!("{a}{b}")[..48].to_string()
+    Ok(s)
 }

@@ -246,8 +246,8 @@ fn masked_payload_is_detected_recursively() {
 
 #[test]
 fn tokens_are_unique_and_long_enough() {
-    let a = generate_token();
-    let b = generate_token();
+    let a = generate_token().expect("CSPRNG 应可用");
+    let b = generate_token().expect("CSPRNG 应可用");
     assert_ne!(a, b);
     assert_eq!(a.len(), 48);
     assert!(a.chars().all(|c| c.is_ascii_hexdigit()));

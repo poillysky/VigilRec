@@ -41,16 +41,8 @@ pub const HOST_DEFAULT: &str = "https://www.bigo.tv";
 /// 房间信息 API 基址。
 const API_BASE: &str = "https://ta.bigo.tv/official_website";
 
-/// 浏览器 UA（对齐 bigo-live-recorder macOS 分支）。
-const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
-
 /// 默认 `Accept-Language`（配置未填时）。
 const DEFAULT_LANG: &str = "en-US,en;q=0.9";
-
-/// 参考实现 `setRequestHeaders` 的 Client Hints / Fetch Metadata。
-/// BIGO 的边缘会按这些头区分浏览器与脚本，缺失时可能直接 403。
-const SEC_CH_UA: &str = r#""Google Chrome";v="155", "Chromium";v="155", "Not(A:Brand";v="24""#;
-const SEC_CH_UA_PLATFORM: &str = r#""macOS""#;
 
 // ---------------------------------------------------------------------------
 // 原生取流（Linkd Hub + pJoinChannel）
@@ -503,10 +495,15 @@ fn page_origin(pc: Option<&vigilrec_config::PlatformConfig>) -> String {
         .to_string()
 }
 
-/// 浏览器公共头（UA / Accept / 语言 / Origin / Client Hints / Fetch Metadata / Cookie）。
+/// 浏览器公共头（Accept / 语言 / Origin / Fetch Metadata / Cookie）。
 ///
 /// API、页面列表、HLS 三条链路只有 `accept` 与 `referer` 不同，公共部分抽在
 /// 这里，避免两处各写一遍后漏掉某个 `sec-*` 头导致某条链路被 403。
+///
+/// **不设置 `User-Agent` 与 `sec-ch-ua*`**：这两组头必须由 net 层 wreq 模拟档
+/// 按 `net.browser_profile` 统一给出，与 TLS/H2 指纹同版本（见 `net/profile.rs`
+/// 的「指纹不分叉」不变量）。手工写死 Chrome 版本只会造成 UA/Client Hints 与
+/// 实际指纹不一致，正是反爬/Cloudflare 命中 bot 规则的典型信号。
 fn browser_headers(
     pc: Option<&vigilrec_config::PlatformConfig>,
     accept: &str,
@@ -517,13 +514,9 @@ fn browser_headers(
         .unwrap_or(DEFAULT_LANG);
     let origin = page_origin(pc);
     let mut h = vec![
-        ("user-agent".into(), UA.into()),
         ("accept".into(), accept.to_string()),
         ("accept-language".into(), lang.to_string()),
         ("origin".into(), origin),
-        ("sec-ch-ua".into(), SEC_CH_UA.into()),
-        ("sec-ch-ua-mobile".into(), "?0".into()),
-        ("sec-ch-ua-platform".into(), SEC_CH_UA_PLATFORM.into()),
         ("sec-fetch-dest".into(), "empty".into()),
         ("sec-fetch-mode".into(), "cors".into()),
         ("sec-fetch-site".into(), "same-site".into()),
@@ -2025,9 +2018,15 @@ mod tests {
         assert!(hdr
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("origin") && v == "https://www.bigo.tv"));
-        assert!(hdr
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent")));
+        assert!(
+            !hdr.iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent")),
+            "UA 必须由指纹栈提供，不得手工覆盖"
+        );
+        assert!(
+            !hdr.iter().any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua")),
+            "Client Hints 必须由指纹栈提供，不得手工覆盖"
+        );
         assert!(hdr
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("accept-language")));
@@ -2386,10 +2385,15 @@ mod tests {
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("accept")
                 && v == "application/json, text/plain, */*"));
-        assert!(hdr
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent")));
-        assert!(hdr.iter().any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua")));
+        assert!(
+            !hdr.iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent")),
+            "UA 必须由指纹栈提供，不得手工覆盖"
+        );
+        assert!(
+            !hdr.iter().any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua")),
+            "Client Hints 必须由指纹栈提供，不得手工覆盖"
+        );
         assert!(hdr
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-site")));

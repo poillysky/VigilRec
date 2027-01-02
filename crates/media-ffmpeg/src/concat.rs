@@ -148,16 +148,7 @@ pub fn normalize_args_with_tag(
     output: &Path,
     video_tag: Option<&str>,
 ) -> Vec<String> {
-    normalize_args_with_movflags(input, output, video_tag, "+faststart", true)
-}
-
-/// 纯视频归零参数（`-map 0:v:0`，不映射音频）：缺音轨降级直拼用。
-pub fn normalize_args_video_only_with_tag(
-    input: &Path,
-    output: &Path,
-    video_tag: Option<&str>,
-) -> Vec<String> {
-    normalize_args_with_movflags(input, output, video_tag, "+faststart", false)
+    normalize_args_with_movflags(input, output, video_tag, "+faststart")
 }
 
 /// 判断输入文件是不是 MPEG-TS 字节流（按魔数而不是扩展名）。
@@ -315,27 +306,23 @@ fn normalize_args_with_movflags(
     output: &Path,
     video_tag: Option<&str>,
     movflags: &str,
-    with_audio: bool,
 ) -> Vec<String> {
     normalize_args_with_movflags_bsf(
         input,
         output,
         video_tag,
         movflags,
-        with_audio && ts_audio_needs_adts_bsf(input),
-        with_audio,
+        ts_audio_needs_adts_bsf(input),
     )
 }
 
-/// 纯参数版本，`audio_bsf` / `with_audio` 显式传入便于单测覆盖 TS / MP4+Opus /
-/// 纯视频降级三种输入。
+/// 纯参数版本，`audio_bsf` 显式传入便于单测覆盖 TS / MP4+Opus 输入。
 fn normalize_args_with_movflags_bsf(
     input: &Path,
     output: &Path,
     video_tag: Option<&str>,
     movflags: &str,
     audio_bsf: bool,
-    with_audio: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -351,13 +338,12 @@ fn normalize_args_with_movflags_bsf(
         // 数据轨的源上会让 concat demuxer 因「相邻分片轨道数不一致」直接失败；
         // 归一化阶段本就该把每个分片收敛成「首视频+首音频」这一种固定形态，
         // 后面的 concat 才能 copy 拼接。字幕/多音轨不属于录制归档必需物，弃之。
-        // 缺音轨降级时 `with_audio=false`：只映射视频轨，不写音频映射与 bsf。
+        // 缺音轨由上层音轨闸门/合并层拦截，这里不再提供纯视频降级分支。
         "-map".into(),
         "0:v:0".into(),
+        "-map".into(),
+        "0:a:0?".into(),
     ];
-    if with_audio {
-        args.extend(["-map".into(), "0:a:0?".into()]);
-    }
     args.extend([
         "-c".into(),
         "copy".into(),
@@ -397,16 +383,7 @@ pub fn normalize_frag_args_with_tag(
     output: &Path,
     video_tag: Option<&str>,
 ) -> Vec<String> {
-    normalize_args_with_movflags(input, output, video_tag, FRAG_MOVFLAGS, true)
-}
-
-/// `preserved` 口径的纯视频 fMP4 归一化参数（缺音轨降级直拼用）。
-pub fn normalize_frag_args_video_only_with_tag(
-    input: &Path,
-    output: &Path,
-    video_tag: Option<&str>,
-) -> Vec<String> {
-    normalize_args_with_movflags(input, output, video_tag, FRAG_MOVFLAGS, false)
+    normalize_args_with_movflags(input, output, video_tag, FRAG_MOVFLAGS)
 }
 
 /// 自初始化 fMP4 的 `-movflags`（对齐 refs 写分片的口径）。
@@ -459,20 +436,6 @@ pub fn concat_copy_args_with_tag(
 /// 每片 `setpts/asetpts=PTS-STARTPTS` 归零、`fps` 强制 CFR、
 /// `aresample=async=1:first_pts=0` 补齐音频起点，避免音画不同步。
 pub fn concat_filter_args(inputs: &[PathBuf], output: &Path) -> Vec<String> {
-    concat_filter_args_with_audio(inputs, output, true)
-}
-
-/// 同上，但可指定组内是否带音轨。
-///
-/// Agora 音视频分轨录制，个别分片可能没有音频流；此时 `[i:a:0]` 会让整个
-/// filtergraph 报 `Stream specifier ':a:0' ... matches no streams`，整组
-/// 合并失败、分片全留在 staging。缺音频时退化为纯视频 concat（出无声成片，
-/// 由质量检查标记 warning），比整组丢掉强。
-pub fn concat_filter_args_with_audio(
-    inputs: &[PathBuf],
-    output: &Path,
-    with_audio: bool,
-) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-hide_banner".into(),
@@ -488,37 +451,24 @@ pub fn concat_filter_args_with_audio(
     for i in 0..n {
         filter.push_str(&format!("[{i}:v:0]setpts=PTS-STARTPTS[v{i}];"));
     }
-    if with_audio {
-        for i in 0..n {
-            filter.push_str(&format!("[{i}:a:0]asetpts=PTS-STARTPTS[a{i}];"));
-        }
-        for i in 0..n {
-            filter.push_str(&format!("[v{i}][a{i}]"));
-        }
-        filter.push_str(&format!(
-            "concat=n={n}:v=1:a=1[vc][ac];\
-             [vc]fps={FALLBACK_FPS}[vout];\
-             [ac]aresample=async=1:first_pts=0[aout]"
-        ));
-    } else {
-        for i in 0..n {
-            filter.push_str(&format!("[v{i}]"));
-        }
-        filter.push_str(&format!(
-            "concat=n={n}:v=1:a=0[vc];\
-             [vc]fps={FALLBACK_FPS}[vout]"
-        ));
+    for i in 0..n {
+        filter.push_str(&format!("[{i}:a:0]asetpts=PTS-STARTPTS[a{i}];"));
     }
+    for i in 0..n {
+        filter.push_str(&format!("[v{i}][a{i}]"));
+    }
+    filter.push_str(&format!(
+        "concat=n={n}:v=1:a=1[vc][ac];\
+         [vc]fps={FALLBACK_FPS}[vout];\
+         [ac]aresample=async=1:first_pts=0[aout]"
+    ));
     args.extend([
         "-filter_complex".into(),
         filter,
         "-map".into(),
         "[vout]".into(),
-    ]);
-    if with_audio {
-        args.extend(["-map".into(), "[aout]".into()]);
-    }
-    args.extend([
+        "-map".into(),
+        "[aout]".into(),
         "-c:v".into(),
         "libx264".into(),
         "-preset".into(),
@@ -531,20 +481,12 @@ pub fn concat_filter_args_with_audio(
         FALLBACK_GOP.to_string(),
         "-fps_mode".into(),
         "cfr".into(),
-    ]);
-    if with_audio {
-        args.extend([
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            FALLBACK_AUDIO_BITRATE.into(),
-            "-ar".into(),
-            FALLBACK_AUDIO_RATE.into(),
-        ]);
-    } else {
-        args.push("-an".into());
-    }
-    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        FALLBACK_AUDIO_BITRATE.into(),
+        "-ar".into(),
+        FALLBACK_AUDIO_RATE.into(),
         "-movflags".into(),
         "+faststart".into(),
         output.to_string_lossy().into_owned(),
@@ -705,41 +647,6 @@ pub fn normalize_all(
     Ok(out)
 }
 
-/// 逐片归零（纯视频轨，不映射音频），供缺音轨降级直拼使用。
-pub fn normalize_all_video_only(
-    ffmpeg: &str,
-    inputs: &[PathBuf],
-    work_dir: &Path,
-    timeout: std::time::Duration,
-    video_tag: Option<&str>,
-) -> Result<Vec<PathBuf>, ConcatError> {
-    if inputs.is_empty() {
-        return Err(ConcatError::NoInput);
-    }
-    std::fs::create_dir_all(work_dir).map_err(ConcatError::List)?;
-    let mut out = Vec::with_capacity(inputs.len());
-    for (i, src) in inputs.iter().enumerate() {
-        let dst = work_dir.join(format!("vonly_{i:03}.mp4"));
-        let args = normalize_args_video_only_with_tag(src, &dst, video_tag);
-        match run_ffmpeg(ffmpeg, args, timeout) {
-            Ok(_) if dst.exists() => out.push(dst),
-            Ok(o) => {
-                return Err(ConcatError::Normalize {
-                    input: src.clone(),
-                    detail: format!("纯视频归零输出未生成（stderr: {}）", o.stderr_tail),
-                })
-            }
-            Err(e) => {
-                return Err(ConcatError::Normalize {
-                    input: src.clone(),
-                    detail: e.to_string(),
-                })
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// 逐片归零并输出**自初始化 fMP4**（`-c copy`，零转码），`preserved` 口径的基座。
 ///
 /// 与 [`normalize_all`] 的唯一区别是 `-movflags`：产物保留 `moof/traf/tfdt`，
@@ -767,41 +674,6 @@ pub fn normalize_all_frag(
                 return Err(ConcatError::Normalize {
                     input: src.clone(),
                     detail: format!("fMP4 输出未生成（stderr: {}）", o.stderr_tail),
-                })
-            }
-            Err(e) => {
-                return Err(ConcatError::Normalize {
-                    input: src.clone(),
-                    detail: e.to_string(),
-                })
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// 逐片归零并输出**纯视频自初始化 fMP4**（缺音轨降级直拼，`preserved` 口径）。
-pub fn normalize_all_frag_video_only(
-    ffmpeg: &str,
-    inputs: &[PathBuf],
-    work_dir: &Path,
-    timeout: std::time::Duration,
-    video_tag: Option<&str>,
-) -> Result<Vec<PathBuf>, ConcatError> {
-    if inputs.is_empty() {
-        return Err(ConcatError::NoInput);
-    }
-    std::fs::create_dir_all(work_dir).map_err(ConcatError::List)?;
-    let mut out = Vec::with_capacity(inputs.len());
-    for (i, src) in inputs.iter().enumerate() {
-        let dst = work_dir.join(format!("vonly_frag_{i:03}.mp4"));
-        let args = normalize_frag_args_video_only_with_tag(src, &dst, video_tag);
-        match run_ffmpeg(ffmpeg, args, timeout) {
-            Ok(_) if dst.exists() => out.push(dst),
-            Ok(o) => {
-                return Err(ConcatError::Normalize {
-                    input: src.clone(),
-                    detail: format!("纯视频 fMP4 输出未生成（stderr: {}）", o.stderr_tail),
                 })
             }
             Err(e) => {
@@ -958,21 +830,10 @@ pub fn concat_reencode(
     output: &Path,
     timeout: std::time::Duration,
 ) -> Result<ProcOutput, ConcatError> {
-    concat_reencode_with_audio(ffmpeg, inputs, output, true, timeout)
-}
-
-/// 同 [`concat_reencode`]，可指定组内是否带音轨（缺音频时出无声成片）。
-pub fn concat_reencode_with_audio(
-    ffmpeg: &str,
-    inputs: &[PathBuf],
-    output: &Path,
-    with_audio: bool,
-    timeout: std::time::Duration,
-) -> Result<ProcOutput, ConcatError> {
     if inputs.is_empty() {
         return Err(ConcatError::NoInput);
     }
-    let args = concat_filter_args_with_audio(inputs, output, with_audio);
+    let args = concat_filter_args(inputs, output);
     run_ffmpeg(ffmpeg, args, timeout)
 }
 
@@ -1258,25 +1119,6 @@ mod tests {
         assert!(looks_like_mpegts(&p), "ID3 前导的 TS 也要认出来");
         let args = normalize_args(&p, Path::new("out.mp4"));
         assert!(contains_pair(&args, "-bsf:a", "aac_adtstoasc"));
-    }
-
-    /// 缺音轨降级：纯视频归一化只映射视频轨、不映射音频、不带 AAC bsf。
-    #[test]
-    fn normalize_args_video_only_drops_audio_mapping() {
-        let dir = tempfile::tempdir().unwrap();
-        let ts = ts_stub(dir.path());
-        let args = normalize_args_video_only_with_tag(&ts, Path::new("out.mp4"), Some("hvc1"));
-        assert!(contains_pair(&args, "-map", "0:v:0"));
-        assert!(
-            !contains_pair(&args, "-map", "0:a:0?"),
-            "纯视频降级不应映射音频：{args:?}"
-        );
-        assert!(
-            !contains_pair(&args, "-bsf:a", "aac_adtstoasc"),
-            "无音频映射不应带 AAC bsf：{args:?}"
-        );
-        assert!(contains_pair(&args, "-c", "copy"), "仍必须零转码");
-        assert!(contains_pair(&args, "-tag:v", "hvc1"));
     }
 
     /// 输入侧 `-fflags +genpts` 必须出现在 `-i` 之前（对齐 girlscam

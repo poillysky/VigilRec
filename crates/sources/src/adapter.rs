@@ -155,6 +155,17 @@ impl AdapterCtx {
         self
     }
 
+    /// 当前 `net.browser_profile` 对应的浏览器 UA（与 wreq 模拟档的 TLS/H2 指纹
+    /// 同版本）。
+    ///
+    /// 需要把 UA 参与签名/查询参数的适配器（如抖音 `a_bogus`）必须用这个值，
+    /// 保证「请求头由指纹栈给出的 UA」「签名用的 UA」「查询参数里的
+    /// browser_version」三者同源，不得自己写死旧版本 UA 造成指纹分叉。
+    pub fn browser_ua(&self) -> &'static str {
+        vigilrec_net::profile::BrowserEmulation::from_name(&self.cfg.net.browser_profile)
+            .user_agent()
+    }
+
     /// 本平台某条腿的实际代理 URL（空串 = 直连）。
     ///
     /// 这是适配器侧**唯一**取代理的入口。

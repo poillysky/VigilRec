@@ -15,7 +15,44 @@ use crate::types::{
     FlvPlan, HlsKeys, HlsPlan, Probe, ProbeData, ProxyLeg, RoomRef, StreamPlan, VariantPolicy,
 };
 
-const DY_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36";
+/// 从浏览器 UA 提取抖音 web 查询参数需要的
+/// `(browser_platform, browser_name, browser_version)`。
+///
+/// 必须与 `ctx.browser_ua()`（即 `net.browser_profile` 的 wreq 模拟档 UA）同源：
+/// `a_bogus` 签名、`browser_version` 参数与真实请求头 UA 三者一致，避免 UA/指纹
+/// 互相矛盾被风控。默认 Chrome149 档会得到 `("Win32", "Chrome", "149.0.0.0")`。
+fn browser_params_from_ua(ua: &str) -> (&'static str, &'static str, String) {
+    let platform = if ua.contains("Windows") {
+        "Win32"
+    } else if ua.contains("Macintosh") {
+        "MacIntel"
+    } else if ua.contains("Android") {
+        "Linux armv81"
+    } else if ua.contains("Linux") {
+        "Linux x86_64"
+    } else {
+        "Win32"
+    };
+    if let Some(v) = ua_token_version(ua, "Chrome/") {
+        (platform, "Chrome", v)
+    } else if let Some(v) = ua_token_version(ua, "Firefox/") {
+        (platform, "Firefox", v)
+    } else if let Some(v) = ua_token_version(ua, "Version/") {
+        (platform, "Safari", v)
+    } else {
+        (platform, "Chrome", "149.0.0.0".to_string())
+    }
+}
+
+/// 取 UA 中 `key` 后连续的数字/点号版本串（如 `Chrome/149.0.0.0` → `149.0.0.0`）。
+fn ua_token_version(ua: &str, key: &str) -> Option<String> {
+    let start = ua.find(key)? + key.len();
+    let v: String = ua[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    (!v.is_empty()).then_some(v)
+}
 
 /// 抖音适配器。
 pub struct Douyin;
@@ -183,7 +220,8 @@ fn is_short_link(url: &str) -> bool {
 /// 返回「最后一跳的 URL + 该页响应体」——主页要靠 HTML 里的 `uniqueId` 二次解析，
 /// 所以顺带把 body 交回去，避免多打一次页面。
 async fn follow_redirects(ctx: &AdapterCtx, start: &str) -> Result<(String, Vec<u8>), SourceError> {
-    let headers: vigilrec_net::Headers = vec![("user-agent".to_string(), DY_UA.to_string())];
+    // UA 交给 wreq 模拟档（与 TLS/H2 指纹同版本），不手工覆盖。
+    let headers: vigilrec_net::Headers = Vec::new();
     let browse = ctx.http_for(vigilrec_config::ProfileLeg::Browse);
     let mut cur = start.trim().to_string();
     let mut resp = browse
@@ -483,11 +521,9 @@ impl Douyin {
             .unwrap_or_else(|| HOST_DEFAULT.to_string())
     }
 
+    /// 抖音请求头：只带业务语义的 `Referer`，`User-Agent` 由 net 层指纹栈给出。
     fn headers(host: &str, rid: &str) -> Vec<(String, String)> {
-        vec![
-            ("user-agent".into(), DY_UA.into()),
-            ("referer".into(), format!("{host}/{rid}")),
-        ]
+        vec![("referer".into(), format!("{host}/{rid}"))]
     }
 
     async fn ensure_ttwid(&self, ctx: &AdapterCtx) -> String {
@@ -511,7 +547,8 @@ impl Douyin {
     }
 
     async fn fetch_ttwid(&self, ctx: &AdapterCtx) -> String {
-        let h = vec![("user-agent".to_string(), DY_UA.to_string())];
+        // UA 交给 wreq 模拟档，不手工覆盖。
+        let h: vigilrec_net::Headers = Vec::new();
         // 首页抓 ttwid 是网页面，走 browse 腿（反爬最狠的一条腿）。
         let browse = ctx.http_for(vigilrec_config::ProfileLeg::Browse);
         match browse.get(&format!("{}/", Self::host(ctx)), &h).await {
@@ -537,10 +574,15 @@ impl Douyin {
     async fn enter(&self, ctx: &AdapterCtx, rid: &str) -> Result<DyResp, SourceError> {
         // `is_need_double_stream=false` 与 `refs/ihmily_streamget` 一致：要求接口把
         // FLV/HLS 双流一次性下发；不带该参数时部分房间只给单协议，另一协议档位缺失。
+        //
+        // `browser_*` 参数必须与 `ctx.browser_ua()`（也就是请求头里 wreq 模拟档
+        // 实际发出的 UA）同源，`a_bogus` 也用同一个 UA 签，三者不能各写各的版本。
+        let ua = ctx.browser_ua();
+        let (browser_platform, browser_name, browser_version) = browser_params_from_ua(ua);
         let params = format!(
-            "aid=6383&app_name=douyin_web&live_id=1&device_platform=web&language=zh-CN&browser_language=zh-CN&browser_platform=Win32&browser_name=Chrome&browser_version=116.0.0.0&web_rid={rid}&is_need_double_stream=false&msToken="
+            "aid=6383&app_name=douyin_web&live_id=1&device_platform=web&language=zh-CN&browser_language=zh-CN&browser_platform={browser_platform}&browser_name={browser_name}&browser_version={browser_version}&web_rid={rid}&is_need_double_stream=false&msToken="
         );
-        let ab = crate::adapters::douyin_abogus::ab_sign(&params, DY_UA);
+        let ab = crate::adapters::douyin_abogus::ab_sign(&params, ua);
         let api = format!(
             "{}/webcast/room/web/enter/?{params}&a_bogus={}",
             Self::host(ctx),
@@ -1036,7 +1078,7 @@ impl Douyin {
         sec_uid: &str,
     ) -> Option<DyRoom> {
         let query = app_query(room_id, sec_uid);
-        let ab = crate::adapters::douyin_abogus::ab_sign(&query, DY_UA);
+        let ab = crate::adapters::douyin_abogus::ab_sign(&query, ctx.browser_ua());
         let url = format!(
             "https://webcast.amemv.com/webcast/room/reflow/info/?{query}&a_bogus={}",
             urlencode(&ab)
@@ -1217,6 +1259,24 @@ struct DyAppData {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// 抖音查询参数/签名 UA 必须跟 net 指纹档同源（不能再写死 Chrome/116）。
+    #[test]
+    fn browser_params_follow_profile_ua() {
+        use vigilrec_net::profile::{CHROME149_UA, FIREFOX151_UA, SAFARI26_4_UA};
+        assert_eq!(
+            browser_params_from_ua(CHROME149_UA),
+            ("Win32", "Chrome", "149.0.0.0".to_string())
+        );
+        assert_eq!(
+            browser_params_from_ua(SAFARI26_4_UA),
+            ("MacIntel", "Safari", "26.4".to_string())
+        );
+        assert_eq!(
+            browser_params_from_ua(FIREFOX151_UA),
+            ("Win32", "Firefox", "151.0".to_string())
+        );
+    }
 
     #[test]
     fn matches_and_webrid() {

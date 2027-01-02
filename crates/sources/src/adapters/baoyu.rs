@@ -979,6 +979,22 @@ fn no_live_data(resp: &ByResp) -> bool {
 
 // ===== 383 getPrivateLimit → FLV 直链 =====
 
+/// 383 `getPrivateLimit` 的请求头（**不设 User-Agent**）。
+///
+/// `api.demoyf.top` 在 Cloudflare 后面：带 App 的 `okhttp/4.8.0` UA 会被 WAF
+/// 直接返回 403 拦截页（2027-01-02 实测；同 URL 换浏览器 UA 即 200）。请求走
+/// 的是指纹栈（api 腿是 wreq 模拟档），按 `crates/net/src/profile.rs` 的
+/// 「指纹不分叉」不变量，这里不覆盖 UA，让客户端按模拟档给出与 TLS/H2 指纹
+/// 同版本的 UA 和头序；手工塞旧 App UA 只会造成 UA 与指纹不一致，反而命中风控。
+fn private_limit_headers(token: &str) -> Vec<(String, String)> {
+    vec![
+        ("X-Live-Butter2".into(), "knockknock".into()),
+        ("X-Live-Pretty".into(), "spring".into()),
+        ("x-accept-puzzle".into(), "cola,tiger,tiger2,panda".into()),
+        ("Authorization".into(), format!("Bearer {}", token.trim())),
+    ]
+}
+
 /// 调 reqUrl 得 base64 密文 → token 派生 key 解密 → data.stream.flv_pull_url。
 ///
 /// 每个失败点都 `warn` 日志 + `record_layer_error(l1_sources, baoyu_383_flv_fallback)`：
@@ -1000,13 +1016,7 @@ async fn private_limit_flv(ctx: &AdapterCtx, req_url: &str, token: &str) -> Stri
             return String::new();
         }};
     }
-    let headers = vec![
-        ("User-Agent".to_string(), "okhttp/4.8.0".to_string()),
-        ("X-Live-Butter2".into(), "knockknock".into()),
-        ("X-Live-Pretty".into(), "spring".into()),
-        ("x-accept-puzzle".into(), "cola,tiger,tiger2,panda".into()),
-        ("Authorization".into(), format!("Bearer {}", token.trim())),
-    ];
+    let headers = private_limit_headers(token);
     // getPrivateLimit 是控制面接口（签名 + token 都在 query/header 里），走 api 腿。
     let api = ctx.http_for(vigilrec_config::ProfileLeg::Api);
     let resp = match api.get(req_url, &headers).await {
@@ -2229,6 +2239,21 @@ mod tests {
         assert_eq!(d.play_url, "http://x/a.m3u8");
         assert_eq!(d.room_id(), "888");
         assert!(d.encrypt_ext.is_some());
+    }
+
+    /// 383 getPrivateLimit 不能手工覆盖 User-Agent：UA 必须由指纹栈按模拟档给，
+    /// 手工塞 `okhttp/4.8.0` 会命中 Cloudflare WAF（403 拦截页）。
+    #[test]
+    fn private_limit_headers_do_not_override_user_agent() {
+        let hs = private_limit_headers("tok123");
+        assert!(
+            hs.iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("user-agent")),
+            "private_limit_headers 不得设置 User-Agent"
+        );
+        assert!(hs
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer tok123"));
     }
 
     /// 自动换号只在游客模式启用：配了会员账号(未显式选游客) → 不是游客；

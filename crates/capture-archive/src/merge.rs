@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use vigilrec_media_ffmpeg::concat::{
-    concat_copy_with_durations, concat_reencode_with_audio, normalize_all, normalize_all_frag,
+    concat_copy_with_durations, concat_reencode, normalize_all, normalize_all_frag,
     normalize_all_ts, remux, trim_to_duration, ConcatError, CONCAT_TIMEOUT_SECS,
 };
 use vigilrec_media_ffmpeg::probe::{self, VerifyOutcome};
@@ -159,7 +159,7 @@ pub enum MergeOutcome {
         artifact: PathBuf,
         /// 字节数。
         bytes: u64,
-        /// 是否标可疑（缺音轨降级时置 true）。
+        /// 是否标可疑（质量检查判可疑时置 true）。
         suspect: bool,
         /// 可疑原因（空表示无）。
         quality_reasons: Vec<String>,
@@ -994,7 +994,6 @@ pub fn merge_group(
         .map(|secs| secs.iter().sum::<f64>())
         .filter(|secs| *secs > 0.0);
     let expected = media_expected.unwrap_or(wall_expected);
-    let extra_reasons: Vec<String> = Vec::new();
     std::fs::create_dir_all(work_dir).map_err(|e| MergeError::Concat(ConcatError::List(e)))?;
     let inputs: Vec<PathBuf> = kept.iter().map(|p| p.media.clone()).collect();
 
@@ -1102,7 +1101,6 @@ pub fn merge_group(
             parts: kept.len(),
             sources: &sources,
             allow_empty_expected: false,
-            extra_reasons,
         },
     )
 }
@@ -1273,7 +1271,7 @@ fn run_concat(
     } = *policy;
     if need_reencode {
         let out = work_dir.join(format!("reencoded.{}", cfg.archive_container.as_str()));
-        concat_reencode_with_audio(&cfg.ffmpeg, inputs, &out, true, cfg.timeout)?;
+        concat_reencode(&cfg.ffmpeg, inputs, &out, cfg.timeout)?;
         return Ok((out, true, expected));
     }
     let (p, normalized_secs) = try_copy_path(cfg, inputs, work_dir, same_resolution, plan)?;
@@ -1295,8 +1293,6 @@ struct MergeFinish<'a> {
     parts: usize,
     sources: &'a [SourcePart],
     allow_empty_expected: bool,
-    /// 额外可疑原因（如缺音轨降级）：非空即判 suspect 并写入标记。
-    extra_reasons: Vec<String>,
 }
 
 /// 合并后半段（两条合并路径共用）：剪音尾 → 校验 → 质量检查 → 落 archive →
@@ -1314,7 +1310,6 @@ fn finish_merged(cfg: &MergeConfig, req: MergeFinish<'_>) -> Result<MergeOutcome
         parts,
         sources,
         allow_empty_expected,
-        extra_reasons,
     } = req;
 
     // 校验（**必须在删分片之前**）：探测本身失败也按「无法确认」处理，
@@ -1360,7 +1355,7 @@ fn finish_merged(cfg: &MergeConfig, req: MergeFinish<'_>) -> Result<MergeOutcome
 
     // 质量完整性校验（10-L3 §7.8）：判可疑**不删**，只打标。
     // 放在落 archive 之前：box 扫描要读整个成品，落盘后再扫要重读一遍。
-    let (mut suspect, mut quality_reasons) = match &cfg.quality {
+    let (suspect, quality_reasons) = match &cfg.quality {
         Some(qc) => {
             let structure = judge_structure_of(&produced);
             let report = quality::inspect(qc, &produced, quality_expected, structure);
@@ -1377,10 +1372,6 @@ fn finish_merged(cfg: &MergeConfig, req: MergeFinish<'_>) -> Result<MergeOutcome
         }
         None => (false, Vec::new()),
     };
-    if !extra_reasons.is_empty() {
-        suspect = true;
-        quality_reasons.extend(extra_reasons);
-    }
 
     // 落 archive（delete_parts=false 时源分片要留，故用 copy）。
     let placed = if cfg.delete_parts {
@@ -1671,7 +1662,6 @@ fn finalize_concat_copy_inner(
             parts: present.len(),
             sources: &sources,
             allow_empty_expected: true,
-            extra_reasons: Vec::new(),
         },
     )
 }

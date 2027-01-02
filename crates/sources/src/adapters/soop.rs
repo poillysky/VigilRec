@@ -46,7 +46,8 @@ const CHANNEL_API: &str = "https://live.sooplive.com/afreeca/player_live_api.php
 const LOGIN_API: &str = "https://auth.m.sooplive.com/api/login";
 /// APK 登录 `device_name`（任意串，仅作会话标识）。
 const DEVICE_NAME: &str = "VigilRec";
-/// APK 端 UA（移动接口基线；登录/取流用，Web 五步链仍用 `WEB_UA`）。
+/// APK 端 UA（移动接口基线；登录/取流用；Web 五步链不手写 UA，由指纹栈按
+/// `net.browser_profile` 模拟档提供，与 TLS/H2 指纹同版本）。
 const APK_UA: &str = "SOOP/8.36.2 (Android)";
 /// 登录态官方复检端点（`CHANNEL.LOGIN_ID` 非空 = 已登录）。
 const AUTH_CHECK_API: &str = "https://afevent2.sooplive.com/api/get_private_info.php";
@@ -64,9 +65,6 @@ const BROAD_A_API: &str = "https://api.m.sooplive.com/broad/a/all";
 const SOOP_ADULT_CATE: &str = "00300000";
 /// 页面 Origin（请求头基线，对齐 refs `baseHeaders`）。
 const ORIGIN: &str = "https://play.sooplive.com";
-/// 站点 UA（refs `util.ts` 的常量，桌面 Chrome 口径）。
-const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-                      (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
 const RESULT_OK: i64 = 1;
 const RESULT_LOGIN: i64 = -6;
@@ -496,9 +494,12 @@ async fn soop_headers_authed(ctx: &AdapterCtx, referer: Option<String>) -> Vec<(
 }
 
 /// 请求头基线（对齐 refs `baseHeaders` + 可选 Cookie）。
+///
+/// 不设置 `User-Agent`：Web 链路走 net 层指纹栈，UA 必须与 wreq 模拟档的
+/// TLS/H2 指纹同版本（见 `net/profile.rs`「指纹不分叉」）；手工写死 Chrome
+/// 版本属于治标补丁，会留下 UA/指纹不一致的 bot 信号。
 fn soop_headers(ctx: &AdapterCtx, referer: Option<String>) -> Vec<(String, String)> {
     let mut h = vec![
-        ("user-agent".into(), WEB_UA.into()),
         ("origin".into(), ORIGIN.into()),
         (
             "referer".into(),
@@ -955,7 +956,6 @@ fn with_aid(view_url: &str, aid: &str) -> String {
 /// 解析好再传入（19+/限区房没有会话 Cookie 会被网关 403）。
 fn plan_headers(cookie: Option<String>) -> Vec<(String, String)> {
     let mut h = vec![
-        ("user-agent".into(), WEB_UA.into()),
         ("referer".into(), format!("{ORIGIN}/")),
         ("origin".into(), ORIGIN.into()),
     ];
@@ -1651,14 +1651,16 @@ async fn fetch_category_sections(
 /// 语言头决定分类名与标题语种（`zh-CN` 返回中文）。
 async fn soop_apk_headers(ctx: &AdapterCtx, referer: &str) -> Vec<(String, String)> {
     let mut headers = soop_headers(ctx, Some(referer.to_string()));
-    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+    headers.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("user-agent")
+    });
+    // APK 移动接口要 App UA（协议基线），与 Web 链路的浏览器指纹栈分开。
+    headers.push(("user-agent".into(), APK_UA.into()));
     if let Some(cookie) = session_peek(ctx).await {
         headers.push(("cookie".into(), cookie));
     }
     for h in headers.iter_mut() {
-        if h.0.eq_ignore_ascii_case("user-agent") {
-            h.1 = APK_UA.into();
-        } else if h.0.eq_ignore_ascii_case("accept-language") {
+        if h.0.eq_ignore_ascii_case("accept-language") {
             h.1 = "zh-CN,zh;q=0.9".into();
         }
     }
